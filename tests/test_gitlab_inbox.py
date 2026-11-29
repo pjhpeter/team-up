@@ -1356,6 +1356,8 @@ class ClosedChatOriginAndBackoffTest(unittest.TestCase):
         make(world, state).poll()
         self.assertEqual(world.label_updates, ["projects/10/issues/7?remove_labels=状态:待上线"])
         self.assertIn("请用户重开继续或明确取消", world.prompts[0])
+        self.assertIn("门槛 4", world.prompts[0])
+        self.assertNotIn("§9", world.prompts[0])
 
     def test_backoff_and_failure_suppression_recover_cleanly(self) -> None:
         self.assertEqual(INBOX.compute_poll_backoff(60, 0), 60)

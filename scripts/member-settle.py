@@ -22,10 +22,13 @@ import glob
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.parse
 
 HERDR = os.environ.get("HERDR_BIN", "herdr")
 VERDICT = re.compile(r"^\s*(通过|需修改|常规评审通过|预审完成|待澄清)\s*$")
@@ -97,11 +100,49 @@ def session_file(session: dict) -> str | None:
 
 
 def _connect_sqlite_ro(path: str) -> sqlite3.Connection:
-    """尽量只读打开 SQLite；WAL 模式只读偶发打不开时退回普通连接（仅执行 SELECT）。"""
+    """打开只读查询连接：用普通模式配合 PRAGMA query_only=ON 兼容 WAL 的 -shm 初始化，避免 ?mode=ro 报 unable to open database file。"""
+    conn = sqlite3.connect(path, timeout=5)
+    conn.execute("PRAGMA busy_timeout = 5000")
+    conn.execute("PRAGMA query_only = ON")
+    return conn
+
+
+def _run_sqlite_query(conn: sqlite3.Connection, sql: str) -> list[tuple]:
     try:
-        return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
-    except sqlite3.OperationalError:
-        return sqlite3.connect(path, timeout=5)
+        return conn.execute(sql).fetchall()
+    finally:
+        conn.close()
+
+
+def _query_sqlite_rows(path: str, sql: str) -> list[tuple]:
+    """三层只读查询 SQLite（兼容 agy 活跃 WAL 写锁）：
+    1. 普通打开 + PRAGMA query_only=ON（允许挂载 -shm 读取最新 -wal 提交）；
+    2. 失败时拷贝 .db 与 .db-wal 到临时目录重建干净索引后查询，彻底避开活跃进程锁；
+    3. 仍失败时以 URI mode=ro&immutable=1 读取主库文件兜底。
+    """
+    first_error: Exception | None = None
+    try:
+        return _run_sqlite_query(_connect_sqlite_ro(path), sql)
+    except sqlite3.Error as error:
+        first_error = error
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="hwf-settle-sqlite-") as tmpdir:
+            snap_db = os.path.join(tmpdir, "session.db")
+            shutil.copy2(path, snap_db)
+            wal = f"{path}-wal"
+            if os.path.isfile(wal):
+                shutil.copy2(wal, f"{snap_db}-wal")
+            return _run_sqlite_query(_connect_sqlite_ro(snap_db), sql)
+    except (OSError, sqlite3.Error):
+        pass
+
+    try:
+        uri = "file:" + urllib.parse.quote(os.path.abspath(path), safe="/:") + "?mode=ro&immutable=1"
+        conn = sqlite3.connect(uri, uri=True, timeout=5)
+        return _run_sqlite_query(conn, sql)
+    except sqlite3.Error:
+        raise first_error
 
 
 def _read_varint(buf: bytes, idx: int) -> tuple[int, int]:
@@ -147,38 +188,34 @@ def _parse_pb(buf: bytes) -> list[tuple[int, int, int | bytes]]:
 
 def last_agy_reply(path: str) -> str | None:
     """从 agy 会话 SQLite（steps.step_type=15 的 protobuf 载荷）提取最后一条助手原始 Markdown 回复。"""
-    conn = _connect_sqlite_ro(path)
-    try:
-        rows = conn.execute("SELECT step_payload FROM steps WHERE step_type = 15 ORDER BY idx DESC")
-        for (payload,) in rows:
-            if not payload:
+    rows = _query_sqlite_rows(path, "SELECT step_payload FROM steps WHERE step_type = 15 ORDER BY idx DESC")
+    for (payload,) in rows:
+        if not payload:
+            continue
+        buf = bytes(payload)
+        try:
+            fields = _parse_pb(buf)
+        except ValueError:
+            continue
+        for fnum, wtype, val in fields:
+            if fnum != 20 or wtype != 2 or not isinstance(val, (bytes, bytearray)):
                 continue
-            buf = bytes(payload)
             try:
-                fields = _parse_pb(buf)
+                subfields = _parse_pb(bytes(val))
             except ValueError:
                 continue
-            for fnum, wtype, val in fields:
-                if fnum != 20 or wtype != 2 or not isinstance(val, (bytes, bytearray)):
-                    continue
-                try:
-                    subfields = _parse_pb(bytes(val))
-                except ValueError:
-                    continue
-                primary = "".join(
-                    sv.decode("utf-8", errors="replace")
-                    for sf, sw, sv in subfields if sf == 1 and sw == 2 and isinstance(sv, (bytes, bytearray))
-                )
-                if primary.strip():
-                    return primary
-                fallback = "".join(
-                    sv.decode("utf-8", errors="replace")
-                    for sf, sw, sv in subfields if sf == 8 and sw == 2 and isinstance(sv, (bytes, bytearray))
-                )
-                if fallback.strip():
-                    return fallback
-    finally:
-        conn.close()
+            primary = "".join(
+                sv.decode("utf-8", errors="replace")
+                for sf, sw, sv in subfields if sf == 1 and sw == 2 and isinstance(sv, (bytes, bytearray))
+            )
+            if primary.strip():
+                return primary
+            fallback = "".join(
+                sv.decode("utf-8", errors="replace")
+                for sf, sw, sv in subfields if sf == 8 and sw == 2 and isinstance(sv, (bytes, bytearray))
+            )
+            if fallback.strip():
+                return fallback
     return None
 
 
@@ -212,26 +249,23 @@ def agy_candidate_dbs(info: dict) -> list[str]:
     summary_db = os.path.join(root, "conversation_summaries.db")
     if os.path.isfile(summary_db):
         try:
-            conn = _connect_sqlite_ro(summary_db)
-            try:
-                uri_set = {f"file://{p}" for p in cwds}
-                rows = conn.execute(
-                    "SELECT conversation_id, workspace_uris FROM conversation_summaries "
-                    "ORDER BY last_modified_time DESC LIMIT 50"
-                )
-                for cid, raw_uris in rows:
-                    if not isinstance(cid, str) or not cid or cid in cids:
-                        continue
-                    try:
-                        uris = json.loads(raw_uris) if isinstance(raw_uris, str) else []
-                    except ValueError:
-                        uris = []
-                    if isinstance(uris, list) and any(str(u) in uri_set for u in uris):
-                        cids.append(cid)
-                        if len(cids) >= 5:
-                            break
-            finally:
-                conn.close()
+            uri_set = {f"file://{p}" for p in cwds}
+            rows = _query_sqlite_rows(
+                summary_db,
+                "SELECT conversation_id, workspace_uris FROM conversation_summaries "
+                "ORDER BY last_modified_time DESC LIMIT 50",
+            )
+            for cid, raw_uris in rows:
+                if not isinstance(cid, str) or not cid or cid in cids:
+                    continue
+                try:
+                    uris = json.loads(raw_uris) if isinstance(raw_uris, str) else []
+                except ValueError:
+                    uris = []
+                if isinstance(uris, list) and any(str(u) in uri_set for u in uris):
+                    cids.append(cid)
+                    if len(cids) >= 5:
+                        break
         except sqlite3.Error:
             pass
 

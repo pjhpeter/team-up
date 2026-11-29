@@ -47,6 +47,18 @@ class AgyPreToolUseTests(unittest.TestCase):
         self.assertIsNotNone(
             GUARD.pre_tool_violation("write_to_file", {"TargetFile": "/repo/.hwf/tmp/INDEX.md"})
         )
+        # agy 真实工具参数键为大写 Path：无论是 INDEX.md 还是主仓/worktree 业务源码都必须拦截
+        self.assertIsNotNone(
+            GUARD.pre_tool_violation("write_file", {"Path": "/repo/.hwf/tmp/INDEX.md"})
+        )
+        worktree_vue = "/Users/pengjiahui/.herdr/worktrees/web-v1/frontend-web-v1-517-develop-int/src/views/CanvasV2View.vue"
+        reason = GUARD.pre_tool_violation("edit_file", {"Path": worktree_vue, "Target": "a", "Replacement": "b"})
+        self.assertIsNotNone(reason)
+        self.assertIn("禁止直接修改业务代码", reason or "")
+        self.assertIn("dev", reason or "")
+        # 相对路径与路径穿越同样拦截
+        self.assertIsNotNone(GUARD.pre_tool_violation("edit_file", {"Path": "src/views/CanvasV2View.vue"}))
+        self.assertIsNotNone(GUARD.pre_tool_violation("write_file", {"Path": "/repo/.hwf/tmp/../../src/app.ts"}))
 
     def test_allows_safe_commands_and_scripts(self) -> None:
         self.assertIsNone(
@@ -63,6 +75,10 @@ class AgyPreToolUseTests(unittest.TestCase):
         )
         self.assertIsNone(GUARD.pre_tool_violation("run_command", {"CommandLine": "glab issue view 42"}))
         self.assertIsNone(GUARD.pre_tool_violation("write_to_file", {"TargetFile": "/repo/.hwf/tmp/t1/dispatch-dev.md"}))
+        self.assertIsNone(GUARD.pre_tool_violation("write_file", {"Path": "/repo/.hwf/tmp/t1/note.md"}))
+        self.assertIsNone(GUARD.pre_tool_violation("write_file", {"Path": ".hwf/tmp/t1/dispatch-dev.md"}))
+        self.assertIsNone(GUARD.pre_tool_violation("write_file", {"Path": "/tmp/hwf-draft.md"}))
+        self.assertIsNone(GUARD.pre_tool_violation("edit_file", {"Path": "~/.agents/memory/team-up/MEMORY.md"}))
 
     def test_non_scheduler_or_non_herdr_always_allowed(self) -> None:
         raw = json.dumps({"toolCall": {"name": "ask_question", "args": {}}})

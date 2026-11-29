@@ -87,6 +87,35 @@ console.log(JSON.stringify({{ okRes, blockRes }}));
         self.assertIn("2500 字", out["blockRes"])
         self.assertIn("dispatch-<角色>.md", out["blockRes"])
 
+    def test_record_guard_blocks_business_code_edits_and_allows_tmp_or_memory(self) -> None:
+        rec_ext = EXT.parent / "hwf-scheduler-record-guard.ts"
+        with tempfile.TemporaryDirectory() as tmp:
+            mod = Path(tmp) / "hwf-scheduler-record-guard.mjs"
+            shutil.copyfile(rec_ext, mod)
+            script = f"""
+import {{ violation }} from {json.dumps(mod.as_uri())};
+
+console.log(JSON.stringify({{
+  okTmp: violation("write", {{ path: "/repo/.hwf/tmp/t1/dispatch-dev.md" }}),
+  okSysTmp: violation("write", {{ path: "/tmp/draft.md" }}),
+  okMem: violation("edit", {{ path: "~/.agents/memory/team-up/MEMORY.md" }}),
+  blockIndex: violation("write", {{ path: "/repo/.hwf/tmp/INDEX.md" }}),
+  blockWorktree: violation("edit", {{ path: "/Users/p/.herdr/worktrees/web-v1/i517-develop-int/src/views/CanvasV2View.vue" }}),
+  blockLegacyEdit: violation("edit", {{ input: "src/app.ts\\n@@ -1 +1 @@" }}),
+  blockTraversal: violation("write", {{ path: "/repo/.hwf/tmp/../../src/app.ts" }}),
+}}));
+"""
+            res = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = json.loads(res.stdout.strip())
+        self.assertIsNone(out["okTmp"])
+        self.assertIsNone(out["okSysTmp"])
+        self.assertIsNone(out["okMem"])
+        self.assertIn("INDEX.md 不手改", out["blockIndex"])
+        self.assertIn("禁止直接修改业务代码", out["blockWorktree"])
+        self.assertIn("禁止直接修改业务代码", out["blockLegacyEdit"])
+        self.assertIn("禁止直接修改业务代码", out["blockTraversal"])
+
     def test_detects_silent_idle_stall_on_active_delivery_and_respects_exemptions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

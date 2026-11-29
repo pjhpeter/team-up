@@ -1902,7 +1902,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     pre = sub.add_parser("preflight")
     pre.add_argument("--will", action="append", required=True)
     card = sub.add_parser("card-check")
-    card.add_argument("--file", required=True, help="arch §0 判定的落盘文件")
+    card.add_argument("--file", required=True, help="arch 验收卡/需求理解卡的落盘文件")
     rel = sub.add_parser("release-check")
     rel.add_argument("--repo", required=True, help="仓库或工作树路径")
     rel.add_argument("--release", required=True, help="汇总分支名或引用，如 release-47")

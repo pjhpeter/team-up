@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Mapping, Optional, Sequence
 
@@ -56,7 +57,17 @@ FILE_EDIT_TOOLS = {
     "edit",
 }
 
-INDEX_FILE_RE = re.compile(r"\.hwf/tmp/INDEX\.md\b")
+INDEX_FILE_RE = re.compile(r"(?:^|/)\.hwf/tmp/INDEX\.md$")
+HWF_TMP_DIR_RE = re.compile(r"(?:^|/)\.hwf/tmp/")
+TARGET_PATH_KEYS = {
+    "path",
+    "file_path",
+    "filepath",
+    "targetfile",
+    "target_file",
+    "absolutepath",
+    "absolute_path",
+}
 INDEX_WRITE_RE = re.compile(
     r"(>>?\s*[\"']?[^\s\"'|;&]*\.hwf/tmp/INDEX\.md)"
     r"|(\b(sed\s+-i|tee|perl\s+-[a-z]*i)\b[^|;&]*\.hwf/tmp/INDEX\.md)"
@@ -108,6 +119,45 @@ def _prompt_len_reason(length: int) -> str:
     )
 
 
+def _code_edit_reason(target: str) -> str:
+    return (
+        f"调度者禁止直接修改业务代码或仓库文件（目标：{target}，含 worktree 中的 cherry-pick/合并冲突文件）。"
+        "请通过 member-start.py 派给对应研发角色（如 dev）在目标 worktree 中修改、解冲突并验证；"
+        "调度者仅可写 .hwf/tmp/<任务>/ 下的派活/评论草稿、/tmp/ 临时文件或 ~/.agents/memory/ 记忆文件。"
+    )
+
+
+def _normalize_target_path(raw: str) -> str:
+    text = raw.strip().strip("\"'")
+    if not text:
+        return ""
+    if text == "~" or text.startswith("~/"):
+        text = os.path.expanduser(text)
+    return os.path.normpath(text.replace("\\", "/")).replace("\\", "/")
+
+
+def _is_scheduler_writable_path(norm_path: str) -> bool:
+    if not norm_path:
+        return True
+    if HWF_TMP_DIR_RE.search(norm_path):
+        return True
+    allowed_dirs = [
+        "/tmp",
+        "/private/tmp",
+        "/var/folders",
+        "/private/var/folders",
+        tempfile.gettempdir(),
+        os.path.realpath(tempfile.gettempdir()),
+        os.path.expanduser("~/.agents/memory"),
+        os.path.realpath(os.path.expanduser("~/.agents/memory")),
+    ]
+    for base in allowed_dirs:
+        clean = os.path.normpath(base.replace("\\", "/")).replace("\\", "/").rstrip("/")
+        if clean and norm_path.startswith(clean + "/"):
+            return True
+    return False
+
+
 def _extract_command(args: Mapping[str, Any]) -> str:
     for key in ("CommandLine", "commandLine", "command", "cmd"):
         val = args.get(key)
@@ -118,10 +168,9 @@ def _extract_command(args: Mapping[str, Any]) -> str:
 
 def _extract_target_paths(args: Mapping[str, Any]) -> list[str]:
     paths: list[str] = []
-    for key in ("TargetFile", "targetFile", "AbsolutePath", "absolutePath", "path", "file_path", "filePath"):
-        val = args.get(key)
-        if isinstance(val, str) and val:
-            paths.append(val)
+    for key, val in args.items():
+        if str(key).lower() in TARGET_PATH_KEYS and isinstance(val, str) and val.strip():
+            paths.append(val.strip())
     return paths
 
 
@@ -157,8 +206,11 @@ def pre_tool_violation(tool_name: str, args: Mapping[str, Any]) -> Optional[str]
         return None
     if lower in FILE_EDIT_TOOLS:
         for target in _extract_target_paths(args):
-            if INDEX_FILE_RE.search(target):
+            norm = _normalize_target_path(target)
+            if INDEX_FILE_RE.search(norm):
                 return _index_reason()
+            if not _is_scheduler_writable_path(norm):
+                return _code_edit_reason(target)
         return None
     return None
 

@@ -1358,7 +1358,7 @@ class Inbox:
                                       "红线 1 与门槛 3–4 核验交付证据和剩余工作；关闭事件本身不代表验收或交付完成。"
                                       "仍有未完成项且用户未明确取消时，在原 issue 说明缺项，请用户重开继续或明确取消，"
                                       "INDEX 保持 blocked，保留成员与 worktree；测试服务仍按每轮规则清理。"
-                                      "只有确认交付完成或用户明确取消后，才执行 §9「成员收尾与收尾回执」。")
+                                      "只有确认交付完成或用户明确取消后，才按 ~/.hwf/PROTOCOL.md 门槛 4 执行 wrapup.py 收尾并回执。")
             closed: dict[str, Any] = self.state["closed_origins"]
             closed_origin = self.state["origins"].pop(url)
             closed_origin["closed_at"] = time.time()

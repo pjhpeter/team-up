@@ -297,6 +297,46 @@ class AgySessionTest(SessionCase):
             self.assertIsNone(miss)
             self.assertIn("与屏幕对不上", reason)
 
+    def test_reads_active_wal_and_falls_back_to_snapshot_copy_on_lock_error(self) -> None:
+        root = self.dir / "agy-wal"
+        db_path = self._create_agy_db(root, "conv-wal", [(1, 15, _agy_reply_step("旧回复（已落主库）"))])
+        # 开启 WAL 并在不 checkpoint 的情况下提交新回复，模拟 agy 进程正持有活跃 WAL
+        writer = sqlite3.connect(db_path)
+        try:
+            writer.execute("PRAGMA journal_mode = WAL")
+            writer.execute("PRAGMA wal_autocheckpoint = 0")
+            wal_reply = "## 给用户的摘要\n\nWAL 最新分析原文，含 `CanvasV2View.vue:120`。\n\n## 完整内容\n\n通过"
+            writer.execute(
+                "INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)",
+                (2, 15, _agy_reply_step(wal_reply)),
+            )
+            writer.commit()
+            self.assertTrue(Path(f"{db_path}-wal").is_file())
+
+            # 1) 常规路径直接读到 WAL 最新回复
+            self.assertEqual(SETTLE.last_agy_reply(str(db_path)), wal_reply)
+
+            # 2) 模拟第 1 层直连查询抛 unable to open database file（#517 真实故障）：
+            #    自动回退到临时快照拷贝（.db + .db-wal）仍能完整读出最新 WAL 原文
+            real_connect = SETTLE._connect_sqlite_ro
+            calls = {"n": 0}
+
+            def flaky_connect(p: str) -> sqlite3.Connection:
+                calls["n"] += 1
+                if p == str(db_path):
+                    raise sqlite3.OperationalError("unable to open database file")
+                return real_connect(p)
+
+            with patch.object(SETTLE, "_connect_sqlite_ro", side_effect=flaky_connect):
+                self.assertEqual(SETTLE.last_agy_reply(str(db_path)), wal_reply)
+            self.assertGreaterEqual(calls["n"], 2)
+
+            # 3) 模拟前两层均失败时，仍可通过第 3 层 immutable=1 兜底读出主库已落盘内容
+            with patch.object(SETTLE, "_connect_sqlite_ro", side_effect=sqlite3.OperationalError("database is locked")):
+                self.assertEqual(SETTLE.last_agy_reply(str(db_path)), "旧回复（已落主库）")
+        finally:
+            writer.close()
+
 
 if __name__ == "__main__":
     unittest.main()

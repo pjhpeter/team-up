@@ -7,11 +7,14 @@
 // @ts-nocheck
 
 import { execFile } from "node:child_process";
+import os from "node:os";
+import path from "node:path";
 
 const SCHEDULER_PREFIX = "delivery-scheduler-";
 const RECHECK_MS = 30_000;
 const SCRIPT = "python3 ~/.hwf/scripts/task-record.py";
-const INDEX_FILE = /\.hwf\/tmp\/INDEX\.md\b/;
+const INDEX_FILE = /(?:^|\/)\.hwf\/tmp\/INDEX\.md$/;
+const HWF_TMP_DIR = /(?:^|\/)\.hwf\/tmp\//;
 const INDEX_WRITE = /(>>?\s*["']?[^\s"'|;&]*\.hwf\/tmp\/INDEX\.md)|(\b(sed\s+-i|tee|perl\s+-[a-z]*i)\b[^|;&]*\.hwf\/tmp\/INDEX\.md)/;
 const ISSUE_NOTE = /\bglab\s+issue\s+(note|comment)\b/;
 const ISSUE_NOTES_API = /\bglab\s+api\b[^|;&]*\/issues\/[^/\s]+\/notes(?![\/\w])/;
@@ -23,6 +26,29 @@ const WAIT_REASON = "等成员不用 herdr agent wait（2026-11-19 #484：成员
 
 function promptLengthReason(len) {
   return `单条派活命令长达 ${len} 字（上限 ${MAX_PROMPT_CHARS} 字）：万字长派活会撑爆调度者与成员上下文。请把长背景、验收清单或代码位置写进 <主仓库>/.hwf/tmp/<任务标识>/dispatch-<角色>.md，herdr agent prompt 里只写本次目标、可写范围和该文件的绝对路径（见 ~/.hwf/PROTOCOL.md 第四节）。`;
+}
+
+function normalizePath(rawPath) {
+  let text = String(rawPath ?? "").trim().replace(/^["']|["']$/g, "");
+  if (!text) return "";
+  if (text === "~" || text.startsWith("~/")) {
+    text = path.join(os.homedir(), text.slice(2));
+  }
+  return path.posix.normalize(text.replace(/\\/g, "/"));
+}
+
+function isSchedulerWritablePath(rawPath) {
+  const norm = normalizePath(rawPath);
+  if (!norm) return true;
+  if (HWF_TMP_DIR.test(norm)) return true;
+  const homeMemory = normalizePath(path.join(os.homedir(), ".agents/memory")) + "/";
+  const tmpDir = normalizePath(os.tmpdir()).replace(/\/$/, "") + "/";
+  const allowedPrefixes = ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/", tmpDir, homeMemory];
+  return allowedPrefixes.some((prefix) => norm.startsWith(prefix));
+}
+
+function codeEditReason(target) {
+  return `调度者禁止直接修改业务代码或仓库文件（目标：${target}，含 worktree 中的 cherry-pick/合并冲突文件）。请通过 member-start.py 派给对应研发角色（如 dev）在目标 worktree 中修改、解冲突并验证；调度者仅可写 .hwf/tmp/<任务>/ 下的派活/评论草稿、/tmp/ 临时文件或 ~/.agents/memory/ 记忆文件。`;
 }
 
 // 返回拦截理由；不该拦返回 null。
@@ -37,8 +63,13 @@ export function violation(toolName, input) {
     return null;
   }
   if (toolName === "write" || toolName === "edit") {
-    const target = toolName === "write" ? String(input?.path ?? "") : String(input?.input ?? "").split("\n", 1)[0];
-    return INDEX_FILE.test(target) ? indexReason() : null;
+    const rawTarget = String(input?.path ?? input?.file_path ?? input?.Path ?? "")
+      || (toolName === "edit" ? String(input?.input ?? "").split("\n", 1)[0] : "");
+    const norm = normalizePath(rawTarget);
+    if (!norm) return null;
+    if (INDEX_FILE.test(norm)) return indexReason();
+    if (!isSchedulerWritablePath(norm)) return codeEditReason(rawTarget);
+    return null;
   }
   return null;
 }

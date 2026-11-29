@@ -924,6 +924,71 @@ class SecretaryTest(unittest.TestCase):
             self.sec.check_idle_stalls(force=True)
             self.assertEqual(len(self.w.sent), sent_exempt_base, f"unexpected stall alert for case={case}")
 
+    def test_subtask_feishu_routing_shared_vs_independent(self) -> None:
+        parent_url = "https://git.example/frontend/web-v1/-/issues/100"
+        shared_url = "https://git.example/frontend/web-v1/-/issues/101"
+        indep_url = "https://git.example/frontend/web-v1/-/issues/102"
+        other_proj_indep_url = "https://git.example/backend/api/-/issues/202"
+
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {
+                shared_url: {
+                    "project": "frontend/web-v1", "iid": 101, "repo": str(self.home),
+                    "notify": "quiet", "initiator": "pengjh",
+                    "is_subtask": True, "parent_iid": 100, "parent_url": parent_url, "release_mode": "shared",
+                },
+                indep_url: {
+                    "project": "frontend/web-v1", "iid": 102, "repo": str(self.home),
+                    "notify": "quiet", "initiator": "pengjh",
+                    "is_subtask": True, "parent_iid": 100, "parent_url": parent_url, "release_mode": "independent",
+                },
+                other_proj_indep_url: {
+                    "project": "backend/api", "iid": 202, "repo": str(self.home),
+                    "notify": "quiet", "initiator": "pengjh",
+                    "is_subtask": True, "parent_iid": 200, "parent_url": "https://git.example/backend/api/-/issues/200",
+                    "release_mode": "independent",
+                },
+            }
+        }), encoding="utf-8")
+
+        watched = self.sec.watched()
+        self.assertEqual(watched[shared_url]["parent_iid"], 100)
+        self.assertEqual(watched[shared_url]["release_mode"], "shared")
+        self.assertEqual(watched[indep_url]["parent_iid"], 100)
+        self.assertEqual(watched[indep_url]["release_mode"], "independent")
+
+        # 1. 一起上线子单（shared）：免打扰下 step-done / answer / delivery-done 均留 GitLab 不刷飞书
+        shared_issue = {**watched[shared_url], "title": "一起上子单"}
+        for kind in ("step-done", "answer", "delivery-done"):
+            note = {"id": 10, "author": {"username": "pjhagent"}, "body": f"正文\n<!-- hwf-kind:{kind} -->"}
+            self.assertFalse(
+                self.sec.should_forward(note, verbose=False, issue=shared_issue),
+                f"shared subtask should archive {kind} in GitLab without pushing Feishu",
+            )
+        # 仅遇需要人工介入的 risk / todo 阻塞时才透传私聊
+        for kind in ("todo", "risk"):
+            note = {"id": 11, "author": {"username": "pjhagent"}, "body": f"阻塞告警\n<!-- hwf-kind:{kind} -->"}
+            self.assertTrue(self.sec.should_forward(note, verbose=False, issue=shared_issue))
+
+        # 2. 分开上线子单（independent）：delivery-done 直接推私聊秘书并标明「父#100 → 子#102」
+        indep_issue = {**watched[indep_url], "title": "独立子单"}
+        done_note = {"id": 20, "author": {"username": "pjhagent"}, "body": "已验收完成，待合 main\n<!-- hwf-kind:delivery-done -->"}
+        self.assertTrue(self.sec.should_forward(done_note, verbose=False, issue=indep_issue))
+        sent_before = len(self.w.sent)
+        self.sec.forward(indep_url, indep_issue, {"id": 20, "body": "已验收完成，待合 main"})
+        self.assertEqual(len(self.w.sent), sent_before + 1)
+        msg_text = self.w.sent[-1]["text"]
+        self.assertIn("父#100 → 子#102", msg_text)
+        self.assertIn("独立子单", msg_text)
+        # 引用该消息回复时可直接路由到子单 #102，无需单独建话题
+        msg_id = list(self.sec.state["msgs"].keys())[-1]
+        self.assertEqual(self.sec.target({"reply_to": msg_id}), indep_url)
+
+        # 3. 跨项目分开上线子单带项目名前缀
+        other_issue = {**watched[other_proj_indep_url], "title": "跨项目独立子单"}
+        self.sec.forward(other_proj_indep_url, other_issue, {"id": 30, "body": "跨项目待上线"})
+        self.assertIn("backend/api 父#200 → 子#202", self.w.sent[-1]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

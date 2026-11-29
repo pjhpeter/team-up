@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
+import re
 import subprocess
 import shlex
 import sys
@@ -2297,6 +2299,328 @@ class DynamicAllProjectAndAuthBoundaryTests(unittest.TestCase):
         self.assertEqual(state["watched_issues"][url]["status"], "active")
         self.assertEqual(state["watched_issues"][url]["event_key"], "user-todo:4800")
         self.assertEqual(done_todos, [5100, 5101])
+
+
+class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory(prefix="hwf-split-orch-")
+        self.tmp = Path(self.tmp_dir.name)
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        self.state_dir = self.tmp / "hwf-state"
+        self.state_dir.mkdir()
+        self.orig_state_path = INBOX.STATE_PATH
+        INBOX.STATE_PATH = self.state_dir / "gitlab-inbox.json"
+        self.env_patch = patch.dict(os.environ, {"HWF_STATE_DIR": str(self.state_dir)})
+        self.env_patch.start()
+
+    def tearDown(self) -> None:
+        self.env_patch.stop()
+        INBOX.STATE_PATH = self.orig_state_path
+        self.tmp_dir.cleanup()
+
+    def _write_plan(self, task: str, plan: dict[str, Any], *, register: bool = True) -> Path:
+        p = self.repo / ".hwf" / "tmp" / task / "progress.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+        if register and plan.get("issue"):
+            reg_path = self.state_dir / "split-plans.json"
+            reg = json.loads(reg_path.read_text(encoding="utf-8")) if reg_path.is_file() else {}
+            reg[plan["issue"]] = {
+                "repo": str(self.repo),
+                "task": task,
+                "progress_path": str(p),
+                "release_mode": plan.get("release_mode", "shared"),
+            }
+            reg_path.write_text(json.dumps(reg, ensure_ascii=False, indent=2), encoding="utf-8")
+        return p
+
+    def test_shared_split_plan_concurrency_cap_and_parent_wakeup(self) -> None:
+        parent_url = "https://git.example/frontend/web-v1/-/issues/100"
+        task = "frontend-web-v1-100"
+        progress_path = self._write_plan(task, {
+            "issue": parent_url,
+            "repo": str(self.repo),
+            "task": task,
+            "release_mode": "shared",
+            "main_branch": "main",
+            "max_concurrency": 2,
+            "approved_by": f"{parent_url}#note_10",
+            "steps": [
+                {"title": "子单A", "state": "pending", "blocked_by": [], "deploy_develop": False},
+                {"title": "子单B", "state": "pending", "blocked_by": [], "deploy_develop": False},
+                {"title": "子单C", "state": "pending", "blocked_by": [], "deploy_develop": False},
+            ],
+        })
+
+        next_iid = 200
+        issues_db: dict[int, dict[str, Any]] = {}
+        merged_mrs: dict[str, list[dict[str, Any]]] = {"release-100": []}
+        launched: list[tuple[str, str, str]] = []
+        parent_wakeups: list[str] = []
+        progress_syncs: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal next_iid
+            if cmd[:2] == ["glab", "api"]:
+                method = "GET"
+                if "-X" in cmd:
+                    method = cmd[cmd.index("-X") + 1]
+                endpoint = cmd[-1]
+                if method == "POST" and endpoint.startswith("projects/10/issues?"):
+                    next_iid += 1
+                    iid = next_iid
+                    web_url = f"https://git.example/frontend/web-v1/-/issues/{iid}"
+                    issues_db[iid] = {"iid": iid, "state": "opened", "labels": ["子任务", "状态:待开始"], "web_url": web_url}
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(issues_db[iid]), "")
+                if method == "GET" and endpoint.startswith("projects/10/issues/"):
+                    iid = int(endpoint.split("/")[-1])
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(issues_db.get(iid, {"iid": iid, "state": "opened", "labels": []})), "")
+                if method == "GET" and "merge_requests?state=merged" in endpoint:
+                    m = re.search(r"target_branch=([^&]+)", endpoint)
+                    target = m.group(1) if m else ""
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(merged_mrs.get(target, [])), "")
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            if len(cmd) >= 3 and cmd[1].endswith("task-record.py") and cmd[2] == "progress":
+                progress_syncs.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, "ok", "")
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+        state: dict[str, Any] = {
+            "origins": {
+                parent_url: {
+                    "project": "frontend/web-v1", "project_id": 10, "iid": 100,
+                    "repo": str(self.repo), "initiator": "pengjh", "last_note_id": 10,
+                    "mode": INBOX.DELIVER, "notify": INBOX.QUIET,
+                }
+            }
+        }
+        inbox = INBOX.Inbox({**CONFIG, "max_active_subtasks": 2}, state, run=fake_run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.me_id = 42
+        inbox.launch = lambda repo, prompt, key, url=None: (launched.append((key, url or "", prompt)) or True)  # type: ignore[method-assign]
+        inbox.deliver = lambda repo, url, text, mode=INBOX.CHAT: (parent_wakeups.append(text) or "sent")  # type: ignore[method-assign]
+
+        # 第 1 轮：仅解锁并启动 2 个子单（#201, #202），子单C受并发上限=2 保护继续排队
+        inbox.orchestrate_split_plans()
+        self.assertEqual(len(launched), 2)
+        plan1 = json.loads(progress_path.read_text(encoding="utf-8"))
+        self.assertEqual([s["state"] for s in plan1["steps"]], ["running", "running", "pending"])
+        self.assertEqual([s.get("child") for s in plan1["steps"]], [201, 202, None])
+        self.assertIn("免重复走门槛 1", launched[0][2])
+        self.assertIn("免单独合 develop 录屏", launched[0][2])
+        self.assertEqual(state["origins"]["https://git.example/frontend/web-v1/-/issues/201"]["parent_iid"], 100)
+        self.assertEqual(state["origins"]["https://git.example/frontend/web-v1/-/issues/201"]["release_mode"], "shared")
+        self.assertEqual(parent_wakeups, [])
+
+        # 第 2 轮：子单 #201 合入 release-100 -> 标记完成并立刻解锁启动子单C (#203)
+        merged_mrs["release-100"].append({"source_branch": "feat/issue-201", "title": "feat: 子单A（#201）"})
+        inbox.orchestrate_split_plans()
+        self.assertEqual(len(launched), 3)
+        plan2 = json.loads(progress_path.read_text(encoding="utf-8"))
+        self.assertEqual([s["state"] for s in plan2["steps"]], ["done", "running", "running"])
+        self.assertEqual(plan2["steps"][2]["child"], 203)
+        self.assertEqual(parent_wakeups, [])
+
+        # 第 3 轮：子单 #202、#203 均合入 release-100 -> 全员完成，唤醒父调度者统一合 develop 真机验收
+        merged_mrs["release-100"].extend([
+            {"source_branch": "feat/issue-202", "title": "feat: 子单B（#202）"},
+            {"source_branch": "feat/issue-203", "title": "feat: 子单C（#203）"},
+        ])
+        inbox.orchestrate_split_plans()
+        plan3 = json.loads(progress_path.read_text(encoding="utf-8"))
+        self.assertEqual([s["state"] for s in plan3["steps"]], ["done", "done", "done"])
+        self.assertEqual(len(parent_wakeups), 1)
+        self.assertIn("release-100", parent_wakeups[0])
+        self.assertIn("全链路真机录屏验收", parent_wakeups[0])
+        self.assertTrue(plan3.get("parent_notified_at"))
+
+        # 第 4 轮：不重复唤醒父调度者
+        inbox.orchestrate_split_plans()
+        self.assertEqual(len(parent_wakeups), 1)
+        self.assertGreaterEqual(len(progress_syncs), 3)
+
+    def test_independent_split_plan_dependency_and_unapproved_ignored(self) -> None:
+        parent_url = "https://git.example/frontend/web-v1/-/issues/110"
+        task = "frontend-web-v1-110"
+        # 未批准的草稿计划绝不能被自动编排
+        self._write_plan("frontend-web-v1-111", {
+            "issue": "https://git.example/frontend/web-v1/-/issues/111",
+            "repo": str(self.repo),
+            "task": "frontend-web-v1-111",
+            "release_mode": "independent",
+            "approved_by": "",
+            "steps": [{"title": "未批1"}, {"title": "未批2"}],
+        })
+        progress_path = self._write_plan(task, {
+            "issue": parent_url,
+            "repo": str(self.repo),
+            "task": task,
+            "release_mode": "independent",
+            "main_branch": "main",
+            "max_concurrency": 2,
+            "approved_by": f"{parent_url}#note_5",
+            "steps": [
+                {"title": "前置后端", "state": "pending", "blocked_by": [], "deploy_develop": True},
+                {"title": "下游前端", "state": "pending", "blocked_by": [1], "deploy_develop": True},
+                {"title": "独立旁路", "state": "pending", "blocked_by": [], "deploy_develop": True},
+            ],
+        })
+
+        next_iid = 300
+        issues_db: dict[int, dict[str, Any]] = {}
+        merged_main: list[dict[str, Any]] = []
+        launched: list[str] = []
+        parent_wakeups: list[str] = []
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal next_iid
+            if cmd[:2] == ["glab", "api"]:
+                method = cmd[cmd.index("-X") + 1] if "-X" in cmd else "GET"
+                endpoint = cmd[-1]
+                if method == "POST" and endpoint.startswith("projects/10/issues?"):
+                    next_iid += 1
+                    iid = next_iid
+                    issues_db[iid] = {
+                        "iid": iid, "state": "opened", "labels": ["子任务", "状态:待开始"],
+                        "web_url": f"https://git.example/frontend/web-v1/-/issues/{iid}",
+                    }
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(issues_db[iid]), "")
+                if method == "GET" and endpoint.startswith("projects/10/issues/"):
+                    iid = int(endpoint.split("/")[-1])
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(issues_db[iid]), "")
+                if method == "GET" and "merge_requests?state=merged" in endpoint and "target_branch=main" in endpoint:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(merged_main), "")
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        state: dict[str, Any] = {
+            "origins": {
+                parent_url: {
+                    "project": "frontend/web-v1", "project_id": 10, "iid": 110,
+                    "repo": str(self.repo), "initiator": "pengjh", "last_note_id": 5,
+                    "mode": INBOX.DELIVER, "notify": INBOX.QUIET,
+                }
+            }
+        }
+        inbox = INBOX.Inbox(CONFIG, state, run=fake_run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.launch = lambda repo, prompt, key, url=None: (launched.append(prompt) or True)  # type: ignore[method-assign]
+        inbox.deliver = lambda repo, url, text, mode=INBOX.CHAT: (parent_wakeups.append(text) or "sent")  # type: ignore[method-assign]
+
+        # 第 1 轮：启动无阻塞的子1 (#301) 和子3 (#302)，子2 因 blocked_by=[1] 保持 pending
+        inbox.orchestrate_split_plans()
+        self.assertEqual(len(launched), 2)
+        self.assertIn("独立 release-301", launched[0])
+        plan1 = json.loads(progress_path.read_text(encoding="utf-8"))
+        self.assertEqual([s["state"] for s in plan1["steps"]], ["running", "pending", "running"])
+
+        # 子1 即使已打 状态:待上线，只要尚未合入 main，依赖它的子2 绝不解锁
+        issues_db[301]["labels"] = ["子任务", "状态:待上线"]
+        inbox.orchestrate_split_plans()
+        plan2 = json.loads(progress_path.read_text(encoding="utf-8"))
+        self.assertEqual([s["state"] for s in plan2["steps"]], ["running", "pending", "running"])
+
+        # 子1 真正合入 main -> 子2 (#303) 解锁启动
+        merged_main.append({"source_branch": "release-301", "title": "release: 前置后端（#301）"})
+        inbox.orchestrate_split_plans()
+        plan3 = json.loads(progress_path.read_text(encoding="utf-8"))
+        self.assertEqual([s["state"] for s in plan3["steps"]], ["done", "running", "running"])
+        self.assertEqual(plan3["steps"][1]["child"], 303)
+
+        # 子2、子3 均合入 main -> 唤醒父单做全部上线汇总
+        merged_main.extend([
+            {"source_branch": "release-302", "title": "release: 独立旁路（#302）"},
+            {"source_branch": "release-303", "title": "release: 下游前端（#303）"},
+        ])
+        inbox.orchestrate_split_plans()
+        self.assertEqual(len(parent_wakeups), 1)
+        self.assertIn("全部 3 个独立子单均已合入 main", parent_wakeups[0])
+
+    def test_agy_idle_rotation_and_safe_breakpoint_auto_clear(self) -> None:
+        task = "frontend-web-v1-7"
+        state_file = self.repo / ".hwf" / "tmp" / task / "STATE.md"
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text("# STATE\n- 当前阶段：开发中\n", encoding="utf-8")
+
+        # 1. agy 空闲轮转：无 agent_session 文件时，turns==0 不轮转，turns>0 触发轮转并归零
+        agents_payload = [
+            {"name": "delivery-scheduler-w1-p1", "pane_id": "w1:p1", "agent_status": "idle", "agent_session": None},
+            {"name": "delivery-scheduler-w1-p2", "pane_id": "w1:p2", "agent_status": "idle", "agent_session": None},
+        ]
+        executed: list[list[str]] = []
+        now_box = [1_800_000_000.0]
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            executed.append(list(cmd))
+            if cmd[:3] == ["herdr", "agent", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"agents": agents_payload}}), "")
+            if len(cmd) >= 2 and cmd[1].endswith("reset-session.py"):
+                return subprocess.CompletedProcess(cmd, 0, "cleared-agy\n", "")
+            if len(cmd) >= 3 and cmd[1].endswith("task-record.py") and cmd[2] == "state-compact":
+                return subprocess.CompletedProcess(cmd, 0, "compacted\n", "")
+            if cmd[:3] == ["herdr", "agent", "prompt"]:
+                return subprocess.CompletedProcess(cmd, 0, "ok", "")
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+        state: dict[str, Any] = {
+            "origins": {},
+            "scheduler_sessions": {
+                "w1:p1": {"started_at": now_box[0] - 600, "turns": 3, "last_activity_at": now_box[0] - 60},
+                "w1:p2": {"started_at": now_box[0] - 60, "turns": 0, "last_activity_at": now_box[0] - 60},
+            },
+        }
+        inbox = INBOX.Inbox(
+            {**CONFIG, "projects": {"frontend/web-v1": str(self.repo)}, "scheduler_max_turns": 12, "scheduler_max_age_s": 4 * 3600},
+            state, run=fake_run, jev=None,
+        )
+        inbox.now = lambda: now_box[0]  # type: ignore[method-assign]
+
+        rotated = inbox.rotate_oversized_idle_schedulers()
+        self.assertEqual(rotated, ["delivery-scheduler-w1-p1"])
+        self.assertEqual(state["scheduler_sessions"]["w1:p1"]["turns"], 0)
+        self.assertNotIn("delivery-scheduler-w1-p2", rotated)
+
+        # 2. 长任务安全断点自动清脑：满 12 轮但有活跃成员 -> 必须跳过不打断
+        executed.clear()
+        state["scheduler_sessions"]["w1:p1"] = {
+            "started_at": now_box[0] - 1800,
+            "turns": 12,
+            "last_activity_at": now_box[0] - 10,
+            "task": task,
+            "repo": str(self.repo),
+            "url": "https://git.example/frontend/web-v1/-/issues/7",
+        }
+        (self.state_dir / "members.json").write_text(json.dumps({
+            "w1:p9": {"scheduler": "delivery-scheduler-w1-p1", "profile": "dev-fe"}
+        }), encoding="utf-8")
+        agents_payload.append({"name": "i7-dev-fe", "pane_id": "w1:p9", "agent_status": "working"})
+
+        cleared_busy = inbox.auto_clear_long_schedulers()
+        self.assertEqual(cleared_busy, [])
+        self.assertFalse(any(len(c) >= 2 and c[1].endswith("reset-session.py") for c in executed))
+
+        # 3. 归属成员全部变成 idle 后 -> 安全断点触发：state-compact -> reset-session -> 接力 prompt，且 turns 归零
+        executed.clear()
+        agents_payload[-1]["agent_status"] = "idle"
+        cleared_ok = inbox.auto_clear_long_schedulers()
+        self.assertEqual(cleared_ok, ["delivery-scheduler-w1-p1"])
+        self.assertEqual(state["scheduler_sessions"]["w1:p1"]["turns"], 0)
+        self.assertTrue(any(len(c) >= 3 and c[1].endswith("task-record.py") and c[2] == "state-compact" for c in executed))
+        self.assertTrue(any(len(c) >= 2 and c[1].endswith("reset-session.py") and c[2] == "w1:p1" for c in executed))
+        prompts = [c[4] for c in executed if c[:3] == ["herdr", "agent", "prompt"]]
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("自动清脑续跑", prompts[0])
+        self.assertIn("STATE.md", prompts[0])
+
+        # 4. 未满 12 轮但会话超过 4 小时（turns=2, age=4h+10s）同样在安全断点触发清脑
+        executed.clear()
+        state["scheduler_sessions"]["w1:p1"]["turns"] = 2
+        state["scheduler_sessions"]["w1:p1"]["started_at"] = now_box[0] - (4 * 3600 + 10)
+        cleared_age = inbox.auto_clear_long_schedulers()
+        self.assertEqual(cleared_age, ["delivery-scheduler-w1-p1"])
+        self.assertEqual(state["scheduler_sessions"]["w1:p1"]["turns"], 0)
+
 
 
 

@@ -175,6 +175,17 @@ class Secretary:
     def ref(self, project: str, iid: int) -> str:
         return _GP.format_issue_ref(project, iid, getattr(self.bridge, "project", ""))
 
+    def display_ref(self, issue: Mapping[str, Any]) -> str:
+        """子单统一格式化为「父#X → 子#Y」（跨项目时带项目前缀），普通单沿用 ref()。"""
+        project = str(issue.get("project") or "")
+        iid = int(issue["iid"])
+        parent_iid = issue.get("parent_iid")
+        if parent_iid:
+            default_proj = getattr(self.bridge, "project", "")
+            prefix = f"{project} " if project and default_proj and project != default_proj else ""
+            return f"{prefix}父#{parent_iid} → 子#{iid}"
+        return self.ref(project, iid)
+
     def _project_allowed(self, project: str) -> bool:
         if not project:
             return False
@@ -287,10 +298,16 @@ class Secretary:
         inbox = self._inbox_state()
         origins = inbox.get("origins") or {}
         for url, o in origins.items():
-            found[canon(url)] = {
+            entry: dict[str, Any] = {
                 "project": o["project"], "iid": int(o["iid"]), "repo": o.get("repo") or repos.get(o["project"], ""),
                 "notify": o.get("notify", ""), "initiator": o.get("initiator", ""), "standby": False,
             }
+            if o.get("parent_iid"):
+                entry["is_subtask"] = True
+                entry["parent_iid"] = int(o["parent_iid"])
+                entry["parent_url"] = str(o.get("parent_url") or "")
+                entry["release_mode"] = str(o.get("release_mode") or "")
+            found[canon(url)] = entry
         watched_issues = inbox.get("watched_issues") or {}
         followed_urls = {canon(u) for u in (inbox.get("followed") or {})}
         for url, item in watched_issues.items():
@@ -490,7 +507,9 @@ class Secretary:
                     or "？" in summary_text
                 ):
                     known["last_question_at"] = now_ts
-            if forward and self.should_forward(n, include_users=known.get("private_thread", False), verbose=verbose):
+            if forward and self.should_forward(
+                n, include_users=known.get("private_thread", False), verbose=verbose, issue=known
+            ):
                 fresh.append(n)
             known["last_note"] = n["id"]
         return [self.held_entry(url, known, n) for n in fresh]
@@ -498,11 +517,17 @@ class Secretary:
     def held_entry(self, url: str, issue: Mapping[str, Any], n: Mapping[str, Any]) -> dict[str, Any]:
         clean_body, _ = strip_kind_tag(n.get("body") or "")
         body = FOLDED.sub("", clean_body).strip()
-        ref = self.ref(str(issue.get("project") or ""), int(issue["iid"]))
+        ref = self.display_ref(issue)
         self.state["recent"] = (self.state["recent"] + [f"{ref} {issue.get('title', '')}：{body[:200]}"])[-RECENT_CAP:]
         return {"id": n["id"], "body": body}
 
-    def should_forward(self, n: Mapping[str, Any], include_users: bool = False, verbose: bool = False) -> bool:
+    def should_forward(
+        self,
+        n: Mapping[str, Any],
+        include_users: bool = False,
+        verbose: bool = False,
+        issue: Mapping[str, Any] | None = None,
+    ) -> bool:
         if n.get("system") or n["id"] in self.bridge.state.get("posted_notes", []):
             return False
         author = (n.get("author") or {}).get("username")
@@ -513,6 +538,9 @@ class Secretary:
             return False
         if verbose:
             return True
+        # 一起上线模式（shared）的子单默认只留在 GitLab 归档不刷飞书，仅在真正需要人介入的 todo/risk 阻塞时透传
+        if issue and issue.get("parent_iid") and str(issue.get("release_mode") or "") == "shared":
+            return kind in ("todo", "risk")
         if kind is not None:
             return kind in QUIET_FORWARD_KINDS
         if INBOX_ACK.match(body):
@@ -577,7 +605,7 @@ class Secretary:
         body = entry["body"]
         if len(body) > SUMMARY_CAP:
             body = body[:SUMMARY_CAP].rstrip() + "…"
-        ref = self.ref(str(issue.get("project") or ""), int(issue["iid"]))
+        ref = self.display_ref(issue)
         head = f"**[{ref}]({link}) {issue.get('title', '')}**"
         proj_tag = hashlib.sha256(str(issue.get("project") or "").encode()).hexdigest()[:6]
         key = f"sec-{issue['iid']}-{entry['id']}" if issue.get("project") == getattr(self.bridge, "project", "") else f"sec-{proj_tag}-{issue['iid']}-{entry['id']}"

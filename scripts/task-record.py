@@ -10,6 +10,7 @@
     task-record.py card-check --file <arch 判定落盘文件>
     task-record.py release-check --repo <仓库路径> --release <release-根编号> [--base origin/main] [--develop origin/develop] --commit <步骤源SHA>... [--no-fetch]
     task-record.py progress  --repo <主仓库> --task <任务标识> [--issue <根 issue URL> --steps-file <步骤 JSON>]
+    task-record.py split-plan --repo <主仓库> --task <任务标识> --issue <根 issue URL> --plan-file <拆解 JSON> [--no-sync]
     task-record.py brief-html (--repo <主仓库> --task <任务标识> | --state <STATE.md路径>) [--out <输出路径>] [--open]
 
 为什么有它：
@@ -64,7 +65,7 @@ import re
 import subprocess
 import sys
 import time
-from typing import Any, Optional, Sequence
+from typing import Any, Mapping, Optional, Sequence
 from urllib.parse import quote
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -601,12 +602,13 @@ def preflight(wills: Sequence[str]) -> list[tuple[str, str]]:
 
 # ---------- 需求理解卡 ----------
 
-CARD_FIELDS = ("复杂度判定", "先出方案", "防风险", "理由", "依据", "现状", "历史与坑", "验收条件",
-               "验收前提", "关键决定", "接口约定", "待澄清问题")
+CARD_FIELDS = ("复杂度判定", "先出方案", "防风险", "发布方式", "子单拆解", "理由", "依据", "现状", "历史与坑",
+               "验收条件", "验收前提", "关键决定", "接口约定", "待澄清问题")
 FIELD_LINE = re.compile(rf"^[#>*\s]*({'|'.join(CARD_FIELDS)})\**\s*(?:[:：]\s*\**\s*(.*))?$")
 FILE_LINE = re.compile(r"[\w./-]+\.\w+:\d+")
 ITEM = re.compile(r"^(?:[-*]|\d+[.、)])\s+")
 EVIDENCE = re.compile(r"证据\**\s*[:：]\s*\**\s*\S")
+RELEASE_MODE_HINT_RE = re.compile(r"(一起上线|共用|shared|分开上线|独立上线|independent)", re.IGNORECASE)
 
 
 def card_sections(text: str) -> dict[str, str]:
@@ -651,6 +653,11 @@ def card_check(text: str) -> list[str]:
             problems.append(f"验收条件第 {number} 条没写「证据：<怎么证明>」：{item.splitlines()[0][:60]}")
     if not sections.get("验收前提"):
         problems.append("「验收前提」缺失或是空的（都不需要也要写「无特殊前提」）")
+    # 拆单验收卡若填了「发布方式」或「子单拆解」，必须明确写清一起上线还是分开上线（小单不写则不拦）
+    if "发布方式" in sections or sections.get("子单拆解"):
+        mode_text = sections.get("发布方式") or sections.get("子单拆解") or ""
+        if not RELEASE_MODE_HINT_RE.search(mode_text):
+            problems.append("拆单验收卡缺少明确的「发布方式」判定（须写明一起上线/shared 或分开上线/independent）")
     return problems
 
 
@@ -783,10 +790,185 @@ def format_release_check(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-# ---------- 根 issue 进度区 ----------
+# ---------- 根 issue 进度区与大任务拆解计划 ----------
+
+SPLIT_MODES = ("shared", "independent")
+DEFAULT_MAX_SUBTASKS = 2
+MAX_SUBTASKS_CAP = 4
+
 
 def progress_path(repo: str, task: str) -> Path:
     return state_path(repo, task).with_name("progress.json")
+
+
+def split_plans_registry_path() -> Path:
+    return Path(os.environ.get("HWF_STATE_DIR") or Path.home() / ".hwf/state") / "split-plans.json"
+
+
+def _normalize_release_mode(raw: Any) -> str:
+    val = str(raw or "").strip().lower()
+    if val in ("shared", "together", "一起上线", "共用"):
+        return "shared"
+    if val in ("independent", "separate", "分开上线", "独立上线"):
+        return "independent"
+    raise RecordError(f"release_mode 只能是 shared（一起上线）或 independent（分开上线），当前为：{raw!r}")
+
+
+def _validate_dag(steps: Sequence[dict[str, Any]]) -> None:
+    """用 Kahn 拓扑排序校验 blocked_by 无自依赖、无越界、无循环依赖。"""
+    n = len(steps)
+    adj: dict[int, list[int]] = {i: [] for i in range(1, n + 1)}
+    indeg: dict[int, int] = {i: 0 for i in range(1, n + 1)}
+    for idx, step in enumerate(steps, 1):
+        seen_deps: set[int] = set()
+        for raw_dep in step.get("blocked_by") or []:
+            try:
+                dep = int(raw_dep)
+            except (TypeError, ValueError) as exc:
+                raise RecordError(f"第 {idx} 步的 blocked_by 包含非法编号：{raw_dep!r}") from exc
+            if dep < 1 or dep > n:
+                raise RecordError(f"第 {idx} 步的 blocked_by 编号 {dep} 超出范围（1..{n}）")
+            if dep == idx:
+                raise RecordError(f"第 {idx} 步不能依赖自身")
+            if dep not in seen_deps:
+                seen_deps.add(dep)
+                adj[dep].append(idx)
+                indeg[idx] += 1
+    queue = [i for i in range(1, n + 1) if indeg[i] == 0]
+    visited = 0
+    while queue:
+        cur = queue.pop(0)
+        visited += 1
+        for nxt in adj[cur]:
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                queue.append(nxt)
+    if visited != n:
+        raise RecordError("子单拆解存在循环依赖（blocked_by 成环），请拆开依赖后再落盘")
+
+
+def validate_split_plan(plan: Mapping[str, Any]) -> dict[str, Any]:
+    """校验并规范化大任务拆解计划（双发布模式、用户批准凭据、并发上限与无环依赖）。"""
+    release_mode = _normalize_release_mode(plan.get("release_mode"))
+    approved_by = str(plan.get("approved_by") or "").strip()
+    if not approved_by:
+        raise RecordError("拆解计划缺少 approved_by（必须填白名单用户确认拆解的 issue 评论链接或依据）")
+    raw_steps = plan.get("steps")
+    if not isinstance(raw_steps, list) or len(raw_steps) < 2:
+        raise RecordError("拆解计划 steps 至少包含 2 个子单（单步任务直接按单单交付，无需拆单）")
+    raw_conc = plan.get("max_concurrency", DEFAULT_MAX_SUBTASKS)
+    try:
+        max_concurrency = int(raw_conc)
+    except (TypeError, ValueError) as exc:
+        raise RecordError(f"max_concurrency 必须是整数：{raw_conc!r}") from exc
+    if not (1 <= max_concurrency <= MAX_SUBTASKS_CAP):
+        raise RecordError(f"max_concurrency 须在 1..{MAX_SUBTASKS_CAP} 之间（当前 {max_concurrency}）")
+
+    normalized_steps: list[dict[str, Any]] = []
+    for idx, raw_step in enumerate(raw_steps, 1):
+        if not isinstance(raw_step, Mapping):
+            raise RecordError(f"第 {idx} 步格式错误，须为对象")
+        title = " ".join(str(raw_step.get("title") or "").split())
+        if not title or len(title) > TITLE_LIMIT:
+            raise RecordError(f"第 {idx} 步标题要有、且不超过 {TITLE_LIMIT} 字（现在 {len(title)} 字）")
+        step: dict[str, Any] = dict(raw_step)
+        step["id"] = idx
+        step["title"] = title
+        step["blocked_by"] = [int(d) for d in (raw_step.get("blocked_by") or [])]
+        step.setdefault("status", "未开始")
+        step.setdefault("state", "pending")
+        if "deploy_develop" not in step:
+            # D2 拍板：一起上线模式下子单默认只过单测与独立评审进根 release，由父单统一合 develop 真机录屏
+            step["deploy_develop"] = release_mode == "independent"
+        normalized_steps.append(step)
+
+    _validate_dag(normalized_steps)
+    out = dict(plan)
+    out["release_mode"] = release_mode
+    out["approved_by"] = approved_by
+    out["max_concurrency"] = max_concurrency
+    out["main_branch"] = str(plan.get("main_branch") or "main").strip() or "main"
+    out["steps"] = normalized_steps
+    return out
+
+
+def register_split_plan(repo: str, task: str, issue_url: str, record: Mapping[str, Any]) -> Path:
+    """将已批准的大任务拆解索引原子登记到 $HWF_STATE_DIR/split-plans.json，供收件箱自动编排解锁。"""
+    reg_path = split_plans_registry_path()
+    reg_path.parent.mkdir(parents=True, exist_ok=True)
+    clean_url = issue_url.split("#", 1)[0].rstrip("/")
+    parsed = _WR.parse_issue(clean_url)
+    with reg_path.with_suffix(".lock").open("a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            data = json.loads(reg_path.read_text(encoding="utf-8")) if reg_path.is_file() else {}
+            if not isinstance(data, dict):
+                data = {}
+        except ValueError:
+            data = {}
+        data[clean_url] = {
+            "repo": os.path.realpath(repo),
+            "task": task,
+            "progress_file": str(progress_path(repo, task)),
+            "host": parsed.host,
+            "project": parsed.project,
+            "iid": parsed.iid,
+            "release_mode": record.get("release_mode", "shared"),
+            "max_concurrency": int(record.get("max_concurrency", DEFAULT_MAX_SUBTASKS)),
+            "approved_by": str(record.get("approved_by") or ""),
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        tmp = reg_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(reg_path)
+    return reg_path
+
+
+def split_plan(
+    repo: str,
+    task: str,
+    issue_url: str,
+    plan: Mapping[str, Any],
+    *,
+    sync_issue: bool = True,
+) -> dict[str, Any]:
+    """落盘已批准的大任务拆解计划至 progress.json、登记收件箱编排索引，并按需刷新根 issue 进度区。"""
+    normalized = validate_split_plan(plan)
+    clean_issue = issue_url.split("#", 1)[0]
+    saved = progress_path(repo, task)
+    existing: dict[str, Any] = {}
+    if saved.is_file():
+        try:
+            existing = json.loads(saved.read_text(encoding="utf-8"))
+        except ValueError:
+            existing = {}
+
+    # 保留运行中已分配的子单号、提交号与完成态，避免刷新计划时冲掉收件箱进度
+    old_steps = existing.get("steps") if isinstance(existing.get("steps"), list) else []
+    preserved_keys = ("child", "child_url", "commits", "state", "merged_to_release", "merged_to_main", "mr_iid")
+    for idx, step in enumerate(normalized["steps"]):
+        if idx < len(old_steps) and isinstance(old_steps[idx], Mapping):
+            prev = old_steps[idx]
+            for key in preserved_keys:
+                if key not in step and key in prev:
+                    step[key] = prev[key]
+            if prev.get("state") in ("running", "done") and step.get("state") == "pending":
+                step["state"] = prev["state"]
+
+    record: dict[str, Any] = {
+        **existing,
+        **normalized,
+        "issue": clean_issue,
+        "steps": normalized["steps"],
+    }
+    saved.parent.mkdir(parents=True, exist_ok=True)
+    tmp = saved.with_suffix(".tmp")
+    tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(saved)
+    register_split_plan(repo, task, clean_issue, record)
+    if sync_issue:
+        progress(repo, task)
+    return record
 
 
 def in_release(host: str, project: str, sha: str, release: str) -> bool:
@@ -803,17 +985,34 @@ def in_release(host: str, project: str, sha: str, release: str) -> bool:
     return str(base.get("id") or "") == sha
 
 
-def render_steps(host: str, release: str, steps: Sequence[dict[str, Any]]) -> list[str]:
+def render_steps(
+    host: str,
+    release: str,
+    steps: Sequence[dict[str, Any]],
+    *,
+    release_mode: str = "shared",
+    main_branch: str = "main",
+) -> list[str]:
     lines = []
+    independent = release_mode == "independent"
+    target_ref = main_branch if independent else release
+    done_suffix = f"（已合入 {main_branch}）" if independent else f"（已在 {release}）"
     for number, step in enumerate(steps, 1):
         title = " ".join(str(step.get("title") or "").split())
         if not title or len(title) > TITLE_LIMIT:
             raise RecordError(f"第 {number} 步标题要有、且不超过 {TITLE_LIMIT} 字（现在 {len(title)} 字）：分支、流水线、验收细节写评论")
         commits = step.get("commits") or []
-        done = bool(commits) and all(in_release(host, c["project"], c["sha"], release) for c in commits)
+        if independent:
+            done = bool(step.get("merged_to_main")) or (
+                bool(commits) and all(in_release(host, c["project"], c["sha"], target_ref) for c in commits)
+            )
+        else:
+            done = bool(step.get("merged_to_release")) or (
+                bool(commits) and all(in_release(host, c["project"], c["sha"], target_ref) for c in commits)
+            )
         line = f"- [{'x' if done else ' '}] {number}. {title}"
         if done:
-            line += f"（已在 {release}）"
+            line += done_suffix
         else:
             status = step.get("status", "待核实")
             if status not in ("待核实", "未开始", "进行中", "修复中", "待验证", "待汇总", "受阻"):
@@ -842,13 +1041,18 @@ def progress(repo: str, task: str, issue_url: Optional[str] = None, steps: Optio
         record["issue"] = issue_url.split("#", 1)[0]
     if steps is not None:
         record["steps"] = steps.get("steps") or []
+        for meta_key in ("release_mode", "approved_by", "max_concurrency", "main_branch"):
+            if meta_key in steps:
+                record[meta_key] = steps[meta_key]
     if not record.get("issue") or not record.get("steps"):
         raise RecordError("第一次要带 --issue 和 --steps-file（steps 不能为空）")
     issue = _WR.parse_issue(record["issue"])
     release = f"release-{issue.iid}"
+    release_mode = str(record.get("release_mode") or "shared")
+    main_branch = str(record.get("main_branch") or "main")
     top = read_top(state_path(repo, task).read_text(encoding="utf-8")) if state_path(repo, task).exists() else {}
     head = [f"**{label}**：{top.get(field) or '无'}" for field, label in PROGRESS_FIELDS.items()]
-    body = render_steps(issue.host, release, record["steps"])
+    body = render_steps(issue.host, release, record["steps"], release_mode=release_mode, main_branch=main_branch)
     api = f"projects/{quote(issue.project, safe='')}/issues/{issue.iid}"
     old = str(_WR.glab_api(issue.host, "GET", api).get("description") or "")
     found = AREA.search(old)
@@ -857,8 +1061,17 @@ def progress(repo: str, task: str, issue_url: Optional[str] = None, steps: Optio
         table = re.search(r"## 上线清单\n.*?(?=\n+---\n|\n*<!-- hwf:end)", found.group(0), re.S)
         release_table = table.group(0).strip() if table else EMPTY_RELEASE
     original = AREA.sub("", old, count=1).strip("\n")
+    stamp = time.strftime("%Y-%m-%d %H:%M")
+    if record.get("approved_by"):
+        conc = int(record.get("max_concurrency", DEFAULT_MAX_SUBTASKS))
+        if release_mode == "independent":
+            meta_line = f"_更新于 {stamp}；发布方式：分开上线（各子单独立 release，并发上限 {conc}）；勾选表示已合入 `{main_branch}`，细节见评论_"
+        else:
+            meta_line = f"_更新于 {stamp}；发布方式：一起上线（共用 `{release}`，并发上限 {conc}）；勾选表示代码已进 `{release}`，细节见评论_"
+    else:
+        meta_line = f"_更新于 {stamp}；勾选表示代码已进 `{release}`，细节见评论_"
     area = "\n".join([AREA_OPEN, "## 进度", "", "  \n".join(head), "",
-                      f"_更新于 {time.strftime('%Y-%m-%d %H:%M')}；勾选表示代码已进 `{release}`，细节见评论_", "",
+                      meta_line, "",
                       *body, "", release_table, "", "---", AREA_CLOSE])
     new = area + ("\n\n" + original if original else "") + "\n"
     if new.strip() != old.strip():
@@ -1251,6 +1464,58 @@ def _body_requires_real_browser_test(body: str, repo: Optional[str], task: Optio
     return False
 
 
+def _load_related_child_issue_tags(repo: Optional[str], task: Optional[str]) -> list[str]:
+    """读取本任务 progress.json 中登记的关联子单号（#iid），供父单交卷跨子单联查角色独立性。"""
+    if not repo or not task:
+        return []
+    pf = progress_path(repo, task)
+    if not pf.is_file():
+        return []
+    try:
+        data = json.loads(pf.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    tags: list[str] = []
+    seen: set[str] = set()
+    for step in data.get("steps") or []:
+        if not isinstance(step, Mapping):
+            continue
+        tag = ""
+        if step.get("child"):
+            try:
+                tag = f"#{int(step['child'])}"
+            except (TypeError, ValueError):
+                tag = ""
+        if not tag and step.get("child_url"):
+            m = ISSUE_IID_RE.search(str(step["child_url"]))
+            if m:
+                tag = f"#{m.group(1)}"
+        if tag and tag not in seen:
+            seen.add(tag)
+            tags.append(tag)
+    return tags
+
+
+def _load_role_ledger_by_tag(issue_tag: str) -> list[dict[str, Any]]:
+    path = role_ledger_path()
+    if not path.is_file() or not issue_tag:
+        return []
+    entries: list[dict[str, Any]] = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            item = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(item, dict) and str(item.get("issue") or "").strip() == issue_tag:
+            entries.append(item)
+    return entries
+
+
 def independence_problems(
     body: str,
     *,
@@ -1259,7 +1524,7 @@ def independence_problems(
     task: Optional[str],
     issue_url: str,
 ) -> list[str]:
-    """整项交卷独立性硬校验：核验「代码作者 ≠ 代码评审者 ≠ 真机验收者」，防止 dev 自审或自测交卷。"""
+    """整项交卷独立性硬校验：核验「代码作者 ≠ 代码评审者 ≠ 真机验收者」，支持父单跨关联子单联查。"""
     problems: list[str] = []
     outer = _strip_folded_and_fences(body)
     claim = SELF_VERIFY_CLAIM_RE.search(outer)
@@ -1269,23 +1534,70 @@ def independence_problems(
             "严格执行「代码作者 ≠ 代码评审者 ≠ 真机验收者」，禁止由 dev 自行评审或真机验收"
         )
 
-    ledger = _load_task_role_ledger(repo, task, issue_url)
-    if not ledger:
+    parent_ledger = _load_task_role_ledger(repo, task, issue_url)
+    child_tags = _load_related_child_issue_tags(repo, task)
+    child_ledgers = {tag: _load_role_ledger_by_tag(tag) for tag in child_tags}
+    combined_ledger = list(parent_ledger)
+    for rows in child_ledgers.values():
+        combined_ledger.extend(rows)
+
+    if not combined_ledger:
         return problems
 
-    dev_rows = [r for r in ledger if str(r.get("profile") or "") in DEV_ROLES]
-    review_rows = [r for r in ledger if str(r.get("profile") or "") in REVIEW_ROLES]
-    test_rows = [r for r in ledger if str(r.get("profile") or "") in TEST_ROLES]
+    state_text = ""
+    if repo and task:
+        sp = state_path(repo, task)
+        if sp.is_file():
+            state_text = sp.read_text(encoding="utf-8")
+    is_debug_or_tiny = bool(DEBUG_OR_TINY_MODE_RE.search(state_text) or DEBUG_OR_TINY_MODE_RE.search(outer))
+
+    # 若父单关联了多个子单，逐个子单核验“每张子单代码作者 ≠ 审者且常规单不缺独立评审”
+    if child_tags:
+        for tag in child_tags:
+            c_rows = child_ledgers.get(tag) or []
+            c_dev = [r for r in c_rows if str(r.get("profile") or "") in DEV_ROLES]
+            c_rev = [r for r in c_rows if str(r.get("profile") or "") in REVIEW_ROLES]
+            if not c_dev:
+                continue
+            overlap = _overlap_desc(_identity_tokens(c_dev), _identity_tokens(c_rev))
+            if overlap:
+                problems.append(
+                    f"子单 {tag} 成员独立性冲突：代码作者（dev）与代码评审者（code-review/arch）重合（{'；'.join(overlap)}），"
+                    "须使用不同成员与独立会话分别完成开发与评审"
+                )
+            if not is_debug_or_tiny and not c_rev:
+                dev_names = sorted({str(r.get("name") or r.get("profile")) for r in c_dev})
+                problems.append(
+                    f"子单 {tag} 缺少独立代码评审记录（仅有开发角色 {', '.join(dev_names)}）："
+                    "合入根 release 前必须先经独立 code-review（或 arch）审过冻结 diff"
+                )
+
+    dev_rows = [r for r in combined_ledger if str(r.get("profile") or "") in DEV_ROLES]
+    review_rows = [r for r in combined_ledger if str(r.get("profile") or "") in REVIEW_ROLES]
+    test_rows = [r for r in combined_ledger if str(r.get("profile") or "") in TEST_ROLES]
 
     dev_ids = _identity_tokens(dev_rows)
     review_ids = _identity_tokens(review_rows)
     test_ids = _identity_tokens(test_rows)
 
-    for label, left, right in (
-        ("代码作者（dev）与代码评审者（code-review/arch）", dev_ids, review_ids),
+    checks = [
         ("代码作者（dev）与真机验收者（test）", dev_ids, test_ids),
         ("代码评审者（code-review/arch）与真机验收者（test）", review_ids, test_ids),
-    ):
+    ]
+    # 无子单或父单自身直接有 dev 记录时，检查本单 dev 与 review 重合
+    parent_dev = [r for r in parent_ledger if str(r.get("profile") or "") in DEV_ROLES]
+    parent_rev = [r for r in parent_ledger if str(r.get("profile") or "") in REVIEW_ROLES]
+    if not child_tags or parent_dev:
+        checks.insert(
+            0,
+            (
+                "代码作者（dev）与代码评审者（code-review/arch）",
+                _identity_tokens(parent_dev if child_tags else dev_rows),
+                _identity_tokens(parent_rev if child_tags else review_rows),
+            ),
+        )
+
+    for label, left, right in checks:
         overlap = _overlap_desc(left, right)
         if overlap:
             problems.append(
@@ -1295,13 +1607,6 @@ def independence_problems(
 
     if not dev_rows:
         return problems
-
-    state_text = ""
-    if repo and task:
-        sp = state_path(repo, task)
-        if sp.is_file():
-            state_text = sp.read_text(encoding="utf-8")
-    is_debug_or_tiny = bool(DEBUG_OR_TINY_MODE_RE.search(state_text) or DEBUG_OR_TINY_MODE_RE.search(outer))
 
     if not is_debug_or_tiny and not review_rows:
         dev_names = sorted({str(r.get("name") or r.get("profile")) for r in dev_rows})
@@ -1913,6 +2218,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     prog = sub.add_parser("progress", parents=[common])
     prog.add_argument("--issue", help="根 issue URL；第一次必填")
     prog.add_argument("--steps-file", help="步骤 JSON；第一次或步骤变化时给")
+    splan = sub.add_parser("split-plan", parents=[common], help="登记已获用户批准的大任务拆解计划并同步进度区")
+    splan.add_argument("--issue", required=True, help="父单（根 issue）URL")
+    splan.add_argument("--plan-file", required=True, help="拆解计划 JSON（含 release_mode、approved_by、steps）")
+    splan.add_argument("--no-sync", action="store_true", help="只落盘 progress.json 与拆解索引，不立刻回写 GitLab 描述")
     brief = sub.add_parser("brief-html", help="从 STATE.md 生成单文件「30 秒恢复现场」交互 HTML")
     brief.add_argument("--repo", help="主仓库路径（与 --task 同传）")
     brief.add_argument("--task", help="任务标识（与 --repo 同传）")
@@ -1948,6 +2257,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif opts.command == "progress":
             steps = json.loads(Path(opts.steps_file).read_text(encoding="utf-8")) if opts.steps_file else None
             print(f"进度区已更新并回读：{progress(opts.repo, opts.task, opts.issue, steps)}")
+        elif opts.command == "split-plan":
+            plan_data = json.loads(Path(opts.plan_file).read_text(encoding="utf-8"))
+            saved_plan = split_plan(opts.repo, opts.task, opts.issue, plan_data, sync_issue=not opts.no_sync)
+            mode_label = "分开上线（独立 release）" if saved_plan["release_mode"] == "independent" else "一起上线（共用根 release）"
+            print(
+                f"拆解计划已落盘（{mode_label}，共 {len(saved_plan['steps'])} 个子单，"
+                f"并发上限 {saved_plan['max_concurrency']}）：{saved_plan['issue']}"
+            )
         elif opts.command == "card-check":
             problems = card_check(Path(opts.file).read_text(encoding="utf-8"))
             for problem in problems:

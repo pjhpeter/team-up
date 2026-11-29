@@ -934,6 +934,173 @@ class ContentGuardTests(Case):
         svg_part = doc.split("<svg", 1)[1].split("</svg>", 1)[0]
         self.assertNotIn("#", svg_part.replace("url(#arrow)", ""))
 
+    def test_split_plan_validation_registration_and_progress_render(self) -> None:
+        state_dir = Path(self.repo) / ".test-hwf-state"
+        with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir)}):
+            # 缺少 approved_by 被拒
+            with self.assertRaises(TR.RecordError):
+                TR.validate_split_plan({
+                    "release_mode": "shared",
+                    "steps": [{"title": "子1"}, {"title": "子2"}],
+                })
+            # 环依赖被拒
+            with self.assertRaises(TR.RecordError):
+                TR.validate_split_plan({
+                    "release_mode": "shared",
+                    "approved_by": f"{ISSUE}#note_1",
+                    "steps": [
+                        {"title": "子1", "blocked_by": [2]},
+                        {"title": "子2", "blocked_by": [1]},
+                    ],
+                })
+            # 非法 release_mode / 并发上限超 cap 被拒
+            with self.assertRaises(TR.RecordError):
+                TR.validate_split_plan({
+                    "release_mode": "unknown",
+                    "approved_by": f"{ISSUE}#note_1",
+                    "steps": [{"title": "子1"}, {"title": "子2"}],
+                })
+            with self.assertRaises(TR.RecordError):
+                TR.validate_split_plan({
+                    "release_mode": "shared",
+                    "approved_by": f"{ISSUE}#note_1",
+                    "max_concurrency": 9,
+                    "steps": [{"title": "子1"}, {"title": "子2"}],
+                })
+
+            # shared 模式正常落盘并通过 CLI 子命令调用
+            plan_file = Path(self.repo) / "plan.json"
+            plan_file.write_text(json.dumps({
+                "release_mode": "一起上线",
+                "approved_by": f"{ISSUE}#note_10",
+                "steps": [
+                    {"title": "后端接口", "writable_files": ["api/a.py"], "acceptance": ["接口返回 200"]},
+                    {"title": "前端接入", "blocked_by": [1], "writable_files": ["web/a.ts"], "acceptance": ["界面正常展示"]},
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+            out_buf = io.StringIO()
+            with redirect_stdout(out_buf):
+                rc = TR.main([
+                    "split-plan", "--repo", self.repo, "--task", TASK,
+                    "--issue", ISSUE, "--plan-file", str(plan_file), "--no-sync",
+                ])
+            self.assertEqual(rc, TR.EXIT_OK)
+            self.assertIn("一起上线", out_buf.getvalue())
+            saved = json.loads((TR.state_path(self.repo, TASK).parent / "progress.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["release_mode"], "shared")
+            self.assertEqual(saved["max_concurrency"], TR.DEFAULT_MAX_SUBTASKS)
+            self.assertFalse(saved["steps"][0]["deploy_develop"])
+            self.assertEqual(saved["steps"][1]["blocked_by"], [1])
+
+            # 注册表已写入
+            reg = json.loads((state_dir / "split-plans.json").read_text(encoding="utf-8"))
+            self.assertIn(ISSUE, reg)
+            self.assertEqual(reg[ISSUE]["release_mode"], "shared")
+
+            # 进度表渲染包含状态、依赖与目标分支标记
+            saved_done_step = {**saved["steps"][0], "state": "done", "merged_to_release": True}
+            md_shared = "\n".join(TR.render_steps(
+                "https://git.example.com/frontend/web-v1", "release-484",
+                [saved_done_step, saved["steps"][1]], release_mode="shared",
+            ))
+            self.assertIn("已在 release-484", md_shared)
+            self.assertIn("依赖步骤 1", md_shared)
+
+            # independent 模式默认 deploy_develop=True 且目标为 main
+            saved_ind = TR.split_plan(self.repo, TASK, ISSUE, {
+                "release_mode": "independent",
+                "approved_by": f"{ISSUE}#note_11",
+                "steps": [
+                    {"title": "独立功能 A", "state": "done", "merged_to_main": True},
+                    {"title": "独立功能 B", "blocked_by": [1]},
+                ],
+            }, sync_issue=False)
+            self.assertTrue(saved_ind["steps"][0]["deploy_develop"])
+            md_ind = "\n".join(TR.render_steps(
+                "https://git.example.com/frontend/web-v1", "release-484",
+                saved_ind["steps"], release_mode="independent", main_branch="main",
+            ))
+            self.assertIn("已合入 main", md_ind)
+
+    def test_card_check_enforces_explicit_release_mode_when_split_present(self) -> None:
+        base_card = (
+            "## 现状\n- 参考 src/app.ts:12\n\n"
+            "## 历史与坑\n- 已查记忆库无同类坑\n\n"
+            "## 验收条件\n1. 列表页展示新按钮 ｜ 证据：操作录屏\n\n"
+            "## 验收前提\n- 无特殊前提\n\n"
+            "## 子单拆解\n- 子1：后端接口\n- 子2：前端页面\n"
+        )
+        # 含子单拆解但未明确发布方式 -> 拦截
+        self.assertTrue(any("发布方式" in p for p in TR.card_check(base_card)))
+        # 明确写明「发布方式：一起上线」 -> 通过
+        ok_card = base_card + "\n## 发布方式\n一起上线（共用父单 release）\n"
+        self.assertEqual(TR.card_check(ok_card), [])
+
+    def test_cross_child_role_independence_check(self) -> None:
+        state_dir = Path(self.repo) / ".test-hwf-state-ind"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        # 父单 484 关联子单 #501、#502
+        TR.split_plan(self.repo, TASK, ISSUE, {
+            "release_mode": "shared",
+            "approved_by": f"{ISSUE}#note_1",
+            "steps": [
+                {"title": "子1", "child": 501, "state": "done", "merged_to_release": True},
+                {"title": "子2", "child": 502, "state": "done", "merged_to_release": True},
+            ],
+        }, sync_issue=False)
+
+        def write_ledger(rows: list[dict[str, Any]]) -> None:
+            TR.role_ledger_path().write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+                encoding="utf-8",
+            )
+
+        with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir)}):
+            # 1. 子单 501/502 各自 dev != code-review，且均不与父单 #47 的 test 重合 -> 通过
+            write_ledger([
+                {"issue": "#501", "profile": "dev", "name": "i501-dev", "pane_id": "w1:p1", "session": "s-dev-1"},
+                {"issue": "#501", "profile": "code-review", "name": "i501-rev", "pane_id": "w1:p2", "session": "s-rev-1"},
+                {"issue": "#502", "profile": "dev", "name": "i502-dev", "pane_id": "w1:p3", "session": "s-dev-2"},
+                {"issue": "#502", "profile": "code-review", "name": "i502-rev", "pane_id": "w1:p4", "session": "s-rev-2"},
+                {"issue": "#47", "profile": "test", "name": "i47-test", "pane_id": "w1:p5", "session": "s-test"},
+            ])
+            self.assertEqual(
+                TR.independence_problems("整项交付完成", kind="delivery-done", repo=self.repo, task=TASK, issue_url=ISSUE),
+                [],
+            )
+
+            # 2. 子单 502 内部 dev 与 code-review 复用同一窗格 -> 拦截并点名 #502
+            write_ledger([
+                {"issue": "#501", "profile": "dev", "name": "i501-dev", "pane_id": "w1:p1", "session": "s-dev-1"},
+                {"issue": "#501", "profile": "code-review", "name": "i501-rev", "pane_id": "w1:p2", "session": "s-rev-1"},
+                {"issue": "#502", "profile": "dev", "name": "i502-dev", "pane_id": "w1:p3", "session": "s-dev-2"},
+                {"issue": "#502", "profile": "code-review", "name": "i502-rev", "pane_id": "w1:p3", "session": "s-rev-2"},
+                {"issue": "#47", "profile": "test", "name": "i47-test", "pane_id": "w1:p5", "session": "s-test"},
+            ])
+            probs = TR.independence_problems("整项交付完成", kind="delivery-done", repo=self.repo, task=TASK, issue_url=ISSUE)
+            self.assertTrue(any("#502" in p and "重合" in p for p in probs), probs)
+
+            # 3. 子单 502 缺少独立代码评审记录 -> 拦截并点名 #502
+            write_ledger([
+                {"issue": "#501", "profile": "dev", "name": "i501-dev", "pane_id": "w1:p1", "session": "s-dev-1"},
+                {"issue": "#501", "profile": "code-review", "name": "i501-rev", "pane_id": "w1:p2", "session": "s-rev-1"},
+                {"issue": "#502", "profile": "dev", "name": "i502-dev", "pane_id": "w1:p3", "session": "s-dev-2"},
+                {"issue": "#47", "profile": "test", "name": "i47-test", "pane_id": "w1:p5", "session": "s-test"},
+            ])
+            probs_missing = TR.independence_problems("整项交付完成", kind="delivery-done", repo=self.repo, task=TASK, issue_url=ISSUE)
+            self.assertTrue(any("#502" in p and "缺少独立代码评审" in p for p in probs_missing), probs_missing)
+
+            # 4. 父单 #47 的 test 与子单 501 dev 共用同一 session -> 拦截
+            write_ledger([
+                {"issue": "#501", "profile": "dev", "name": "i501-dev", "pane_id": "w1:p1", "session": "s-dev-1"},
+                {"issue": "#501", "profile": "code-review", "name": "i501-rev", "pane_id": "w1:p2", "session": "s-rev-1"},
+                {"issue": "#502", "profile": "dev", "name": "i502-dev", "pane_id": "w1:p3", "session": "s-dev-2"},
+                {"issue": "#502", "profile": "code-review", "name": "i502-rev", "pane_id": "w1:p4", "session": "s-rev-2"},
+                {"issue": "#47", "profile": "test", "name": "i47-test", "pane_id": "w1:p5", "session": "s-dev-1"},
+            ])
+            probs2 = TR.independence_problems("整项交付完成", kind="delivery-done", repo=self.repo, task=TASK, issue_url=ISSUE)
+            self.assertTrue(any("真机验收者" in p and "重合" in p for p in probs2), probs2)
+
 
 if __name__ == "__main__":
     unittest.main()

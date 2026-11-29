@@ -71,8 +71,24 @@ LOCAL_CONFIG_PATH = HWF_HOME / "gitlab-inbox.local.json"
 STATE_PATH = HWF_HOME / "state" / "gitlab-inbox.json"
 FIND_SCHEDULER = HWF_HOME / "scripts" / "find-scheduler.py"
 RESET_SESSION = HWF_HOME / "scripts" / "reset-session.py"
-# 相对当前脚本定位同目录 clean-tmp.py，确保在非 ~/.hwf 检出路径（如 GitLab CI 容器）下也能找到
+# 相对当前脚本定位同目录脚本，确保在非 ~/.hwf 检出路径（如 GitLab CI 容器）下也能找到
 CLEAN_TMP = Path(__file__).resolve().with_name("clean-tmp.py")
+TASK_RECORD = Path(__file__).resolve().with_name("task-record.py")
+DEFAULT_MAX_ACTIVE_SUBTASKS = 2
+SCHEDULER_MAX_TURNS = 12
+SCHEDULER_MAX_AGE_S = 4 * 3600
+READY_TO_SHIP_LABEL = "状态:待上线"
+SUBTASK_LABEL = "子任务"
+
+
+def _split_plans_path() -> Path:
+    env_dir = os.environ.get("HWF_STATE_DIR")
+    return Path(env_dir) / "split-plans.json" if env_dir else STATE_PATH.parent / "split-plans.json"
+
+
+def _members_registry_path() -> Path:
+    env_dir = os.environ.get("HWF_STATE_DIR")
+    return Path(env_dir) / "members.json" if env_dir else STATE_PATH.parent / "members.json"
 
 CMD_TIMEOUT_S = 30
 LAUNCH_TIMEOUT_S = 60
@@ -239,9 +255,16 @@ class Inbox:
         state.setdefault("watched_issues", {})  # 跨项目登记给本人/机器人的待跟进 issue，供飞书秘书同步提醒
         state.setdefault("user_todo_watermark", None)
         state.setdefault("user_assigned_since", "")
+        state.setdefault("subtasks", {})           # 子单规范 URL → 父子元数据与调度状态
+        state.setdefault("scheduler_sessions", {}) # 调度者 pane_id → {started_at, turns, last_activity_at, task, repo, url}
         self.run = run
         self.sleep: Callable[[float], None] = time.sleep
+        self.now: Callable[[], float] = time.time
         self.me: str = ""
+        self.me_id: int | None = None
+        self.max_active_subtasks: int = max(1, int(config.get("max_active_subtasks", DEFAULT_MAX_ACTIVE_SUBTASKS)))
+        self.scheduler_max_turns: int = max(1, int(config.get("scheduler_max_turns", SCHEDULER_MAX_TURNS)))
+        self.scheduler_max_age_s: int = max(60, int(config.get("scheduler_max_age_s", SCHEDULER_MAX_AGE_S)))
         self.labels_seen: dict[str, list[str]] = {}  # 本轮查到的发起 issue 标签，省一次查询
         self.project_cache = GP.ProjectActivityCache()
         self.repo_resolver = GP.RepoResolver(
@@ -412,8 +435,79 @@ class Inbox:
         other = "（它手上还有别的任务，新消息会交给空闲调度者接手）" if info["pane"] is None else ""
         return result + f"会话状态：调度者 `{info['scheduler']}` {STATUS_WORDS.get(status, status)}{other}。"
 
+    def _touch_scheduler_session(
+        self,
+        pane: str,
+        *,
+        task: str = "",
+        repo: str = "",
+        url: str = "",
+        name: str = "",
+        kind: str = "",
+        increment_turns: bool = False,
+    ) -> dict[str, Any]:
+        sessions: dict[str, Any] = self.state.setdefault("scheduler_sessions", {})
+        now = float(self.now())
+        entry = sessions.get(pane)
+        if not isinstance(entry, dict):
+            entry = {"started_at": now, "turns": 0, "last_activity_at": now}
+            sessions[pane] = entry
+        if increment_turns:
+            entry["turns"] = int(entry.get("turns") or 0) + 1
+            entry["last_activity_at"] = now
+        if task:
+            entry["task"] = task
+        if repo:
+            entry["repo"] = repo
+        if url:
+            entry["url"] = url
+        if name:
+            entry["name"] = name
+        if kind:
+            entry["kind"] = kind
+        return entry
+
+    def _reset_scheduler_session_counter(self, pane: str) -> None:
+        sessions: dict[str, Any] = self.state.setdefault("scheduler_sessions", {})
+        now = float(self.now())
+        entry = sessions.get(pane) if isinstance(sessions.get(pane), dict) else {}
+        sessions[pane] = {
+            **entry,
+            "started_at": now,
+            "turns": 0,
+            "last_activity_at": now,
+        }
+
+    def _scheduler_has_active_members(
+        self,
+        scheduler_name: str,
+        scheduler_pane: str,
+        agents: Sequence[Mapping[str, Any]],
+    ) -> bool:
+        """检查归属该调度者的所有成员是否有正在干活或阻塞的窗格（安全断点硬守卫）。"""
+        reg_path = _members_registry_path()
+        registry: dict[str, Any] = {}
+        if reg_path.is_file():
+            try:
+                loaded = json.loads(reg_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    registry = loaded
+            except (OSError, ValueError):
+                registry = {}
+        for agent in agents:
+            pid = str(agent.get("pane_id") or "")
+            if not pid or pid == scheduler_pane:
+                continue
+            status = str(agent.get("agent_status") or "")
+            if status not in ("working", "blocked"):
+                continue
+            meta = registry.get(pid)
+            if isinstance(meta, Mapping) and str(meta.get("scheduler") or "") == scheduler_name:
+                return True
+        return False
+
     def rotate_oversized_idle_schedulers(self) -> list[str]:
-        """接新单或轮询收尾时，为名下无任何在途任务且会话文件超过阈值的空闲调度者自动开新会话。"""
+        """接新单或轮询收尾时，为名下无任何在途任务且超限/曾跑过活的空闲调度者自动开新会话（兼容 agy）。"""
         result = self._exec(["herdr", "agent", "list"])
         if result.returncode != 0 or not result.stdout.strip():
             return []
@@ -421,21 +515,39 @@ class Inbox:
             agents = json.loads(result.stdout)["result"]["agents"]
         except (ValueError, KeyError, TypeError):
             return []
-        oversized: list[tuple[dict[str, Any], int]] = []
+        now = float(self.now())
+        sessions: dict[str, Any] = self.state.get("scheduler_sessions") or {}
+        candidates: list[tuple[dict[str, Any], str]] = []
         for agent in agents:
             name = str(agent.get("name") or "")
             pane = str(agent.get("pane_id") or "")
             status = str(agent.get("agent_status") or "")
             session_file = str((agent.get("agent_session") or {}).get("value") or "")
-            if not name.startswith("delivery-scheduler-") or not pane or status not in ("idle", "done") or not session_file:
+            if not name.startswith("delivery-scheduler-") or not pane:
                 continue
-            try:
-                size = Path(session_file).stat().st_size
-            except OSError:
+            if status == "working":
+                entry = self._touch_scheduler_session(pane, name=name)
+                if int(entry.get("turns") or 0) == 0:
+                    entry["turns"] = 1
                 continue
-            if size > MAX_IDLE_SCHEDULER_SESSION_BYTES:
-                oversized.append((agent, size))
-        if not oversized:
+            if status not in ("idle", "done"):
+                continue
+            if session_file:
+                try:
+                    size = Path(session_file).stat().st_size
+                except OSError:
+                    continue
+                if size > MAX_IDLE_SCHEDULER_SESSION_BYTES:
+                    candidates.append((agent, f"{size / (1024 * 1024):.1f}MB"))
+            else:
+                # agy 等无 agent_session 文件路径的调度者：只要跑过轮次或超时即纳入空闲轮转
+                meta = sessions.get(pane) if isinstance(sessions.get(pane), Mapping) else {}
+                turns = int(meta.get("turns") or 0)
+                started_at = float(meta.get("started_at") or now)
+                age_s = max(0.0, now - started_at)
+                if turns > 0 or (meta and age_s >= self.scheduler_max_age_s):
+                    candidates.append((agent, f"turns={turns}, age={int(age_s)}s"))
+        if not candidates:
             return []
         fs = find_scheduler_module()
         repo_paths = set(self.projects.values()) | {
@@ -457,7 +569,7 @@ class Inbox:
                 if owner_sched:
                     busy_names.add(str(owner_sched))
         rotated: list[str] = []
-        for agent, size in oversized:
+        for agent, reason in candidates:
             name = str(agent["name"])
             pane = str(agent["pane_id"])
             if name in busy_names:
@@ -465,10 +577,93 @@ class Inbox:
             res = self._exec([sys.executable, str(RESET_SESSION), pane])
             if res.returncode == 0:
                 rotated.append(name)
-                log(f"rotated oversized idle scheduler {name} ({pane}, {size / (1024 * 1024):.1f}MB) -> {res.stdout.strip()}")
+                self._reset_scheduler_session_counter(pane)
+                save_state(self.state)
+                log(f"rotated oversized idle scheduler {name} ({pane}, {reason}) -> {res.stdout.strip()}")
             else:
                 log(f"skip rotating scheduler {name} ({pane}): {res.stderr.strip()}")
         return rotated
+
+    def auto_clear_long_schedulers(self) -> list[str]:
+        """长任务中途防爆兜底：达到轮数或时长阈值，且处于空闲+零活跃成员安全断点时自动瘦身 STATE 并 /clear 续跑。"""
+        sessions: dict[str, Any] = self.state.get("scheduler_sessions") or {}
+        if not sessions:
+            return []
+        now = float(self.now())
+        over_limit: dict[str, tuple[dict[str, Any], str]] = {}
+        for pane, meta in list(sessions.items()):
+            if not isinstance(meta, dict):
+                continue
+            turns = int(meta.get("turns") or 0)
+            started_at = float(meta.get("started_at") or now)
+            age_s = max(0.0, now - started_at)
+            if turns >= self.scheduler_max_turns:
+                over_limit[pane] = (meta, f"turns={turns}>={self.scheduler_max_turns}")
+            elif turns > 0 and age_s >= self.scheduler_max_age_s:
+                over_limit[pane] = (meta, f"age={int(age_s)}s>={self.scheduler_max_age_s}s")
+        if not over_limit:
+            return []
+
+        result = self._exec(["herdr", "agent", "list"])
+        if result.returncode != 0 or not result.stdout.strip():
+            return []
+        try:
+            agents = json.loads(result.stdout)["result"]["agents"]
+        except (ValueError, KeyError, TypeError):
+            return []
+
+        agent_by_pane = {str(a.get("pane_id") or ""): a for a in agents if a.get("pane_id")}
+        fs = find_scheduler_module()
+        repo_paths = set(self.projects.values()) | {
+            str(origin.get("repo")) for origin in self.state["origins"].values() if origin.get("repo")
+        }
+        active_by_sched: dict[str, tuple[str, str]] = {}
+        for repo_path in repo_paths:
+            for row in fs.active_rows(repo_path):
+                if row.scheduler:
+                    active_by_sched[row.scheduler] = (repo_path, row.task)
+
+        cleared: list[str] = []
+        for pane, (meta, reason) in over_limit.items():
+            agent = agent_by_pane.get(pane)
+            if not agent:
+                continue
+            name = str(agent.get("name") or "")
+            status = str(agent.get("agent_status") or "")
+            if not name.startswith("delivery-scheduler-") or status not in ("idle", "done"):
+                continue
+            # 安全断点守卫：名下仍有活跃或阻塞成员时绝不打断
+            if self._scheduler_has_active_members(name, pane, agents):
+                log(f"defer auto-clear for {name} ({pane}, {reason}): active member still running")
+                continue
+            repo = str(meta.get("repo") or "")
+            task = str(meta.get("task") or "")
+            if (not repo or not task) and name in active_by_sched:
+                repo, task = active_by_sched[name]
+            if not repo or not task:
+                continue
+            state_file = Path(repo) / ".hwf" / "tmp" / task / "STATE.md"
+            if not state_file.is_file():
+                continue
+
+            # 先归档瘦身 STATE.md，再安全清屏并重投精简接力指令
+            self._exec([sys.executable, str(TASK_RECORD), "state-compact", "--repo", repo, "--task", task])
+            reset_res = self._exec([sys.executable, str(RESET_SESSION), pane])
+            if reset_res.returncode != 0:
+                log(f"auto-clear reset failed for {name} ({pane}): {reset_res.stderr.strip()}")
+                continue
+            self._reset_scheduler_session_counter(pane)
+            self._touch_scheduler_session(pane, task=task, repo=repo, url=str(meta.get("url") or ""), name=name)
+            resume_text = (
+                f"[GitLab 收件箱] 长任务上下文自动清脑续跑（{reason}），你已在新会话中。你是任务 {task} 的调度者："
+                f"先读 ~/.hwf/PROTOCOL.md，用 herdr agent get 核对登记身份（不要改名），再读取 "
+                f"{state_file} 恢复状态并继续推进当前未完成工作；如当前正在等待用户回复或子单完成，保持等待即可，不要向用户发多余问候。"
+            )
+            self.prompt(pane, resume_text, count_turn=False)
+            cleared.append(name)
+            save_state(self.state)
+            log(f"auto-cleared long scheduler {name} ({pane}, {reason}) -> {reset_res.stdout.strip()}")
+        return cleared
 
     def launch(self, repo: str, task: str, key: str, url: str | None = None) -> bool:
         """走 team-up 入口；key（任务标识或 issue URL）冷却期内不重复走，返回是否已发出。
@@ -517,11 +712,15 @@ class Inbox:
             return "", "", f"思考强度 `{thinking}` 不可用，可选：{'、'.join(levels)}。"
         return model, thinking, ""
 
-    def prompt(self, pane: str, text: str) -> bool:
+    def prompt(self, pane: str, text: str, *, count_turn: bool = True) -> bool:
         result = self._exec(["herdr", "agent", "prompt", pane, text + NOTIFY_REMINDER])
         if result.returncode != 0:
             log(f"prompt to {pane} rejected: {result.stderr.strip()}")
-        return result.returncode == 0
+            return False
+        if count_turn:
+            self._touch_scheduler_session(pane, increment_turns=True)
+            save_state(self.state)
+        return True
 
     def reset(self, pane: str, task: str) -> str | None:
         """调 reset-session.py 开新会话并让调度者接续；未确认换会话返回 None，由下一轮重试。"""
@@ -529,10 +728,13 @@ class Inbox:
         if result.returncode != 0:
             log(f"reset {task}: {result.stderr.strip()}; retry next round")
             return None
+        self._reset_scheduler_session_counter(pane)
+        save_state(self.state)
         self.prompt(pane, (
             f"[GitLab 收件箱] 用户要求清空上下文，你已在新会话中。你是任务 {task} 的调度者：先读 "
             "~/.hwf/PROTOCOL.md，用 herdr agent get 核对登记身份（不要改名），再按 .hwf/tmp/INDEX.md 与该任务 "
-            "STATE.md 接续；在 STATE 记录新会话。结束回合或收到关闭通知前，按 ~/.hwf/PROTOCOL.md 门槛 3–4 核验交付证据与剩余工作。"))
+            "STATE.md 接续；在 STATE 记录新会话。结束回合或收到关闭通知前，按 ~/.hwf/PROTOCOL.md 门槛 3–4 核验交付证据与剩余工作。"),
+            count_turn=False)
         return result.stdout
 
     def comment(self, where: Mapping[str, Any], body: str) -> None:
@@ -551,8 +753,9 @@ class Inbox:
         if pane:
             if not self.prompt(pane, text):
                 return None
-            if self.promote_watched_active(url):
-                save_state(self.state)
+            self._touch_scheduler_session(pane, task=task or "", repo=repo, url=url)
+            self.promote_watched_active(url)
+            save_state(self.state)
             return f"已收到，已转交目标 issue {url} 的消息，等待调度者回复。"
         if not self.launch(repo, self.entry_task(text, mode), task or url, url):
             return None
@@ -1758,11 +1961,483 @@ class Inbox:
             suffix = f" ({skipped_summary})" if skipped_summary else ""
             log(f"daily clean-tmp finished across {len(repo_paths)} repo(s): removed={removed_total}{suffix}")
 
+    # ---- 父子单受控拆解与自动编排 ----
+
+    @staticmethod
+    def _atomic_write_json(path: Path, data: Any) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+
+    def _collect_split_plans(self) -> list[tuple[Path, dict[str, Any], dict[str, Any]]]:
+        """收集所有已获用户批准的父子单拆分计划：(progress_path, plan_dict, parent_origin)。"""
+        candidates: list[tuple[Path, str, str, str]] = []
+        seen: set[str] = set()
+
+        reg_path = _split_plans_path()
+        if reg_path.is_file():
+            try:
+                reg = json.loads(reg_path.read_text(encoding="utf-8"))
+                if isinstance(reg, dict):
+                    for parent_url, item in reg.items():
+                        if not isinstance(item, dict):
+                            continue
+                        p = Path(str(item.get("progress_path") or ""))
+                        key = str(p)
+                        if p.is_file() and key not in seen:
+                            seen.add(key)
+                            candidates.append((p, str(parent_url), str(item.get("repo") or ""), str(item.get("task") or "")))
+            except (OSError, ValueError):
+                pass
+
+        for url, origin in list(self.state["origins"].items()):
+            if origin.get("is_subtask"):
+                continue
+            repo = str(origin.get("repo") or "")
+            task = default_task_id(origin) or ""
+            if not repo or not task:
+                continue
+            p = Path(repo) / ".hwf" / "tmp" / task / "progress.json"
+            key = str(p)
+            if p.is_file() and key not in seen:
+                seen.add(key)
+                candidates.append((p, url, repo, task))
+
+        collected: list[tuple[Path, dict[str, Any], dict[str, Any]]] = []
+        for path, parent_url, repo, task in candidates:
+            try:
+                plan = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(plan, dict):
+                continue
+            release_mode = str(plan.get("release_mode") or "").strip().lower()
+            steps = plan.get("steps")
+            approved_by = str(plan.get("approved_by") or "").strip()
+            if release_mode not in ("shared", "independent") or not isinstance(steps, list) or len(steps) < 2:
+                continue
+            if not approved_by:
+                continue
+            canon_parent = GP.canon_issue_url(str(plan.get("issue") or parent_url))
+            origin = self.state["origins"].get(canon_parent) or self.state["origins"].get(parent_url)
+            if not origin:
+                # 允许从注册表补齐最小 parent_origin
+                project = GP.extract_project_from_web_url(canon_parent)
+                m = re.search(r"/issues/(\d+)$", canon_parent)
+                if not project or not m or not repo:
+                    continue
+                origin = {
+                    "project": project,
+                    "project_id": quote(project, safe=""),
+                    "iid": int(m.group(1)),
+                    "repo": repo,
+                    "initiator": next(iter(self.allowed), ""),
+                    "mode": DELIVER,
+                    "notify": QUIET,
+                }
+            plan.setdefault("issue", canon_parent)
+            plan.setdefault("repo", repo or str(origin.get("repo") or ""))
+            plan.setdefault("task", task or default_task_id(origin) or "")
+            collected.append((path, plan, origin))
+        return collected
+
+    def _gitlab_commit_in_branch(self, project_id: Any, commit: str, branch: str) -> bool:
+        try:
+            res = self.api(
+                f"projects/{project_id}/repository/merge_base?refs[]={quote(commit)}&refs[]={quote(branch)}"
+            )
+        except InboxError:
+            return False
+        return isinstance(res, dict) and str(res.get("id") or "").startswith(commit)
+
+    def _step_merged_in_gitlab(
+        self,
+        parent_origin: Mapping[str, Any],
+        plan: Mapping[str, Any],
+        step: Mapping[str, Any],
+        merged_mr_cache: dict[tuple[str, str], list[dict[str, Any]]],
+    ) -> bool:
+        """核对子单是否真正完成并合入对应目标分支（shared -> release-<父>，independent -> main）。"""
+        release_mode = str(plan.get("release_mode") or "shared")
+        main_branch = str(plan.get("main_branch") or "main")
+        parent_iid = parent_origin.get("iid")
+        project_id = parent_origin.get("project_id") or quote(str(parent_origin.get("project") or ""), safe="")
+        child_iid = step.get("child")
+
+        if release_mode == "shared":
+            if step.get("merged_to_release"):
+                return True
+            target_branch = f"release-{parent_iid}"
+        else:
+            if step.get("merged_to_main"):
+                return True
+            target_branch = main_branch
+
+        commits = [str(c).strip() for c in (step.get("commits") or []) if str(c).strip()]
+        if commits:
+            if all(self._gitlab_commit_in_branch(project_id, sha, target_branch) for sha in commits):
+                return True
+
+        if not child_iid:
+            return False
+
+        cache_key = (str(project_id), target_branch)
+        if cache_key not in merged_mr_cache:
+            try:
+                mrs = self.api(
+                    f"projects/{project_id}/merge_requests?state=merged&target_branch={quote(target_branch)}&per_page=100"
+                ) or []
+            except InboxError:
+                mrs = []
+            merged_mr_cache[cache_key] = [m for m in mrs if isinstance(m, dict)]
+
+        child_str = str(child_iid)
+        child_branch_tokens = (
+            f"release-{child_str}",
+            f"issue-{child_str}",
+            f"subtask-{child_str}",
+            f"child-{child_str}",
+        )
+        issue_ref_re = re.compile(rf"(?<!\d)#{re.escape(child_str)}(?!\d)")
+        for mr in merged_mr_cache[cache_key]:
+            src = str(mr.get("source_branch") or "")
+            title = str(mr.get("title") or "")
+            desc = str(mr.get("description") or "")
+            if release_mode == "independent":
+                if src == f"release-{child_str}" or issue_ref_re.search(title) or issue_ref_re.search(desc):
+                    return True
+            else:
+                if any(tok in src for tok in child_branch_tokens) or issue_ref_re.search(title) or issue_ref_re.search(desc):
+                    return True
+        return False
+
+    def _subtask_occupies_slot(
+        self,
+        child_url: str,
+        sub_meta: Mapping[str, Any],
+        issue_cache: dict[str, dict[str, Any] | None],
+    ) -> bool:
+        """判断运行中的子单是否仍占用本机活跃并发槽；已关闭或已交卷（状态:待上线）不再占槽。"""
+        if sub_meta.get("status") != "running":
+            return False
+        origin = self.state["origins"].get(child_url)
+        if not origin:
+            return False
+        if child_url not in issue_cache:
+            try:
+                issue = self.api(f"projects/{origin['project_id']}/issues/{origin['iid']}")
+                issue_cache[child_url] = issue if isinstance(issue, dict) else None
+            except InboxError:
+                issue_cache[child_url] = None
+        issue = issue_cache.get(child_url)
+        if not issue:
+            return True
+        if issue.get("state") == "closed":
+            return False
+        labels = set(issue.get("labels") or [])
+        if READY_TO_SHIP_LABEL in labels:
+            return False
+        return True
+
+    def _ensure_child_issue(
+        self,
+        parent_origin: Mapping[str, Any],
+        plan: Mapping[str, Any],
+        step: dict[str, Any],
+        step_idx: int,
+    ) -> tuple[int, str] | None:
+        """确保步骤对应的 GitLab 子 issue 存在，返回 (child_iid, canon_child_url)。"""
+        project = str(parent_origin["project"])
+        project_id = parent_origin.get("project_id") or quote(project, safe="")
+        parent_iid = parent_origin["iid"]
+        parent_url = str(plan.get("issue") or "")
+        release_mode = str(plan.get("release_mode") or "shared")
+
+        existing_iid = step.get("child")
+        if existing_iid:
+            existing_url = str(step.get("child_url") or "")
+            if not existing_url:
+                base = parent_url.split("/-/issues/")[0] if "/-/issues/" in parent_url else f"https://{self.host}/{project}"
+                existing_url = f"{base}/-/issues/{existing_iid}"
+                step["child_url"] = GP.canon_issue_url(existing_url)
+            return int(existing_iid), GP.canon_issue_url(step["child_url"])
+
+        mode_cn = "分开上线（独立 release 分支）" if release_mode == "independent" else f"一起上线（合入根 release-{parent_iid}）"
+        title = f"[父#{parent_iid} · 子{step_idx}] {step.get('title') or f'子任务 {step_idx}'}"
+        deps = step.get("blocked_by") or []
+        dep_text = "、".join(f"子{d}" for d in deps) if deps else "无"
+        files = step.get("writable_files") or []
+        files_text = "、".join(f"`{f}`" for f in files) if files else "由子单范围自定（不越权改其他子单模块）"
+        acc = step.get("acceptance") or []
+        acc_lines = "\n".join(f"- {a}" for a in acc) if acc else "- 参见父单对应验收条目"
+        deploy_dev = bool(step.get("deploy_develop", release_mode == "independent"))
+        body = (
+            f"父单：{parent_url}\n"
+            f"发布模式：{mode_cn}\n"
+            f"父单批准依据：{plan.get('approved_by')}\n"
+            f"前置子单：{dep_text}\n"
+            f"可写文件边界：{files_text}\n"
+            f"是否单独进 develop 录屏：{'是' if deploy_dev else '否（合并至 release-' + str(parent_iid) + ' 后由父单统一全链路真机验收）'}\n\n"
+            f"## 本子单验收条目\n{acc_lines}\n"
+        )
+        labels = f"{SUBTASK_LABEL},状态:待开始"
+        query = (
+            f"projects/{project_id}/issues?"
+            f"title={quote(title)}&description={quote(body)}&labels={quote(labels)}"
+        )
+        if self.me_id:
+            query += f"&assignee_ids[]={self.me_id}"
+        try:
+            created = self.api(query, "POST")
+        except InboxError as exc:
+            log(f"create child issue failed for parent #{parent_iid} step {step_idx}: {exc}")
+            return None
+        if not isinstance(created, dict) or not created.get("iid"):
+            return None
+        child_iid = int(created["iid"])
+        child_url = GP.canon_issue_url(
+            str(created.get("web_url") or f"https://{self.host}/{project}/-/issues/{child_iid}")
+        )
+        step["child"] = child_iid
+        step["child_url"] = child_url
+        log(f"created child issue #{child_iid} for parent #{parent_iid} step {step_idx} ({release_mode})")
+        return child_iid, child_url
+
+    def _build_subtask_prompt(
+        self,
+        parent_origin: Mapping[str, Any],
+        plan: Mapping[str, Any],
+        step: Mapping[str, Any],
+        step_idx: int,
+        child_iid: int,
+        child_url: str,
+        progress_path: Path,
+    ) -> str:
+        parent_iid = parent_origin["iid"]
+        parent_url = str(plan.get("issue") or "")
+        release_mode = str(plan.get("release_mode") or "shared")
+        main_branch = str(plan.get("main_branch") or "main")
+        deploy_dev = bool(step.get("deploy_develop", release_mode == "independent"))
+        files = ", ".join(str(f) for f in (step.get("writable_files") or [])) or "按子单范围"
+        acc = "; ".join(str(a) for a in (step.get("acceptance") or [])) or "见父单对应验收条目"
+
+        if release_mode == "shared":
+            branch_rule = (
+                f"发布方式：一起上线（共用父单 release-{parent_iid}）。"
+                f"请基于 origin/release-{parent_iid}（若尚不存在先从 origin/{main_branch} 创建并推送 release-{parent_iid}）"
+                f"切开发分支完成编码、真实单测与独立 code-review，合并回 release-{parent_iid} 后更新父单进度文件 "
+                f"{progress_path}（填入本子单 commits 并标记 merged_to_release=true），在子单用 --kind step-done 留档并执行 wrapup 释放窗格。"
+                + (
+                    "本子单显式要求单独进 develop 验证，请补做 develop 冒烟录屏。"
+                    if deploy_dev
+                    else "本子单免单独合 develop 录屏与免开到 main 的 MR，等全部子单齐活后由父单统一进 develop 做全链路真机录屏验收。"
+                )
+            )
+        else:
+            branch_rule = (
+                f"发布方式：分开上线（独立 release-{child_iid}）。"
+                f"请基于最新 origin/{main_branch} 创建 release-{child_iid}，走完整交付流程（含独立 code-review、合 develop 真机录屏、"
+                f"release-check），开 release-{child_iid} → {main_branch} MR 并用 --kind delivery-done 交卷。"
+            )
+
+        return (
+            f"[子任务自动派单] 源 issue：{child_url}（父单 {parent_url} #{parent_iid} 的第 {step_idx} 号子单，"
+            f"父单已获用户批准：{plan.get('approved_by')}，免重复走门槛 1 验收卡确认，直接进入开发交付）。\n"
+            f"子单目标：{step.get('title')}\n"
+            f"可写文件边界：{files}\n"
+            f"验收条目：{acc}\n"
+            f"角色记录：请在自身任务目录正常执行 task-record.py role-set（父单最终交付会跨子单校验开发≠评审）。\n"
+            f"{branch_rule}"
+        )
+
+    def _sync_parent_progress_issue(self, plan: Mapping[str, Any]) -> None:
+        repo = str(plan.get("repo") or "")
+        task = str(plan.get("task") or "")
+        issue = str(plan.get("issue") or "")
+        if not repo or not task or not issue:
+            return
+        res = self._exec([
+            sys.executable, str(TASK_RECORD), "progress",
+            "--repo", repo, "--task", task, "--issue", issue,
+        ])
+        if res.returncode != 0:
+            log(f"sync parent progress failed for {task}: {(res.stderr or res.stdout).strip()[:160]}")
+
+    def orchestrate_split_plans(self) -> int:
+        """巡检已批准的父子单拆解计划：同步子单完成态、按依赖与并发上限解锁新子单、齐活后唤醒父单。"""
+        plans = self._collect_split_plans()
+        if not plans:
+            return 0
+
+        merged_mr_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        issue_cache: dict[str, dict[str, Any] | None] = {}
+        state_changed = False
+        actions = 0
+
+        # 第一遍：先刷新所有计划中 running 步骤的真实完成态，避免刚合并完成的子单继续占并发槽
+        plan_dirty: dict[Path, bool] = {}
+        for progress_path, plan, parent_origin in plans:
+            dirty = False
+            steps: list[dict[str, Any]] = plan["steps"]
+            for idx, step in enumerate(steps, 1):
+                st = str(step.get("state") or "pending")
+                if st == "done":
+                    continue
+                if st == "running" and self._step_merged_in_gitlab(parent_origin, plan, step, merged_mr_cache):
+                    step["state"] = "done"
+                    step["status"] = "已完成"
+                    if plan.get("release_mode") == "shared":
+                        step["merged_to_release"] = True
+                    else:
+                        step["merged_to_main"] = True
+                    child_url = str(step.get("child_url") or "")
+                    if child_url and child_url in self.state["subtasks"]:
+                        self.state["subtasks"][child_url]["status"] = "done"
+                        state_changed = True
+                    dirty = True
+                    actions += 1
+                    log(
+                        f"split-plan parent #{parent_origin['iid']} step {idx} "
+                        f"(child #{step.get('child')}) marked done"
+                    )
+            plan_dirty[progress_path] = dirty
+
+        # 统计当前全局真正在占并发槽的子单数量
+        active_slots = sum(
+            1 for curl, meta in list(self.state["subtasks"].items())
+            if isinstance(meta, Mapping) and self._subtask_occupies_slot(curl, meta, issue_cache)
+        )
+
+        # 第二遍：按依赖解锁待办子单（受并发上限保护）或在全部完成后唤醒父调度者
+        for progress_path, plan, parent_origin in plans:
+            dirty = plan_dirty.get(progress_path, False)
+            steps = plan["steps"]
+            plan_cap = min(self.max_active_subtasks, max(1, int(plan.get("max_concurrency") or self.max_active_subtasks)))
+            done_indices = {idx for idx, s in enumerate(steps, 1) if str(s.get("state") or "") == "done"}
+
+            for idx, step in enumerate(steps, 1):
+                if str(step.get("state") or "pending") != "pending":
+                    continue
+                deps = [int(d) for d in (step.get("blocked_by") or [])]
+                if not all(d in done_indices for d in deps):
+                    continue
+                if active_slots >= plan_cap:
+                    log(
+                        f"split-plan parent #{parent_origin['iid']} step {idx} queued: "
+                        f"active_slots={active_slots} >= cap={plan_cap}"
+                    )
+                    break
+                ensured = self._ensure_child_issue(parent_origin, plan, step, idx)
+                if not ensured:
+                    continue
+                child_iid, child_url = ensured
+                parent_url = str(plan.get("issue") or "")
+                child_repo = str(parent_origin["repo"])
+                child_origin = self.state["origins"].setdefault(child_url, {
+                    "project": parent_origin["project"],
+                    "project_id": parent_origin.get("project_id") or quote(str(parent_origin["project"]), safe=""),
+                    "iid": child_iid,
+                    "repo": child_repo,
+                    "initiator": parent_origin.get("initiator") or next(iter(self.allowed), ""),
+                    "last_note_id": 0,
+                    "mode": DELIVER,
+                    "notify": parent_origin.get("notify", QUIET),
+                    "model": parent_origin.get("model", ""),
+                    "thinking": parent_origin.get("thinking", ""),
+                    "is_subtask": True,
+                    "parent_url": parent_url,
+                    "parent_iid": parent_origin["iid"],
+                    "parent_task": str(plan.get("task") or ""),
+                    "release_mode": str(plan.get("release_mode") or "shared"),
+                    "step_index": idx,
+                    "step_title": str(step.get("title") or ""),
+                })
+                child_task = default_task_id(child_origin) or child_url
+                prompt_text = self._build_subtask_prompt(
+                    parent_origin, plan, step, idx, child_iid, child_url, progress_path
+                )
+                try:
+                    launched = self.launch(child_repo, prompt_text, child_task, child_url)
+                except InboxError as exc:
+                    log(f"launch child #{child_iid} failed: {exc}")
+                    launched = False
+                if launched:
+                    step["state"] = "running"
+                    step["status"] = "进行中"
+                    self.state["subtasks"][child_url] = {
+                        "parent_url": parent_url,
+                        "parent_iid": parent_origin["iid"],
+                        "child_iid": child_iid,
+                        "step_index": idx,
+                        "release_mode": str(plan.get("release_mode") or "shared"),
+                        "status": "running",
+                        "launched_at": float(self.now()),
+                    }
+                    active_slots += 1
+                    dirty = True
+                    state_changed = True
+                    actions += 1
+                    log(
+                        f"launched child #{child_iid} (parent #{parent_origin['iid']} step {idx}, "
+                        f"active_slots={active_slots}/{plan_cap})"
+                    )
+                else:
+                    # 仍先落盘已创建的 child issue 编号，避免下一轮重复建单
+                    dirty = True
+                    state_changed = True
+
+            # 全部步骤已完成 → 唤醒一次父调度者收口
+            if steps and all(str(s.get("state") or "") == "done" for s in steps) and not plan.get("parent_notified_at"):
+                parent_url = str(plan.get("issue") or "")
+                parent_repo = str(plan.get("repo") or parent_origin.get("repo") or "")
+                parent_iid = parent_origin["iid"]
+                release_mode = str(plan.get("release_mode") or "shared")
+                summary_lines = [
+                    f"- 子{i}（#{s.get('child')}）{s.get('title')}：已完成"
+                    for i, s in enumerate(steps, 1)
+                ]
+                if release_mode == "shared":
+                    wakeup = (
+                        f"[子任务全部就绪] 父单 #{parent_iid} 的全部 {len(steps)} 个子单已合并进 release-{parent_iid}：\n"
+                        + "\n".join(summary_lines)
+                        + f"\n请立即统一把 release-{parent_iid} 合入 develop，执行全链路真机录屏验收、跑 release-check "
+                        f"与跨子单角色独立性校验，并开唯一的 release-{parent_iid} → {plan.get('main_branch') or 'main'} MR 交卷。"
+                    )
+                else:
+                    wakeup = (
+                        f"[子任务全部上线] 父单 #{parent_iid} 的全部 {len(steps)} 个独立子单均已合入 "
+                        f"{plan.get('main_branch') or 'main'}：\n"
+                        + "\n".join(summary_lines)
+                        + "\n请更新根 issue 进度汇总并回复用户确认总需求已完成、是否关闭父单。"
+                    )
+                try:
+                    delivered = self.deliver(parent_repo, parent_url, wakeup, DELIVER)
+                except InboxError as exc:
+                    log(f"wake parent #{parent_iid} failed: {exc}")
+                    delivered = None
+                if delivered is not None:
+                    plan["parent_notified_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now()))
+                    dirty = True
+                    actions += 1
+                    log(f"woke parent scheduler for #{parent_iid} ({release_mode}): all {len(steps)} subtasks done")
+
+            if dirty:
+                self._atomic_write_json(progress_path, plan)
+                self._sync_parent_progress_issue(plan)
+
+        if state_changed:
+            save_state(self.state)
+        return actions
+
     # ---- 一轮 ----
 
     def poll(self) -> None:
         if not self.me:
-            self.me = self.api("user")["username"]
+            user_info = self.api("user")
+            self.me = user_info["username"]
+            if isinstance(user_info.get("id"), int):
+                self.me_id = user_info["id"]
         self.notify_protocol_change()
         # 先接回重开的发起 issue：同一轮里的 @ 待办（如 `/new @本账号`）才会按发起 issue 处理。
         self.track_reopened()
@@ -1784,10 +2459,12 @@ class Inbox:
                 self.handle_mention(todo)
         for url, origin in list(self.state["origins"].items()):
             self.poll_origin(url, origin)
+        self.orchestrate_split_plans()
         self.poll_followed()
         self.poll_user_items()
         self.prune_closed_watched(time.time())
         self.rotate_oversized_idle_schedulers()
+        self.auto_clear_long_schedulers()
         self.maybe_clean_tmp(time.time())
 
 

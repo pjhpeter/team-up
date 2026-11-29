@@ -574,8 +574,8 @@ class InboxTests(unittest.TestCase):
         make(world, state).poll()
         self.assertIn("对话模式", world.prompts[0])
         self.assertIn("/go", world.prompts[0])
-        self.assertIn("没点名派 arch", world.prompts[0])
-        self.assertIn("你自己不分析", world.prompts[0])
+        self.assertIn("轻读摸底", world.prompts[0])
+        self.assertIn("升级 arch", world.prompts[0])
 
     def test_go_switches_to_delivery_with_extra_instructions(self) -> None:
         state = self.origin_state()

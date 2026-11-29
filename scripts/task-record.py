@@ -1380,7 +1380,8 @@ TEST_ROLES = frozenset({"test", "test-herdr"})
 SELF_VERIFY_CLAIM_RE = re.compile(
     r"(?:dev|dev-fe|dev-be|开发(?:者|成员|本人)?)\s*(?:自审|自行(?:代码)?评审|自测通过|自行(?:真机|浏览器|端到端)验收)"
 )
-DEBUG_OR_TINY_MODE_RE = re.compile(r"(?:debug\s*模式|极简(?:模式|路径)|/go\s+debug)", re.IGNORECASE)
+DEBUG_ONLY_MODE_RE = re.compile(r"(?:debug\s*模式|/go\s+debug)", re.IGNORECASE)
+DEBUG_OR_TINY_MODE_RE = re.compile(r"(?:debug\s*模式|极简(?:模式|路径|短路径)|/go\s+debug)", re.IGNORECASE)
 ISSUE_IID_RE = re.compile(r"/(?:issues|work_items)/(\d+)\b")
 
 
@@ -1549,9 +1550,11 @@ def independence_problems(
         sp = state_path(repo, task)
         if sp.is_file():
             state_text = sp.read_text(encoding="utf-8")
+    is_debug_only = bool(DEBUG_ONLY_MODE_RE.search(state_text) or DEBUG_ONLY_MODE_RE.search(outer))
     is_debug_or_tiny = bool(DEBUG_OR_TINY_MODE_RE.search(state_text) or DEBUG_OR_TINY_MODE_RE.search(outer))
 
     # 若父单关联了多个子单，逐个子单核验“每张子单代码作者 ≠ 审者且常规单不缺独立评审”
+    # 跨模块父子拆单的大任务不适用局部极简免评审（仅显式 debug 模式才豁免子单评审）
     if child_tags:
         for tag in child_tags:
             c_rows = child_ledgers.get(tag) or []
@@ -1565,7 +1568,7 @@ def independence_problems(
                     f"子单 {tag} 成员独立性冲突：代码作者（dev）与代码评审者（code-review/arch）重合（{'；'.join(overlap)}），"
                     "须使用不同成员与独立会话分别完成开发与评审"
                 )
-            if not is_debug_or_tiny and not c_rev:
+            if not is_debug_only and not c_rev:
                 dev_names = sorted({str(r.get("name") or r.get("profile")) for r in c_dev})
                 problems.append(
                     f"子单 {tag} 缺少独立代码评审记录（仅有开发角色 {', '.join(dev_names)}）："
@@ -1608,7 +1611,8 @@ def independence_problems(
     if not dev_rows:
         return problems
 
-    if not is_debug_or_tiny and not review_rows:
+    skip_review = is_debug_only if child_tags else is_debug_or_tiny
+    if not skip_review and not review_rows:
         dev_names = sorted({str(r.get("name") or r.get("profile")) for r in dev_rows})
         problems.append(
             f"常规交付缺少独立代码评审记录（本单仅有开发角色 {', '.join(dev_names)}）："

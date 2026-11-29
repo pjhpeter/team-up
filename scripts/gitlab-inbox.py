@@ -13,8 +13,8 @@
 状态 ~/.hwf/state/gitlab-inbox.json：已发起的 issue、每个发起 issue 已转交到的评论 id、已转交的评论 id。
 
 三类事件（只认 allowed_users 的操作；其他人的待办原样留着，不碰）：
-  1. 指派：白名单用户把带开关标签的 issue 指派给本账号 → hwf run team-up 开一个对话模式的调度者（它不自己分析，
-     按用户点名派角色只读分析，没点名派 arch），用户发 `/go` 或明确说开工才进入交付流程；`/go debug` 或单独的 debug、改bug、修bug、极简、minimal 模式指令进入 debug 流程：普通开发角色保留单测，develop 部署后自动化验收，再提交 release MR。
+  1. 指派：白名单用户把带开关标签的 issue 指派给本账号 → hwf run team-up 开一个对话模式的调度者（用户点名角色优先派对应角色；
+     未点名先做有上限轻读摸底≤3个局部文件，简单问题直接基于源码答复，超限或复杂升级 arch），用户发 `/go` 或明确说开工才进入交付流程；`/go debug` 或单独的 debug、改bug、修bug、极简、minimal 模式指令进入 debug 流程：普通开发角色保留单测，develop 部署后自动化验收，再提交 release MR。
      issue 描述里可写 `/model <模型>`、`/thinking <强度>` 两行指定调度者参数。
      入口复用空闲调度者或新建一个，允许多个调度者并行，不必等在途交付结束。
      本账号自己指派（调度者拆出的子 issue）作者不在白名单，天然被忽略，不会重复发起。
@@ -854,7 +854,9 @@ class Inbox:
         flow = ("用户明确要求 debug 模式：按 ~/.hwf/PROTOCOL.md debug 短路径领取普通开发角色 dev/dev-fe/dev-be，"
                 "保留本地单元测试先红后绿留证；develop 部署后由独立 test 做真实自动化验收，通过后提交 MR 到 release-<根编号>。"
                 "免整项代码评审与 main 合并，按此流程"
-                if debug else "按 ~/.hwf/PROTOCOL.md 进入自由交付：先起草验收卡交用户本人确认，通过后自主编排")
+                if debug else
+                "按 ~/.hwf/PROTOCOL.md 进入自由交付：先有上限轻读摸底（≤3个局部业务文件），"
+                "局部简单单直接发 3 行极简验收卡默认走极简短路径，超限或复杂升级 arch 起草验收卡，经用户本人确认后推进")
         go = (f"[GitLab 收件箱] 用户在 {url}#note_{note['id']} 发出 {trigger_label}：从对话模式切换到交付流程，"
               f"{flow}交付这个 issue（发起人 @{user}）。"
               + (f"\n用户补充：{extra}" if extra else ""))
@@ -1040,7 +1042,11 @@ class Inbox:
             kind = "@提及"
         else:
             kind = "本账号参与的 issue 下的回复"
-        mode = "交付模式" if self.mode_of(url) == DELIVER else "对话模式：你自己不分析，派用户点名角色只读分析（没点名派 arch）并原样转贴；/go 或明确开工才交付，STATE 已是交付模式时以 STATE 为准"
+        mode = (
+            "交付模式"
+            if self.mode_of(url) == DELIVER
+            else "对话模式（只读）：用户点名角色则派对应角色原样转贴；未点名先有上限轻读摸底（最多读 3 个局部业务文件），简单直接基于源码答复，超限/跨模块/复杂根因升级 arch 并原样转贴；/go 或明确开工才交付，STATE 已是交付模式时以 STATE 为准"
+        )
         auth_note = "" if authorized else "\n[权限] 发言人不是本人，仅限只读分析或补充背景，禁止视作 /go 改代码或合并授权。"
         return (
             f"[GitLab 收件箱] {kind}（{mode}）：@{note['author']['username']} 在 {url}#note_{note['id']} 评论：\n"
@@ -1088,7 +1094,7 @@ class Inbox:
         # 指派只开只读对话分析，本人发 /go 或明确开工才跑交付。
         reason = f"@{actor} 指派给机器人" if self.dynamic_projects else f"@{actor} 指派并打开 {self.label}"
         task = (f"{url}（GitLab 收件箱：{reason}，发起 issue，发起人 @{initiator}；"
-                "开工前只派角色做只读分析，调度者自己不分析）")
+                "开工前严格只读；点名角色优先派对应角色，未点名先有上限轻读摸底（最多读 3 个局部业务文件），简单直接基于源码答复、复杂或超限再升级 arch）")
         try:
             launched = self.launch(repo, self.entry_task(task, CHAT), url, url)
         except InboxError:
@@ -1138,7 +1144,7 @@ class Inbox:
             "last_note_id": notes[0]["id"] if notes else 0,
         }
         task = (f"{url}（GitLab 收件箱：@{actor} 在正文 @机器人，发起 issue，发起人 @{initiator}；"
-                "开工前只派角色做只读分析，调度者自己不分析）")
+                "开工前严格只读；点名角色优先派对应角色，未点名先有上限轻读摸底（最多读 3 个局部业务文件），简单直接基于源码答复、复杂或超限再升级 arch）")
         try:
             launched = self.launch(repo, self.entry_task(task, CHAT), url, url)
         except InboxError:

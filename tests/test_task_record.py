@@ -531,6 +531,31 @@ class NoteTests(Case):
                 code, _ = self.note("delivery-done", video_delivery + "\n\n（debug 模式交付）")
                 self.assertEqual(code, TR.EXIT_OK)
 
+                # 5b) 极简短路径（摸底确认为简单需求并经用户确认验收卡）：免 code-review，但仍硬校验独立 test 且 dev != test
+                TR.state_set(self.repo, TASK, "当前阶段", "极简短路径验证完成")
+                write_ledger([
+                    {"issue": "#47", "profile": "dev", "name": "p-47-dev", "pane_id": "p1", "session": "s1"},
+                ])
+                code, msg = self.note("delivery-done", video_delivery + "\n\n（极简短路径交付）")
+                self.assertEqual(code, TR.EXIT_HELD)
+                self.assertIn("缺少独立测试角色记录", msg)
+                self.assertNotIn("缺少独立代码评审记录", msg)
+
+                write_ledger([
+                    {"issue": "#47", "profile": "dev", "name": "p-47-dev", "pane_id": "p1", "session": "s1"},
+                    {"issue": "#47", "profile": "test", "name": "p-47-test", "pane_id": "p1", "session": "s2"},
+                ])
+                code, msg = self.note("delivery-done", video_delivery + "\n\n（极简短路径撞窗格）")
+                self.assertEqual(code, TR.EXIT_HELD)
+                self.assertIn("成员独立性冲突", msg)
+
+                write_ledger([
+                    {"issue": "#47", "profile": "dev", "name": "p-47-dev", "pane_id": "p1", "session": "s1"},
+                    {"issue": "#47", "profile": "test", "name": "p-47-test", "pane_id": "p3", "session": "s3"},
+                ])
+                code, _ = self.note("delivery-done", video_delivery + "\n\n（极简短路径独立真机交付）")
+                self.assertEqual(code, TR.EXIT_OK)
+
                 # 6) 常规交付三角色完全独立 -> 放行
                 TR.state_set(self.repo, TASK, "当前阶段", "常规交付验收完成")
                 write_ledger([
@@ -1080,14 +1105,14 @@ class ContentGuardTests(Case):
             probs = TR.independence_problems("整项交付完成", kind="delivery-done", repo=self.repo, task=TASK, issue_url=ISSUE)
             self.assertTrue(any("#502" in p and "重合" in p for p in probs), probs)
 
-            # 3. 子单 502 缺少独立代码评审记录 -> 拦截并点名 #502
+            # 3. 子单 502 缺少独立代码评审记录 -> 拦截并点名 #502（父子拆单大任务不因「极简」豁免子单评审）
             write_ledger([
                 {"issue": "#501", "profile": "dev", "name": "i501-dev", "pane_id": "w1:p1", "session": "s-dev-1"},
                 {"issue": "#501", "profile": "code-review", "name": "i501-rev", "pane_id": "w1:p2", "session": "s-rev-1"},
                 {"issue": "#502", "profile": "dev", "name": "i502-dev", "pane_id": "w1:p3", "session": "s-dev-2"},
                 {"issue": "#47", "profile": "test", "name": "i47-test", "pane_id": "w1:p5", "session": "s-test"},
             ])
-            probs_missing = TR.independence_problems("整项交付完成", kind="delivery-done", repo=self.repo, task=TASK, issue_url=ISSUE)
+            probs_missing = TR.independence_problems("整项交付完成（极简短路径）", kind="delivery-done", repo=self.repo, task=TASK, issue_url=ISSUE)
             self.assertTrue(any("#502" in p and "缺少独立代码评审" in p for p in probs_missing), probs_missing)
 
             # 4. 父单 #47 的 test 与子单 501 dev 共用同一 session -> 拦截

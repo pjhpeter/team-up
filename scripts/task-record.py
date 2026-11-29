@@ -64,6 +64,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Mapping, Optional, Sequence
 from urllib.parse import quote
@@ -678,6 +679,66 @@ def _resolve_release_ref(repo: str, release: str) -> str:
     return release
 
 
+def _all_release_commits_in_develop(repo: str, base_sha: str, release_sha: str, develop_sha: str) -> bool:
+    """确认 base..release 的全部非合并提交均已通过 merge 或等价 patch-id cherry-pick 进入 develop。"""
+    rel_list = _WR.git(repo, "rev-list", "--no-merges", f"{base_sha}..{release_sha}")
+    if rel_list.returncode != 0 or not rel_list.stdout.strip():
+        return False
+    cherry = _WR.git(repo, "cherry", develop_sha, release_sha, base_sha)
+    if cherry.returncode != 0:
+        return False
+    return not any(line.startswith("+ ") for line in cherry.stdout.splitlines())
+
+
+def _file_patch_preserved_in_develop(
+    repo: str, base_sha: str, release_sha: str, develop_sha: str, path: str
+) -> bool:
+    """核对 base..release 对单个文本文件的补丁在 develop 中无篡改保留（严格 3 行上下文反向应用通过）。"""
+    numstat = _WR.git(repo, "diff", "--no-renames", "--numstat", base_sha, release_sha, "--", path)
+    if numstat.returncode != 0:
+        return False
+    stat_lines = [line for line in numstat.stdout.splitlines() if line.strip()]
+    if not stat_lines or stat_lines[0].startswith("-\t-\t"):
+        return False
+    ls_rel = _WR.git(repo, "ls-tree", release_sha, "--", path)
+    ls_dev = _WR.git(repo, "ls-tree", develop_sha, "--", path)
+    if ls_rel.returncode != 0 or ls_dev.returncode != 0:
+        return False
+    if not ls_rel.stdout.strip() or not ls_dev.stdout.strip():
+        return False
+    rel_mode = ls_rel.stdout.split()[0]
+    dev_mode = ls_dev.stdout.split()[0]
+    if rel_mode != dev_mode:
+        return False
+    patch_proc = subprocess.run(
+        ["git", "-C", repo, "diff", "--no-renames", base_sha, release_sha, "--", path],
+        capture_output=True,
+    )
+    if patch_proc.returncode != 0 or not patch_proc.stdout:
+        return False
+    blob_proc = subprocess.run(
+        ["git", "-C", repo, "show", f"{develop_sha}:{path}"],
+        capture_output=True,
+    )
+    if blob_proc.returncode != 0:
+        return False
+    with tempfile.TemporaryDirectory(prefix="hwf-relcheck-") as td:
+        target = Path(td) / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(blob_proc.stdout)
+        if dev_mode == "100755":
+            target.chmod(0o755)
+        init_res = subprocess.run(["git", "-C", td, "init", "-q"], capture_output=True)
+        if init_res.returncode != 0:
+            return False
+        apply_res = subprocess.run(
+            ["git", "-C", td, "apply", "--reverse", "--check", "--whitespace=nowarn"],
+            input=patch_proc.stdout,
+            capture_output=True,
+        )
+        return apply_res.returncode == 0
+
+
 def release_check(repo: str, release: str, base: str, commits: Sequence[str],
                   develop: Optional[str] = None, fetch: bool = True) -> dict[str, Any]:
     """对照基准分支（origin/main）、已批准步骤提交与测试分支，核对汇总分支完整性。"""
@@ -732,13 +793,22 @@ def release_check(repo: str, release: str, base: str, commits: Sequence[str],
 
     develop_sha: Optional[str] = None
     develop_diff_files: list[str] = []
+    develop_patch_matched_files: list[str] = []
     if develop:
         develop_sha = _rev_parse(repo, develop)
         if changed_files:
             diff_dev = _WR.git(repo, "diff", "--name-only", release_sha, develop_sha, "--", *changed_files)
             if diff_dev.returncode != 0:
                 raise RecordError(f"git diff {develop} 失败：{diff_dev.stderr.strip()}")
-            develop_diff_files = [line.strip() for line in diff_dev.stdout.splitlines() if line.strip()]
+            raw_diff_files = [line.strip() for line in diff_dev.stdout.splitlines() if line.strip()]
+            if raw_diff_files and _all_release_commits_in_develop(repo, base_sha, release_sha, develop_sha):
+                for path in raw_diff_files:
+                    if _file_patch_preserved_in_develop(repo, base_sha, release_sha, develop_sha, path):
+                        develop_patch_matched_files.append(path)
+                    else:
+                        develop_diff_files.append(path)
+            else:
+                develop_diff_files = raw_diff_files
 
     problems: list[str] = []
     if missing:
@@ -764,6 +834,7 @@ def release_check(repo: str, release: str, base: str, commits: Sequence[str],
         "develop_ref": develop,
         "develop_sha": develop_sha,
         "develop_diff_files": develop_diff_files,
+        "develop_patch_matched_files": develop_patch_matched_files,
         "problems": problems,
     }
 
@@ -780,7 +851,17 @@ def format_release_check(report: dict[str, Any]) -> str:
         + (", ".join(report["changed_files"]) if report["changed_files"] else "none"),
     ]
     if report["develop_ref"]:
-        dev_status = "matched" if not report["develop_diff_files"] else "diff: " + ", ".join(report["develop_diff_files"])
+        patch_matched = report.get("develop_patch_matched_files") or []
+        if not report["develop_diff_files"]:
+            dev_status = (
+                "matched"
+                if not patch_matched
+                else f"matched (patch-verified: {', '.join(patch_matched)})"
+            )
+        else:
+            dev_status = "diff: " + ", ".join(report["develop_diff_files"])
+            if patch_matched:
+                dev_status += f" (patch-verified: {', '.join(patch_matched)})"
         lines.append(f"develop: {report['develop_ref']} ({report['develop_sha']}) | {dev_status}")
     if report["problems"]:
         lines.append("status: held")

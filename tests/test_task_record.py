@@ -840,6 +840,87 @@ class ReleaseCheckTests(unittest.TestCase):
         self.assertEqual(report["develop_diff_files"], ["shared.ts"])
         self.assertTrue(any("shared.ts" in p for p in report["problems"]))
 
+    def test_parallel_develop_cherry_pick_passes_via_patch_verification(self) -> None:
+        # 复现 #519：同一文件在 develop 上有其他需求改了互不冲突的不同区域，本需求以 cherry-pick 集成
+        base_lines = [f"export const line{i} = {i};\n" for i in range(1, 16)]
+        self._git(self.repo, "checkout", "main")
+        self._write("parallel.ts", "".join(base_lines))
+        self._commit("chore: seed parallel.ts")
+        self._git(self.repo, "push", "origin", "main")
+        self._git(self.repo, "push", "origin", "main:develop")
+        self._git(self.repo, "push", "origin", "main:release-47")
+
+        # 本需求在 release-47 上改底部第 14、15 行（2 个 commit）
+        self._git(self.repo, "checkout", "-b", "feat/issue-47-p", "origin/release-47")
+        rel_lines = list(base_lines)
+        rel_lines[13] = "export const line14 = 140;\n"
+        self._write("parallel.ts", "".join(rel_lines))
+        c1 = self._commit("feat: update line14")
+        rel_lines[14] = "export const line15 = 150;\n"
+        self._write("parallel.ts", "".join(rel_lines))
+        c2 = self._commit("feat: update line15")
+        self._git(self.repo, "push", "origin", f"{c2}:refs/heads/release-47")
+
+        # develop 上其他需求改了第 1 行，再 cherry-pick 本需求的 c1、c2
+        self._git(self.repo, "checkout", "-b", "dev-parallel", "origin/develop")
+        dev_lines = list(base_lines)
+        dev_lines[0] = "export const line1 = 999;\n"
+        self._write("parallel.ts", "".join(dev_lines))
+        self._commit("feat: other task modified line1")
+        self._git(self.repo, "cherry-pick", c1, c2)
+        self._git(self.repo, "push", "origin", "dev-parallel:develop")
+
+        report = TR.release_check(self.repo, "release-47", "origin/main", [c1, c2], "origin/develop")
+        self.assertEqual(report["develop_diff_files"], [])
+        self.assertEqual(report["develop_patch_matched_files"], ["parallel.ts"])
+        self.assertEqual(report["problems"], [])
+        text = TR.format_release_check(report)
+        self.assertIn("matched (patch-verified: parallel.ts)", text)
+        self.assertIn("status: ok", text)
+        self.assertEqual(
+            TR.main([
+                "release-check", "--repo", self.repo, "--release", "release-47",
+                "--base", "origin/main", "--develop", "origin/develop", "--commit", c1, "--commit", c2,
+            ]),
+            TR.EXIT_OK,
+        )
+
+    def test_unmerged_or_altered_cherry_pick_on_develop_remains_held(self) -> None:
+        base_lines = [f"export const line{i} = {i};\n" for i in range(1, 16)]
+        self._git(self.repo, "checkout", "main")
+        self._write("parallel.ts", "".join(base_lines))
+        self._commit("chore: seed parallel.ts")
+        self._git(self.repo, "push", "origin", "main")
+        self._git(self.repo, "push", "origin", "main:develop")
+        self._git(self.repo, "push", "origin", "main:release-47")
+
+        self._git(self.repo, "checkout", "-b", "feat/issue-47-u", "origin/release-47")
+        rel_lines = list(base_lines)
+        rel_lines[13] = "export const line14 = 140;\n"
+        self._write("parallel.ts", "".join(rel_lines))
+        c1 = self._commit("feat: update line14")
+        self._git(self.repo, "push", "origin", f"{c1}:refs/heads/release-47")
+
+        # 场景 1：develop 上压根没合入本需求
+        r_unmerged = TR.release_check(self.repo, "release-47", "origin/main", [c1], "origin/develop")
+        self.assertEqual(r_unmerged["develop_diff_files"], ["parallel.ts"])
+        self.assertEqual(r_unmerged["develop_patch_matched_files"], [])
+        self.assertTrue(r_unmerged["problems"])
+
+        # 场景 2：develop 上手工改动了该行内容导致 patch-id 与补丁均不同
+        self._git(self.repo, "checkout", "-b", "dev-altered", "origin/develop")
+        dev_lines = list(base_lines)
+        dev_lines[0] = "export const line1 = 999;\n"
+        dev_lines[13] = "export const line14 = 141;\n"
+        self._write("parallel.ts", "".join(dev_lines))
+        self._commit("feat: manually tweaked line14 on develop")
+        self._git(self.repo, "push", "origin", "dev-altered:develop")
+
+        r_altered = TR.release_check(self.repo, "release-47", "origin/main", [c1], "origin/develop")
+        self.assertEqual(r_altered["develop_diff_files"], ["parallel.ts"])
+        self.assertEqual(r_altered["develop_patch_matched_files"], [])
+        self.assertTrue(r_altered["problems"])
+
 
 class ContentGuardTests(Case):
     def test_deterministic_secret_regex_holds_note_offline(self) -> None:

@@ -198,6 +198,52 @@ class MemberReleaseTest(unittest.TestCase):
         remained = set(json.loads((self.state / "members.json").read_text()).keys())
         self.assertEqual(remained, {"w1:pUNVERIFIED"})
 
+    def test_release_by_name_supports_single_and_multiple_names_safely(self) -> None:
+        self.write_registry({
+            "w1:pA": (SCHED, "arch", "w1:t1"),
+            "w1:pR": (SCHED, "code-review", "w1:t1"),
+            "w1:pD": (SCHED, "dev", "w1:t1"),
+            "w1:pOTHER": (SCHED, "arch", "w1:t1"),
+        })
+        fake = FakeHerdr([
+            make_agent(SCHED, "w1:pS", status="working"),
+            make_agent("i519-arch", "w1:pA", status="done", ready=True),
+            make_agent("i519-code-review", "w1:pR", status="idle", ready=True),
+            make_agent("i519-dev", "w1:pD", status="working", ready=False),
+            make_agent("i518-arch", "w1:pOTHER", status="idle", ready=True),
+        ])
+        # 会话不匹配时拒绝释放
+        code, out = self.run_cli(fake, "--issue", "519", "--name", "i519-arch", "--session", "wrong")
+        self.assertEqual(code, 1)
+        self.assertIn("成员会话已变化", out)
+        self.assertEqual(fake.closed, [])
+
+        # 一次释放多个空闲成员
+        code, out = self.run_cli(fake, "--issue", "519", "--name", "i519-arch", "--name", "i519-code-review")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(sorted(fake.closed), ["w1:pA", "w1:pR"])
+        self.assertEqual(set(json.loads((self.state / "members.json").read_text()).keys()), {"w1:pD", "w1:pOTHER"})
+
+        # 拒绝释放 working、其他 issue 或不存在的成员
+        code, out = self.run_cli(
+            fake, "--issue", "519", "--name", "i519-dev", "--name", "i518-arch", "--name", "i519-ghost"
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("成员未空闲或尚未就绪", out)
+        self.assertIn("成员登记不一致", out)
+        self.assertIn("未找到成员：i519-ghost", out)
+        self.assertEqual(sorted(fake.closed), ["w1:pA", "w1:pR"])
+
+    def test_release_by_name_rejects_conflicting_flags(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as e1:
+                MR.main(["--issue", "519", "--all-idle", "--name", "i519-arch"])
+            with self.assertRaises(SystemExit) as e2:
+                MR.main(["--issue", "519", "--pane", "w1:pA", "--name", "i519-arch"])
+            with self.assertRaises(SystemExit) as e3:
+                MR.main(["--issue", "519", "--name", "i519-arch", "--name", "i519-dev", "--session", "s1"])
+        self.assertEqual((e1.exception.code, e2.exception.code, e3.exception.code), (2, 2, 2))
+
 
 if __name__ == "__main__":
     unittest.main()

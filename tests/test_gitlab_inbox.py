@@ -1359,6 +1359,99 @@ class ClosedChatOriginAndBackoffTest(unittest.TestCase):
         self.assertIn("门槛 4", world.prompts[0])
         self.assertNotIn("§9", world.prompts[0])
 
+    def test_closed_origin_skips_prompt_when_index_already_terminal(self) -> None:
+        # #518 回归：wrapup.py 正常关单并把 INDEX 置为终态后，收件箱只清残留标签并迁入 closed_origins，不再重复唤醒调度者。
+        for terminal in (
+            "closed（已合入 main !2354 @ 14a9b75b70，按发起人授权关闭）",
+            "delivered（已上线）",
+            "done",
+            "cancelled（用户取消）",
+        ):
+            with self.subTest(terminal=terminal):
+                state = {
+                    "origins": {
+                        URL: {
+                            "project": "frontend/web-v1",
+                            "project_id": 10,
+                            "iid": 7,
+                            "repo": REPO,
+                            "initiator": "pengjh",
+                            "mode": INBOX.CHAT,
+                            "last_note_id": 5,
+                        }
+                    }
+                }
+                world = FakeWorld([], notes=[note(5)])
+                world.issue_state = "closed"
+                world.issue_labels = ["状态:待上线", "herdr-auto"]
+                world.index_status = terminal
+                make(world, state).poll()
+                self.assertNotIn(URL, state["origins"])
+                self.assertIn(URL, state["closed_origins"])
+                self.assertEqual(world.label_updates, ["projects/10/issues/7?remove_labels=状态:待上线"])
+                self.assertEqual(world.prompts, [])
+
+    def test_chat_origin_syncs_to_deliver_from_local_state_on_poll_and_close(self) -> None:
+        # 调度者已在 STATE.md 切入交付流程但收件箱 mode 仍停留在 CHAT：轮询自动同步为 DELIVER，
+        # 后续评论与未收尾关单均按交付模式处理，不再错贴对话模式取消指令。
+        with tempfile.TemporaryDirectory(prefix="hwf-inbox-sync-repo-") as repo_tmp:
+            task_dir = Path(repo_tmp) / ".hwf/tmp/frontend-web-v1-7"
+            task_dir.mkdir(parents=True)
+            (task_dir / "STATE.md").write_text(
+                "# frontend-web-v1-7\n\n"
+                "<!-- hwf:top 本段只由 task-record.py 改 -->\n"
+                "- 通知模式：免打扰\n"
+                "- 当前阶段：开发中（已确认验收卡）\n"
+                "- 下一动作：等待 dev 提交\n"
+                "- 待用户事项：无\n"
+                "- 最近用户通知：无\n"
+                "<!-- /hwf:top -->\n",
+                encoding="utf-8",
+            )
+            state = {
+                "origins": {
+                    URL: {
+                        "project": "frontend/web-v1",
+                        "project_id": 10,
+                        "iid": 7,
+                        "repo": repo_tmp,
+                        "initiator": "pengjh",
+                        "mode": INBOX.CHAT,
+                        "last_note_id": 5,
+                    }
+                }
+            }
+            world = FakeWorld([], notes=[note(5), note(6, body="可以继续推进")])
+            world.issue_state = "opened"
+            make(world, state).poll()
+            self.assertEqual(state["origins"][URL]["mode"], INBOX.DELIVER)
+            self.assertEqual(len(world.prompts), 1)
+            self.assertIn("交付模式", world.prompts[0])
+            self.assertNotIn("对话模式", world.prompts[0])
+
+            # 未跑 wrapup（INDEX 仍 in-progress）时用户手动关单，也按交付模式核验而非对话静默取消
+            state["origins"][URL]["mode"] = INBOX.CHAT
+            world.prompts.clear()
+            world.issue_state = "closed"
+            make(world, state).poll()
+            self.assertEqual(len(world.prompts), 1)
+            self.assertIn("请用户重开继续或明确取消", world.prompts[0])
+            self.assertNotIn("对话模式未开工", world.prompts[0])
+
+            # 反例：STATE 仍在「验收卡待用户确认（未开工）」时绝不误切换成交付模式
+            (task_dir / "STATE.md").write_text(
+                "# frontend-web-v1-7\n\n"
+                "<!-- hwf:top 本段只由 task-record.py 改 -->\n"
+                "- 通知模式：免打扰\n"
+                "- 当前阶段：验收卡待用户确认（未开工）\n"
+                "- 下一动作：等待用户确认\n"
+                "- 待用户事项：确认验收卡\n"
+                "- 最近用户通知：无\n"
+                "<!-- /hwf:top -->\n",
+                encoding="utf-8",
+            )
+            self.assertFalse(INBOX.task_in_delivery_mode(repo_tmp, "frontend-web-v1-7"))
+
     def test_backoff_and_failure_suppression_recover_cleanly(self) -> None:
         self.assertEqual(INBOX.compute_poll_backoff(60, 0), 60)
         self.assertEqual(INBOX.compute_poll_backoff(60, 1), 60)

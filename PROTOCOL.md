@@ -100,8 +100,8 @@
   - 收取原文：`python3 ~/.hwf/scripts/member-settle.py <成员> <落盘路径>`（校验 `finished: yes` 且非折行 `screen`）。
   - 释放空闲成员：`python3 ~/.hwf/scripts/member-release.py --issue <编号> --all-idle`。
 - **测试、红线与收尾**：
-  - 领/还测试号：`test-account.py claim / release`；红线预检：`semantic-lint.py --repo <worktree> --base <基准分支> --json`；媒体上传与核验：`upload-media.py create / check`；版本同源校验：`task-record.py release-check`。
-  - 清理服务与整项收尾：`stop-test-services.py` → `wrapup.py`（仅用户明确说关单才加 `--close-request <用户评论链接>`）。
+  - 领/还测试号：`test-account.py claim --repo <仓库> --task <任务> --issue <编号> ...` / `release --task <任务> [--account <账号>]`；红线预检：`semantic-lint.py --repo <worktree> --base <基准分支> --json`；媒体上传与核验：`upload-media.py create --repo <仓库> --file <文件>` / `check [--repo <仓库>] <URL>...`；版本同源校验：`task-record.py release-check`。
+  - 清理服务与整项收尾：`stop-test-services.py <worktree>...`（也兼容 `--repo <worktree>`）→ `wrapup.py`（仅用户明确说关单才加 `--close-request <用户评论链接>`）。
 - **终态/阻塞通知**：需要用户介入或整项交卷时，先向 `https://ntfy.sh/pjh-herdr-task` 发通知并核验 2xx，再停下等待。进行中且 `待用户事项：无` 时，严禁零活跃成员、零后台等待静默结束回合。
 
 ---

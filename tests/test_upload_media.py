@@ -159,6 +159,36 @@ class UploadMediaTest(unittest.TestCase):
         res_allowed = uploader_blank.create(png, alt="AC3 接口异常空态兜底验证", max_mb=10.0)
         self.assertTrue(res_allowed["ok"])
 
+    def test_check_accepts_positional_urls_and_infers_project_without_repo(self) -> None:
+        url1 = f"https://git.example.com/-/project/10/uploads/{UPLOAD_ID}/a.mp4"
+        url2 = f"https://git.example.com/-/project/10/uploads/{UPLOAD_ID}/b.mp4"
+        calls: list[list[str]] = []
+
+        def fake_run(argv: list[str], **_: Any) -> subprocess.CompletedProcess[bytes]:
+            calls.append(argv)
+            assert argv[0] == "glab", f"should not invoke git when full URL is given: {argv}"
+            assert argv[:6] == ["glab", "api", "--hostname", "git.example.com", "-X", "GET"], argv
+            assert argv[6].startswith(f"projects/10/uploads/{UPLOAD_ID}/"), argv
+            return subprocess.CompletedProcess(argv, 0, self.mp4_bytes, b"")
+
+        # 省略 --repo 和 --url，直接传多个位置 URL（#518 调度者真实写法）
+        code_multi, res_multi = self.run_cli(fake_run, "check", url1, url2)  # type: ignore[arg-type]
+        self.assertEqual(code_multi, 0, res_multi)
+        self.assertTrue(res_multi["ok"])
+        self.assertEqual(res_multi["count"], 2)
+        self.assertEqual([r["web_url"] for r in res_multi["results"]], [url1, url2])
+        self.assertEqual(len(calls), 2)
+
+        # 单条位置 URL 保持原单对象 JSON 结构
+        code_one, res_one = self.run_cli(fake_run, "check", url1)  # type: ignore[arg-type]
+        self.assertEqual(code_one, 0, res_one)
+        self.assertEqual(res_one["web_url"], url1)
+        self.assertEqual(res_one["sha256"], self.mp4_sha)
+
+        # --file 搭配多条 URL 时报错
+        code_bad, res_bad = self.run_cli(fake_run, "check", "--file", str(self.mp4), url1, url2)  # type: ignore[arg-type]
+        self.assertEqual((code_bad, res_bad["stage"]), (1, "file"))
+
 
 if __name__ == "__main__":
     unittest.main()

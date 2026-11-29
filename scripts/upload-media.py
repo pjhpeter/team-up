@@ -2,7 +2,7 @@
 """把自动化测试录屏（.mp4）或补充截图（.png/.jpg/.webp）上传为 GitLab 项目附件，并回读校验 SHA-256。
 
     python3 ~/.hwf/scripts/upload-media.py create --repo <仓库路径> --file <媒体文件> [--alt "A1-A3 验收录屏"]
-    python3 ~/.hwf/scripts/upload-media.py check  --repo <仓库路径> --url </uploads/<secret>/<文件名> 或完整 URL> [--file <本地文件>]
+    python3 ~/.hwf/scripts/upload-media.py check [--repo <仓库路径>] [--url <URL>...] [<URL>...] [--file <本地文件>]
 
 为什么有它：
 - GitLab issue 评论直接内嵌 `![说明](/uploads/<secret>/xxx.mp4)` 即可渲染原生 <video> 播放器，但此前只有上传文本代码片段的
@@ -75,6 +75,26 @@ def extract_upload_path(raw_url: str) -> str:
     if not match:
         raise MediaUploadError("url", f"Invalid GitLab upload URL or path: {raw_url}")
     return match.group(1)
+
+
+def parse_upload_url_target(raw_url: str) -> tuple[str, str, Optional[int]] | None:
+    """从完整 GitLab 附件 URL 解析 (host, project_api, numeric_project_id)；相对路径或无法识别时返回 None。"""
+    candidate = raw_url.strip()
+    if not candidate.startswith(("http://", "https://")):
+        return None
+    parsed = urlparse(candidate)
+    host = parsed.netloc.strip()
+    path = parsed.path or ""
+    if not host or "/uploads/" not in path:
+        return None
+    match_id = PROJECT_UPLOAD_PREFIX_RE.match(path)
+    if match_id:
+        pid = int(match_id.group(1))
+        return host, f"projects/{pid}", pid
+    prefix = path.split("/uploads/", 1)[0].strip("/")
+    if prefix and "/" in prefix:
+        return host, f"projects/{quote(prefix, safe='')}", None
+    return None
 
 
 def sanitize_alt(raw_alt: str) -> str:
@@ -207,9 +227,27 @@ def inspect_media_with_jev(
 
 
 class MediaUploader:
-    def __init__(self, repo: Path, run: Runner = subprocess.run, *, jev: Optional[JC.JevClient] = None) -> None:
+    def __init__(
+        self,
+        repo: Optional[Path] = None,
+        run: Runner = subprocess.run,
+        *,
+        jev: Optional[JC.JevClient] = None,
+        host: Optional[str] = None,
+        project_api: Optional[str] = None,
+        project: Optional[str] = None,
+        numeric_project_id: Optional[int] = None,
+    ) -> None:
         self.run = run
         self.jev = jev if jev is not None else JC.default_client()
+        if host and project_api:
+            self.host = host
+            self.project = project or ""
+            self.project_api = project_api
+            self._numeric_project_id = numeric_project_id
+            return
+        if repo is None:
+            raise MediaUploadError("origin", "Missing --repo or full GitLab upload URL")
         result = run(["git", "-C", str(repo), "remote", "get-url", "origin"], capture_output=True, check=False)
         if result.returncode != 0:
             detail = result.stderr.decode(errors="replace").strip()
@@ -219,7 +257,7 @@ class MediaUploader:
         except Exception as exc:
             raise MediaUploadError("origin", str(exc)) from exc
         self.project_api = f"projects/{quote(self.project, safe='')}"
-        self._numeric_project_id: Optional[int] = None
+        self._numeric_project_id = numeric_project_id
 
     def _glab(self, stage: str, method: str, endpoint: str, extra_args: Sequence[str] = (), timeout: int = 180) -> bytes:
         argv = ["glab", "api", "--hostname", self.host, "-X", method, endpoint, *extra_args]
@@ -322,9 +360,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_create.add_argument("--max-mb", type=float, default=DEFAULT_MAX_MB, help=f"单文件体积上限 MB（默认 {DEFAULT_MAX_MB:g}）")
 
     p_check = sub.add_parser("check", help="回读校验线上附件链接可访问，可选与本地文件核对 SHA-256")
-    p_check.add_argument("--repo", required=True, type=Path, help="本地仓库路径，用 origin 确定 GitLab 项目")
-    p_check.add_argument("--url", required=True, help="`/uploads/<secret>/<file>` 或完整 URL")
-    p_check.add_argument("--file", type=Path, help="可选：本地原文件，传入时校验线上与本地 SHA-256 一致")
+    p_check.add_argument("--repo", type=Path, default=None, help="本地仓库路径（省略时优先从完整 URL 解析项目，否则读当前目录 origin）")
+    p_check.add_argument("--url", action="append", default=[], help="`/uploads/<secret>/<file>` 或完整 URL（可重复，也可直接作为位置参数传入）")
+    p_check.add_argument("urls", nargs="*", help="可选位置参数：一个或多个 `/uploads/<secret>/<file>` 或完整 URL")
+    p_check.add_argument("--file", type=Path, help="可选：本地原文件，单条 URL 校验时核对线上与本地 SHA-256 一致")
     return parser
 
 
@@ -332,16 +371,42 @@ def main(argv: Optional[Sequence[str]] = None, run: Runner = subprocess.run) -> 
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        uploader = MediaUploader(args.repo, run=run)
         if args.command == "create":
-            result = uploader.create(args.file, alt=args.alt, max_mb=args.max_mb)
+            uploader = MediaUploader(args.repo, run=run)
+            result: dict[str, Any] = uploader.create(args.file, alt=args.alt, max_mb=args.max_mb)
         else:
+            urls = [*args.url, *args.urls]
+            if not urls:
+                parser.error("check 需要至少提供一个 URL（--url 或位置参数）")
             expected = None
             if args.file is not None:
+                if len(urls) > 1:
+                    raise MediaUploadError("file", "--file 仅支持单条 URL 核对 SHA-256")
                 if not args.file.is_file():
                     raise MediaUploadError("file", f"Local file does not exist: {args.file}")
                 expected = sha256(args.file.read_bytes())
-            result = uploader.verify(args.url, expected_sha256=expected)
+
+            repo_uploader: Optional[MediaUploader] = MediaUploader(args.repo, run=run) if args.repo is not None else None
+            verified_items: list[dict[str, Any]] = []
+            for raw_url in urls:
+                if repo_uploader is not None:
+                    uploader = repo_uploader
+                else:
+                    parsed_target = parse_upload_url_target(raw_url)
+                    if parsed_target is not None:
+                        host, project_api, pid = parsed_target
+                        uploader = MediaUploader(
+                            run=run, host=host, project_api=project_api, numeric_project_id=pid
+                        )
+                    else:
+                        repo_uploader = MediaUploader(Path("."), run=run)
+                        uploader = repo_uploader
+                verified_items.append(uploader.verify(raw_url, expected_sha256=expected))
+            result = (
+                verified_items[0]
+                if len(verified_items) == 1
+                else {"ok": True, "count": len(verified_items), "results": verified_items}
+            )
     except MediaUploadError as exc:
         print(json.dumps({"ok": False, "stage": exc.stage, "error": str(exc)}, ensure_ascii=False))
         return 1

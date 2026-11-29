@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """关闭某个交付 worktree 里还在监听端口的本地测试服务，并回读端口确认空闲。
 
-    python3 ~/.hwf/scripts/stop-test-services.py <worktree>... [--port N]... [--dry-run]
+    python3 ~/.hwf/scripts/stop-test-services.py <worktree>... [--repo <worktree>]... [--port N]... [--dry-run]
 
 exit 0 = 指定 worktree 下已无监听进程、待回读端口全部空闲；exit 1 = 仍有残留（明细写 stdout）。
 
@@ -152,13 +152,21 @@ def alive(pids: Iterable[int]) -> set[int]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("worktrees", nargs="+", help="交付 worktree 绝对路径（STATE 中 created_by 为自己的）")
+    parser.add_argument("worktrees", nargs="*", help="交付 worktree 绝对路径（STATE 中 created_by 为自己的）")
+    parser.add_argument(
+        "--repo", "--worktree", dest="extra_worktrees", action="append", default=[],
+        help="同位置参数 worktrees：指定交付 worktree/仓库路径，可重复",
+    )
     parser.add_argument("--port", type=int, action="append", default=[], help="额外回读的端口，可重复")
     parser.add_argument("--dry-run", action="store_true", help="只列出将关闭的进程")
     args = parser.parse_args(argv)
 
+    raw_targets = [*args.worktrees, *args.extra_worktrees]
+    if not raw_targets:
+        parser.error("至少提供一个 worktree 路径（位置参数或 --repo / --worktree）")
+
     roots = []
-    for raw in args.worktrees:
+    for raw in raw_targets:
         path = os.path.realpath(raw)
         if not os.path.isdir(path):
             print(f"skip: {raw} is not a directory")

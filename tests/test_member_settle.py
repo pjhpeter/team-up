@@ -73,6 +73,49 @@ class LastReplyTest(SessionCase):
                                                  "content": [{"type": "tool_use", "name": "Bash"}]}}
         self.assertEqual(SETTLE.last_reply(str(self.write("s.jsonl", claude("回复"), tool))), "回复")
 
+    def test_skips_trailing_memory_check_hook_reply_across_agents(self) -> None:
+        # Codex #518 真实事故：成员交完主汇报后被 Stop Hook [记忆检查] 顶成 1 行「无需记忆」
+        codex_user = lambda text: {
+            "type": "response_item",
+            "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]},
+        }
+        codex_path = self.write(
+            "codex-mem.jsonl",
+            codex_user("请先完整阅读任务书并执行开发"),
+            codex("## 开发完成\n\n已提交 834034e1，单测 21/21 通过。\n\n完成", "c1"),
+            codex_user('<hook_prompt hook="Stop">[记忆检查] 先判断是否需要写入共用记忆库...</hook_prompt>'),
+            codex("无需记忆。本轮为单次功能需求实现。", "c2"),
+        )
+        self.assertEqual(
+            SETTLE.last_reply(str(codex_path)),
+            "## 开发完成\n\n已提交 834034e1，单测 21/21 通过。\n\n完成",
+        )
+
+        # Claude：即便是成员被 [记忆检查] 拦下并真的写了一条记忆，也仍返回被拦截前的交付主汇报
+        claude_user = lambda text: {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": text}]}}
+        claude_path = self.write(
+            "claude-mem.jsonl",
+            claude_user("请按任务书评审"),
+            claude("## 评审结论\n\n通过", "m1"),
+            claude_user("[记忆检查] 核对是否有值得沉淀的教训"),
+            claude("已写入记忆并推送。", "m2"),
+        )
+        self.assertEqual(SETTLE.last_reply(str(claude_path)), "## 评审结论\n\n通过")
+
+        # 正常二轮派活（中间为普通用户指令而非 [记忆检查]），必须返回二轮新回复、绝不误回溯
+        normal_path = self.write(
+            "normal-r2.jsonl",
+            codex_user("第一轮开发"),
+            codex("第一轮长报告", "c1"),
+            codex_user("请补两条边界测试"),
+            codex("已补完，提交 0f6a49a3。\n\n完成", "c2"),
+        )
+        self.assertEqual(SETTLE.last_reply(str(normal_path)), "已补完，提交 0f6a49a3。\n\n完成")
+
+        # 全场仅有一条助手回复时原样保留
+        only_skip = self.write("only-skip.jsonl", codex("无需记忆。", "c1"))
+        self.assertEqual(SETTLE.last_reply(str(only_skip)), "无需记忆。")
+
 
 class SessionFileTest(SessionCase):
     def test_path_kind(self) -> None:
@@ -336,6 +379,17 @@ class AgySessionTest(SessionCase):
                 self.assertEqual(SETTLE.last_agy_reply(str(db_path)), "旧回复（已落主库）")
         finally:
             writer.close()
+
+    def test_agy_skips_trailing_memory_check_reply(self) -> None:
+        root = self.dir / "agy-mem"
+        main_md = "## 给用户的摘要\n\n方案 A 清晰可行。\n\n## 完整内容\n\n通过"
+        db_path = self._create_agy_db(root, "conv-mem", [
+            (0, 14, _pb_bytes(1, "请分析 issue #518".encode("utf-8"))),
+            (1, 15, _agy_reply_step(main_md)),
+            (2, 14, _pb_bytes(1, "[记忆检查] 先判断是否需要写入共用记忆库".encode("utf-8"))),
+            (3, 15, _agy_reply_step("无需记忆。本轮为单次分析。")),
+        ])
+        self.assertEqual(SETTLE.last_agy_reply(str(db_path)), main_md)
 
 
 if __name__ == "__main__":

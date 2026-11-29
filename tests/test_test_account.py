@@ -194,6 +194,35 @@ class AccountTest(unittest.TestCase):
         rows = json.loads(raw_pool)
         self.assertEqual(len(rows), 3)
 
+    def test_release_by_account_without_task_and_issue_guard(self) -> None:
+        # #518 调度者实操：省略 --task 直接按 --account 归还已声明账号
+        self.assertEqual(self.claim("t1", "518", candidates=("a",)), "a")
+        self.assertEqual(self.claim("t2", "519", candidates=("b",)), "b")
+
+        # 省略 --task 但传 --issue 时，仍校对 issue 归属，防止误放他人账号
+        err_guard = io.StringIO()
+        with contextlib.redirect_stderr(err_guard):
+            rc_guard = TA.main(["release", "--issue", "518", "--account", "b"])
+        self.assertEqual(rc_guard, TA.EXIT_ERROR)
+        self.assertIn("t2#519", err_guard.getvalue())
+        self.assertIn("b", json.loads(TA.CLAIMS_PATH.read_text()))
+
+        # 省略 --task 和 --issue 直接按 --account 释放指定账号，并在 stderr 留审计记录
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = TA.main(["release", "--account", "a"])
+        self.assertEqual(rc, TA.EXIT_OK)
+        self.assertEqual(json.loads(out.getvalue()), {"released": ["a"]})
+        self.assertIn("原归属 t1#518", err.getvalue())
+        saved = json.loads(TA.CLAIMS_PATH.read_text())
+        self.assertNotIn("a", saved)
+        self.assertIn("b", saved)
+
+        # --task 与 --account 均省略时参数报错（退出码 2）
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+            TA.main(["release"])
+        self.assertEqual(exc.exception.code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

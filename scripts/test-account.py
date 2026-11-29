@@ -392,9 +392,11 @@ def claim(repo: str, task: str, issue: str | None, candidates: Sequence[str]) ->
         return None
 
 
-def release(task: str, issue: str | None, accounts: Sequence[str] | None = None) -> list[str]:
+def release(task: str | None, issue: str | None, accounts: Sequence[str] | None = None) -> list[str]:
     norm_issue = normalize_issue(issue)
     targets = list(dict.fromkeys(normalize_account(a) for a in accounts)) if accounts else None
+    if task is None and targets is None:
+        raise RuntimeError("release 需要指定 --task，或通过 --account 指定要释放的账号")
     with claims_locked() as claims:
         if targets is not None:
             conflicts = [
@@ -402,13 +404,16 @@ def release(task: str, issue: str | None, accounts: Sequence[str] | None = None)
                 for acc in targets
                 if acc in claims
                 and (
-                    claims[acc].get("task") != task
+                    (task is not None and claims[acc].get("task") != task)
                     or (norm_issue is not None and claims[acc].get("issue") != norm_issue)
                 )
             ]
             if conflicts:
                 raise RuntimeError(f"不能释放非本任务持有的账号：{', '.join(conflicts)}")
             freed = [acc for acc in targets if acc in claims]
+            if task is None and norm_issue is None:
+                for acc in freed:
+                    print(f"按 --account 释放：{acc}（原归属 {claims[acc].get('holder', '未知')}）", file=sys.stderr)
         else:
             freed = [acc for acc, c in claims.items()
                      if c.get("task") == task and (norm_issue is None or c.get("issue") == norm_issue)]
@@ -455,11 +460,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_claim.add_argument("--require-tag", action="append", default=[], help="必须具备的套餐/站点标签（如 free、paid、region:intl）")
     p_claim.add_argument("--exclude-tag", action="append", default=[], help="排除的套餐标签（如 plus-trial）")
     p_release = sub.add_parser("release")
-    p_release.add_argument("--task", required=True)
+    p_release.add_argument("--task", help="归属任务标识（省略时必须指定 --account）")
     p_release.add_argument("--issue")
     p_release.add_argument(
         "--account", "--accounts", dest="accounts", action="extend", nargs="+",
-        help="只释放指定闲置账号，保留本任务仍在用的其他账号",
+        help="只释放指定闲置账号，保留本任务仍在用的其他账号（也可省略 --task 直接按账号归还）",
     )
     p_tag = sub.add_parser("tag", help="在本机 state/test-account-meta.json 标注账号套餐状态标签（不存密码）")
     p_tag.add_argument("--account", required=True)
@@ -491,6 +496,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return EXIT_ALL_BUSY
             print(account)
         elif opts.cmd == "release":
+            if not opts.task and not opts.accounts:
+                parser.error("release 需要指定 --task，或通过 --account 指定要释放的账号")
             freed = release(opts.task, opts.issue, opts.accounts)
             print(json.dumps({"released": freed}, ensure_ascii=False))
         elif opts.cmd == "tag":

@@ -94,6 +94,64 @@ DEBUG_WORDS = frozenset({"debug", "debug模式", "改bug", "修bug", "极简", "
 # 发起 issue 的两种模式：对话 = 只读 + 评论答疑；交付 = 跑完整交付流程。指派后默认对话，/go 切到交付。
 CHAT, DELIVER = "chat", "deliver"
 CHAT_TAG = "【对话模式】"  # team-up 需求文本前缀，调度者据此只派人分析、不进入交付流程
+# 与 find-scheduler.py TERMINAL_STATUS 保持一致：INDEX 状态已达终态即说明 wrapup.py 已收尾，无需因关单事件重复唤醒调度者。
+TERMINAL_INDEX_STATUS = ("done", "delivered", "closed", "cancelled")
+_STATE_TOP_RE = re.compile(r"<!--\s*hwf:top[^>]*-->(.*?)<!--\s*/hwf:top\s*-->", re.S)
+_STATE_STAGE_LINE_RE = re.compile(r"^-\s*当前阶段：(.*)$", re.M)
+_DELIVERY_STAGE_KEYWORDS = ("开发", "评审", "测试", "冒烟", "待上线", "汇总", "上线", "交付", "已合", "已收尾")
+_CHAT_ONLY_STAGE_KEYWORDS = ("只读", "对话", "未开工", "待开始")
+_DELIVERY_STATE_MARKER_RE = re.compile(r"(?m)^##\s*交付模式|^\s*-\s*\*\*授权进入交付\*\*")
+
+
+def is_terminal_status(status: str | None) -> bool:
+    """判断 find-scheduler --owner-of 返回的 INDEX 状态是否已由 wrapup.py 置为终态。"""
+    return bool(status) and str(status).strip().lower().startswith(TERMINAL_INDEX_STATUS)
+
+
+def default_task_id(origin: Mapping[str, Any]) -> str | None:
+    project = str(origin.get("project") or "").strip().strip("/")
+    iid = origin.get("iid")
+    if not project or iid is None:
+        return None
+    return f"{project.replace('/', '-')}-{iid}"
+
+
+def task_in_delivery_mode(repo: str, task: str | None) -> bool:
+    """根据本仓库任务记录（notes.jsonl / STATE.md）判断调度者是否已切入交付流程，同步滞后的 CHAT 模式。"""
+    if not repo or not task:
+        return False
+    task_dir = Path(repo) / ".hwf/tmp" / task
+    if not task_dir.is_dir():
+        return False
+    notes_file = task_dir / "notes.jsonl"
+    if notes_file.is_file():
+        try:
+            for line in notes_file.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                item = json.loads(line)
+                if isinstance(item, dict) and item.get("kind") in ("step-done", "delivery-done"):
+                    return True
+        except (OSError, ValueError):
+            pass
+    state_file = task_dir / "STATE.md"
+    if state_file.is_file():
+        try:
+            text = state_file.read_text(encoding="utf-8")
+        except OSError:
+            return False
+        if _DELIVERY_STATE_MARKER_RE.search(text):
+            return True
+        top_match = _STATE_TOP_RE.search(text)
+        if top_match:
+            stage_match = _STATE_STAGE_LINE_RE.search(top_match.group(1))
+            if stage_match:
+                stage = stage_match.group(1).strip()
+                if stage and any(k in stage for k in _DELIVERY_STAGE_KEYWORDS) and not any(
+                    k in stage for k in _CHAT_ONLY_STAGE_KEYWORDS
+                ):
+                    return True
+    return False
 STATUS_WORDS = {"working": "正在干活", "idle": "空闲", "done": "空闲",
                 "blocked": "卡在确认界面（需要到电脑上处理）", "unknown": "状态无法判断"}
 # 参与 issue 按 updated_after 增量查询；往回多看一段，抵消本机与 GitLab 的时钟差，重复的评论靠 forwarded 去重。
@@ -1326,6 +1384,11 @@ class Inbox:
         base = f"projects/{origin['project_id']}/issues/{origin['iid']}"
         issue = self.api(base)
         self.labels_seen[url] = list(issue.get("labels") or [])
+        # 调度者自行收到用户开工确认后会在 STATE.md / notes.jsonl 切入交付；同步滞后的 CHAT 模式，避免后续转发或关单沿用对话提示。
+        if origin.get("mode") == CHAT and task_in_delivery_mode(origin["repo"], default_task_id(origin)):
+            origin["mode"] = DELIVER
+            save_state(self.state)
+            log(f"origin mode synced chat -> deliver from local STATE: {url}")
         # 先处理新评论再看是否关闭：GitLab「评论并关闭」会同时产生评论和关闭，先关会丢掉这条评论
         # （例如 `/new`）。评论没处理完就不做关闭收尾，下一轮接着来，调度者在此期间保持占用。
         notes = self.api(f"{base}/notes?sort=desc&per_page=100")
@@ -1341,10 +1404,20 @@ class Inbox:
             save_state(self.state)
         if issue.get("state") != "opened":
             self.clear_stage_labels(url, origin, issue.get("labels"))
-            # 关闭是平台状态，不是交付结论；但若仍处于只读对话模式且无在途交付产物，用户关单即视为结束咨询/取消，不追问打扰。
-            _, pane = self.owner(origin["repo"], url)
-            if pane:
-                if origin.get("mode", DELIVER) == CHAT:
+            # 关闭是平台状态，不是交付结论；若 INDEX 已由 wrapup.py 置为终态则静默迁入 closed_origins，避免重复唤醒调度者。
+            owner = self.owner_info(origin["repo"], url)
+            pane = owner.get("pane")
+            task = owner.get("task")
+            index_status = owner.get("status")
+            if is_terminal_status(index_status):
+                log(f"origin closed (already wrapped up: {index_status}): {url}")
+            elif pane:
+                effective_mode = origin.get("mode", DELIVER)
+                if effective_mode == CHAT and task_in_delivery_mode(origin["repo"], task):
+                    effective_mode = DELIVER
+                    origin["mode"] = DELIVER
+                    log(f"origin mode synced chat -> deliver from STATE before close: {url}")
+                if effective_mode == CHAT:
                     self.prompt(
                         pane,
                         f"[GitLab 收件箱] 检测到发起 issue 已关闭 {url}（收件箱记录为对话模式）。先核对本任务 STATE.md、分支与 worktree："

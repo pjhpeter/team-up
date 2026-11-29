@@ -38,6 +38,8 @@ FULL_HEAD = "## 完整内容"
 SUMMARY_LINE = re.compile(r"^\s*(?:#{1,4}\s+|\*\*\s*)给?用户的?摘要\s*(?:[:：]\s*)?\**\s*(?:[:：]\s*)?$")
 FULL_LINE = re.compile(r"^\s*(?:#{1,4}\s+|\*\*\s*)完整内容\s*(?:[:：]\s*)?\**\s*(?:[:：]\s*)?$")
 SUMMARY_MAX_LINES = 15
+MEMORY_CHECK_MARK = "[记忆检查]"
+MEMORY_SKIP_RE = re.compile(r"^\s*无需记忆(?:\b|[。！!，,：:.\s]|$)")
 
 
 def run(*args: str) -> str:
@@ -186,37 +188,103 @@ def _parse_pb(buf: bytes) -> list[tuple[int, int, int | bytes]]:
     return out
 
 
+def _is_memory_check_prompt(text: str) -> bool:
+    return MEMORY_CHECK_MARK in text
+
+
+def _is_memory_skip_reply(text: str) -> bool:
+    return bool(MEMORY_SKIP_RE.match(text)) and text_lines(text) <= 5
+
+
+def _pick_main_assistant_reply(messages: list[tuple[str, str]]) -> str | None:
+    """从按时间正序排列的 (role, text) 序列中取最后一条真正的成员主汇报；
+    若末尾回复由 Stop Hook 的「[记忆检查]」追加触发，则自动回溯到被拦截前的主汇报，避免正文被顶成 1 行「无需记忆」。
+    """
+    asst_indices = [i for i, (role, text) in enumerate(messages) if role == "assistant" and text.strip()]
+    if not asst_indices:
+        return None
+    pos = len(asst_indices) - 1
+    while pos > 0:
+        curr_idx = asst_indices[pos]
+        prev_idx = asst_indices[pos - 1]
+        between_users = [text for role, text in messages[prev_idx + 1 : curr_idx] if role == "user" and text.strip()]
+        if between_users and all(_is_memory_check_prompt(u) for u in between_users):
+            pos -= 1
+            continue
+        if not between_users and _is_memory_skip_reply(messages[curr_idx][1]):
+            pos -= 1
+            continue
+        break
+    return messages[asst_indices[pos]][1]
+
+
+def _extract_pb_utf8_strings(buf: bytes, depth: int = 0) -> list[str]:
+    if depth > 4:
+        return []
+    out: list[str] = []
+    try:
+        fields = _parse_pb(buf)
+    except ValueError:
+        return out
+    for _, wtype, val in fields:
+        if wtype != 2 or not isinstance(val, (bytes, bytearray)) or not val:
+            continue
+        raw = bytes(val)
+        try:
+            text = raw.decode("utf-8")
+            if all(ord(c) >= 32 or c in "\n\r\t" for c in text):
+                out.append(text)
+                continue
+        except UnicodeDecodeError:
+            pass
+        out.extend(_extract_pb_utf8_strings(raw, depth + 1))
+    return out
+
+
+def _decode_agy_reply_step(payload: bytes) -> str | None:
+    try:
+        fields = _parse_pb(payload)
+    except ValueError:
+        return None
+    for fnum, wtype, val in fields:
+        if fnum != 20 or wtype != 2 or not isinstance(val, (bytes, bytearray)):
+            continue
+        try:
+            subfields = _parse_pb(bytes(val))
+        except ValueError:
+            continue
+        primary = "".join(
+            sv.decode("utf-8", errors="replace")
+            for sf, sw, sv in subfields if sf == 1 and sw == 2 and isinstance(sv, (bytes, bytearray))
+        )
+        if primary.strip():
+            return primary
+        fallback = "".join(
+            sv.decode("utf-8", errors="replace")
+            for sf, sw, sv in subfields if sf == 8 and sw == 2 and isinstance(sv, (bytes, bytearray))
+        )
+        if fallback.strip():
+            return fallback
+    return None
+
+
 def last_agy_reply(path: str) -> str | None:
-    """从 agy 会话 SQLite（steps.step_type=15 的 protobuf 载荷）提取最后一条助手原始 Markdown 回复。"""
-    rows = _query_sqlite_rows(path, "SELECT step_payload FROM steps WHERE step_type = 15 ORDER BY idx DESC")
-    for (payload,) in rows:
+    """从 agy 会话 SQLite（steps.step_type=14/15 的 protobuf 载荷）提取最后一条助手主回复 Markdown。"""
+    rows = _query_sqlite_rows(path, "SELECT step_type, step_payload FROM steps WHERE step_type IN (14, 15) ORDER BY idx ASC")
+    messages: list[tuple[str, str]] = []
+    for step_type, payload in rows:
         if not payload:
             continue
         buf = bytes(payload)
-        try:
-            fields = _parse_pb(buf)
-        except ValueError:
-            continue
-        for fnum, wtype, val in fields:
-            if fnum != 20 or wtype != 2 or not isinstance(val, (bytes, bytearray)):
-                continue
-            try:
-                subfields = _parse_pb(bytes(val))
-            except ValueError:
-                continue
-            primary = "".join(
-                sv.decode("utf-8", errors="replace")
-                for sf, sw, sv in subfields if sf == 1 and sw == 2 and isinstance(sv, (bytes, bytearray))
-            )
-            if primary.strip():
-                return primary
-            fallback = "".join(
-                sv.decode("utf-8", errors="replace")
-                for sf, sw, sv in subfields if sf == 8 and sw == 2 and isinstance(sv, (bytes, bytearray))
-            )
-            if fallback.strip():
-                return fallback
-    return None
+        if step_type == 14:
+            joined = "\n".join(_extract_pb_utf8_strings(buf))
+            if joined.strip():
+                messages.append(("user", joined))
+        elif step_type == 15:
+            text = _decode_agy_reply_step(buf)
+            if text:
+                messages.append(("assistant", text))
+    return _pick_main_assistant_reply(messages)
 
 
 def agy_candidate_dbs(info: dict) -> list[str]:
@@ -277,44 +345,62 @@ def agy_candidate_dbs(info: dict) -> list[str]:
     return paths
 
 
-def record_text(record: dict) -> tuple[str, str] | None:
-    """一行会话记录若是成员的正文回复，返回 (消息标识, 文字)；否则返回 None。兼容 claude/omp/codex/droid。"""
+def record_entry(record: dict) -> tuple[str, str, str] | None:
+    """一行会话记录若是用户或成员的正文消息，返回 (角色, 消息标识, 文字)；否则返回 None。兼容 claude/omp/codex/droid。"""
     if record.get("isSidechain"):  # Claude 子代理的回复，不是成员自己的
         return None
     if record.get("type") == "response_item":  # codex
         message = record.get("payload") or {}
-        kinds = {"output_text"}
-    else:  # claude: type=assistant；omp、droid: type=message
+        kinds = {"output_text", "input_text", "text"}
+    else:  # claude: type=assistant/user；omp、droid: type=message
         message = record.get("message") or {}
         kinds = {"text"}
-    if not isinstance(message, dict) or message.get("role") != "assistant":
+    if not isinstance(message, dict):
+        return None
+    role = message.get("role")
+    if role not in ("assistant", "user"):
         return None
     content = message.get("content")
-    if not isinstance(content, list):
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        text = "".join(str(b.get("text", "")) for b in content if isinstance(b, dict) and b.get("type") in kinds)
+    else:
         return None
-    text = "".join(str(b.get("text", "")) for b in content if isinstance(b, dict) and b.get("type") in kinds)
-    return (str(message.get("id") or record.get("uuid") or record.get("id") or ""), text) if text.strip() else None
+    if not text.strip():
+        return None
+    message_id = str(message.get("id") or record.get("uuid") or record.get("id") or "")
+    return (role, message_id, text)
+
+
+def record_text(record: dict) -> tuple[str, str] | None:
+    """一行会话记录若是成员的正文回复，返回 (消息标识, 文字)；否则返回 None。兼容 claude/omp/codex/droid。"""
+    entry = record_entry(record)
+    if not entry or entry[0] != "assistant":
+        return None
+    return entry[1], entry[2]
 
 
 def last_reply(path: str) -> str | None:
-    """取最后一条带文字的回复。agy 读 SQLite steps；Claude/omp/codex/droid 读 JSONL。"""
+    """取最后一条成员主回复（跳过 Stop Hook 的「[记忆检查]」追加回复）。agy 读 SQLite steps；其余读 JSONL。"""
     if path.endswith(".db"):
         return last_agy_reply(path)
-    last_id, parts = None, []
+    grouped: list[list[object]] = []  # [role, message_id, [parts]]
     with open(path, encoding="utf-8") as handle:
         for line in handle:
             try:
-                found = record_text(json.loads(line))
+                found = record_entry(json.loads(line))
             except (ValueError, AttributeError):
                 continue  # 成员还在写的半行，或不是对象的记录
             if not found:
                 continue
-            message_id, text = found
-            if message_id and message_id == last_id:
-                parts.append(text)
+            role, message_id, text = found
+            if grouped and grouped[-1][0] == role and message_id and message_id == grouped[-1][1]:
+                grouped[-1][2].append(text)  # type: ignore[union-attr]
             else:
-                last_id, parts = message_id, [text]
-    return "".join(parts) if parts else None
+                grouped.append([role, message_id, [text]])
+    messages: list[tuple[str, str]] = [(str(role), "".join(parts)) for role, _, parts in grouped]  # type: ignore[arg-type]
+    return _pick_main_assistant_reply(messages)
 
 
 def squeeze(text: str) -> str:

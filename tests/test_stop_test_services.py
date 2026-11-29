@@ -1,10 +1,11 @@
-"""聚焦验证 stop-test-services.py 的 CLI 参数兼容（位置参数与 --repo / --worktree 别名）。"""
+"""验证 stop-test-services.py 的 CLI 参数兼容、Agent 白名单与自身祖先链保护。"""
 
 from __future__ import annotations
 
 import contextlib
 import importlib.util
 import io
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -49,6 +50,79 @@ class StopTestServicesCliTest(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
             STS.main(["--dry-run"])
         self.assertEqual(exc.exception.code, 2)
+
+
+class StopTestServicesProtectionTest(unittest.TestCase):
+    def test_skips_agy_droid_antigravity_and_wrapped_agents_but_stops_test_server(self) -> None:
+        repo = "/tmp/fake-repo"
+        table = {
+            100: (1, "herdr", "herdr"),
+            200: (100, "agy", "agy --conversation=6ba68703"),
+            201: (100, "droid", "droid"),
+            202: (100, "antigravity", "/Applications/Antigravity.app/Contents/MacOS/antigravity"),
+            203: (100, "node", "node /usr/local/bin/codex --model gpt-6.2-sol"),
+            204: (100, "env", "/usr/bin/env FOO=1 node /opt/bin/agy --model gemini"),
+            300: (200, "pnpm", "pnpm exec vite --port 5173"),
+            301: (300, "node", "node /tmp/fake-repo/node_modules/.bin/vite --port 5173"),
+            302: (100, "node", "node /tmp/fake-repo/server.mjs --agent agy"),
+            900: (200, "python3", "python3 stop-test-services.py /tmp/fake-repo"),
+        }
+        listeners = {
+            200: {50819, 50820},
+            201: {50821},
+            202: {50822},
+            203: {50823},
+            204: {50824},
+            301: {5173},
+            302: {5174},
+        }
+        cwd_map = {pid: repo for pid in table}
+
+        with (
+            patch.object(STS, "listening", return_value=listeners),
+            patch.object(STS, "process_table", return_value=table),
+            patch.object(STS, "cwds", side_effect=lambda pids: {p: cwd_map[p] for p in pids if p in cwd_map}),
+            patch.object(os, "getpid", return_value=900),
+        ):
+            targets, victims, _ = STS.select([repo])
+
+        self.assertEqual(targets, {301: {5173}, 302: {5174}})
+        self.assertEqual(victims, {300, 301, 302})
+
+    def test_protects_unknown_caller_ancestor_chain_from_self_kill(self) -> None:
+        repo = "/tmp/fake-repo"
+        table = {
+            500: (1, "future-agent", "future-agent --serve"),
+            501: (500, "node", "node /tmp/fake-repo/launcher.mjs"),
+            502: (501, "zsh", "zsh -c python3 stop-test-services.py"),
+            503: (502, "python3", "python3 stop-test-services.py /tmp/fake-repo"),
+            600: (501, "node", "node /tmp/fake-repo/vite.mjs"),
+        }
+        listeners = {
+            500: {55001},
+            501: {55002},
+            600: {5173},
+        }
+        cwd_map = {pid: repo for pid in table}
+
+        with (
+            patch.object(STS, "listening", return_value=listeners),
+            patch.object(STS, "process_table", return_value=table),
+            patch.object(STS, "cwds", side_effect=lambda pids: {p: cwd_map[p] for p in pids if p in cwd_map}),
+            patch.object(os, "getpid", return_value=503),
+        ):
+            targets, victims, _ = STS.select([repo])
+
+        # 调用链 500 -> 501 -> 502 -> 503 均受保护；501 虽是 node 包装进程，也不得被 600 向上收拢
+        self.assertEqual(targets, {600: {5173}})
+        self.assertEqual(victims, {600})
+
+    def test_ancestors_handles_cycle_safely(self) -> None:
+        table = {
+            10: (11, "a", "a"),
+            11: (10, "b", "b"),
+        }
+        self.assertEqual(STS.ancestors(10, table), {10, 11})
 
 
 if __name__ == "__main__":

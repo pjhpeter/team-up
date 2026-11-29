@@ -11,7 +11,8 @@ exit 0 = 指定 worktree 下已无监听进程、待回读端口全部空闲；e
 - 并行 issue 各用独立 worktree（PROTOCOL「并行」），cwd 归属即 issue 归属，不会误关别人的服务；
 - 只沿父进程链向上收拢 node/pnpm/npm 等包装进程（`pnpm exec vite` 会留两层 pnpm），
   遇到 shell、agent、omp broker 即停，不碰成员 pane 本身；
-- agent 自身（omp/codex/claude/pi/herdr）即使 cwd 在 worktree 内也不关。
+- agent 自身（omp/codex/claude/pi/herdr/agy/antigravity/droid）即使 cwd 在目标目录内也不关；
+- 当前脚本自身及整条父进程链（调用者 shell / agent）强制排除，任何情况下都不可能自杀。
 测试浏览器（Chrome for Testing 等）带调试端口，cwd 在 worktree 内时同样会被认领关闭。
 --port 只用于回读（例如 STATE 里登记的端口）；worktree 登记的 dev-server-port 会自动加入回读。
 """
@@ -27,7 +28,18 @@ import sys
 import time
 from typing import Iterable, Sequence
 
-AGENT_NAMES = frozenset({"omp", "codex", "claude", "pi", "herdr"})
+AGENT_NAMES = frozenset({
+    "omp",
+    "codex",
+    "claude",
+    "pi",
+    "herdr",
+    "agy",
+    "antigravity",
+    "antigravity-cli",
+    "droid",
+})
+LAUNCHER_NAMES = frozenset({"node", "bun", "deno", "env", "python", "python3"})
 WRAPPER_NAMES = frozenset({"node", "bun", "pnpm", "npm", "npx", "yarn", "corepack"})
 TERM_WAIT_S = 5.0
 
@@ -93,6 +105,51 @@ def registered_port(worktree: str) -> int | None:
     return None
 
 
+def is_agent_process(pid: int, table: dict[int, tuple[int, str, str]]) -> bool:
+    """判断进程是否为编码 Agent 或 Herdr 自身，避免把 Agent 监听的本地端口误关。"""
+    entry = table.get(pid)
+    if entry is None:
+        return False
+    _, name, cmd = entry
+    if name.lower() in AGENT_NAMES:
+        return True
+    tokens = cmd.split()
+    if not tokens:
+        return False
+    first = os.path.basename(tokens[0]).lower()
+    if first in AGENT_NAMES:
+        return True
+    idx = 0
+    while idx < len(tokens):
+        head = os.path.basename(tokens[idx]).lower()
+        if head not in LAUNCHER_NAMES:
+            return False
+        idx += 1
+        while idx < len(tokens) and (
+            tokens[idx].startswith("-") or (head == "env" and "=" in tokens[idx])
+        ):
+            idx += 1
+        if idx >= len(tokens):
+            return False
+        candidate = os.path.basename(tokens[idx]).lower()
+        if candidate in AGENT_NAMES:
+            return True
+    return False
+
+
+def ancestors(start_pid: int, table: dict[int, tuple[int, str, str]]) -> set[int]:
+    """返回 start_pid 自身及沿 ppid 向上至 init 的祖先集合，防止脚本自杀或误杀调用链。"""
+    chain: set[int] = set()
+    cur = start_pid
+    while cur > 1 and cur not in chain:
+        chain.add(cur)
+        entry = table.get(cur)
+        if entry is None:
+            break
+        cur = entry[0]
+    return chain
+
+
 def descendants(roots: set[int], table: dict[int, tuple[int, str, str]]) -> set[int]:
     found = set(roots)
     changed = True
@@ -110,23 +167,37 @@ def select(roots: Sequence[str]) -> tuple[dict[int, set[int]], set[int], dict[in
     listeners = listening()
     table = process_table()
     cwd_of = cwds(listeners)
-    targets = {pid: ports for pid, ports in listeners.items()
-               if pid in cwd_of and under(cwd_of[pid], roots)
-               and table.get(pid, (0, "", ""))[1] not in AGENT_NAMES}
+    protected = ancestors(os.getpid(), table)
+    targets = {
+        pid: ports for pid, ports in listeners.items()
+        if pid in cwd_of and under(cwd_of[pid], roots)
+        and pid not in protected
+        and not is_agent_process(pid, table)
+    }
     tops: set[int] = set()
     for pid in targets:
         top = pid
         while True:
             ppid, _, _ = table.get(top, (0, "", ""))
             parent = table.get(ppid)
-            if ppid <= 1 or parent is None or parent[1] not in WRAPPER_NAMES:
+            if (
+                ppid <= 1
+                or parent is None
+                or ppid in protected
+                or is_agent_process(ppid, table)
+                or parent[1].lower() not in WRAPPER_NAMES
+            ):
                 break
             parent_cwd = cwds([ppid]).get(ppid, "")
             if not under(parent_cwd, roots):
                 break
             top = ppid
         tops.add(top)
-    return targets, descendants(tops, table), table
+    victims = {
+        pid for pid in descendants(tops, table)
+        if pid not in protected and not is_agent_process(pid, table)
+    }
+    return targets, victims, table
 
 
 def signal_all(pids: Iterable[int], sig: int) -> None:

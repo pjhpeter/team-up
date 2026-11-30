@@ -90,6 +90,46 @@ def _members_registry_path() -> Path:
     env_dir = os.environ.get("HWF_STATE_DIR")
     return Path(env_dir) / "members.json" if env_dir else STATE_PATH.parent / "members.json"
 
+
+def _active_loops_dir() -> Path:
+    env_dir = os.environ.get("HWF_STATE_DIR")
+    return Path(env_dir) / "active-loops" if env_dir else STATE_PATH.parent / "active-loops"
+
+
+def _has_live_active_loop(scheduler_name: str, scheduler_pane: str) -> bool:
+    """检查该调度者是否正在后台运行 dev-review-loop.py；已退出的陈旧锁文件顺手清理。"""
+    loop_dir = _active_loops_dir()
+    if not loop_dir.is_dir():
+        return False
+    for path in list(loop_dir.glob("*.json")):
+        try:
+            meta = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(meta, Mapping):
+            continue
+        pid = int(meta.get("pid") or 0)
+        alive = False
+        if pid > 0:
+            try:
+                os.kill(pid, 0)
+                alive = True
+            except ProcessLookupError:
+                alive = False
+            except PermissionError:
+                alive = True
+        if not alive:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            continue
+        owner = str(meta.get("scheduler") or "")
+        pane = str(meta.get("pane_id") or "")
+        if (owner and owner == scheduler_name) or (pane and pane == scheduler_pane):
+            return True
+    return False
+
 CMD_TIMEOUT_S = 30
 LAUNCH_TIMEOUT_S = 60
 NOTE_RE = re.compile(r"#note_(\d+)$")
@@ -484,7 +524,9 @@ class Inbox:
         scheduler_pane: str,
         agents: Sequence[Mapping[str, Any]],
     ) -> bool:
-        """检查归属该调度者的所有成员是否有正在干活或阻塞的窗格（安全断点硬守卫）。"""
+        """检查归属该调度者的成员或托管自动闭环（dev-review-loop.py）是否正在运行（安全断点硬守卫）。"""
+        if _has_live_active_loop(scheduler_name, scheduler_pane):
+            return True
         reg_path = _members_registry_path()
         registry: dict[str, Any] = {}
         if reg_path.is_file():

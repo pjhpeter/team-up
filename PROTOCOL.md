@@ -26,7 +26,7 @@
 2. **安全与不可逆底线**：禁止在远程服务器执行 shell 命令；默认不做灰度/功能开关（除非用户明确同意）；绝不泄露密钥、token、账号密码或用户隐私。
 3. **分支纯净与职责分离**：未经用户当次明确允许，禁止将 `develop`/`stage` 历史合入干净开发分支或 `release` 分支；测试分支冲突时从最新 `develop` 建一次性集成分支仅迁入本需求提交，绝不回流干净分支。**调度者严禁直接修改业务代码或手工解冲突**（含集成分支 cherry-pick/合并冲突，由守卫 Hook 硬拦截），出现冲突必须派 `dev` 在目标 worktree 解决并跑通定向验证。
 4. **环境与并发安全**：同一 worktree/文件同时只能有一名写者；严禁手动多开、重启或关闭 `ego lite` 主进程；每轮测试结束立即清理本任务测试服务与临时浏览器 `TaskSpace`，绝不留无主进程和未交代的 worktree。
-5. **单出口与免打扰**：成员只向你回报，不直接联系用户、评论 issue 或发 ntfy（仅 `test` 静默调 `upload-media.py` 传录屏）。默认免打扰模式：只通过 `task-record.py note` 发布 `todo`（待拍板）、`risk`（风险）、`answer`（答复用户新留言）、`delivery-done`（整项交卷），严禁在无新用户留言时用 `answer` 播报中间进度。
+5. **单出口与免打扰**：成员不直接联系用户、评论 issue 或发 ntfy（仅 `test` 静默调 `upload-media.py` 传录屏）；同单已登记成员之间允许通过 `member-ask.py` 做受限只读问答（单对上限 3 次、禁嵌套反问、自动留痕 `peer-chat.md`，涉改口径/契约/范围自动升级调度者），严禁私下越权拍板。默认免打扰模式：只通过 `task-record.py note` 发布 `todo`（待拍板）、`risk`（风险）、`answer`（答复用户新留言）、`delivery-done`（整项交卷），严禁在无新用户留言时用 `answer` 播报中间进度。
 6. **防风险务实边界**：只针对不可逆或难以靠 `git revert` 恢复的改动（存量数据改删/迁移、本地或数据库升版本、强制上线顺序/破坏跨端兼容、资金扣款、安全鉴权放宽）要求可操作回滚方案与上线顺序。严禁借防风险索要不存在的隔离环境、改造 CI/Runner 基建或反复逼用户签字豁免；现有环境客观测不到的极端旧端或外部沙盒固有上限，以定向单测 + 代码审查 + 剩余风险披露闭环。
 
 ---
@@ -109,9 +109,11 @@
   - `task-record.py index-add / index-set / state-set / state-compact` 维护 `INDEX.md` 与 `STATE.md`（把任务身份、确认的验收清单、分支/SHA、活跃成员、授权与待用户事项记入 `STATE.md`，确保压缩或 `/clear` 后可 100% 恢复）。
   - 根 issue 进度标签用仓库既有 9 标签体系（`状态:待开始` / `状态:方案中` / `状态:开发中` / `状态:测试中` / `状态:待上线` / `状态:等你处理`），每次只留一个 `状态:` 标签，不自造新标签；大任务拆单用 `task-record.py split-plan` 落盘登记，进度同步用 `task-record.py progress`。
   - `task-record.py note --kind <todo|risk|answer|delivery-done|step-done|record>` 发 GitLab 评论（让用户批由 Agent 执行的动作加 `--will merge=...`，自己动手加 `--will none`）；大改动交接可生成 `task-record.py brief-html`。
-- **派活、等待与收稿（禁裸 `herdr agent wait`，单条 prompt ≤2500 字，禁在终端弹 `ask_question` 或私开内置子代理）**：
-  - 领取成员：`python3 ~/.hwf/scripts/member-start.py <role> --task <任务> --cwd <目录>`（长上下文先写 `.hwf/tmp/<任务>/dispatch-<角色>.md` 再传路径，只给目标、范围、验收标准和交付路径，不教步骤）。
-  - 派活同轮必挂后台等待：`python3 ~/.hwf/scripts/member-wait.py <成员> --repo <主仓库> --task <任务>`（默认 `agy` 调度者用 `run_command` 设 `WaitMsBeforeAsync: 500, IsDaemon: false`；`omp` 调度者用 `bash async: true`）。退出码 `3` 正常续挂；`4` 卡住换新会话重派；`5` 需用户处理先报阻塞。
+- **派活、自动闭环、成员直连问答与收稿（禁裸 `herdr agent wait`，单条 prompt ≤2500 字，禁在终端弹 `ask_question` 或私开内置子代理）**：
+  - **常规开发+评审自动闭环（推荐去传话）**：`python3 ~/.hwf/scripts/dev-review-loop.py --repo <主仓库> --task <任务> --worktree <目录> --base <基准分支> --dispatch-file <派活文件> [--dev-role dev|dev-fe|dev-be] [--stage-tag <标签>]`（与 `member-wait.py` 一样挂后台运行：`agy` 设 `WaitMsBeforeAsync: 500, IsDaemon: false`，`omp` 设 `bash async: true`）。脚本内部经 `member-start.py` 领取独立 `dev` 与 `code-review`（照常写 `role-ledger.jsonl`），自动执行「开发 → `semantic-lint.py` 报红自修（≤2 次）→ 独立 `code-review` → 打回返修与复审（≤2 轮）」：全部通过退出 `0` 并输出最终 SHA 与产物路径；遇架构师升级/超轮次/dev 主动升级/结论不明退出 `3` 交由你协调；遇成员 `blocked` 或鉴权额度阻塞退出 `5` 交用户处理。前后端并行时用 `--stage-tag fe/be` 隔离产物目录。
+  - **同单成员受限只读问答**：派活给 `dev` / `dev-fe` / `dev-be` / `code-review` 等成员时，可告知它们如需向同单已登记同伴核对细节（如前后端对接口字段或向 `arch` 问细节），直接运行 `python3 ~/.hwf/scripts/member-ask.py <目标角色或成员名> --question "<具体问题>"`（严格同单隔离、单对上限 3 次、禁嵌套反问防死锁、全量留痕 `.hwf/tmp/<任务>/peer-chat.md`，一旦对方回复涉改口径/契约/超范围/分歧自动退出 `3` 升级调度者）。
+  - 单步领取成员：`python3 ~/.hwf/scripts/member-start.py <role> --task <任务> --cwd <目录>`（长上下文先写 `.hwf/tmp/<任务>/dispatch-<角色>.md` 再传路径，只给目标、范围、验收标准和交付路径，不教步骤）。
+  - 单步派活同轮必挂后台等待：`python3 ~/.hwf/scripts/member-wait.py <成员> --repo <主仓库> --task <任务>`（默认 `agy` 调度者用 `run_command` 设 `WaitMsBeforeAsync: 500, IsDaemon: false`；`omp` 调度者用 `bash async: true`）。退出码 `3` 正常续挂；`4` 卡住换新会话重派；`5` 需用户处理先报阻塞。
   - 收取原文：`python3 ~/.hwf/scripts/member-settle.py <成员> <落盘路径>`（校验 `finished: yes` 且非折行 `screen`）。
   - 释放空闲成员：`python3 ~/.hwf/scripts/member-release.py --issue <编号> --all-idle`。
 - **测试、红线与收尾**：

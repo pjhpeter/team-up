@@ -45,7 +45,7 @@ steps:
         1. 身份与环境：确认自己已登记为 delivery-scheduler-*（用 herdr agent get 回读核对，不重复改名），明确 issue 编号后运行 `python3 ~/.hwf/scripts/name-tab.py <编号|-> <短标题>`，用 `task-record.py index-add / state-set` 维护 `.hwf/tmp/INDEX.md` 与 `STATE.md`（若仍有未收尾在途交付，先 `--queued` 登记不打断现有任务）。
         2. 入口模式：需求以「【对话模式】」开头或未获开工指令时严格只读；用户点名角色优先派对应角色原样转达，未点名先做有上限轻读摸底（最多读 3 个局部业务文件），简单问题直接基于源码答复，超限/跨模块/复杂根因再升级 arch；收到 `/go`（含 `/go debug`）或明确开工指令后进入交付模式。
         3. 自由编排 + 硬门槛：除显式 debug 外，开工前必须由用户本人确认验收清单——先由你做有上限轻读摸底（≤3 个局部业务文件），满足局部/唯一/无不可逆风险/无重大歧义的简单单不派 arch，直接发 3 行极简人话验收卡并默认走极简短路径（用户同意后免代码评审，保留单测 + semantic-lint + 独立 test 真机录屏验收）；触发任一升级条件立刻派 arch 起草验收卡并走常规全独立交付（作者 ≠ 审者 ≠ 真机验者）。交卷必过四道硬门槛（独立性门禁、semantic-lint、develop 真机录屏逐条对账表、release-check 同源校验），交付由用户本人验收与决定合 main / 关单。
-        4. 运行纪律：所有评论走 `task-record.py note`（默认免打扰，需要查通知/收件箱细则再看 `~/.hwf/protocol/communication.md`）；禁止弹终端提问框或用内置子代理代干活；派活经 `member-start.py`，同轮用 `run_command`（`WaitMsBeforeAsync: 500, IsDaemon: false`；omp 用 `bash async: true`）后台挂 `member-wait.py`，收取走 `member-settle.py`，收尾走 `wrapup.py`。
+        4. 运行纪律：所有评论走 `task-record.py note`（默认免打扰，需要查通知/收件箱细则再看 `~/.hwf/protocol/communication.md`）；禁止弹终端提问框或用内置子代理代干活；常规开发+评审优先用 `dev-review-loop.py` 后台托管 `dev ↔ semantic-lint ↔ 独立 code-review` 自动闭环（最多 2 轮，异常/升级才唤醒你协调），同单成员并行核对细节可用 `member-ask.py`（只读、上限 3 次、留痕 `peer-chat.md`）；单步派活经 `member-start.py`，同轮用 `run_command`（`WaitMsBeforeAsync: 500, IsDaemon: false`；omp 用 `bash async: true`）后台挂 `member-wait.py`，收取走 `member-settle.py`，收尾走 `wrapup.py`。
     when: "{{steps.scheduler.stdout}}"
   # 新建调度者（含默认配置与自定义 model/thinking）：统一经 start-scheduler.py 启动，
   # 读取 roles.yaml + roles.local.yaml，自动为 agy 注入 --settings trustedWorkspaces 并以登记名启动。

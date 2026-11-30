@@ -248,6 +248,52 @@ console.log(JSON.stringify({{
         self.assertIsNone(out["stallShipping"])
         self.assertIsNone(out["stallChat"])
 
+    def test_dev_review_loop_background_job_covers_members_until_done(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mod = Path(tmp) / "hwf-scheduler-watch-guard.mjs"
+            shutil.copyfile(EXT, mod)
+            script = f"""
+import {{ analyzeSession, findUnwatched }} from {json.dumps(mod.as_uri())};
+
+const startLines = [
+  JSON.stringify({{
+    type: "message",
+    message: {{
+      role: "assistant",
+      content: [
+        {{ type: "toolCall", id: "p1", arguments: {{ command: "herdr agent prompt i484-dev 'start'" }} }},
+        {{ type: "toolCall", id: "l1", arguments: {{ command: "python3 ~/.hwf/scripts/dev-review-loop.py --repo /r --task t --worktree /w --base main --dispatch-file /d" }} }},
+      ],
+    }},
+  }}),
+  JSON.stringify({{
+    type: "message",
+    message: {{ role: "toolResult", toolCallId: "l1", content: "Backgrounded as job bg_202" }},
+  }}),
+].join("\\n");
+
+const doneLines = [
+  startLines,
+  JSON.stringify({{ type: "custom_message", customType: "async-result", content: "Background job bg_202 finished" }}),
+].join("\\n");
+
+const agents = [
+  {{ name: "delivery-scheduler-w18-p6z", pane_id: "w18:p6Z", agent_status: "idle" }},
+  {{ name: "i484-dev", pane_id: "w18:pAN", agent_status: "working" }},
+];
+const registry = {{ "w18:pAN": {{ scheduler: "delivery-scheduler-w18-p6z", profile: "dev" }} }};
+
+const whileRunning = findUnwatched(analyzeSession(startLines), agents, "w18:p6Z", registry, "delivery-scheduler-w18-p6z");
+const afterDone = findUnwatched(analyzeSession(doneLines), agents, "w18:p6Z", registry, "delivery-scheduler-w18-p6z");
+console.log(JSON.stringify({{ whileRunning, afterDone }}));
+"""
+            res = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = json.loads(res.stdout.strip())
+        self.assertEqual(out["whileRunning"], [])
+        self.assertEqual(len(out["afterDone"]), 1)
+        self.assertEqual(out["afterDone"][0]["name"], "i484-dev")
+
 
 if __name__ == "__main__":
     unittest.main()

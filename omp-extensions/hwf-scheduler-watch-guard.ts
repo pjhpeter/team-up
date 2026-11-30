@@ -76,10 +76,14 @@ export function analyzeSession(jsonl) {
           }
         }
         // 2026-11-19 #484 起只用 member-wait.py 等成员；旧的 herdr agent wait 仍算覆盖，记录守卫会另行拦下。
+        // dev-review-loop.py 内部托管 member-start/member-wait/member-settle，在后台运行期间视作全覆盖。
         const waits = [...command.matchAll(/(?:herdr agent wait|member-wait\.py)\s+([^\s;|&)]+)/g)]
           .map((m) => m[1])
           .filter((t) => t !== "--help")
           .map((t) => cleanTarget(t) ?? "*");
+        if (/\bdev-review-loop\.py\b/.test(command) && !/--help\b/.test(command)) {
+          waits.push("*");
+        }
         if (waits.length > 0) waitCalls.set(part.id, waits);
       }
     } else if (entry.type === "message" && message?.role === "toolResult") {

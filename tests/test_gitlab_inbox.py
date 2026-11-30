@@ -2621,6 +2621,26 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         self.assertEqual(cleared_age, ["delivery-scheduler-w1-p1"])
         self.assertEqual(state["scheduler_sessions"]["w1:p1"]["turns"], 0)
 
+        # 5. 所有成员短暂 idle 但存在存活的 dev-review-loop.py 闭环锁 -> 跳过不打断；锁 PID 已死则清理并正常清脑
+        executed.clear()
+        state["scheduler_sessions"]["w1:p1"]["turns"] = 12
+        loop_dir = self.state_dir / "active-loops"
+        loop_dir.mkdir(parents=True, exist_ok=True)
+        live_lock = loop_dir / "delivery-scheduler-w1-p1-live.json"
+        live_lock.write_text(
+            json.dumps({"scheduler": "delivery-scheduler-w1-p1", "pane_id": "w1:p1", "pid": os.getpid()}),
+            encoding="utf-8",
+        )
+        self.assertEqual(inbox.auto_clear_long_schedulers(), [])
+        self.assertTrue(live_lock.is_file())
+
+        live_lock.write_text(
+            json.dumps({"scheduler": "delivery-scheduler-w1-p1", "pane_id": "w1:p1", "pid": 99999999}),
+            encoding="utf-8",
+        )
+        self.assertEqual(inbox.auto_clear_long_schedulers(), ["delivery-scheduler-w1-p1"])
+        self.assertFalse(live_lock.exists())
+
 
 
 

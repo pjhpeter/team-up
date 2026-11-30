@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import importlib.util
 import json
 from pathlib import Path
@@ -73,7 +74,8 @@ class SecretaryTest(unittest.TestCase):
     def setUp(self) -> None:
         self.w = World()
         self.state: dict = {}
-        self.now = 1_000_000.0
+        # 固定为本机当地时间上午 10:00，保证白天巡检用例在任意时区都不意外落入 23:00-09:00 夜间静默窗口
+        self.now = datetime(2026, 11, 30, 10, 0, 0).timestamp()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
@@ -305,18 +307,23 @@ class SecretaryTest(unittest.TestCase):
         self.assertIn("先别合并", self.w.writes[-1][2]["body"])
         self.assertEqual(self.w.writes[-1][1], "projects/frontend/web-v1/issues/7/notes")
 
-    def test_patrol_hourly_only_when_changed_and_flags_problems(self) -> None:
-        self.assertIsNone(self.sec.patrol())  # 刚开，没到一小时
-        self.now += 3600
+    def test_patrol_half_hourly_only_when_changed_and_flags_problems(self) -> None:
+        self.assertIsNone(self.sec.patrol())  # 刚开，没到半小时
+        self.now += 29 * 60
+        self.assertIsNone(self.sec.patrol())  # 29 分钟仍未到半小时
+        self.now += 60
         first = self.sec.patrol()
+        self.assertIsNotNone(first)
+        self.assertIn("半小时巡检", first)
         self.assertIn("调度者正在干活", first)
         self.assertEqual(self.w.sent[-1]["chat"], "oc_1")
-        self.now += 3600
+        self.now += 1800
         self.assertIsNone(self.sec.patrol())  # 没变化不发
         self.w.agent_status = "blocked"
         self.w.issues[7]["labels"] = ["状态:等你处理"]
-        self.now += 3600
+        self.now += 1800
         text = self.sec.patrol()
+        self.assertIsNotNone(text)
         self.assertIn("等你处理", text)
         self.assertIn("卡在确认界面", text)
 
@@ -347,9 +354,9 @@ class SecretaryTest(unittest.TestCase):
         self.assertIn("整项交付完成", texts[1])
         self.assertTrue(all("hwf-kind" not in item for item in texts))
         self.assertEqual(self.state["secretary"]["held"], {})
-        self.now += 3600
+        self.now += 1800
         text = self.sec.patrol()
-        self.assertIn("每小时巡检", text)
+        self.assertIn("半小时巡检", text)
         self.assertNotIn("这一小时的进展", text)
 
     def test_substantive_reply_starting_with_received_is_forwarded_while_command_acks_stay_quiet(self) -> None:
@@ -858,7 +865,7 @@ class SecretaryTest(unittest.TestCase):
         self.assertIsNone(self.sec.patrol())
         self.assertEqual(len(self.w.sent), sent_before)
 
-        # 2. 静默满 16 分钟（未到 1 小时整点巡检）：立刻推送空转告警，并可回复路由回原单
+        # 2. 静默满 16 分钟（未到半小时定时巡检）：立刻推送空转告警，并可回复路由回原单
         self.now += 6 * 60
         self.assertIsNone(self.sec.patrol())
         self.assertEqual(len(self.w.sent), sent_before + 1)
@@ -873,8 +880,8 @@ class SecretaryTest(unittest.TestCase):
         self.assertIsNone(self.sec.patrol())
         self.assertEqual(len(self.w.sent), sent_before + 1)
 
-        # 4. 整点巡检总览也会明确标出空转告警
-        self.now += 3600
+        # 4. 半小时定时巡检总览也会明确标出空转告警
+        self.now += 1800
         patrol_text = self.sec.patrol()
         self.assertIsNotNone(patrol_text)
         self.assertIn("进行中但调度者空闲且无活跃成员，已超过 15 分钟没有动静", patrol_text)
@@ -988,6 +995,85 @@ class SecretaryTest(unittest.TestCase):
         other_issue = {**watched[other_proj_indep_url], "title": "跨项目独立子单"}
         self.sec.forward(other_proj_indep_url, other_issue, {"id": 30, "body": "跨项目待上线"})
         self.assertIn("backend/api 父#200 → 子#202", self.w.sent[-1]["text"])
+
+    def test_patrol_and_idle_stall_are_silent_overnight_and_resume_at_9am(self) -> None:
+        # 1. 夜间静默窗口 [23:00, 09:00) 边界判定（按本机当地时间）
+        for hour, minute, expected in (
+            (22, 59, False),
+            (23, 0, True),
+            (23, 30, True),
+            (0, 0, True),
+            (8, 59, True),
+            (9, 0, False),
+        ):
+            ts = datetime(2026, 11, 30, hour, minute, 0).timestamp()
+            self.assertEqual(
+                self.sec.is_patrol_quiet_hours(ts),
+                expected,
+                f"unexpected quiet-hours verdict at {hour:02d}:{minute:02d}",
+            )
+
+        # 2. 22:30 白天正常发出巡检基线
+        self.now = datetime(2026, 11, 30, 22, 30, 0).timestamp()
+        self.state["secretary"]["last_patrol"] = datetime(2026, 11, 30, 22, 0, 0).timestamp()
+        first = self.sec.patrol()
+        self.assertIsNotNone(first)
+        self.assertIn("半小时巡检（22:30）", first)
+        saved_last_patrol = self.state["secretary"]["last_patrol"]
+        saved_last_digest = self.state["secretary"]["last_digest"]
+
+        # 制造空转与状态变化，并把 STATE.md 的 mtime 对齐到 22:30
+        import os
+        state_file = self.home / "repo/.hwf/tmp/frontend-web-v1-7/STATE.md"
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(
+            "# #7\n\n<!-- hwf:top -->\n- 当前阶段：开发中\n- 待用户事项：无\n<!-- /hwf:top -->\n",
+            encoding="utf-8",
+        )
+        os.utime(state_file, (saved_last_patrol, saved_last_patrol))
+        self.state["secretary"]["issues"][URL7]["last_agent_at"] = saved_last_patrol
+        self.state["secretary"]["issues"][URL7]["last_active_at"] = saved_last_patrol
+        self.w.agent_status = "idle"
+        self.w.agents = [{"pane_id": "w1:p1", "name": "delivery-scheduler-w1-p1", "agent_status": "idle"}]
+
+        # 3. 23:00、00:30、08:59 期间：停止巡检与空转告警播报，也不覆盖 last_patrol/last_digest
+        sent_before_night = len(self.w.sent)
+        for day, hour, minute in ((30, 23, 0), (30, 23, 30), (1, 0, 30), (1, 8, 59)):
+            month = 11 if day == 30 else 12
+            self.now = datetime(2026, month, day, hour, minute, 0).timestamp()
+            self.assertIsNone(self.sec.patrol())
+            self.assertEqual(self.sec.check_idle_stalls(), [])
+            self.assertEqual(len(self.w.sent), sent_before_night)
+            self.assertEqual(self.state["secretary"]["last_patrol"], saved_last_patrol)
+            self.assertEqual(self.state["secretary"]["last_digest"], saved_last_digest)
+
+        # 4. 夜间静默仅停巡查播报，不影响主动查询总览和 GitLab 实时评论转发（设为 00:30，到 09:00 仍超过 15 分钟空转阈值）
+        self.now = datetime(2026, 12, 1, 0, 30, 0).timestamp()
+        self.assertTrue(any("#7" in line for line in self.sec.overview()))
+        self.w.agent_note(7, "@pengjh 夜间有阻塞需要确认\n<!-- hwf-kind:todo -->")
+        self.sec.poll()
+        self.assertEqual(len(self.w.sent), sent_before_night + 1)
+        self.assertIn("夜间有阻塞需要确认", self.w.sent[-1]["text"])
+        # 08:59 此时距 00:30 已远超 15 分钟，但仍在夜间静默时段内，patrol 和 check_idle_stalls 均不播报
+        self.now = datetime(2026, 12, 1, 8, 59, 0).timestamp()
+        self.assertIsNone(self.sec.patrol())
+        self.assertEqual(self.sec.check_idle_stalls(), [])
+        self.assertEqual(len(self.w.sent), sent_before_night + 1)
+
+        # 5. 次日 09:00 恢复巡检播报，立即将夜间累积变化与告警报出
+        self.now = datetime(2026, 12, 1, 9, 0, 0).timestamp()
+        morning = self.sec.patrol()
+        self.assertIsNotNone(morning)
+        self.assertIn("半小时巡检（09:00）", morning)
+        self.assertIn("进行中但调度者空闲且无活跃成员", morning)
+        self.assertEqual(self.state["secretary"]["last_patrol"], self.now)
+
+        # 6. 夜间显式 force=True 仍可强制巡检（用于手动调试）
+        self.w.agent_status = "blocked"
+        self.now = datetime(2026, 12, 2, 1, 0, 0).timestamp()
+        forced = self.sec.patrol(force=True)
+        self.assertIsNotNone(forced)
+        self.assertIn("卡在确认界面", forced)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""秘书：和机器人的私聊窗口就是秘书，统一转达各交付的消息、每小时巡检、回答提问、转发用户的快速回复。
+"""秘书：和机器人的私聊窗口就是秘书，统一转达各交付的消息、白天每半小时巡检（23:00-次日 09:00 停止巡检播报）、回答提问、转发用户的快速回复。
 
 问题：每个交付各有一张 issue 和一个飞书话题，同时跑的交付一多，过程存档全刷到私聊会把真正要拍板的消息淹没。
 办法：私聊窗口同时当秘书：免打扰模式下只把需要用户决定、实质答复和整项交卷马上发到私聊主窗口（过程存档与步骤汇总留 GitLab，发 /详尽 则每条都转），巡检有变化或异常才汇报。
@@ -32,10 +32,12 @@ from typing import Any, Mapping, Optional
 from urllib.parse import quote
 
 HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
-PATROL_S = 3600
+PATROL_S = 30 * 60  # 白天每半小时巡检一次
+PATROL_QUIET_START_HOUR = 23  # 夜间静默起始（当地时间 23:00 起停止巡检与空转播报）
+PATROL_QUIET_END_HOUR = 9  # 夜间静默结束（当地时间 09:00 起恢复）
 IDLE_ALERT_S = 3 * 3600  # 在途交付超过这么久没有任何动静，巡检里标出来
 STALL_ALERT_S = 15 * 60  # 进行中交付的调度者空闲且 0 活跃成员超过此时长，发出空转告警
-STALL_CHECK_S = 5 * 60  # 未到整点巡检时，按 5 分钟间隔快检调度者空转
+STALL_CHECK_S = 5 * 60  # 未到定时巡检时，按 5 分钟间隔快检调度者空转
 REVIEW_WIP_LIMIT = 3  # 同时等待用户拍板或确认上线的任务达到此阈值时，在总览与巡检顶部发出审核过载提醒
 MSG_MAP_CAP = 500
 RECENT_CAP = 20
@@ -88,7 +90,7 @@ DEFAULT_MODEL = {"tool": "omp", "model": "jc-gpt/gpt-6-luna", "thinking": "mediu
 INTRO = (
     "以后我也是你的秘书，所有在跑的需求都在这个窗口跟进：\n"
     "1. 需要你拍板、答复你的问题和整项交卷的消息，我马上转到这里（默认免打扰，步骤汇总与过程存档留 GitLab；发 /详尽 则每条都转）\n"
-    "2. 每小时看一遍总览，有变化或卡住了才汇报\n"
+    "2. 白天每半小时看一遍总览，有变化或卡住了才汇报（23:00-次日 09:00 停止巡检播报）\n"
     "3. 对某条转达点「回复」，我把你的话转给那个需求；也可以发「#编号 内容」\n"
     "4. 想问某个需求的调度者，直接说「帮我问 481 的调度…」，我替你问，回复会转到这里\n"
     "5. 发「进度」看总览，发「帮助」看用法，其他话直接问我"
@@ -644,11 +646,21 @@ class Secretary:
             "建议先集中批处理完再开新任务。"
         )
 
+    @staticmethod
+    def is_patrol_quiet_hours(now: float) -> bool:
+        """判断本机当地时间是否处于夜间静默窗口 [23:00, 09:00)，该时段停止巡检与空转播报。"""
+        hour = time.localtime(now).tm_hour
+        if PATROL_QUIET_START_HOUR > PATROL_QUIET_END_HOUR:
+            return hour >= PATROL_QUIET_START_HOUR or hour < PATROL_QUIET_END_HOUR
+        return PATROL_QUIET_START_HOUR <= hour < PATROL_QUIET_END_HOUR
+
     def patrol(self, force: bool = False) -> Optional[str]:
-        """到点（或 force）就看一遍；内容和上次发的不同才发。未到整点时按 5 分钟间隔快检进行中任务的调度者空转。"""
+        """白天（09:00-23:00）每半小时看一遍，内容有变化才发；间隔内每 5 分钟快检空转；夜间静默停播。"""
         if not self.chat:
             return None
         now = self.bridge.now()
+        if not force and self.is_patrol_quiet_hours(now):
+            return None
         if not force and now - float(self.state.get("last_patrol") or 0) < PATROL_S:
             self.check_idle_stalls()
             return None
@@ -661,15 +673,17 @@ class Secretary:
         if digest == self.state.get("last_digest"):
             return None
         self.state["last_digest"] = digest
-        text = f"**每小时巡检（{time.strftime('%H:%M', time.localtime(now))}）**\n" + (digest or "现在没有在跑的需求。")
+        text = f"**半小时巡检（{time.strftime('%H:%M', time.localtime(now))}）**\n" + (digest or "现在没有在跑的需求。")
         self.say(text, f"sec-patrol-{int(now)}")
         return text
 
     def check_idle_stalls(self, force: bool = False) -> list[str]:
-        """每 5 分钟快检进行中交付：调度者空闲且 0 活跃成员超过 15 分钟（未打等你处理/待上线）即立刻告警。"""
+        """白天每 5 分钟快检进行中交付：调度者空闲且 0 活跃成员超过 15 分钟（未打等你处理/待上线）即立刻告警；23:00-09:00 静默停播。"""
         if not self.chat:
             return []
         now = self.bridge.now()
+        if not force and self.is_patrol_quiet_hours(now):
+            return []
         if not force and now - float(self.state.get("last_stall_check") or 0) < STALL_CHECK_S:
             return []
         self.state["last_stall_check"] = now

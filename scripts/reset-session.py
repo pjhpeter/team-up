@@ -22,6 +22,11 @@ import sys
 import time
 from typing import Any, Sequence
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import active_locks as AL
+
 WAIT_S = 15
 HERDR = os.environ.get("HERDR_DISCOVERY_BIN") or os.environ.get("HERDR_BIN_PATH") or "herdr"
 AGY_CONV_DIR = Path.home() / ".gemini/antigravity-cli/conversations"
@@ -87,6 +92,11 @@ def reset(target: str) -> str:
     before = agent(target)
     if before.get("agent_status") not in ("idle", "done"):
         raise RuntimeError(f"{target} is {before.get('agent_status')}, not idle")
+    sched_name = str(before.get("name") or "")
+    sched_pane = str(before.get("pane_id") or "")
+    busy_reason = AL.blocking_reason(sched_name, sched_pane)
+    if busy_reason:
+        raise RuntimeError(f"{target} has active background work ({busy_reason}), refuse to reset")
     session_obj = before.get("agent_session")
     old = session_obj.get("value") if isinstance(session_obj, dict) else None
     kind = str(before.get("agent") or before.get("kind") or "").lower()

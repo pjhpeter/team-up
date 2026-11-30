@@ -39,6 +39,7 @@ NTFY_URL = "https://ntfy.sh/pjh-herdr-task"
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
+import active_locks as AL
 import jev_client as JC
 import jev_gates as JG
 
@@ -296,7 +297,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     if bool(opts.repo) != bool(opts.task):
         parser.error("--repo 和 --task 要一起给")
     try:
-        code, text = wait(opts.target, set(opts.until or ("idle", "done", "blocked")), opts.repo, opts.task)
+        # 登记活跃等待锁并在退出后保留短暂唤醒冷却期，防止收件箱在轮询空隙误发 /clear 引发双调度脑裂
+        with AL.ActiveWorkGuard(
+            kind="member-wait",
+            target=opts.target,
+            task=opts.task or "",
+            install_signal_handlers=True,
+        ):
+            code, text = wait(opts.target, set(opts.until or ("idle", "done", "blocked")), opts.repo, opts.task)
     except (WaitError, OSError, ValueError, subprocess.SubprocessError) as error:
         print(f"member-wait failed: {error}", file=sys.stderr)
         return EXIT_ERROR

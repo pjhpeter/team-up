@@ -47,7 +47,10 @@ def _verified_member_for_issue(
     ):
         raise ValueError("当前窗格与本任务的成员登记不一致，保留")
     if expected_session is not None:
-        if not expected_session or (info.get("agent_session") or {}).get("value") != expected_session:
+        actual_session = (info.get("agent_session") or {}).get("value")
+        if not expected_session or actual_session != expected_session:
+            if not actual_session and str(info.get("agent") or info.get("kind") or "").lower() == "agy":
+                raise ValueError("该成员（agy）无 herdr 会话标识，请改用 --name 释放（不带 --session）")
             raise ValueError("成员会话已变化或无法确认，保留")
     if info.get("agent_status") not in ("idle", "done") or not info.get("interactive_ready"):
         raise ValueError("成员未空闲或尚未就绪，保留")

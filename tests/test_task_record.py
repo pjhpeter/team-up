@@ -1145,23 +1145,23 @@ class ContentGuardTests(Case):
     def test_cross_child_role_independence_check(self) -> None:
         state_dir = Path(self.repo) / ".test-hwf-state-ind"
         state_dir.mkdir(parents=True, exist_ok=True)
-        # 父单 484 关联子单 #501、#502
-        TR.split_plan(self.repo, TASK, ISSUE, {
-            "release_mode": "shared",
-            "approved_by": f"{ISSUE}#note_1",
-            "steps": [
-                {"title": "子1", "child": 501, "state": "done", "merged_to_release": True},
-                {"title": "子2", "child": 502, "state": "done", "merged_to_release": True},
-            ],
-        }, sync_issue=False)
-
-        def write_ledger(rows: list[dict[str, Any]]) -> None:
-            TR.role_ledger_path().write_text(
-                "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
-                encoding="utf-8",
-            )
-
         with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir)}):
+            # 父单 484 关联子单 #501、#502
+            TR.split_plan(self.repo, TASK, ISSUE, {
+                "release_mode": "shared",
+                "approved_by": f"{ISSUE}#note_1",
+                "steps": [
+                    {"title": "子1", "child": 501, "state": "done", "merged_to_release": True},
+                    {"title": "子2", "child": 502, "state": "done", "merged_to_release": True},
+                ],
+            }, sync_issue=False)
+
+            def write_ledger(rows: list[dict[str, Any]]) -> None:
+                TR.role_ledger_path().write_text(
+                    "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+                    encoding="utf-8",
+                )
+
             # 1. 子单 501/502 各自 dev != code-review，且均不与父单 #47 的 test 重合 -> 通过
             write_ledger([
                 {"issue": "#501", "profile": "dev", "name": "i501-dev", "pane_id": "w1:p1", "session": "s-dev-1"},

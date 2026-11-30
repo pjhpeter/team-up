@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -210,6 +211,30 @@ class ResetAndStartSchedulerAgyTests(unittest.TestCase):
         self.assertTrue(out.startswith("agy-cleared:"))
         mock_run.assert_called_once()
         self.assertEqual(mock_run.call_args[0][0][-1], "/clear")
+
+    def test_reset_session_refuses_when_active_wait_or_cooldown_exists(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            fake_agent = {
+                "agent": "agy",
+                "name": "delivery-scheduler-w18-pKQ",
+                "pane_id": "w18:pKQ",
+                "agent_status": "done",
+                "agent_session": None,
+            }
+            with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir), "HERDR_PANE_ID": "w18:pKQ"}), \
+                 patch.object(RESET, "agent", return_value=fake_agent), \
+                 patch.object(RESET.subprocess, "run") as mock_run:
+                # 1. 后台 member-wait 存活时拒绝 /clear
+                with RESET.AL.ActiveWorkGuard(kind="member-wait", target="i520-code-review"):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        RESET.reset("w18:pKQ")
+                    self.assertIn("active member-wait", str(ctx.exception))
+                # 2. 刚刚退出进入唤醒冷却期时仍拒绝 /clear
+                with self.assertRaises(RuntimeError) as ctx2:
+                    RESET.reset("w18:pKQ")
+                self.assertIn("recent member-wait exit", str(ctx2.exception))
+                mock_run.assert_not_called()
 
     def test_start_scheduler_injects_trusted_workspaces_for_agy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

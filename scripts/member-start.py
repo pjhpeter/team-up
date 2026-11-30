@@ -265,7 +265,7 @@ def read_registry() -> dict[str, Any]:
 
 def record(pane: dict[str, str], scheduler: str, profile: str,
            drop_panes: Sequence[str] = (), live_panes: Optional[set[str]] = None,
-           issue: str = "") -> None:
+           issue: str = "", name: str = "") -> None:
     data = read_registry()
     gone = set(drop_panes)
     if live_panes is not None:
@@ -283,6 +283,8 @@ def record(pane: dict[str, str], scheduler: str, profile: str,
     }
     if issue:
         entry["issue"] = issue
+    if name:
+        entry["name"] = name
     data[pane["pane_id"]] = entry
     path = registry_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -621,7 +623,8 @@ def claim(profile_name: str, task: str, cwd: str, exclude: Sequence[str], keep_s
             panes_snapshot = [p for p in panes_snapshot if p.get("pane_id") not in set(p_ids)]
         live_panes = {str(p.get("pane_id")) for p in panes_snapshot if p.get("pane_id")} - set(pruned_panes)
 
-    record(pane, scheduler["name"], profile_name, drop_panes=pruned_panes, live_panes=live_panes, issue=issue)
+    record(pane, scheduler["name"], profile_name, drop_panes=pruned_panes, live_panes=live_panes,
+           issue=issue, name=name)
     append_role_ledger(
         issue=issue,
         profile=profile_name,

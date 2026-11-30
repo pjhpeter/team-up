@@ -41,6 +41,9 @@ class SessionCase(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name)
+        env = patch.dict(os.environ, {"HWF_STATE_DIR": str(self.dir / "hwf-state")})
+        env.start()
+        self.addCleanup(env.stop)
 
     def write(self, name: str, *records: object) -> Path:
         path = self.dir / name
@@ -390,6 +393,40 @@ class AgySessionTest(SessionCase):
             (3, 15, _agy_reply_step("无需记忆。本轮为单次分析。")),
         ])
         self.assertEqual(SETTLE.last_agy_reply(str(db_path)), main_md)
+
+    def test_backfills_empty_role_ledger_session_for_codex_and_agy_without_overwriting_existing(self) -> None:
+        ledger = Path(os.environ["HWF_STATE_DIR"]) / "role-ledger.jsonl"
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        rows = [
+            {"issue": "#519", "profile": "dev", "name": "i519-dev", "pane_id": "w18:pD", "session": "old-sess"},
+            {"issue": "#520", "profile": "dev", "name": "i520-dev", "pane_id": "w18:pD", "session": ""},
+            {"issue": "#520", "profile": "arch", "name": "i520-arch", "pane_id": "w18:pA", "session": ""},
+        ]
+        ledger.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+
+        # 1. codex 从 agent_session.value 提取并只回填最新一条空记录
+        codex_sid = SETTLE.resolve_session_id(
+            {"pane_id": "w18:pD", "agent_session": {"agent": "codex", "value": "019e-codex-sess"}},
+            "ok",
+            "/tmp/rollout.jsonl",
+        )
+        self.assertEqual(codex_sid, "019e-codex-sess")
+        self.assertTrue(SETTLE.backfill_role_ledger_session("w18:pD", codex_sid))
+        # 2. agy 从 .db 路径提取会话 UUID
+        agy_sid = SETTLE.resolve_session_id(
+            {"pane_id": "w18:pA", "agent": "agy", "agent_session": None},
+            "ok",
+            "/tmp/conversations/7be3496a-uuid.db",
+        )
+        self.assertEqual(agy_sid, "7be3496a-uuid")
+        self.assertTrue(SETTLE.backfill_role_ledger_session("w18:pA", agy_sid))
+        # 3. 已有 session 的窗格不再覆盖
+        self.assertFalse(SETTLE.backfill_role_ledger_session("w18:pD", "another-sess"))
+
+        loaded = [json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(loaded[0]["session"], "old-sess")
+        self.assertEqual(loaded[1]["session"], "019e-codex-sess")
+        self.assertEqual(loaded[2]["session"], "7be3496a-uuid")
 
 
 if __name__ == "__main__":

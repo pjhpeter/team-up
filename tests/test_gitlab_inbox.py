@@ -2641,6 +2641,23 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         self.assertEqual(inbox.auto_clear_long_schedulers(), ["delivery-scheduler-w1-p1"])
         self.assertFalse(live_lock.exists())
 
+        # 6. #520 复现：成员刚变成 idle，但 member-wait.py 存活或刚退出处于 20s 唤醒冷却期 -> 均延后清脑，防双调度脑裂
+        executed.clear()
+        state["scheduler_sessions"]["w1:p1"]["turns"] = 12
+        with patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p1"}):
+            with INBOX.AL.ActiveWorkGuard(kind="member-wait", target="i7-dev-fe", task=task):
+                self.assertEqual(inbox.auto_clear_long_schedulers(), [])
+                self.assertFalse(any(len(c) >= 2 and c[1].endswith("reset-session.py") for c in executed))
+            # 刚退出时（cooldown 刚按 wall-clock 写入）：now 设为当前时间 + 3s -> 仍在 20s 冷却期内，不得清脑
+            now_box[0] = INBOX.time.time() + 3.0
+            self.assertEqual(inbox.auto_clear_long_schedulers(), [])
+            # 25 秒后冷却期满 -> 正常触发清脑
+            now_box[0] += INBOX.AL.WAKEUP_COOLDOWN_S + 2.0
+            self.assertEqual(inbox.auto_clear_long_schedulers(), ["delivery-scheduler-w1-p1"])
+
+        # 7. 热重载监视列表包含 active_locks.py
+        self.assertIn("active_locks.py", {p.name for p in INBOX.watched_scripts()})
+
 
 
 

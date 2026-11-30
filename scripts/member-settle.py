@@ -21,6 +21,7 @@ import argparse
 import glob
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import sqlite3
@@ -29,6 +30,11 @@ import sys
 import tempfile
 import time
 import urllib.parse
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import active_locks as AL
 
 HERDR = os.environ.get("HERDR_BIN", "herdr")
 VERDICT = re.compile(r"^\s*(通过|需修改|常规评审通过|预审完成|待澄清)\s*$")
@@ -481,6 +487,59 @@ def comment_body(reply: str) -> tuple[str | None, str]:
     return None, f"回复超过 {SUMMARY_MAX_LINES} 行，却没有「{SUMMARY_HEAD}」和「{FULL_HEAD}」两段"
 
 
+def resolve_session_id(info: dict, reply: str | None, source: str) -> str:
+    """提取成员当前有效会话标识：优先 agent_session.value，agy 无该字段时取已核对的对话 .db 名。"""
+    session = info.get("agent_session")
+    if isinstance(session, dict):
+        val = str(session.get("value") or "").strip()
+        if val:
+            return val
+    if reply is not None and source.endswith(".db"):
+        return Path(source).stem
+    return ""
+
+
+def backfill_role_ledger_session(pane_id: str, session_id: str) -> bool:
+    """成员首轮完成后回填 role-ledger.jsonl 中该窗格最新一条空的 session，补齐会话级独立性追踪。"""
+    if not pane_id or not session_id:
+        return False
+    env_dir = os.environ.get("HWF_STATE_DIR")
+    path = (Path(env_dir) if env_dir else Path.home() / ".hwf/state") / "role-ledger.jsonl"
+    if not path.is_file():
+        return False
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    updated = False
+    for idx in range(len(lines) - 1, -1, -1):
+        raw = lines[idx].strip()
+        if not raw:
+            continue
+        try:
+            item = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(item, dict) or str(item.get("pane_id") or "") != pane_id:
+            continue
+        existing = str(item.get("session") or "").strip()
+        if existing:
+            break  # 仅补齐最新一条未写 session 的领取记录，不改写更早任务的历史条目
+        item["session"] = session_id
+        lines[idx] = json.dumps(item, ensure_ascii=False)
+        updated = True
+        break
+    if not updated:
+        return False
+    try:
+        tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        tmp.replace(path)
+        return True
+    except OSError:
+        return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("target")
@@ -492,56 +551,60 @@ def main() -> int:
 
     sleep_s = max(opts.interval, 15)
     settled = {"idle", "done"}
-    first_status = status(agent_info(opts.target))
-    first_screen = read_screen(opts.target, opts.lines)
-    time.sleep(sleep_s)
-    info = agent_info(opts.target)
-    second_status = status(info)
-    screen = read_screen(opts.target, opts.lines)
-    # 第一次读还在收尾或刚滚屏、第二次已进入 idle/done 时，补等一轮确认连续两次稳定，省掉调度者额外空转一轮。
-    if second_status in settled and not (first_status in settled and body(first_screen) == body(screen)):
+    with AL.ActiveWorkGuard(kind="member-settle", target=opts.target, install_signal_handlers=True):
+        first_status = status(agent_info(opts.target))
+        first_screen = read_screen(opts.target, opts.lines)
         time.sleep(sleep_s)
-        third_info = agent_info(opts.target)
-        first_status, first_screen = second_status, screen
-        info = third_info
+        info = agent_info(opts.target)
         second_status = status(info)
         screen = read_screen(opts.target, opts.lines)
+        # 第一次读还在收尾或刚滚屏、第二次已进入 idle/done 时，补等一轮确认连续两次稳定，省掉调度者额外空转一轮。
+        if second_status in settled and not (first_status in settled and body(first_screen) == body(screen)):
+            time.sleep(sleep_s)
+            third_info = agent_info(opts.target)
+            first_status, first_screen = second_status, screen
+            info = third_info
+            second_status = status(info)
+            screen = read_screen(opts.target, opts.lines)
 
-    reply, source = read_reply(info, screen)
-    result = reply if reply is not None else screen
-    if not result.endswith("\n"):
-        result += "\n"
-    os.makedirs(os.path.dirname(os.path.abspath(opts.outfile)), exist_ok=True)
-    with open(opts.outfile, "w", encoding="utf-8") as handle:
-        handle.write(result)
-    with open(f"{opts.outfile}.screen", "w", encoding="utf-8") as handle:
-        handle.write(screen)
+        reply, source = read_reply(info, screen)
+        session_id = resolve_session_id(info, reply, source)
+        if session_id:
+            backfill_role_ledger_session(str(info.get("pane_id") or ""), session_id)
+        result = reply if reply is not None else screen
+        if not result.endswith("\n"):
+            result += "\n"
+        os.makedirs(os.path.dirname(os.path.abspath(opts.outfile)), exist_ok=True)
+        with open(opts.outfile, "w", encoding="utf-8") as handle:
+            handle.write(result)
+        with open(f"{opts.outfile}.screen", "w", encoding="utf-8") as handle:
+            handle.write(screen)
 
-    stable = body(first_screen) == body(screen)
-    verdicts = [line.strip() for line in result.split("\n") if VERDICT.match(line)]
-    finished = first_status in settled and second_status in settled and stable
+        stable = body(first_screen) == body(screen)
+        verdicts = [line.strip() for line in result.split("\n") if VERDICT.match(line)]
+        finished = first_status in settled and second_status in settled and stable
 
-    print(f"status: {first_status} -> {second_status} | screen stable: {'yes' if stable else 'no'} | "
-          f"finished: {'yes' if finished else 'no'}")
-    print(f"saved: {opts.outfile} ({result.count(chr(10))} lines)")
-    if reply is not None:
-        print(f"format: markdown（成员原文，来自 {source}）")
-        comment, why = comment_body(reply)
-        if comment is None:
-            print(f"comment: none（{why}）")
+        print(f"status: {first_status} -> {second_status} | screen stable: {'yes' if stable else 'no'} | "
+              f"finished: {'yes' if finished else 'no'}")
+        print(f"saved: {opts.outfile} ({result.count(chr(10))} lines)")
+        if reply is not None:
+            print(f"format: markdown（成员原文，来自 {source}）")
+            comment, why = comment_body(reply)
+            if comment is None:
+                print(f"comment: none（{why}）")
+            else:
+                with open(f"{opts.outfile}.comment.md", "w", encoding="utf-8") as handle:
+                    handle.write(comment)
+                print(f"comment: {opts.outfile}.comment.md（{why}）")
         else:
-            with open(f"{opts.outfile}.comment.md", "w", encoding="utf-8") as handle:
-                handle.write(comment)
-            print(f"comment: {opts.outfile}.comment.md（{why}）")
-    else:
-        print(f"format: screen（屏幕文字，排版已损坏，转贴时要注明）| 原因：{source}")
-    print(f"verdict line: {verdicts[-1] if verdicts else 'none'}")
-    if second_status == "blocked":
-        print("--- blocked: detection ---")
-        print(run("agent", "read", opts.target, "--source", "detection").rstrip())
-    print(f"--- last {opts.tail} lines ---")
-    print("\n".join(result.rstrip("\n").split("\n")[-opts.tail:]))
-    return 0
+            print(f"format: screen（屏幕文字，排版已损坏，转贴时要注明）| 原因：{source}")
+        print(f"verdict line: {verdicts[-1] if verdicts else 'none'}")
+        if second_status == "blocked":
+            print("--- blocked: detection ---")
+            print(run("agent", "read", opts.target, "--source", "detection").rstrip())
+        print(f"--- last {opts.tail} lines ---")
+        print("\n".join(result.rstrip("\n").split("\n")[-opts.tail:]))
+        return 0
 
 
 if __name__ == "__main__":

@@ -32,7 +32,6 @@
 from __future__ import annotations
 
 import argparse
-import atexit
 from dataclasses import dataclass, field
 import json
 import os
@@ -45,6 +44,10 @@ import time
 from typing import Any, Mapping, Optional, Sequence
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+import active_locks as AL
+
 HERDR = os.environ.get("HERDR_BIN") or os.environ.get("HERDR_DISCOVERY_BIN") or "herdr"
 
 EXIT_OK = 0
@@ -386,45 +389,23 @@ class LoopRunner:
 
 # ---------- 活跃闭环锁（防止 gitlab-inbox 在交棒空隙误触发自动清脑） ----------
 
-class ActiveLoopGuard:
-    """在 $HWF_STATE_DIR/active-loops/ 登记当前闭环进程，退出时自动清理。"""
+class ActiveLoopGuard(AL.ActiveWorkGuard):
+    """在 $HWF_STATE_DIR/active-loops/ 登记当前闭环进程，退出时删锁并保留短暂唤醒冷却期。"""
 
     def __init__(self, scheduler: str, task: str, stage_tag: str) -> None:
-        self.scheduler = scheduler
-        self.task = task
-        self.stage_tag = stage_tag
-        self.path: Optional[Path] = None
+        super().__init__(
+            kind="dev-review-loop",
+            scheduler=scheduler,
+            task=task,
+            stage_tag=stage_tag,
+            write_cooldown=True,
+        )
 
     def __enter__(self) -> "ActiveLoopGuard":
         if not self.scheduler:
             return self
-        safe = re.sub(r"[^A-Za-z0-9_.-]", "_", self.scheduler)
-        lock_dir = active_loops_dir()
-        lock_dir.mkdir(parents=True, exist_ok=True)
-        self.path = lock_dir / f"{safe}-{os.getpid()}.json"
-        payload = {
-            "scheduler": self.scheduler,
-            "pane_id": os.environ.get("HERDR_PANE_ID") or "",
-            "pid": os.getpid(),
-            "task": self.task,
-            "stage_tag": self.stage_tag,
-            "started_at": time.time(),
-        }
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(self.path)
-        atexit.register(self.cleanup)
+        super().__enter__()
         return self
-
-    def cleanup(self) -> None:
-        if self.path is not None:
-            try:
-                self.path.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-    def __exit__(self, *_exc: object) -> None:
-        self.cleanup()
 
 
 # ---------- 提示词组装（长内容落盘，单条 prompt 始终极短） ----------

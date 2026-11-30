@@ -56,6 +56,7 @@ from urllib.parse import quote
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
+import active_locks as AL
 import gitlab_projects as GP
 import jev_client as JC
 import jev_gates as JG
@@ -91,44 +92,30 @@ def _members_registry_path() -> Path:
     return Path(env_dir) / "members.json" if env_dir else STATE_PATH.parent / "members.json"
 
 
-def _active_loops_dir() -> Path:
+def _state_root_dir() -> Path:
     env_dir = os.environ.get("HWF_STATE_DIR")
-    return Path(env_dir) / "active-loops" if env_dir else STATE_PATH.parent / "active-loops"
+    return Path(env_dir) if env_dir else STATE_PATH.parent
 
 
-def _has_live_active_loop(scheduler_name: str, scheduler_pane: str) -> bool:
-    """检查该调度者是否正在后台运行 dev-review-loop.py；已退出的陈旧锁文件顺手清理。"""
-    loop_dir = _active_loops_dir()
-    if not loop_dir.is_dir():
-        return False
-    for path in list(loop_dir.glob("*.json")):
-        try:
-            meta = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(meta, Mapping):
-            continue
-        pid = int(meta.get("pid") or 0)
-        alive = False
-        if pid > 0:
-            try:
-                os.kill(pid, 0)
-                alive = True
-            except ProcessLookupError:
-                alive = False
-            except PermissionError:
-                alive = True
-        if not alive:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            continue
-        owner = str(meta.get("scheduler") or "")
-        pane = str(meta.get("pane_id") or "")
-        if (owner and owner == scheduler_name) or (pane and pane == scheduler_pane):
-            return True
-    return False
+def _active_loops_dir() -> Path:
+    return AL.active_loops_dir(_state_root_dir())
+
+
+def _has_live_active_loop(
+    scheduler_name: str,
+    scheduler_pane: str,
+    *,
+    task: str = "",
+    now: float | None = None,
+) -> bool:
+    """检查该调度者是否正在后台运行 dev-review-loop.py / member-wait.py 或处于刚退出冷却期；死锁顺手清理。"""
+    return AL.has_live_active_lock(
+        scheduler_name,
+        scheduler_pane,
+        task=task,
+        now=now,
+        state_root=_state_root_dir(),
+    ) is not None
 
 CMD_TIMEOUT_S = 30
 LAUNCH_TIMEOUT_S = 60
@@ -523,9 +510,18 @@ class Inbox:
         scheduler_name: str,
         scheduler_pane: str,
         agents: Sequence[Mapping[str, Any]],
+        *,
+        task: str = "",
     ) -> bool:
-        """检查归属该调度者的成员或托管自动闭环（dev-review-loop.py）是否正在运行（安全断点硬守卫）。"""
-        if _has_live_active_loop(scheduler_name, scheduler_pane):
+        """检查归属该调度者的成员、后台等待/闭环（member-wait/settle/dev-review-loop）或退出冷却期（安全断点硬守卫）。"""
+        if AL.blocking_reason(
+            scheduler_name,
+            scheduler_pane,
+            agents=agents,
+            task=task,
+            now=float(self.now()),
+            state_root=_state_root_dir(),
+        ):
             return True
         reg_path = _members_registry_path()
         registry: dict[str, Any] = {}
@@ -616,6 +612,9 @@ class Inbox:
             pane = str(agent["pane_id"])
             if name in busy_names:
                 continue
+            if self._scheduler_has_active_members(name, pane, agents):
+                log(f"skip rotating scheduler {name} ({pane}): active member or background wait still running")
+                continue
             res = self._exec([sys.executable, str(RESET_SESSION), pane])
             if res.returncode == 0:
                 rotated.append(name)
@@ -674,14 +673,14 @@ class Inbox:
             status = str(agent.get("agent_status") or "")
             if not name.startswith("delivery-scheduler-") or status not in ("idle", "done"):
                 continue
-            # 安全断点守卫：名下仍有活跃或阻塞成员时绝不打断
-            if self._scheduler_has_active_members(name, pane, agents):
-                log(f"defer auto-clear for {name} ({pane}, {reason}): active member still running")
-                continue
             repo = str(meta.get("repo") or "")
             task = str(meta.get("task") or "")
             if (not repo or not task) and name in active_by_sched:
                 repo, task = active_by_sched[name]
+            # 安全断点守卫：名下仍有活跃/阻塞成员、后台等待或刚退出冷却期时绝不打断
+            if self._scheduler_has_active_members(name, pane, agents, task=task):
+                log(f"defer auto-clear for {name} ({pane}, {reason}): active member or background wait still running")
+                continue
             if not repo or not task:
                 continue
             state_file = Path(repo) / ".hwf" / "tmp" / task / "STATE.md"
@@ -2637,7 +2636,7 @@ def watched_scripts(base_dir: Path | None = None) -> tuple[Path, ...]:
     return tuple(
         root / name
         for name in (
-            "gitlab-inbox.py", "gitlab_projects.py", "find-scheduler.py", "proactive.py",
+            "gitlab-inbox.py", "active_locks.py", "gitlab_projects.py", "find-scheduler.py", "proactive.py",
             "retrospect.py", "jev_client.py", "jev_gates.py", "poll_backoff.py", "role_config.py",
         )
     )

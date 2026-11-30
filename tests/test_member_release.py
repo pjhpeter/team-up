@@ -234,6 +234,23 @@ class MemberReleaseTest(unittest.TestCase):
         self.assertIn("未找到成员：i519-ghost", out)
         self.assertEqual(sorted(fake.closed), ["w1:pA", "w1:pR"])
 
+    def test_release_agy_with_session_gives_clear_hint_and_succeeds_by_name(self) -> None:
+        self.write_registry({"w1:pAGY": (SCHED, "arch", "w1:t1")})
+        agy_agent = make_agent("i520-arch", "w1:pAGY", status="done", ready=True)
+        agy_agent["agent"] = "agy"
+        agy_agent["agent_session"] = None
+        fake = FakeHerdr([make_agent(SCHED, "w1:pS", status="working"), agy_agent])
+
+        code, out = self.run_cli(fake, "--issue", "520", "--name", "i520-arch", "--session", "guess")
+        self.assertEqual(code, 1)
+        self.assertIn("agy", out)
+        self.assertIn("--name", out)
+        self.assertEqual(fake.closed, [])
+
+        code2, out2 = self.run_cli(fake, "--issue", "520", "--name", "i520-arch")
+        self.assertEqual(code2, 0, out2)
+        self.assertEqual(fake.closed, ["w1:pAGY"])
+
     def test_release_by_name_rejects_conflicting_flags(self) -> None:
         with contextlib.redirect_stderr(io.StringIO()):
             with self.assertRaises(SystemExit) as e1:

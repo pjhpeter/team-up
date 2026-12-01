@@ -381,6 +381,47 @@ class HeadlessAdapterTests(unittest.TestCase):
         agy_stream_ok = json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "agy reply"}]}})
         self.assertEqual(RC.parse_headless_output("agy", agy_stream_ok, mode="no_tools", forbid_tools=True), ("agy reply", 0, None))
 
+    def test_parse_omp_readonly_allows_intermediate_tool_use_and_diagnoses_failures(self) -> None:
+        # 多轮只读分析：前几轮 stopReason=toolUse + tool_execution_start，最后一轮收敛为 stop
+        omp_multiturn = "\n".join([
+            json.dumps({
+                "type": "turn_end",
+                "message": {"stopReason": "toolUse", "content": [{"type": "toolCall", "name": "grep"}], "usage": {"totalTokens": 120}},
+            }),
+            json.dumps({"type": "tool_execution_start", "toolName": "grep"}),
+            json.dumps({
+                "type": "turn_end",
+                "message": {"stopReason": "stop", "content": [{"type": "text", "text": "已完成定位"}], "usage": {"totalTokens": 300}},
+            }),
+        ])
+        self.assertEqual(
+            RC.parse_headless_output("omp", omp_multiturn, mode="readonly", forbid_tools=False),
+            ("已完成定位", 300, None),
+        )
+        # 禁工具模式下依然拦截 toolUse / tool_execution_start
+        self.assertEqual(
+            RC.parse_headless_output("omp", omp_multiturn, mode="no_tools", forbid_tools=True),
+            (None, 0, "interrupted_turn"),
+        )
+        # 只读模式若最终停在 toolUse 未收敛为 stop，仍判 interrupted_turn 并可提取诊断摘要
+        omp_unfinished = "\n".join([
+            json.dumps({
+                "type": "turn_end",
+                "message": {"stopReason": "toolUse", "content": [], "usage": {"totalTokens": 88}},
+            }),
+        ])
+        self.assertEqual(
+            RC.parse_headless_output("omp", omp_unfinished, mode="readonly", forbid_tools=False),
+            (None, 88, "interrupted_turn"),
+        )
+        diag = RC.describe_headless_failure(
+            "omp", omp_unfinished, stderr="warn: rate limit", returncode=0, parse_error="interrupted_turn"
+        )
+        self.assertIn("rc=0", diag)
+        self.assertIn("err=interrupted_turn", diag)
+        self.assertIn("stopReason=toolUse", diag)
+        self.assertIn("rate limit", diag)
+
 
 class HotReloadAndIntegrationTests(unittest.TestCase):
     def test_secretary_hot_reloads_tool_and_model_from_roles_yaml(self) -> None:

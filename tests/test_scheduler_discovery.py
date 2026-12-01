@@ -278,6 +278,11 @@ class OriginBindingTests(CleanRepo):
         rc, out, _, _ = run_cli(fake_herdr([candidate()]))
         self.assertEqual((rc, out), (0, "w9:p2"))
 
+    def test_markdown_emphasized_closed_status_recognized_as_terminal(self) -> None:
+        self.assertFalse(DISCOVERY.IndexRow("frontend-web-v1-459", "", "**closed**（用户已关闭）").open)
+        self.assertFalse(DISCOVERY.IndexRow("frontend-web-v1-460", "", "`done`").open)
+        self.assertTrue(DISCOVERY.IndexRow("frontend-web-v1-461", "", "**in-progress**").open)
+
     def test_origin_of_other_repository_does_not_bind(self) -> None:
         write_index([("frontend-web-v1-7", "delivery-scheduler-w9-p2", "done")])
         write_origins(self.ORIGIN, repo=OTHER)

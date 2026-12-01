@@ -29,6 +29,11 @@ import tempfile
 from typing import Any, Callable, Optional, Sequence
 from urllib.parse import quote
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import gitlab_projects as GP
+
 VISIBILITY = "internal"
 
 Runner = Callable[..., "subprocess.CompletedProcess[bytes]"]
@@ -72,7 +77,7 @@ class Uploader:
                 body.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
                 # 只给 --input 时 GitLab 回 415，必须显式声明 JSON。
                 argv += ["--input", str(body), "-H", "Content-Type: application/json"]
-            result = self.run(argv, capture_output=True, check=False, timeout=60)
+            result = GP.run_glab_api(argv, method=method, run=self.run, timeout=60, text=False)
         if result.returncode != 0:
             detail = (result.stderr or result.stdout).decode(errors="replace").strip()
             raise SnippetError(stage, f"glab api {method} {path} 失败：{detail}")

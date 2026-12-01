@@ -231,6 +231,7 @@ class Bridge:
                  upload: Optional[Uploader] = None, media_dir: Path = MEDIA_DIR,
                  persist: Optional[Callable[[], None]] = None):
         self.cfg, self.state, self.run, self.now = config, state, run, now
+        self.sleep: Callable[[float], None] = time.sleep
         self.upload = upload or self.http_upload
         self.persist = persist or (lambda: None)
         self.relay_summary: Optional[str] = None
@@ -306,7 +307,23 @@ class Bridge:
             if not self.user_token:
                 raise BridgeError("没有用户 GitLab 令牌，不能代用户发言")
             env = {**os.environ, "GITLAB_TOKEN": self.user_token}
-        out = self.sh(cmd, env=env)
+        try:
+            r = GP.run_glab_api(
+                cmd,
+                method=method,
+                run=self.run,
+                timeout=CMD_TIMEOUT_S,
+                env=env,
+                sleep_fn=self.sleep,
+                log_fn=log,
+            )
+        except subprocess.TimeoutExpired as e:
+            raise BridgeError(f"{' '.join(cmd[:4])} 超时（{CMD_TIMEOUT_S} 秒没返回）") from e
+        except OSError as e:
+            raise BridgeError(f"{' '.join(cmd[:4])} 启动失败：{e}") from e
+        if r.returncode != 0:
+            raise BridgeError(f"{' '.join(cmd[:4])} 失败：{(r.stderr or r.stdout).strip()[:300]}")
+        out = r.stdout
         return json.loads(out) if out.strip() else None
 
     def lark(self, args: list[str], stdin: Optional[str] = None, cwd: Optional[Path] = None,

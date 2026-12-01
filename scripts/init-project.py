@@ -26,6 +26,11 @@ import sys
 from typing import Any, Callable, Optional
 from urllib.parse import quote
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import gitlab_projects as GP
+
 HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
 TEMPLATES = HWF_HOME / "templates/project"
 INBOX_CONFIG = HWF_HOME / "gitlab-inbox.config.json"
@@ -93,7 +98,7 @@ class Init:
         cmd = ["glab", "api", "--hostname", self.host, "-X", method, path]
         for k, v in (fields or {}).items():
             cmd += ["-f", f"{k}={v}"]
-        r = self.run(cmd, cwd=str(self.repo), capture_output=True, text=True, timeout=60)
+        r = GP.run_glab_api(cmd, method=method, run=self.run, cwd=self.repo, timeout=60, text=True)
         if r.returncode != 0:
             if ok404 and "404" in (r.stderr + r.stdout):
                 return None

@@ -191,6 +191,7 @@ class BridgeTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.b = FB.Bridge(cfg, self.state, run=self.w, user_token="tok", now=lambda: 1_000_000.0,
                            upload=self.fake_upload, media_dir=Path(tempfile.mkdtemp(prefix="fb-media-")))
+        self.b.sleep = lambda _: None
         self.b._secretary = FB.secretary_module().Secretary(self.b, home=Path(self.tmp.name))
 
     def fake_upload(self, project: str, path: Path) -> str:

@@ -7,14 +7,90 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 from urllib.parse import quote, urlsplit
 
-Runner = Callable[..., "subprocess.CompletedProcess[str]"]
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import poll_backoff as PB
+
+Runner = Callable[..., "subprocess.CompletedProcess[Any]"]
 
 ISSUE_PATH_RE = re.compile(r"^/(.+)/-/(?:issues|work_items)/([1-9]\d*)/?$")
 PROJECT_CACHE_TTL_S = 600.0
+GITLAB_RETRY_DELAYS_S: tuple[float, ...] = (3.0, 8.0, 15.0)
+_IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "PUT", "DELETE"})
+
+
+def is_retryable_gitlab_error(method: str, error: BaseException | str) -> bool:
+    """幂等方法重试全部瞬时网络/超时错；POST/PATCH 仅重试连接前故障（DNS/TLS/建连），避免重复写入。"""
+    if PB.is_pre_connect_network_error(error):
+        return True
+    if method.upper() in _IDEMPOTENT_HTTP_METHODS:
+        return isinstance(error, subprocess.TimeoutExpired) or PB.is_transient_network_error(error)
+    return False
+
+
+def _decode_proc_error(result: subprocess.CompletedProcess[Any]) -> str:
+    raw = result.stderr if result.stderr else result.stdout
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace").strip()
+    return str(raw or "").strip()
+
+
+def run_glab_api(
+    argv: Sequence[str],
+    *,
+    method: str = "GET",
+    run: Runner = subprocess.run,
+    timeout: int = 60,
+    env: Optional[Mapping[str, str]] = None,
+    cwd: Optional[str | Path] = None,
+    text: bool = True,
+    retry_delays: Sequence[float] = GITLAB_RETRY_DELAYS_S,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> subprocess.CompletedProcess[Any]:
+    """统一执行 glab api，并在内网 DNS/TLS/网关瞬断时自动按退避阶梯短重试（默认 3s -> 8s -> 15s）。"""
+    cmd = list(argv)
+    kw: dict[str, Any] = {"capture_output": True, "timeout": timeout, "check": False}
+    if text:
+        kw["text"] = True
+    if env is not None:
+        kw["env"] = dict(env)
+    if cwd is not None:
+        kw["cwd"] = str(cwd)
+    delays = tuple(retry_delays)
+    max_attempts = len(delays) + 1
+    for attempt in range(1, max_attempts + 1):
+        try:
+            result = run(cmd, **kw)
+        except subprocess.TimeoutExpired as exc:
+            if attempt >= max_attempts or not is_retryable_gitlab_error(method, exc):
+                raise
+            delay = delays[attempt - 1]
+            if log_fn:
+                log_fn(
+                    f"transient GitLab {method} timeout, retrying in {delay:g}s ({attempt}/{len(delays)})"
+                )
+            sleep_fn(delay)
+            continue
+        if result.returncode == 0:
+            return result
+        detail = _decode_proc_error(result)
+        if attempt >= max_attempts or not is_retryable_gitlab_error(method, detail):
+            return result
+        delay = delays[attempt - 1]
+        kind = PB.transient_error_kind(detail) or "network"
+        if log_fn:
+            log_fn(
+                f"transient GitLab {method} error ({kind}), retrying in {delay:g}s ({attempt}/{len(delays)})"
+            )
+        sleep_fn(delay)
+    raise AssertionError("unreachable")
 
 
 def parse_remote(url: str) -> tuple[str, str]:

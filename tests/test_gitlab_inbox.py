@@ -947,6 +947,47 @@ class WaitingLabelTests(unittest.TestCase):
         self.assertEqual(world.label_updates,
                          ["projects/10/issues/7?add_labels=状态:开发中&remove_labels=状态:等你处理"])
 
+    def test_waiting_confirmation_posts_record_ack_while_question_keeps_normal_receipt(self) -> None:
+        # 1. 纯确认（含带 ? 查询参数的 URL 也不算提问）：补留带 hwf-kind:record 的开工存档回执
+        world = FakeWorld(
+            [],
+            notes=[note(6, body="同意，按这个链接做 https://example.com/p?tab=1")],
+        )
+        world.issue_labels = ["需求", "状态:等你处理"]
+        world.label_events = EVENTS_481
+        make(world, self.origin_state()).poll()
+        self.assertEqual(len(world.comments), 1)
+        self.assertIn("已收到确认并开始执行（已切回「状态:开发中」）", world.comments[0])
+        self.assertIn("<!-- hwf-kind:record -->", world.comments[0])
+
+        # 2. 带显式问号的追问：保留普通转交回执，避免误标为纯确认
+        world_q = FakeWorld([], notes=[note(6, body="顺便问下旧数据兼容吗？")])
+        world_q.issue_labels = ["需求", "状态:等你处理"]
+        world_q.label_events = EVENTS_481
+        make(world_q, self.origin_state()).poll()
+        self.assertEqual(len(world_q.comments), 1)
+        self.assertNotIn("<!-- hwf-kind:record -->", world_q.comments[0])
+        self.assertIn("已收到，已转交目标 issue", world_q.comments[0])
+
+        # 3. 对话模式下的 /go 切回执行态同样带 hwf-kind:record 存档回执
+        chat_state = self.origin_state()
+        chat_state["origins"][URL]["mode"] = "chat"
+        world_go = FakeWorld([], notes=[note(6, body="/go")])
+        world_go.issue_labels = ["需求", "状态:等你处理"]
+        world_go.label_events = EVENTS_481
+        make(world_go, chat_state).poll()
+        self.assertEqual(len(world_go.comments), 1)
+        self.assertIn("已收到确认，开始跑交付流程", world_go.comments[0])
+        self.assertIn("<!-- hwf-kind:record -->", world_go.comments[0])
+
+        # 4. 跨模块核对：该存档回执在 retrospect 不算静默无回复，在 wrapup 不冒充实质最终答复
+        spec_r = importlib.util.spec_from_file_location("retrospect_check", Path(__file__).resolve().parents[1] / "scripts/retrospect.py")
+        assert spec_r is not None and spec_r.loader is not None
+        retro_mod = importlib.util.module_from_spec(spec_r)
+        spec_r.loader.exec_module(retro_mod)
+        self.assertIsNone(retro_mod.RECEIPT_NOTE_RE.match(world.comments[0]))
+        self.assertIsNone(retro_mod.RECEIPT_NOTE_RE.match(world_go.comments[0]))
+
 
 class ProtocolChangeTests(unittest.TestCase):
     def setUp(self) -> None:

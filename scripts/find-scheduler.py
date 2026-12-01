@@ -83,7 +83,8 @@ class IndexRow:
 
     @property
     def open(self) -> bool:
-        return not self.status.strip().lower().startswith(TERMINAL_STATUS)
+        cleaned = self.status.strip().lstrip("*`_~").strip().lower()
+        return not cleaned.startswith(TERMINAL_STATUS)
 
 
 def read_index(repo: str) -> list[IndexRow]:

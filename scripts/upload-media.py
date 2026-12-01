@@ -32,6 +32,7 @@ from urllib.parse import quote, unquote, urlparse
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
+import gitlab_projects as GP
 import jev_client as JC
 import jev_gates as JG
 
@@ -261,7 +262,7 @@ class MediaUploader:
 
     def _glab(self, stage: str, method: str, endpoint: str, extra_args: Sequence[str] = (), timeout: int = 180) -> bytes:
         argv = ["glab", "api", "--hostname", self.host, "-X", method, endpoint, *extra_args]
-        result = self.run(argv, capture_output=True, check=False, timeout=timeout)
+        result = GP.run_glab_api(argv, method=method, run=self.run, timeout=timeout, text=False)
         if result.returncode != 0:
             detail = (result.stderr or result.stdout).decode(errors="replace").strip()
             raise MediaUploadError(stage, f"glab api {method} {endpoint} failed: {detail[:400]}")

@@ -151,7 +151,10 @@ _DELIVERY_STATE_MARKER_RE = re.compile(r"(?m)^##\s*交付模式|^\s*-\s*\*\*授�
 
 def is_terminal_status(status: str | None) -> bool:
     """判断 find-scheduler --owner-of 返回的 INDEX 状态是否已由 wrapup.py 置为终态。"""
-    return bool(status) and str(status).strip().lower().startswith(TERMINAL_INDEX_STATUS)
+    if not status:
+        return False
+    cleaned = str(status).strip().lstrip("*`_~").strip().lower()
+    return cleaned.startswith(TERMINAL_INDEX_STATUS)
 
 
 def default_task_id(origin: Mapping[str, Any]) -> str | None:
@@ -327,7 +330,15 @@ class Inbox:
         return self.run(list(argv), **kw)
 
     def api(self, path: str, method: str = "GET", *, env: Mapping[str, str] | None = None) -> Any:
-        result = self._exec(["glab", "api", "--hostname", self.host, "-X", method, path], env=env)
+        result = GP.run_glab_api(
+            ["glab", "api", "--hostname", self.host, "-X", method, path],
+            method=method,
+            run=self.run,
+            timeout=CMD_TIMEOUT_S,
+            env=env,
+            sleep_fn=self.sleep,
+            log_fn=log,
+        )
         if result.returncode != 0:
             raise InboxError(f"glab api {method} {path} failed: {result.stderr.strip()}")
         return json.loads(result.stdout) if result.stdout.strip() else None
@@ -1063,8 +1074,22 @@ class Inbox:
         words = self.words(body)
         return len(words) == 1 and words[0].lower() in commands
 
+    @staticmethod
+    def _body_has_question(body: str) -> bool:
+        """去掉飞书尾注和 URL 后，判断用户回复是否包含显式问号（区分纯确认与带疑问的追问）。"""
+        lines = body.rstrip().rsplit("\n", 1)
+        if len(lines) == 2 and lines[-1].strip() in FEISHU_SUFFIXES:
+            body = lines[0]
+        no_urls = re.sub(r"https?://\S+", "", body)
+        return "?" in no_urls or "？" in no_urls
+
+    @staticmethod
+    def _resume_stage_hint(resumed: str) -> str:
+        match = re.search(r"已改回「([^」]+)」", resumed)
+        return f"（已切回「{match.group(1)}」）" if match else ""
+
     def handle_go(self, url: str, repo: str, note: Mapping[str, Any], where: Mapping[str, Any],
-                  *, natural_flow: str | None = None) -> bool:
+                  *, natural_flow: str | None = None, resumed: str = "") -> bool:
         """`/go [模式] [补充说明]`、独立模式指令或 Jev 高把握识别的自然开工指令：切到交付，必要时登记发起 issue。"""
         user = note["author"]["username"]
         words = self.words(note["body"])
@@ -1125,7 +1150,18 @@ class Inbox:
         origin["mode"] = DELIVER
         self.promote_watched_active(url)
         save_state(self.state)
-        self.comment(where, f"@{user} 开始跑交付流程{'（debug 模式：普通开发角色保留单测，develop 部署后自动化验收，通过后提交 release MR）' if debug else ''}。{receipt}")
+        mode_hint = (
+            "（debug 模式：普通开发角色保留单测，develop 部署后自动化验收，通过后提交 release MR）"
+            if debug else ""
+        )
+        if resumed:
+            stage_hint = self._resume_stage_hint(resumed)
+            self.comment(
+                where,
+                f"@{user} 已收到确认，开始跑交付流程{mode_hint}{stage_hint}，完成后直接交卷。\n\n<!-- hwf-kind:record -->",
+            )
+        else:
+            self.comment(where, f"@{user} 开始跑交付流程{mode_hint}。{receipt}")
         return True
 
     def resume_stage(self, url: str, where: Mapping[str, Any]) -> str:
@@ -1196,8 +1232,8 @@ class Inbox:
         if authorized:
             if words and (words[0].lower() in GO_COMMANDS or
                           (len(words) <= 2 and "".join(words).lower() in DEBUG_WORDS)):
-                self.resume_stage(url, where)
-                return self.handle_go(url, repo, note, where)
+                resumed = self.resume_stage(url, where)
+                return self.handle_go(url, repo, note, where, resumed=resumed)
             if origin is not None and self.is_command(note["body"], RESET_COMMANDS):
                 return self.handle_reset(url, origin, note)
             if self.is_command(note["body"], frozenset(NOTIFY_COMMANDS)):
@@ -1205,15 +1241,22 @@ class Inbox:
             if words and not words[0].startswith("/") and self.mode_of(url) == CHAT:
                 natural_flow = self._detect_natural_go_flow(" ".join(words))
                 if natural_flow is not None:
-                    self.resume_stage(url, where)
-                    return self.handle_go(url, repo, note, where, natural_flow=natural_flow)
+                    resumed = self.resume_stage(url, where)
+                    return self.handle_go(url, repo, note, where, natural_flow=natural_flow, resumed=resumed)
         resumed = self.resume_stage(url, where) if authorized else ""
         receipt = self.deliver(
             repo, url, self.message(url, note, origin is not None, authorized=authorized) + resumed, self.mode_of(url)
         )
         if receipt is None:
             return False
-        self.comment(where, receipt)
+        if resumed and not self._body_has_question(str(note.get("body") or "")):
+            stage_hint = self._resume_stage_hint(resumed)
+            self.comment(
+                where,
+                f"@{author} 已收到确认并开始执行{stage_hint}，完成后直接交卷。\n\n<!-- hwf-kind:record -->",
+            )
+        else:
+            self.comment(where, receipt)
         return True
 
     def _detect_natural_go_flow(self, clean_body: str) -> str | None:

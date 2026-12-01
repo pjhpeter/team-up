@@ -60,6 +60,12 @@ class ExpiredDirsTest(unittest.TestCase):
     def test_missing_tmp_is_empty(self) -> None:
         self.assertEqual(CLEAN.expired_dirs(tempfile.gettempdir() + "/hwf-none", 10, self.now), [])
 
+    def test_archive_dir_is_never_expired_or_deleted(self) -> None:
+        self.make("archive", age_days=40)
+        with patch.object(CLEAN.DISCOVERY, "open_origin_tasks", return_value=frozenset({"origin-open"})):
+            names = [p.name for p in CLEAN.expired_dirs(self.repo, 10, self.now)]
+        self.assertNotIn("archive", names)
+
 
 class ExpiredWorktreesTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -288,6 +294,51 @@ class ExpiredWorktreesTest(unittest.TestCase):
             summary_lines = CLEAN.format_skipped_summary(real_skip)
             self.assertTrue(any("skipped worktrees (total=1): unsaved=1" in ln for ln in summary_lines))
             self.assertTrue(any("src/draft.ts" in ln for ln in summary_lines))
+
+    def test_closed_issue_expired_unpushed_worktree_exports_patch_and_reclaims(self) -> None:
+        # INDEX.md 中已标记 done 的 issue #100，若远端分支已被删（saved_ref=None）且 >= 14 天干净未占用：
+        # dry-run 允许回收但不写补丁；真实清理时先导出 patch 到 .hwf/tmp/archive/worktree-patches/ 再回收。
+        closed_old = self._make_wt("frontend-web-v1-100-old-branch", age_days=20)
+        closed_young = self._make_wt("frontend-web-v1-100-young", age_days=11)
+        unknown_old = self._make_wt("frontend-web-v1-999-unknown", age_days=20)
+        all_wts = [closed_old, closed_young, unknown_old]
+
+        def fake_list_wts(_path: str):
+            return [(str(self.repo), "h", "main", False)] + [(str(p), "a" * 40, "feat/x", False) for p in all_wts]
+
+        def fake_git(path: str, *args: str):
+            if args == ("rev-parse", "HEAD"):
+                return subprocess.CompletedProcess([], 0, "a" * 40 + "\n", "")
+            if args == ("merge-base", "HEAD", "origin/develop"):
+                return subprocess.CompletedProcess([], 0, "c" * 40 + "\n", "")
+            if args[0] == "format-patch":
+                return subprocess.CompletedProcess([], 0, "From aaa Mon Sep 17 00:00:00 2001\ndiff --git a/x b/x\n", "")
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        with (
+            patch.object(CLEAN.DISCOVERY, "open_origin_tasks", return_value=frozenset()),
+            patch.object(CLEAN._WR, "list_worktrees", side_effect=fake_list_wts),
+            patch.object(CLEAN._WR, "herdr", return_value={"result": {"panes": []}}),
+            patch.object(CLEAN._WR, "git", side_effect=fake_git),
+            patch.object(CLEAN._WR, "unsaved_reason", return_value=None),
+            patch.object(CLEAN._WR, "saved_ref", return_value=None),
+        ):
+            dry_rm, dry_skip = CLEAN.inspect_worktrees(str(self.repo), 10, self.now, strip_caches=False)
+            self.assertEqual([p for p, _ in dry_rm], [closed_old])
+            self.assertEqual(
+                {p: reason for p, reason, _ in dry_skip},
+                {closed_young: "head_not_in_remote", unknown_old: "head_not_in_remote"},
+            )
+            patch_dir = self.repo / ".hwf/tmp/archive/worktree-patches"
+            self.assertFalse(patch_dir.exists())
+
+            real_rm, real_skip = CLEAN.inspect_worktrees(str(self.repo), 10, self.now, strip_caches=True)
+            self.assertEqual([p for p, _ in real_rm], [closed_old])
+            self.assertEqual(len(real_skip), 2)
+            patches = list(patch_dir.glob("*.patch"))
+            self.assertEqual(len(patches), 1)
+            self.assertIn("frontend-web-v1-100-old-branch", patches[0].name)
+            self.assertIn("diff --git a/x b/x", patches[0].read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

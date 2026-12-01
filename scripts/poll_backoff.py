@@ -41,6 +41,15 @@ def is_transient_network_error(error: BaseException | str) -> bool:
     return transient_error_kind(error) is not None
 
 
+def is_pre_connect_network_error(error: BaseException | str) -> bool:
+    """判断错误是否发生在请求送达服务端之前（DNS 解析、TCP 建连、TLS 握手），非幂等写接口也可安全短重试。"""
+    kind = transient_error_kind(error)
+    if kind in ("dns-timeout", "tls-timeout", "conn-refused", "unreachable"):
+        return True
+    flat = " ".join(str(error).split())
+    return bool(re.search(r"\bdial\s+tcp\b", flat, re.I))
+
+
 def normalize_error_signature(error: BaseException | str) -> str:
     """把跨 URL 的同类瞬时网络错误折叠为同一签名，避免不同接口路径轮流触发刷屏。"""
     kind = transient_error_kind(error)

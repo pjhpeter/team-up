@@ -37,7 +37,10 @@ sys.modules[_WR_SPEC.name] = _WR
 _WR_SPEC.loader.exec_module(_WR)
 
 DEFAULT_DAYS = 10
+ARCHIVE_BACKUP_DAYS = 14
+PROTECTED_TMP_DIRS = frozenset({"archive"})
 MAX_MTIME_SCAN_FILES = 2000
+_ISSUE_TOKEN_RE = re.compile(r"(?:^|[-_])(?:issue-|i)?(\d{1,6})(?:$|[-_])", re.I)
 # 遍历任务证据与 worktree 修改时间时跳过重型依赖、构建缓存及解包大目录，并限制逐文件 stat 上限。
 SKIP_WALK_DIRS = frozenset({
     "node_modules", ".git", ".nuxt", ".output", ".pnpm-store", "dist", ".cache", ".turbo", ".vite", ".next",
@@ -156,7 +159,7 @@ def expired_dirs(repo: str, days: int, now: float) -> list[Path]:
     tmp = Path(repo) / DISCOVERY.INDEX_RELATIVE.parent
     if not tmp.is_dir():
         return []
-    keep = {row.task for row in DISCOVERY.active_rows(repo)}
+    keep = {row.task for row in DISCOVERY.active_rows(repo)} | PROTECTED_TMP_DIRS
     cutoff = now - days * 86400
     return sorted(
         entry for entry in tmp.iterdir()
@@ -216,6 +219,78 @@ def _active_sets_for_repo(repo_path: str) -> tuple[set[str], set[str]]:
     return tasks, iids
 
 
+def _closed_sets_for_repo(repo_path: str) -> tuple[set[str], set[str]]:
+    """收集仓库 INDEX 中已明确关闭/收尾的任务标识与 issue 编号（排除同名在途任务）。"""
+    try:
+        rows = DISCOVERY.read_index(repo_path)
+    except Exception:
+        return set(), set()
+    active_tasks, active_iids = _active_sets_for_repo(repo_path)
+    latest_by_task: dict[str, object] = {}
+    for row in rows:
+        latest_by_task[row.task] = row
+    closed_tasks = {
+        task for task, row in latest_by_task.items()
+        if not row.open and task not in active_tasks
+    }
+    closed_iids = {
+        m.group(1) for task in closed_tasks
+        if (m := re.search(r"-(\d+)$", task)) and m.group(1) not in active_iids
+    }
+    return closed_tasks, closed_iids
+
+
+def _matches_closed_issue(dir_name: str, closed_tasks: set[str], closed_iids: set[str]) -> bool:
+    for task in closed_tasks:
+        if dir_name == task or dir_name.startswith(f"{task}-"):
+            return True
+    for m in _ISSUE_TOKEN_RE.finditer(dir_name):
+        if m.group(1) in closed_iids:
+            return True
+    return False
+
+
+def _find_patch_base(wt_p: str) -> Optional[str]:
+    """为未推远端的历史实验工作树找到与远端主干的共同祖先提交。"""
+    for ref in ("origin/develop", "origin/main", "origin/master"):
+        res = _WR.git(wt_p, "merge-base", "HEAD", ref)
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    return None
+
+
+def _export_unpushed_patch(wt_p: str, wt_main_repo: str) -> Optional[Path]:
+    """将过期已关单工作树里未推远端的提交导出为二进制安全 patch 备份到 .hwf/tmp/archive/worktree-patches/。"""
+    base = _find_patch_base(wt_p)
+    if not base:
+        return None
+    head_res = _WR.git(wt_p, "rev-parse", "HEAD")
+    if head_res.returncode != 0 or not head_res.stdout.strip():
+        return None
+    head = head_res.stdout.strip()
+    fmt = _WR.git(wt_p, "format-patch", "--binary", "--stdout", f"{base}..HEAD")
+    if fmt.returncode != 0:
+        return None
+    content = fmt.stdout
+    if not content.strip():
+        # 仅含合并提交或净变更为空时，回退用 git diff --binary 留底，避免 format-patch 跳过合并提交导致失败。
+        diff = _WR.git(wt_p, "diff", "--binary", f"{base}..HEAD")
+        if diff.returncode != 0:
+            return None
+        content = diff.stdout or f"# empty net diff relative to {base} (HEAD={head})\n"
+    archive_dir = Path(wt_main_repo) / ".hwf/tmp/archive/worktree-patches"
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    safe_repo = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(wt_main_repo).name).strip("-") or "repo"
+    safe_wt = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(wt_p).name).strip("-") or "wt"
+    patch_path = archive_dir / f"{safe_repo}--{safe_wt}--{head[:10]}.patch"
+    tmp = patch_path.with_suffix(".patch.tmp")
+    tmp.write_text(content, encoding="utf-8")
+    tmp.replace(patch_path)
+    if not patch_path.is_file() or patch_path.stat().st_size == 0:
+        return None
+    return patch_path
+
+
 def inspect_worktrees(
     repo: str,
     days: int,
@@ -242,9 +317,12 @@ def inspect_worktrees(
         return [], [(root, "pane_list_failed", str(exc))]
 
     primary_tasks, primary_iids = _active_sets_for_repo(real_repo)
+    primary_closed_tasks, primary_closed_iids = _closed_sets_for_repo(real_repo)
     active_cache: dict[str, tuple[set[str], set[str]]] = {real_repo: (primary_tasks, primary_iids)}
+    closed_cache: dict[str, tuple[set[str], set[str]]] = {real_repo: (primary_closed_tasks, primary_closed_iids)}
     fetched_repos: dict[str, bool] = {}
     cutoff = now - days * 86400
+    archive_cutoff = now - max(days, ARCHIVE_BACKUP_DAYS) * 86400
     removable: dict[Path, str] = {}
     skipped: list[tuple[Path, str, str]] = []
 
@@ -257,7 +335,8 @@ def inspect_worktrees(
             if _matches_active_task(sub.name, primary_tasks, primary_iids):
                 skipped.append((sub, "active_task", "INDEX 仍登记为在途任务"))
                 continue
-            if latest_mtime(sub) >= cutoff:
+            sub_mtime = latest_mtime(sub)
+            if sub_mtime >= cutoff:
                 skipped.append((sub, "recent", f"未满 {days} 天"))
                 continue
             real_sub = os.path.realpath(sub)
@@ -279,7 +358,11 @@ def inspect_worktrees(
             if wt_main_repo not in active_cache:
                 wt_tasks, wt_iids = _active_sets_for_repo(wt_main_repo)
                 active_cache[wt_main_repo] = (wt_tasks | primary_tasks, wt_iids | primary_iids)
+            if wt_main_repo not in closed_cache:
+                wt_ctasks, wt_ciids = _closed_sets_for_repo(wt_main_repo)
+                closed_cache[wt_main_repo] = (wt_ctasks | primary_closed_tasks, wt_ciids | primary_closed_iids)
             repo_tasks, repo_iids = active_cache[wt_main_repo]
+            repo_ctasks, repo_ciids = closed_cache[wt_main_repo]
             if _matches_active_task(sub.name, repo_tasks, repo_iids):
                 skipped.append((sub, "active_task", "所属仓库 INDEX 仍登记为在途任务"))
                 continue
@@ -300,8 +383,13 @@ def inspect_worktrees(
             if not fetched_repos[wt_main_repo]:
                 skipped.append((sub, "fetch_failed", f"fetch origin 失败 ({wt_main_repo})"))
                 continue
+            is_closed_archived_candidate = (
+                sub_mtime < archive_cutoff
+                and _matches_closed_issue(sub.name, repo_ctasks, repo_ciids)
+            )
             blocker: Optional[tuple[str, str]] = None
             cache_targets: list[tuple[str, list[str]]] = []
+            archive_targets: list[tuple[str, str]] = []
             for wt_p, _ in sub_entries:
                 if _pane_uses_path(panes, wt_p):
                     blocker = ("pane_busy", "仍有窗格位于该目录")
@@ -309,25 +397,35 @@ def inspect_worktrees(
                 if has_unique_tmp_files(Path(wt_p), Path(wt_main_repo)):
                     blocker = ("unique_hwf_tmp", "目录内 .hwf/tmp 含主仓库不存在的独有文件")
                     break
-                if _WR.saved_ref(wt_p, "") is None:
-                    blocker = ("head_not_in_remote", "HEAD 尚未保存在 origin/*")
-                    break
                 reason = _WR.unsaved_reason(wt_p)
                 if reason is not None:
                     if reason == "有未跟踪文件":
                         only_cache, cache_paths, non_cache_samples = _classify_untracked_caches(wt_p)
                         if only_cache:
                             cache_targets.append((wt_p, cache_paths))
-                            continue
-                        detail = (
-                            f"{reason} ({', '.join(non_cache_samples)})"
-                            if non_cache_samples
-                            else reason
-                        )
-                        blocker = ("unsaved", detail)
+                        else:
+                            detail = (
+                                f"{reason} ({', '.join(non_cache_samples)})"
+                                if non_cache_samples
+                                else reason
+                            )
+                            blocker = ("unsaved", detail)
+                            break
                     else:
                         blocker = ("unsaved", reason)
-                    break
+                        break
+                if _WR.saved_ref(wt_p, "") is None:
+                    # 超过 14 天且确认关联 issue 已关闭的干净实验分支：导出 patch 备份后放行清理。
+                    if is_closed_archived_candidate and _find_patch_base(wt_p) is not None:
+                        archive_targets.append((wt_p, wt_main_repo))
+                    else:
+                        blocker = ("head_not_in_remote", "HEAD 尚未保存在 origin/*")
+                        break
+            if blocker is None and strip_caches and archive_targets:
+                for wt_p, archive_repo in archive_targets:
+                    if _export_unpushed_patch(wt_p, archive_repo) is None:
+                        blocker = ("archive_patch_failed", "未推提交导出 patch 备份失败，已保守留存")
+                        break
             if blocker is None and strip_caches and cache_targets:
                 for wt_p, cache_paths in cache_targets:
                     if not _strip_known_cache_paths(wt_p, cache_paths):

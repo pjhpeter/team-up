@@ -819,6 +819,7 @@ def _extract_usage_tokens(usage: Any) -> int:
 def _parse_omp_output(stdout: str, *, forbid_tools: bool) -> tuple[Optional[str], int, Optional[str]]:
     reply = ""
     usage = 0
+    last_turn_stop: Optional[str] = None
     for line in (stdout or "").splitlines():
         if not forbid_tools and not line.strip():
             continue
@@ -841,8 +842,15 @@ def _parse_omp_output(stdout: str, *, forbid_tools: bool) -> tuple[Optional[str]
                 if forbid_tools:
                     return None, 0, "invalid_event"
                 continue
-            if message.get("stopReason") not in (None, "stop"):
-                return None, 0, "interrupted_turn"
+            stop_reason = message.get("stopReason")
+            if forbid_tools:
+                if stop_reason not in (None, "stop"):
+                    return None, 0, "interrupted_turn"
+            else:
+                # 只读多轮分析时，中间调工具回合的 stopReason 为 toolUse，需放行直到最终 stop 回合
+                if stop_reason not in (None, "stop", "toolUse", "tool_use"):
+                    return None, 0, "interrupted_turn"
+            last_turn_stop = stop_reason if isinstance(stop_reason, str) else None
             content = message.get("content")
             if forbid_tools:
                 if not isinstance(content, list) or any(
@@ -855,7 +863,7 @@ def _parse_omp_output(stdout: str, *, forbid_tools: bool) -> tuple[Optional[str]
                 if any(not isinstance(t, str) for t in texts):
                     return None, 0, "invalid_event"
                 reply = "".join(texts)
-            else:
+            elif stop_reason in (None, "stop"):
                 parts = [
                     item.get("text", "")
                     for item in (content or [])
@@ -866,7 +874,11 @@ def _parse_omp_output(stdout: str, *, forbid_tools: bool) -> tuple[Optional[str]
             usage = _extract_usage_tokens(message.get("usage")) or usage
         elif not forbid_tools and etype == "message_end":
             message = ev.get("message")
-            if isinstance(message, dict) and message.get("role") == "assistant":
+            if (
+                isinstance(message, dict)
+                and message.get("role") == "assistant"
+                and message.get("stopReason") in (None, "stop")
+            ):
                 parts = [
                     item.get("text", "")
                     for item in (message.get("content") or [])
@@ -875,10 +887,62 @@ def _parse_omp_output(stdout: str, *, forbid_tools: bool) -> tuple[Optional[str]
                 if parts:
                     reply = "".join(parts)
                 usage = _extract_usage_tokens(message.get("usage")) or usage
+    # 最后一个回合仍停在工具调用且未收敛到 stop，说明会话在工具执行中途中断
+    if not forbid_tools and last_turn_stop in ("toolUse", "tool_use"):
+        return None, usage, "interrupted_turn"
     cleaned = reply.strip()
     if not cleaned:
         return None, usage, "empty_response"
     return cleaned, usage, None
+
+
+def describe_headless_failure(
+    tool: str,
+    stdout: str,
+    stderr: str = "",
+    returncode: int = 0,
+    parse_error: Optional[str] = None,
+) -> str:
+    """提取无头子进程失败诊断摘要（退出码、最后 stopReason/报错、stderr 尾部），便于定位故障。"""
+    parts: list[str] = [f"rc={returncode}"]
+    if parse_error:
+        parts.append(f"err={parse_error}")
+    last_stop = ""
+    last_err = ""
+    last_event = ""
+    for line in (stdout or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            ev = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if isinstance(ev.get("type"), str):
+            last_event = ev["type"]
+        msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+        sr = msg.get("stopReason") or ev.get("stopReason")
+        if isinstance(sr, str) and sr:
+            last_stop = sr
+        em = msg.get("errorMessage") or ev.get("errorMessage") or ev.get("error")
+        if isinstance(em, str) and em.strip():
+            last_err = em.strip()
+        elif isinstance(em, dict):
+            em_msg = em.get("message") or em.get("error")
+            if isinstance(em_msg, str) and em_msg.strip():
+                last_err = em_msg.strip()
+    if last_stop:
+        parts.append(f"stopReason={last_stop}")
+    elif last_event:
+        parts.append(f"lastEvent={last_event}")
+    if last_err:
+        parts.append(f"detail={last_err[:120]}")
+    stderr_tail = " ".join((stderr or "").strip().splitlines()[-3:]).strip()
+    if stderr_tail:
+        parts.append(f"stderr={stderr_tail[:140]}")
+    return ", ".join(parts)[:280]
 
 
 def _parse_claude_output(stdout: str, *, forbid_tools: bool) -> tuple[Optional[str], int, Optional[str]]:

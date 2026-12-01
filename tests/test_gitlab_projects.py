@@ -122,6 +122,108 @@ class GitLabProjectsTest(unittest.TestCase):
             self.assertEqual(persisted["backend/api-server"], str(code_root / "api-server"))
             self.assertEqual(persisted["team-b/service"], str(code_root / "team-b-service"))
 
+    def test_run_glab_api_retries_transient_errors_and_guards_post_idempotency(self) -> None:
+        sleeps: list[float] = []
+        logs: list[str] = []
+        calls = 0
+
+        def fake_get_dns(cmd, **kw):
+            nonlocal calls
+            calls += 1
+            if calls < 3:
+                return subprocess.CompletedProcess(
+                    cmd, 1, "", "Get https://git.example.com/api/v4/todos: dial tcp: lookup git.example.com: i/o timeout"
+                )
+            return subprocess.CompletedProcess(cmd, 0, "[]", "")
+
+        res = GP.run_glab_api(
+            ["glab", "api", "todos"],
+            method="GET",
+            run=fake_get_dns,
+            sleep_fn=sleeps.append,
+            log_fn=logs.append,
+        )
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(calls, 3)
+        self.assertEqual(sleeps, [3.0, 8.0])
+        self.assertEqual(len(logs), 2)
+
+        # 非瞬断 404 不重试
+        sleeps.clear()
+        calls = 0
+
+        def fake_404(cmd, **kw):
+            nonlocal calls
+            calls += 1
+            return subprocess.CompletedProcess(cmd, 1, "", "glab: 404 Not Found")
+
+        res_404 = GP.run_glab_api(
+            ["glab", "api", "projects/1/issues/999"],
+            method="GET",
+            run=fake_404,
+            sleep_fn=sleeps.append,
+        )
+        self.assertEqual(res_404.returncode, 1)
+        self.assertEqual(calls, 1)
+        self.assertEqual(sleeps, [])
+
+        # POST：建连前 DNS 超时可以重试；已发出后的 502 或进程超时绝不重试，避免重复评论/重复建单
+        sleeps.clear()
+        calls = 0
+
+        def fake_post_dns(cmd, **kw):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return subprocess.CompletedProcess(cmd, 1, "", "dial tcp: lookup git.example.com: i/o timeout")
+            return subprocess.CompletedProcess(cmd, 0, '{"id": 1}', "")
+
+        res_post = GP.run_glab_api(
+            ["glab", "api", "-X", "POST", "projects/1/issues/1/notes"],
+            method="POST",
+            run=fake_post_dns,
+            sleep_fn=sleeps.append,
+        )
+        self.assertEqual(res_post.returncode, 0)
+        self.assertEqual(calls, 2)
+        self.assertEqual(sleeps, [3.0])
+
+        sleeps.clear()
+        calls = 0
+
+        def fake_post_502(cmd, **kw):
+            nonlocal calls
+            calls += 1
+            return subprocess.CompletedProcess(cmd, 1, "", "glab: 502 Bad Gateway")
+
+        res_post_502 = GP.run_glab_api(
+            ["glab", "api", "-X", "POST", "projects/1/issues/1/notes"],
+            method="POST",
+            run=fake_post_502,
+            sleep_fn=sleeps.append,
+        )
+        self.assertEqual(res_post_502.returncode, 1)
+        self.assertEqual(calls, 1)
+        self.assertEqual(sleeps, [])
+
+        sleeps.clear()
+        calls = 0
+
+        def fake_post_timeout(cmd, **kw):
+            nonlocal calls
+            calls += 1
+            raise subprocess.TimeoutExpired(cmd, 60)
+
+        with self.assertRaises(subprocess.TimeoutExpired):
+            GP.run_glab_api(
+                ["glab", "api", "-X", "POST", "projects/1/issues/1/notes"],
+                method="POST",
+                run=fake_post_timeout,
+                sleep_fn=sleeps.append,
+            )
+        self.assertEqual(calls, 1)
+        self.assertEqual(sleeps, [])
+
 
 if __name__ == "__main__":
     unittest.main()

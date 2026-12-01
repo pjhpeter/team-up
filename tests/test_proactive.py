@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from urllib.parse import unquote
 
 SPEC = importlib.util.spec_from_file_location(
@@ -662,6 +663,55 @@ class ScoutTest(unittest.TestCase):
         self.assertNotIn("issue:frontend/web-v1#88", self.scout.state["gitlab"]["waiting"])
         self.assertIn("issue:frontend/web-v1#88", self.scout.state["judged"])
         self.assertTrue(any(r["key"] == "issue:frontend/web-v1#89" for r in self.records()))
+
+    def test_auto_analysis_prompt_and_readonly_multiturn_diagnostics(self) -> None:
+        ev = {
+            "kind": "gitlab_issue",
+            "title": "导出报错",
+            "url": "https://git.example/frontend/web-v1/-/issues/90",
+            "project": "frontend/web-v1",
+            "author": "pengjh",
+            "text": "点击按钮无反应",
+        }
+        auto_rules = [P.parse_rules(RULES_OBSERVE)[1]]
+        judgement = {"rules": [{"id": "R2", "hit": True, "why": "是本人问题"}]}
+        prompt = P.build_auto_analysis_prompt(ev, auto_rules, judgement, True)
+        self.assertIn("read/grep/glob", prompt)
+        self.assertNotIn("read/grep/find/ls", prompt)
+
+        multiturn_out = "\n".join([
+            json.dumps({
+                "type": "turn_end",
+                "message": {"stopReason": "toolUse", "content": [], "usage": {"totalTokens": 100}},
+            }),
+            json.dumps({"type": "tool_execution_start", "toolName": "read"}),
+            json.dumps({
+                "type": "turn_end",
+                "message": {"stopReason": "stop", "content": [{"type": "text", "text": "根因在 export.ts:42"}], "usage": {"totalTokens": 250}},
+            }),
+        ])
+        with patch.object(
+            self.scout,
+            "run",
+            return_value=subprocess.CompletedProcess(["omp"], 0, stdout=multiturn_out, stderr=""),
+        ):
+            reply = self.scout.ask_readonly_analysis(prompt, cwd=self.dir)
+        self.assertEqual(reply, "根因在 export.ts:42")
+
+        broken_out = json.dumps({
+            "type": "turn_end",
+            "message": {"stopReason": "toolUse", "content": [], "usage": {"totalTokens": 50}},
+        })
+        with patch.object(
+            self.scout,
+            "run",
+            return_value=subprocess.CompletedProcess(["omp"], 0, stdout=broken_out, stderr="upstream hang"),
+        ):
+            with self.assertRaises(P.ScoutError) as ctx:
+                self.scout.ask_readonly_analysis(prompt, cwd=self.dir)
+        self.assertIn("err=interrupted_turn", str(ctx.exception))
+        self.assertIn("stopReason=toolUse", str(ctx.exception))
+        self.assertIn("upstream hang", str(ctx.exception))
 
 
 if __name__ == "__main__":

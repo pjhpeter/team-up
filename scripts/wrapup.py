@@ -57,6 +57,7 @@ def _load(name: str, filename: str) -> Any:
 
 _FS = _load("find_scheduler", "find-scheduler.py")
 _MS = _load("member_start", "member-start.py")
+_GP = _load("gitlab_projects", "gitlab_projects.py")
 
 CLOSE_WAIT_S = 15
 MEMBER_NAME = re.compile(r"(i\d+|new)-[a-z0-9_-]+|delivery-(?!scheduler-)[a-z0-9_-]+")
@@ -90,7 +91,12 @@ def glab_api(host: str, method: str, path: str, *fields: str) -> Any:
     argv = ["glab", "api", "--hostname", host, "-X", method, path]
     for item in fields:
         argv += ["--raw-field", item]
-    result = run(argv, timeout=60)
+    result = _GP.run_glab_api(
+        argv,
+        method=method,
+        run=lambda cmd, **kw: run(cmd, timeout=int(kw.get("timeout", 60))),
+        timeout=60,
+    )
     if result.returncode != 0:
         raise WrapupError(f"glab api {method} {path} 失败：{result.stderr.strip() or result.stdout.strip()}")
     return json.loads(result.stdout) if result.stdout.strip() else {}
@@ -293,9 +299,8 @@ class Services:
 
 
 def stop_services(worktrees: Sequence[str], ports: Sequence[int], dry_run: bool) -> Services:
-    if not worktrees:
-        note = f"（未回读端口 {', '.join(map(str, ports))}）" if ports else ""
-        return Services(True, f"本任务没有 worktree，无需关闭{note}", "")
+    if not worktrees and not ports:
+        return Services(True, "本任务没有 worktree，无需关闭", "")
     args = [*worktrees, *(f"--port={p}" for p in ports)] + (["--dry-run"] if dry_run else [])
     result = run_script("stop-test-services.py", *args)
     out = result.stdout + result.stderr
@@ -572,15 +577,26 @@ def _recorded_in_state(
     return False
 
 
+def _explicitly_listed_in_state(sub: Path, real_sub: str, state_text: str) -> bool:
+    """检查 STATE.md / STATE-history.md 是否直接写出了该 worktree 路径或 `<仓库>/<目录>`。"""
+    if not state_text:
+        return False
+    tail = f"{sub.parent.name}/{sub.name}"
+    return real_sub in state_text or str(sub) in state_text or tail in state_text
+
+
 def task_worktrees(task: str, main_repo: Optional[str] = None, iid: Optional[str] = None) -> list[Worktree]:
     """查找本任务的工作树：
     1. `<worktree 根>/<仓库>/<任务标识>` 及 `<任务标识>-<用途>`（精确边界，不误匹配 proj-470）；
-    2. 归属主仓库树或在本任务 STATE.md 明确登记过的 `issue-<编号>` / `issue-<编号>-<用途>`；
-    3. 嵌套在上述目录内的子 worktree（如基线存证目录）。
+    2. 在本任务 STATE.md / STATE-history.md 显式登记过路径的 worktree 目录；
+    3. 归属主仓库树或已在 STATE.md 登记、目录名含精确单号边界（`issue-<编号>` / `*-<编号>-*` / `i<编号>-*`）的工作树；
+    4. 嵌套在上述目录内的子 worktree（如基线存证目录）。
     """
     root = worktree_root()
     state_text = _load_task_state_text(main_repo, task)
+    iid_token_re = re.compile(rf"(?:^|[-_])(?:issue-|i)?{re.escape(iid)}(?:$|[-_])", re.I) if iid else None
     task_candidates: list[tuple[str, bool]] = []
+    seen_candidates: set[str] = set()
     if root.is_dir():
         for repo_dir in sorted(root.iterdir()):
             if not repo_dir.is_dir():
@@ -589,10 +605,18 @@ def task_worktrees(task: str, main_repo: Optional[str] = None, iid: Optional[str
                 if not sub.is_dir():
                     continue
                 name = sub.name
+                real_sub = os.path.realpath(sub)
+                if real_sub in seen_candidates:
+                    continue
                 if name == task or name.startswith(f"{task}-"):
-                    task_candidates.append((os.path.realpath(sub), False))
-                elif iid and (name == f"issue-{iid}" or name.startswith(f"issue-{iid}-")):
-                    task_candidates.append((os.path.realpath(sub), True))
+                    seen_candidates.add(real_sub)
+                    task_candidates.append((real_sub, False))
+                elif _explicitly_listed_in_state(sub, real_sub, state_text):
+                    seen_candidates.add(real_sub)
+                    task_candidates.append((real_sub, False))
+                elif iid_token_re and iid_token_re.search(name):
+                    seen_candidates.add(real_sub)
+                    task_candidates.append((real_sub, True))
 
     accepted_tops: list[str] = []
     entries_by_top: list[tuple[str, str, list[tuple[str, str, Optional[str], bool]]]] = []
@@ -650,9 +674,13 @@ def shipped(path: str, ref: str) -> bool:
 
 
 def saved_ref(path: str, release: str) -> Optional[str]:
-    """返回保存了 HEAD 的远端分支：先认 release/main（含按内容 cherry-pick 进去的），再认任意远端分支。"""
-    refs = ([release] if release else []) + ["main"]
+    """返回保存了 HEAD 的远端分支：先认 release/main/develop/master（含按内容 cherry-pick 进去的），再认任意远端分支。"""
+    refs = ([release] if release else []) + ["main", "develop", "master"]
+    seen: set[str] = set()
     for ref in refs:
+        if ref in seen:
+            continue
+        seen.add(ref)
         if shipped(path, f"origin/{ref}"):
             return f"origin/{ref}"
     remote = git(path, "branch", "-r", "--contains", "HEAD", "--format=%(refname:short)").stdout.split()
@@ -770,12 +798,52 @@ def post_note(issue: Issue, body: str) -> str:
     return f"{issue.url}#note_{note_id}"
 
 
+_TOP_BLOCK_RE = re.compile(r"(<!--\s*hwf:top[^>]*-->)\n?(.*?)\n?(<!--\s*/hwf:top\s*-->)", re.S)
+_TOP_FIELDS = ("通知模式", "当前阶段", "下一动作", "待用户事项", "最近用户通知")
+
+
 def append_state(repo: str, task: str, body: str, link: str) -> None:
     path = Path(repo) / ".hwf/tmp" / task / "STATE.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y-%m-%d %H:%M:%S")
     with path.open("a", encoding="utf-8") as handle:
         handle.write(f"\n## 收尾回执（{stamp}）\n\n{body}\n\n- 回执评论：{link}\n")
+
+
+def update_state_top_closed(repo: str, task: str, status: str) -> bool:
+    """收尾通过后同步改写 STATE.md 顶部 hwf:top 区块，清掉残留的待上线阶段与待用户事项。"""
+    path = Path(repo) / ".hwf/tmp" / task / "STATE.md"
+    if not path.is_file():
+        return False
+    text = path.read_text(encoding="utf-8")
+    match = _TOP_BLOCK_RE.search(text)
+    if not match:
+        return False
+    open_tag, inner, close_tag = match.group(1), match.group(2), match.group(3)
+    fields: dict[str, str] = {}
+    extra_keys: list[str] = []
+    for line in inner.splitlines():
+        m = re.match(r"-\s*([^：]+)：(.*)", line)
+        if not m:
+            continue
+        key = m.group(1).strip()
+        fields[key] = m.group(2).strip()
+        if key not in _TOP_FIELDS:
+            extra_keys.append(key)
+    flat_status = " ".join(status.split())
+    stage_val = f"已收尾：{flat_status}"
+    if len(stage_val) > 80:
+        stage_val = stage_val[:79] + "…"
+    fields["当前阶段"] = stage_val
+    fields["下一动作"] = "无"
+    fields["待用户事项"] = "无"
+    ordered_keys = [*_TOP_FIELDS, *extra_keys]
+    block = "\n".join([open_tag, *(f"- {k}：{fields.get(k, '')}" for k in ordered_keys), close_tag])
+    updated = text[:match.start()] + block + text[match.end():]
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(updated, encoding="utf-8")
+    tmp.replace(path)
+    return True
 
 
 def write_index_status(repo: str, task: str, scheduler: str, status: str) -> None:
@@ -866,7 +934,7 @@ def wrapup(opts: argparse.Namespace) -> int:
           + (f"；保留 {'、'.join(members.kept)}" if members.kept else "")
           + (f"（调度者还有未收尾任务 {', '.join(r.task for r in siblings)}，只关 i{issue.iid}-*）" if siblings else ""))
     problems += [f"成员：{p}" for p in members.problems]
-    if members.closed and not opts.dry_run and paths:
+    if members.closed and not opts.dry_run and (paths or opts.port):
         again = stop_services(paths, opts.port, False)
         print(again.output.rstrip())
         if not again.ok:
@@ -940,7 +1008,9 @@ def wrapup(opts: argparse.Namespace) -> int:
         print("收尾未完成，INDEX 未改。按 ~/.hwf/protocol/communication.md「需要用户确认」把残留告诉用户：\n- " + "\n- ".join(problems))
         return 1
     write_index_status(repo, opts.task, scheduler, opts.status)
-    print(f"7. INDEX 已改为：{opts.status}")
+    state_synced = update_state_top_closed(repo, opts.task, opts.status)
+    suffix = "（已同步更新 STATE.md 顶部状态）" if state_synced else ""
+    print(f"7. INDEX 已改为：{opts.status}{suffix}")
     return 0
 
 

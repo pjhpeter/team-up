@@ -56,7 +56,7 @@
 - *(显式 `debug` 模式免验收卡与整项代码评审，但仍须补先红后绿有效单测并由独立 `test` 真机验收。)*
 
 ### 门槛 3：真实环境真机验收铁证 + 交由用户本人最终验收（验靶子）
-- 代码合入 `develop` 并等对应部署流水线成功后，由独立 `test` 到项目默认 `smoke` 站点按已确认验收清单逐条实测（涉及桌面原生能力用连接 `develop` 的测试客户端；仅改动会不可逆污染共享测试库或桌面原生能力才先在本 worktree 起独立本地服务验收）。
+- 代码合入 `develop` 后，统一用 `python3 ~/.hwf/scripts/wait-pipeline.py --repo <主仓库> --ref <分支>` 等待部署流水线成功（内置内网 DNS/TLS 抖动自动短重试，不再手写裸 `glab api` 轮询循环），随后由独立 `test` 到项目默认 `smoke` 站点按已确认验收清单逐条实测（涉及桌面原生能力用连接 `develop` 的测试客户端；仅改动会不可逆污染共享测试库或桌面原生能力才先在本 worktree 起独立本地服务验收）。
 - **逐条对账与录屏**：前端/客户端交互验收项必须交付「操作前 → 操作 → 可观测结果」的完整 `.mp4` 过程录屏，经 `upload-media.py create` 上传并由你用 `upload-media.py check` 核验可访问。**界面布局/文案回改后，改前旧录屏自动作废必须重录**。纯后端无页面项交付接口实测与单测证据；外部沙盒固有上限自动降级为契约核对 + 定向单测 + 夹具录屏并如实注明边界。
 - 交卷用 `task-record.py note --kind delivery-done`，在折叠区外直接贴出逐条「验收标准对账表」（含播放器 `markdown`、起止时间段、`/-/project/<数字ID>/uploads/...` 裸直链或免录原因）和待合 `main` MR 裸链接，**由用户本人亲自对照清单验收，再决定合 `main` 与关单**。
 
@@ -117,7 +117,7 @@
   - 收取原文：`python3 ~/.hwf/scripts/member-settle.py <成员> <落盘路径>`（校验 `finished: yes` 且非折行 `screen`）。
   - 释放空闲成员：`python3 ~/.hwf/scripts/member-release.py --issue <编号> --all-idle`。
 - **测试、红线与收尾**：
-  - 领/还测试号：`test-account.py claim --repo <仓库> --task <任务> --issue <编号> ...` / `release --task <任务> [--account <账号>]`；红线预检：`semantic-lint.py --repo <worktree> --base <基准分支> --json`；媒体上传与核验：`upload-media.py create --repo <仓库> --file <文件>` / `check [--repo <仓库>] <URL>...`；版本同源校验：`task-record.py release-check`。
+  - 领/还测试号：`test-account.py claim --repo <仓库> --task <任务> --issue <编号> ...` / `release --task <任务> [--account <账号>]`；等待部署流水线：`wait-pipeline.py --repo <仓库> --ref <分支> [--sha <提交>] [--job <作业名>]`；红线预检：`semantic-lint.py --repo <worktree> --base <基准分支> --json`；媒体上传与核验：`upload-media.py create --repo <仓库> --file <文件>` / `check [--repo <仓库>] <URL>...`；版本同源校验：`task-record.py release-check`。
   - 清理服务与整项收尾：`stop-test-services.py <worktree>...`（也兼容 `--repo <worktree>`）→ `wrapup.py`（仅用户明确说关单才加 `--close-request <用户评论链接>`）。
 - **终态/阻塞通知**：需要用户介入或整项交卷时，先向 `https://ntfy.sh/pjh-herdr-task` 发通知并核验 2xx，再停下等待。进行中且 `待用户事项：无` 时，严禁零活跃成员、零后台等待静默结束回合。
 

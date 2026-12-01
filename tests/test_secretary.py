@@ -780,7 +780,8 @@ class SecretaryTest(unittest.TestCase):
         f_cands_explicit, _, _ = self.sec._prepare_routing_candidates("帮我看下 #466 之前的结论", candidates, None, recent)
         self.assertIn(466, [c["iid"] for c in f_cands_explicit])
 
-        # 3. 阈值微调到 0.76 后：0.78 命中 Jev 直转，0.72 回退 omp；且 auth_now 低于 0.85 仍强制降级 analyze。
+        # 3. 动态读取已生效的直转阈值：略高于阈值命中 Jev 直转，略低于阈值回退 omp；且 auth_now 低于 0.85 仍强制降级 analyze。
+        fast_min = SEC._JG.threshold_of("secretary_fast_relay_min", 0.72, self.home)
         captured_payloads: list[dict] = []
 
         def make_jev(action_p: float, target_p: float, mode: str = "analyze", auth_p: float = 0.2):
@@ -798,7 +799,9 @@ class SecretaryTest(unittest.TestCase):
                 }
             return SEC._JC.JevClient({"api_key": "ts-test"}, transport=transport, sleep_fn=lambda _: None)
 
-        self.sec.jev = make_jev(0.78, 0.78, mode="deliver", auth_p=0.80)
+        above = min(0.99, round(fast_min + 0.02, 2))
+        below = max(0.01, round(fast_min - 0.04, 2))
+        self.sec.jev = make_jev(above, above, mode="deliver", auth_p=0.80)
         res = self.sec.classify_intent("支付卡失败弹窗继续按刚才方案看下", candidates=candidates, recent=recent)
         self.assertIsNotNone(res)
         self.assertEqual(res["action"], "relay")
@@ -806,8 +809,8 @@ class SecretaryTest(unittest.TestCase):
         # auth_now=0.80 < 0.85 红线，必须降级为 analyze 保护不开工红线
         self.assertEqual(res["mode"], "analyze")
 
-        # 0.72 低于 0.76 门槛，应回退 omp
-        self.sec.jev = make_jev(0.72, 0.72)
+        # 低于当前 fast_min 门槛时，应回退 omp
+        self.sec.jev = make_jev(below, below)
         self.w.respond({"action": "clarify", "issue": None, "mode": "analyze", "reply": "请问指哪个？", "reference": "none", "evidence": ""})
         res_low = self.sec.classify_intent("支付卡失败弹窗怎么样了", candidates=candidates, recent=recent)
         self.assertIsNotNone(res_low)

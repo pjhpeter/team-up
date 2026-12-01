@@ -233,8 +233,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     raw_targets = [*args.worktrees, *args.extra_worktrees]
-    if not raw_targets:
-        parser.error("至少提供一个 worktree 路径（位置参数或 --repo / --worktree）")
+    if not raw_targets and not args.port:
+        parser.error("至少提供一个 worktree 路径（位置参数或 --repo / --worktree）或 --port 端口")
 
     roots = []
     for raw in raw_targets:

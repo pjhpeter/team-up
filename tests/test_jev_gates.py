@@ -308,11 +308,21 @@ class JevGatesTests(unittest.TestCase):
 
     def test_repo_jev_gates_json_has_tuned_secretary_fast_relay_and_locked_auth_redline(self) -> None:
         repo_home = Path(__file__).resolve().parents[1]
-        self.assertAlmostEqual(JG.threshold_of("secretary_fast_relay_min", 0.0, repo_home), 0.76)
-        self.assertAlmostEqual(JG.threshold_of("secretary_auth_now_min", 0.0, repo_home), 0.85)
         cfg = JG.load_gates_config(repo_home)
+        # 非保护阈值允许随周期复盘在合法边界内自动演进，避免硬编码单值导致自动回滚
+        fast_cfg = cfg["thresholds"]["secretary_fast_relay_min"]
+        fast_val = JG.threshold_of("secretary_fast_relay_min", 0.0, repo_home)
+        self.assertGreaterEqual(fast_val, float(fast_cfg["min"]))
+        self.assertLessEqual(fast_val, float(fast_cfg["max"]))
+        self.assertLess(fast_val, 0.8)
+        self.assertAlmostEqual(JG.threshold_of("secretary_auth_now_min", 0.0, repo_home), 0.85)
         self.assertTrue(cfg["thresholds"]["secretary_auth_now_min"]["protected"])
-        self.assertFalse(cfg["thresholds"]["secretary_fast_relay_min"]["protected"])
+        self.assertFalse(fast_cfg["protected"])
+        g4_by_id = {r["rule_id"]: r for r in cfg["gate4_semantic_lint"]}
+        non_en = g4_by_id["non_english_runtime_log"]
+        self.assertFalse(non_en["protected"])
+        self.assertGreaterEqual(float(non_en["threshold"]), 0.65)
+        self.assertLessEqual(float(non_en["threshold"]), 0.85)
         g4_by_id = {r["rule_id"]: r for r in cfg["gate4_semantic_lint"]}
         remote = g4_by_id["remote_exec"]
         self.assertEqual(remote["severity"], "critical")

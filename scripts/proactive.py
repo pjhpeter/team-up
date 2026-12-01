@@ -230,14 +230,24 @@ def rule_text(r: Mapping[str, Any]) -> str:
 class ReadOnlyGitLab:
     """只发 GET 的 GitLab 客户端：扫描阶段与 observe 档严格只读。"""
 
-    def __init__(self, host: str, run: Runner = subprocess.run) -> None:
-        self.host, self.run = host, run
+    def __init__(self, host: str, run: Runner = subprocess.run, sleep_fn: Callable[[float], None] = time.sleep) -> None:
+        self.host, self.run, self.sleep_fn = host, run, sleep_fn
 
     def text(self, path: str, *, env: Optional[Mapping[str, str]] = None) -> str:
-        kw: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 30, "check": False}
-        if env is not None:
-            kw["env"] = dict(env)
-        r = self.run(["glab", "api", "--hostname", self.host, "-X", "GET", path], **kw)
+        try:
+            r = GP.run_glab_api(
+                ["glab", "api", "--hostname", self.host, "-X", "GET", path],
+                method="GET",
+                run=self.run,
+                timeout=30,
+                env=env,
+                sleep_fn=self.sleep_fn,
+                log_fn=log,
+            )
+        except subprocess.TimeoutExpired as e:
+            raise ScoutError(f"glab api GET {path} timed out after 30s", retryable=True) from e
+        except OSError as e:
+            raise ScoutError(f"glab api GET {path} failed to start: {e}", retryable=True) from e
         if r.returncode != 0:
             raise ScoutError(f"glab api GET {path} failed: {(r.stderr or '').strip()[:200]}")
         return r.stdout or ""
@@ -250,14 +260,18 @@ class ReadOnlyGitLab:
 class GitLabWriter:
     """仅在 auto 档写回只读分析评论时使用，不改代码、不关单、不开 MR。"""
 
-    def __init__(self, host: str, run: Runner = subprocess.run) -> None:
-        self.host, self.run = host, run
+    def __init__(self, host: str, run: Runner = subprocess.run, sleep_fn: Callable[[float], None] = time.sleep) -> None:
+        self.host, self.run, self.sleep_fn = host, run, sleep_fn
 
     def post_note(self, path: str, field: str, body: str) -> dict[str, Any]:
         try:
-            r = self.run(
+            r = GP.run_glab_api(
                 ["glab", "api", "--hostname", self.host, "-X", "POST", path, "-f", f"{field}={body}"],
-                capture_output=True, text=True, timeout=30, check=False,
+                method="POST",
+                run=self.run,
+                timeout=30,
+                sleep_fn=self.sleep_fn,
+                log_fn=log,
             )
         except subprocess.TimeoutExpired as e:
             raise ScoutError(f"glab api POST {path} timed out after 30s", retryable=True) from e
@@ -1071,9 +1085,11 @@ class Scout:
             raise ScoutError(f"{tool} exited {r.returncode}: {(r.stderr or r.stdout or '').strip()[:200]}")
         text, usage, err = RC.parse_headless_output(tool, r.stdout or "", mode="no_tools", forbid_tools=False)
         if err == "interrupted_turn":
-            raise ScoutError(f"{tool} ended abnormally")
+            detail = RC.describe_headless_failure(tool, r.stdout or "", r.stderr or "", r.returncode, err)
+            raise ScoutError(f"{tool} ended abnormally ({detail})")
         if not text:
-            raise ScoutError(f"{tool} returned no assistant text")
+            detail = RC.describe_headless_failure(tool, r.stdout or "", r.stderr or "", r.returncode, err)
+            raise ScoutError(f"{tool} returned no assistant text ({detail})")
         self.last_usage = usage
         return text
 
@@ -1112,9 +1128,11 @@ class Scout:
             )
         text, _usage, err = RC.parse_headless_output(tool, r.stdout or "", mode="readonly", forbid_tools=False)
         if err == "interrupted_turn":
-            raise ScoutError(f"readonly {tool} ended abnormally", retryable=True)
+            detail = RC.describe_headless_failure(tool, r.stdout or "", r.stderr or "", r.returncode, err)
+            raise ScoutError(f"readonly {tool} ended abnormally ({detail})", retryable=True)
         if not text:
-            raise ScoutError(f"readonly {tool} returned no assistant text", retryable=True)
+            detail = RC.describe_headless_failure(tool, r.stdout or "", r.stderr or "", r.returncode, err)
+            raise ScoutError(f"readonly {tool} returned no assistant text ({detail})", retryable=True)
         return text
 
     def record(self, ev: Mapping[str, Any], rules: Sequence[Mapping[str, Any]], verdict: str,
@@ -1220,7 +1238,7 @@ def build_auto_analysis_prompt(
 ) -> str:
     rules_block = "\n\n".join(rule_text(r) for r in auto_rules)
     repo_note = (
-        "当前工作目录就是该项目代码仓库，请用 read/grep/find/ls 定位相关文件、调用链和可能根因。"
+        "当前工作目录就是该项目代码仓库，请用 read/grep/glob 定位相关文件、调用链和可能根因。"
         if has_local_repo
         else "当前未能读取到本地源码仓，请仅基于事件内容与日志给出排查结论，并在开头注明未访问本地源码。"
     )

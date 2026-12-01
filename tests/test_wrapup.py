@@ -630,6 +630,49 @@ class WrapupTest(Case):
         self.assertIsNotNone(found)
         self.assertEqual(found["id"], 90)
 
+    def test_wrapup_syncs_state_top_block_claims_new_worktree_and_checks_explicit_port(self) -> None:
+        state_md = Path(self.repo, f".hwf/tmp/{TASK}/STATE.md")
+        state_md.parent.mkdir(parents=True, exist_ok=True)
+        # 新命名 <repo>-<iid>-* 与 STATE 中显式列出的独立 worktree 均应被认领；470 不能被误伤
+        new_wt = self.git.add(f"{self.wt}/frontend-proj-47-fix", branch="fix/issue-47-ui", **{"in": {"origin/develop"}})
+        explicit_wt = self.git.add(f"{self.wt}/custom-hotfix-dir", branch="hotfix/misc", **{"in": {"origin/main"}})
+        other_issue_wt = self.git.add(f"{self.wt}/frontend-proj-470-other", branch="feat/issue-470", **{"in": {"origin/main"}})
+        state_md.write_text(
+            "<!-- hwf:top -->\n"
+            f"- 任务：`{TASK}`\n"
+            f"- 发起 issue：{ISSUE}\n"
+            "- 当前阶段：开发中\n"
+            "- 下一动作：等待评审\n"
+            "- 待用户事项：合并 MR\n"
+            "<!-- /hwf:top -->\n"
+            f"- 附加目录：`{explicit_wt}`\n",
+            encoding="utf-8",
+        )
+        code, out = self.run_wrapup(FakeHerdr([agent(SCHED, "w1:pS")]), "--port", "4173")
+        self.assertEqual(code, 0, out)
+        self.assertIn(new_wt, self.git.removed)
+        self.assertIn(explicit_wt, self.git.removed)
+        self.assertIn(other_issue_wt, self.git.trees)
+        updated_state = state_md.read_text(encoding="utf-8")
+        self.assertIn("- 当前阶段：已收尾：done（已上线）", updated_state)
+        self.assertIn("- 下一动作：无", updated_state)
+        self.assertIn("- 待用户事项：无", updated_state)
+        self.assertIn(f"- 任务：`{TASK}`", updated_state)
+
+    def test_wrapup_checks_explicit_port_even_when_no_worktrees(self) -> None:
+        # 没有任何 task worktree 时，只传 --port 仍应调用 stop-test-services.py 检查端口
+        code, out = self.run_wrapup(FakeHerdr([agent(SCHED, "w1:pS")]), "--port", "4199")
+        self.assertEqual(code, 0, out)
+        stop_calls = [call for call in self.scripts if call[0] == "stop-test-services.py"]
+        self.assertTrue(stop_calls)
+        self.assertTrue(any("--port=4199" in call for call in stop_calls))
+
+    def test_saved_ref_accepts_origin_develop_and_master_patch_matches(self) -> None:
+        dev_wt = self.git.add(f"{self.wt}/proj-47-dev", branch="feat/47", cherry_in={"origin/develop"})
+        master_wt = self.git.add(f"{self.wt}/proj-47-master", branch="feat/47-m", **{"in": {"origin/master"}})
+        self.assertEqual(WR.saved_ref(dev_wt, release=None), "origin/develop")
+        self.assertEqual(WR.saved_ref(master_wt, release=None), "origin/master")
+
 
 if __name__ == "__main__":
     unittest.main()

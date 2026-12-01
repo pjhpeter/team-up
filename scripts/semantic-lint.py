@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from typing import Any, Mapping, Optional, Sequence
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
@@ -273,14 +276,107 @@ def filter_diff(raw_diff: str, max_chars: int = MAX_DIFF_CHARS) -> tuple[str, in
     return joined, files_kept
 
 
-def collect_git_diff(repo: Path, base: Optional[str], head: Optional[str]) -> str:
+MAX_CACHE_ENTRIES = 2000
+
+
+def _rule_signature(rule: RuleSpec) -> str:
+    raw = json.dumps(
+        {
+            "rule_id": rule.rule_id,
+            "severity": rule.severity,
+            "scope": rule.scope,
+            "added_only": rule.added_only,
+            "instructions_en": rule.instructions_en,
+            "true_en": rule.true_en,
+            "false_en": rule.false_en,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _cache_entry_key(rule_sig: str, rendered_text: str) -> str:
+    h = hashlib.sha256()
+    h.update(rule_sig.encode("utf-8"))
+    h.update(b"\n")
+    h.update(rendered_text.encode("utf-8"))
+    return h.hexdigest()[:32]
+
+
+def _load_lint_cache(cache_path: Optional[Path]) -> dict[str, dict[str, Any]]:
+    if cache_path is None or not cache_path.is_file():
+        return {}
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    entries = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(entries, dict):
+        return {}
+    return {
+        str(k): v
+        for k, v in entries.items()
+        if isinstance(v, dict) and isinstance(v.get("prob"), (int, float))
+    }
+
+
+def _save_lint_cache(cache_path: Optional[Path], entries: Mapping[str, Mapping[str, Any]]) -> None:
+    if cache_path is None:
+        return
+    items = sorted(
+        entries.items(),
+        key=lambda kv: float(kv[1].get("cached_at") or 0.0),
+        reverse=True,
+    )[:MAX_CACHE_ENTRIES]
+    payload = {
+        "version": 1,
+        "updated_at": time.time(),
+        "entries": dict(items),
+    }
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_path.with_name(f"{cache_path.name}.tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+        tmp.replace(cache_path)
+    except OSError:
+        pass
+
+
+def collect_git_diff(
+    repo: Path,
+    base: Optional[str],
+    head: Optional[str],
+    *,
+    since_sha: Optional[str] = None,
+) -> str:
+    inc_paths: Optional[list[str]] = None
+    if since_sha:
+        head_ref = head or "HEAD"
+        inc_proc = subprocess.run(
+            ["git", "-C", str(repo), "diff", "--name-only", f"{since_sha}..{head_ref}"],
+            capture_output=True,
+            text=True,
+        )
+        if inc_proc.returncode != 0:
+            raise RuntimeError(inc_proc.stderr.strip() or f"git diff --name-only {since_sha}..{head_ref} failed")
+        inc_paths = [ln.strip() for ln in inc_proc.stdout.splitlines() if ln.strip()]
+        if not inc_paths:
+            return ""
+
     if base:
         target = f"{base}...{head or 'HEAD'}"
         cmd = ["git", "-C", str(repo), "diff", "--unified=3", target]
+        if inc_paths is not None:
+            cmd.extend(["--", *inc_paths])
     elif head:
         cmd = ["git", "-C", str(repo), "show", "--format=", "--unified=3", head]
+        if inc_paths is not None:
+            cmd.extend(["--", *inc_paths])
     else:
         cmd = ["git", "-C", str(repo), "diff", "--unified=3", "HEAD"]
+        if inc_paths is not None:
+            cmd.extend(["--", *inc_paths])
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or f"git diff failed with exit {proc.returncode}")
@@ -301,6 +397,7 @@ def run_semantic_lint(
     jev: Optional[JC.JevClient] = None,
     hwf_home: Path = JG.HWF_HOME,
     state_dir: Optional[Path] = None,
+    cache_path: Optional[Path] = None,
 ) -> dict[str, Any]:
     parsed_files = parse_diff_files(diff_text)
     files_count = sum(1 for df in parsed_files if not df.is_lockfile)
@@ -309,6 +406,10 @@ def run_semantic_lint(
         return {
             "status": "clean",
             "files_checked": 0,
+            "files_scanned": 0,
+            "files_cached": 0,
+            "cache_hits": 0,
+            "input_tokens": 0,
             "threshold": reported_thr,
             "critical": [],
             "advisory": [],
@@ -319,6 +420,10 @@ def run_semantic_lint(
         return {
             "status": "clean",
             "files_checked": files_count,
+            "files_scanned": 0,
+            "files_cached": 0,
+            "cache_hits": 0,
+            "input_tokens": 0,
             "threshold": reported_thr,
             "critical": [],
             "advisory": [],
@@ -330,63 +435,119 @@ def run_semantic_lint(
         if df.is_lockfile
     )
 
-    # 按实际送检的文件片段集合并规则，既严格落实每条规则的作用域与新增行边界，又避免重复请求
+    cache_entries = _load_lint_cache(cache_path)
+    rule_sigs = {rule.rule_id: _rule_signature(rule) for rule in rules}
+    scores: dict[str, float] = {rule.rule_id: 0.0 for rule in rules}
+    peak_files: dict[str, list[str]] = {}
+    evaluated_ids: set[str] = set()
+
+    # 按实际未命中缓存的文件片段集合并规则，既严格落实作用域与新增行边界，又避免重复烧 token
     grouped: dict[tuple[tuple[str, str], ...], list[RuleSpec]] = {}
     rule_rendered: dict[str, dict[str, str]] = {}
+    rule_file_ckeys: dict[str, dict[str, str]] = {}
+    scoped_paths: set[str] = set()
+    scanned_paths: set[str] = set()
+    cache_hits = 0
+
     for rule in rules:
-        rendered_items: list[tuple[str, str]] = []
+        uncached_items: list[tuple[str, str]] = []
+        rendered_map: dict[str, str] = {}
+        ckey_map: dict[str, str] = {}
+        r_sig = rule_sigs[rule.rule_id]
         for df in parsed_files:
             if not matches_scope(df, rule.scope):
                 continue
             rendered_text = render_file_diff(df, added_only=rule.added_only)
-            if rendered_text.strip():
-                rendered_items.append((df.path, rendered_text))
-        if not rendered_items:
-            continue
-        key = tuple(rendered_items)
-        grouped.setdefault(key, []).append(rule)
-        rule_rendered[rule.rule_id] = dict(rendered_items)
+            if not rendered_text.strip():
+                continue
+            scoped_paths.add(df.path)
+            rendered_map[df.path] = rendered_text
+            ckey = _cache_entry_key(r_sig, rendered_text)
+            ckey_map[df.path] = ckey
+            cached = cache_entries.get(ckey) if cache_path is not None else None
+            if cached is not None:
+                cache_hits += 1
+                evaluated_ids.add(rule.rule_id)
+                cprob = round(float(cached["prob"]), 4)
+                if cprob > scores[rule.rule_id] or rule.rule_id not in peak_files:
+                    scores[rule.rule_id] = cprob
+                    peak_files[rule.rule_id] = [df.path]
+                continue
+            uncached_items.append((df.path, rendered_text))
+            scanned_paths.add(df.path)
+        rule_rendered[rule.rule_id] = rendered_map
+        rule_file_ckeys[rule.rule_id] = ckey_map
+        if uncached_items:
+            key = tuple(uncached_items)
+            grouped.setdefault(key, []).append(rule)
 
-    if not grouped:
+    if not grouped and cache_hits == 0:
         return {
             "status": "clean",
             "files_checked": files_count,
+            "files_scanned": 0,
+            "files_cached": 0,
+            "cache_hits": 0,
+            "input_tokens": 0,
             "threshold": reported_thr,
             "critical": [],
             "advisory": [],
         }
 
-    client = jev if jev is not None else JC.default_client()
-    scores: dict[str, float] = {rule.rule_id: 0.0 for rule in rules}
-    peak_files: dict[str, list[str]] = {}
-    evaluated_ids: set[str] = set()
     total_input_tokens = 0
     model_name = ""
+    client: Optional[JC.JevClient] = None
+    new_cache_entries: dict[str, dict[str, Any]] = {}
+    now_ts = time.time()
 
-    try:
-        for rendered_tuple, group_rules in grouped.items():
-            chunks = _chunk_rendered_files(rendered_tuple, lock_banner=lock_banner)
-            questions = {rule.rule_id: _rule_question(rule) for rule in group_rules}
-            for chunk_files, chunk_text in chunks:
-                res = client.decide(state={"git_diff": chunk_text}, questions=questions, timeout_s=15.0)
-                if not model_name and res.model:
-                    model_name = res.model
-                total_input_tokens += int(res.input_tokens or 0)
-                for rule in group_rules:
-                    evaluated_ids.add(rule.rule_id)
-                    prob = round(res.noul(rule.rule_id), 4)
-                    if prob > scores[rule.rule_id] or rule.rule_id not in peak_files:
-                        scores[rule.rule_id] = prob
-                        peak_files[rule.rule_id] = list(chunk_files)
-    except JC.JevUnavailableError as exc:
-        return {
-            "status": "skipped",
-            "reason": str(exc),
-            "files_checked": files_count,
-            "threshold": reported_thr,
-            "critical": [],
-            "advisory": [],
-        }
+    if grouped:
+        client = jev if jev is not None else JC.default_client()
+        try:
+            for rendered_tuple, group_rules in grouped.items():
+                chunks = _chunk_rendered_files(rendered_tuple, lock_banner=lock_banner)
+                questions = {rule.rule_id: _rule_question(rule) for rule in group_rules}
+                for chunk_files, chunk_text in chunks:
+                    res = client.decide(state={"git_diff": chunk_text}, questions=questions, timeout_s=15.0)
+                    if not model_name and res.model:
+                        model_name = res.model
+                    total_input_tokens += int(res.input_tokens or 0)
+                    for rule in group_rules:
+                        evaluated_ids.add(rule.rule_id)
+                        prob = round(res.noul(rule.rule_id), 4)
+                        if prob > scores[rule.rule_id] or rule.rule_id not in peak_files:
+                            scores[rule.rule_id] = prob
+                            peak_files[rule.rule_id] = list(chunk_files)
+                        # 仅缓存安全未命中条目；命中 critical/advisory 的文件绝不缓存以确保返修必重扫
+                        cutoff = float(threshold) if threshold is not None else rule.threshold
+                        if cache_path is not None and prob < cutoff:
+                            ckey_map = rule_file_ckeys.get(rule.rule_id, {})
+                            for fp in chunk_files:
+                                ck = ckey_map.get(fp)
+                                if ck:
+                                    new_cache_entries[ck] = {
+                                        "prob": prob,
+                                        "rule_id": rule.rule_id,
+                                        "path": fp,
+                                        "cached_at": now_ts,
+                                    }
+        except JC.JevUnavailableError as exc:
+            return {
+                "status": "skipped",
+                "reason": str(exc),
+                "files_checked": files_count,
+                "files_scanned": len(scanned_paths),
+                "files_cached": len(scoped_paths - scanned_paths),
+                "cache_hits": cache_hits,
+                "input_tokens": total_input_tokens,
+                "threshold": reported_thr,
+                "critical": [],
+                "advisory": [],
+            }
+
+    if cache_path is not None and new_cache_entries:
+        merged_cache = dict(cache_entries)
+        merged_cache.update(new_cache_entries)
+        _save_lint_cache(cache_path, merged_cache)
 
     # 多文件分组命中红线时按单文件复核定位具体触发文件，方便开发与维护者快速定位
     pinpointed_files: dict[str, list[str]] = {}
@@ -401,6 +562,8 @@ def run_semantic_lint(
         rendered_map = rule_rendered.get(rule.rule_id, {})
         hits: list[str] = []
         q_single = {rule.rule_id: _rule_question(rule)}
+        if client is None:
+            client = jev if jev is not None else JC.default_client()
         for fp in cands:
             ftext = rendered_map.get(fp, "")
             if not ftext.strip():
@@ -459,10 +622,15 @@ def run_semantic_lint(
         meta={"files_checked": files_count},
         state_dir=state_dir,
     )
+    files_scanned = len(scanned_paths)
+    files_cached = len(scoped_paths - scanned_paths)
     return {
         "status": status,
         "model": model_name,
         "files_checked": files_count,
+        "files_scanned": files_scanned,
+        "files_cached": files_cached,
+        "cache_hits": cache_hits,
         "input_tokens": total_input_tokens,
         "threshold": reported_thr,
         "critical": critical_hits,
@@ -476,7 +644,10 @@ def format_human(report: Mapping[str, Any]) -> str:
     if status == "skipped":
         return f"semantic-lint: skipped ({report.get('reason', 'Jev unavailable')})"
     if status == "clean":
-        return f"semantic-lint: clean (files={report.get('files_checked', 0)}, threshold={report.get('threshold')})"
+        cached = int(report.get("files_cached", 0) or 0)
+        scanned = int(report.get("files_scanned", report.get("files_checked", 0)) or 0)
+        cache_part = f", scanned={scanned}, cached={cached}" if cached > 0 else ""
+        return f"semantic-lint: clean (files={report.get('files_checked', 0)}{cache_part}, threshold={report.get('threshold')})"
     lines = [
         f"semantic-lint: {status} (files={report.get('files_checked', 0)}, "
         f"critical={len(report.get('critical', []))}, advisory={len(report.get('advisory', []))})"
@@ -495,6 +666,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--repo", default=".", help="Target git repository path (default: current directory)")
     parser.add_argument("--base", help="Base git ref for three-dot diff (<base>...<head>)")
     parser.add_argument("--head", help="Head git ref (default: HEAD when --base is set)")
+    parser.add_argument("--since-sha", help="Only scan files changed between <since-sha>..HEAD (keeping full diff against --base)")
+    parser.add_argument("--cache-file", help="Path to local clean-baseline file-hash cache JSON")
     parser.add_argument("--diff-file", help="Read unified diff from file path ('-' for stdin) instead of running git")
     parser.add_argument("--threshold", type=float, default=None, help="Override per-rule threshold from jev-gates.json")
     parser.add_argument("--json", action="store_true", help="Emit JSON report")
@@ -504,12 +677,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.diff_file:
             diff_text = sys.stdin.read() if args.diff_file == "-" else Path(args.diff_file).read_text(encoding="utf-8")
         else:
-            diff_text = collect_git_diff(Path(args.repo).resolve(), args.base, args.head)
+            diff_text = collect_git_diff(Path(args.repo).resolve(), args.base, args.head, since_sha=args.since_sha)
     except (OSError, RuntimeError) as exc:
         sys.stderr.write(f"semantic-lint error: {exc}\n")
         return EXIT_USAGE
 
-    report = run_semantic_lint(diff_text, threshold=args.threshold)
+    cache_path = Path(args.cache_file).expanduser().resolve() if args.cache_file else None
+    report = run_semantic_lint(diff_text, threshold=args.threshold, cache_path=cache_path)
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:

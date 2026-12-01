@@ -227,6 +227,77 @@ class MainTest(SessionCase):
         self.assertEqual(out.read_text(encoding="utf-8"), "新一轮的屏幕\n")
         self.assertIn("format: screen", printed)
 
+    def test_codex_scroll_back_preserves_markdown_via_session_and_timestamp(self) -> None:
+        now = SETTLE.time.time()
+        ts_old = "2026-12-01T13:30:00.000Z"
+        ts_new = SETTLE.datetime.fromtimestamp(now, tz=SETTLE.datetime.now().astimezone().tzinfo).isoformat()
+        codex_user = lambda text, ts: {
+            "type": "response_item",
+            "timestamp": ts,
+            "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]},
+        }
+        codex_asst = lambda text, mid, ts: {
+            "type": "response_item",
+            "timestamp": ts,
+            "payload": {"type": "message", "id": mid, "role": "assistant", "content": [{"type": "output_text", "text": text}]},
+        }
+        r2_md = "## 给用户的摘要\n\n第 2 轮已确认四项问题全部关闭。\n\n## 完整内容\n\n常规评审通过\n是否需要升级架构师：否"
+        path = self.write(
+            "codex-scroll.jsonl",
+            codex_user("请对 release-549...11111111 执行第 1 轮独立代码评审", ts_old),
+            codex_asst("第 1 轮阻断项说明\n常规评审需修改", "c1", ts_old),
+            codex_user("请对 release-549...20efdb18 执行第 2 轮独立代码评审，严格按输出契约写明结论行。", ts_new),
+            codex_asst(r2_md, "c2", ts_new),
+        )
+        # 复现 #549 web-v1-r2 真实屏幕：停在上一轮末尾 + 新一轮 prompt + ↓ Back to bottom
+        scrolled_screen = (
+            "  常规评审需修改\n"
+            "  Worked for 4m 25s\n\n"
+            "› 请对 release-549...20efdb18 执行第 2 轮独立代码评审，严格按输出契约写明结论行。\n"
+            "• 我会按 scoped-code-review 逐项检查。\n"
+            "  New activity · ↓ Back to bottom · esc\n"
+        )
+        session = {"agent": "omp", "kind": "path", "value": str(path)}
+        # 1) 不传 min_reply_ts，仅靠滚屏标记 + 会话 ID/时间戳/本轮 prompt 即可保留第 2 轮完整 Markdown
+        reply, source = SETTLE.read_reply({"agent_status": "idle", "agent_session": session}, scrolled_screen)
+        self.assertEqual(reply, r2_md)
+        self.assertIn("滚屏未到底", source)
+
+        # 2) 传入派活时间戳 min_reply_ts（略早于回复写入时刻），哪怕屏幕没有任何滚屏提示也能安全保留原文
+        reply2, source2 = SETTLE.read_reply(
+            {"agent_status": "idle", "agent_session": session},
+            "只截到残缺的旧表格边界\n",
+            min_reply_ts=now - 5.0,
+        )
+        self.assertEqual(reply2, r2_md)
+        self.assertIn("派活时间戳核验", source2)
+
+        # 3) 若回复时间戳明显早于本轮派活时间（真正旧回复），即使有滚屏标记也绝不放行
+        reply3, reason3 = SETTLE.read_reply(
+            {"agent_status": "idle", "agent_session": session},
+            scrolled_screen,
+            min_reply_ts=now + 60.0,
+        )
+        self.assertIsNone(reply3)
+        self.assertIn("早于本轮派活时间", reason3)
+
+        # 4) 若最后一条用户指令之后尚无助手新回复（after_last_user=False），绝不把上一轮旧回复当本轮
+        pending_path = self.write(
+            "codex-pending.jsonl",
+            codex_user("第一轮评审", ts_old),
+            codex_asst("第一轮结论\n常规评审需修改", "c1", ts_old),
+            codex_user("请对 release-549...33333333 执行第 2 轮独立代码评审，严格按输出契约写明结论行。", ts_new),
+        )
+        pending_session = {"agent": "omp", "kind": "path", "value": str(pending_path)}
+        reply4, _ = SETTLE.read_reply({"agent_status": "idle", "agent_session": pending_session}, scrolled_screen)
+        self.assertIsNone(reply4)
+
+    def test_long_reply_scrolled_to_middle_still_matches_on_screen(self) -> None:
+        lines = [f"第 {i} 条核对项：国际 PC 公共报价入口已排除月付试用券（校验 {i}）" for i in range(1, 25)]
+        reply = "\n".join(lines) + "\n\n常规评审通过"
+        middle_screen = "\n".join(lines[5:12]) + "\n"
+        self.assertTrue(SETTLE.on_screen(reply, middle_screen))
+
     def test_working_to_idle_transition_rechecks_once_and_finishes(self) -> None:
         path = self.write("s.jsonl", claude("最终结论\n\n通过"))
         session = {"agent": "omp", "kind": "path", "value": str(path)}

@@ -238,6 +238,106 @@ diff --git a/src/b.py b/src/b.py
         self.assertEqual(report["critical"][0]["files"], ["src/b.py"])
         self.assertGreaterEqual(len(jev.seen), 2)
 
+    def test_file_hash_cache_skips_unchanged_files_and_invalidates_on_change_or_critical(self) -> None:
+        diff_v1 = """diff --git a/src/a.py b/src/a.py
+--- a/src/a.py
++++ b/src/a.py
+@@ -1,1 +1,2 @@
++print("hello a")
+diff --git a/src/b.py b/src/b.py
+--- a/src/b.py
++++ b/src/b.py
+@@ -1,1 +1,2 @@
++print("hello b v1")
+"""
+        diff_v2 = """diff --git a/src/a.py b/src/a.py
+--- a/src/a.py
++++ b/src/a.py
+@@ -1,1 +1,2 @@
++print("hello a")
+diff --git a/src/b.py b/src/b.py
+--- a/src/b.py
++++ b/src/b.py
+@@ -1,1 +1,2 @@
++print("hello b v2")
+"""
+        with tempfile.TemporaryDirectory() as td:
+            cache_file = Path(td) / "semantic-lint-cache.json"
+            # 1) 首次扫描全量 2 个文件，全部 clean 落盘缓存
+            jev1 = FakeLintJev()
+            r1 = SL.run_semantic_lint(diff_v1, jev=jev1, cache_path=cache_file)
+            self.assertEqual(r1["status"], "clean")
+            self.assertEqual(r1["files_scanned"], 2)
+            self.assertEqual(r1["files_cached"], 0)
+            self.assertGreater(r1["input_tokens"], 0)
+            self.assertTrue(cache_file.is_file())
+
+            # 2) 二次扫描仅改 b.py -> a.py 命中缓存跳过，只把 b.py 送给 Jev
+            jev2 = FakeLintJev()
+            r2 = SL.run_semantic_lint(diff_v2, jev=jev2, cache_path=cache_file)
+            self.assertEqual(r2["status"], "clean")
+            self.assertEqual(r2["files_checked"], 2)
+            self.assertEqual(r2["files_scanned"], 1)
+            self.assertEqual(r2["files_cached"], 1)
+            self.assertGreater(r2["cache_hits"], 0)
+            self.assertTrue(all("src/a.py" not in d and "src/b.py" in d for d, _ in jev2.calls))
+
+            # 3) 三次扫描完全未改 -> 0 次 Jev API 调用，0 input_tokens
+            jev3 = FakeLintJev(fail=True)  # 若错误触发调用将变 skipped
+            r3 = SL.run_semantic_lint(diff_v2, jev=jev3, cache_path=cache_file)
+            self.assertEqual(r3["status"], "clean")
+            self.assertEqual(r3["files_scanned"], 0)
+            self.assertEqual(r3["files_cached"], 2)
+            self.assertEqual(r3["input_tokens"], 0)
+            self.assertEqual(jev3.calls, [])
+
+            # 4) 命中 critical 的文件绝不写缓存，重跑必须再次调用 Jev 复核
+            diff_bad = """diff --git a/src/bad.py b/src/bad.py
+--- a/src/bad.py
++++ b/src/bad.py
+@@ -1,1 +1,2 @@
++ENABLE_GRAY_ROLLOUT = True
+"""
+            jev_bad1 = FakeLintJev({"feature_flag": 0.95})
+            rb1 = SL.run_semantic_lint(diff_bad, jev=jev_bad1, cache_path=cache_file)
+            self.assertEqual(rb1["status"], "critical_failed")
+            jev_bad2 = FakeLintJev({"feature_flag": 0.95})
+            rb2 = SL.run_semantic_lint(diff_bad, jev=jev_bad2, cache_path=cache_file)
+            self.assertEqual(rb2["status"], "critical_failed")
+            self.assertTrue(any("feature_flag" in qids for _, qids in jev_bad2.calls))
+
+    def test_since_sha_collects_only_incrementally_changed_files(self) -> None:
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            def git(*args: str) -> str:
+                p = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True)
+                return p.stdout.strip()
+            git("init", "-b", "main")
+            git("config", "user.email", "t@example.com")
+            git("config", "user.name", "T")
+            (repo / "a.py").write_text("a = 1\n", encoding="utf-8")
+            (repo / "b.py").write_text("b = 1\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "base")
+            base_sha = git("rev-parse", "HEAD")
+
+            (repo / "a.py").write_text("a = 2\n", encoding="utf-8")
+            (repo / "b.py").write_text("b = 2\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "c1")
+            clean_sha = git("rev-parse", "HEAD")
+
+            (repo / "b.py").write_text("b = 3\n", encoding="utf-8")
+            git("add", "b.py")
+            git("commit", "-m", "c2")
+
+            inc_diff = SL.collect_git_diff(repo, base_sha, "HEAD", since_sha=clean_sha)
+            self.assertIn("b.py", inc_diff)
+            self.assertNotIn("a.py", inc_diff)
+            self.assertIn("-b = 1", inc_diff)
+            self.assertIn("+b = 3", inc_diff)
+
 
 if __name__ == "__main__":
     unittest.main()

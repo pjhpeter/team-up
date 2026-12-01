@@ -739,9 +739,160 @@ def _file_patch_preserved_in_develop(
         return apply_res.returncode == 0
 
 
+RELEASE_IID_RE = re.compile(r"(?:^|/)release-(\d+)$")
+REVIEW_PASS_LINE_RE = re.compile(r"^\s*(?:[#>*`\-]\s*|\*\*\s*)*(?:常规评审通过|评审通过|通过)\s*(?:\*\*|`)*\s*[。！!]?\s*$")
+REVIEW_FAIL_LINE_RE = re.compile(r"^\s*(?:[#>*`\-]\s*|\*\*\s*)*(?:常规评审需修改|评审需修改|需修改)\s*(?:\*\*|`)*\s*[。！!]?\s*$")
+
+
+def _scan_loop_summaries(task_dir: Path) -> list[dict[str, Any]]:
+    """扫描任务目录下全部 dev-review-loop.py 产出的 summary.json，按完成时间升序返回。"""
+    if not task_dir.is_dir():
+        return []
+    records: list[dict[str, Any]] = []
+    for p in sorted(task_dir.glob("loop-*/run-*/summary.json")):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        try:
+            mtime = p.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        raw_ts = data.get("finished_at")
+        ts = float(raw_ts) if isinstance(raw_ts, (int, float)) and raw_ts > 0 else mtime
+        loop_dir_name = p.parent.parent.name
+        inferred_tag = loop_dir_name[len("loop-"):] if loop_dir_name.startswith("loop-") else loop_dir_name
+        records.append({
+            "path": str(p),
+            "outcome": str(data.get("outcome") or ""),
+            "reason": str(data.get("reason") or ""),
+            "final_sha": str(data.get("final_sha") or "").strip(),
+            "review_rounds": int(data.get("review_rounds") or 0),
+            "worktree": str(data.get("worktree") or "").strip(),
+            "stage_tag": str(data.get("stage_tag") or inferred_tag),
+            "base": str(data.get("base") or "").strip(),
+            "ts": ts,
+        })
+    records.sort(key=lambda r: (r["ts"], r["path"]))
+    return records
+
+
+def _loop_group_key(rec: Mapping[str, Any]) -> str:
+    wt = str(rec.get("worktree") or "").strip()
+    if wt:
+        return f"wt:{os.path.realpath(wt)}"
+    tag = str(rec.get("stage_tag") or "").strip()
+    # 兼容历史未记录 worktree 的 summary.json：按去掉 -rN / -yearly60-rN 尾缀的前缀归组
+    base_tag = re.sub(r"(?:-[a-z0-9]+)?-r\d+$", "", tag, flags=re.IGNORECASE)
+    return f"tag:{base_tag or tag or 'default'}"
+
+
+def _sha_matches_any(sha: str, candidates: Sequence[str]) -> bool:
+    if not sha:
+        return False
+    low = sha.lower()
+    for c in candidates:
+        clow = (c or "").lower()
+        if not clow:
+            continue
+        if low == clow or low.startswith(clow) or clow.startswith(low):
+            return True
+    return False
+
+
+def _git_try_rev_parse(repo: str, ref: str, kind: str = "commit") -> Optional[str]:
+    res = _WR.git(repo, "rev-parse", "--verify", f"{ref}^{{{kind}}}")
+    return res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else None
+
+
+def _git_is_ancestor_any(repo: str, sha: str, targets: Sequence[str], extra_repos: Sequence[str] = ()) -> bool:
+    repos = [r for r in (repo, *extra_repos) if r and Path(r).exists()]
+    for r in repos:
+        for t in targets:
+            if not t:
+                continue
+            res = _WR.git(r, "merge-base", "--is-ancestor", sha, t)
+            if res.returncode == 0:
+                return True
+    return False
+
+
+def _infer_task_dir_for_release(repo: str, release: str, task: Optional[str] = None, task_dir: Optional[str] = None) -> Optional[Path]:
+    if task_dir:
+        p = Path(task_dir).expanduser().resolve()
+        return p if p.is_dir() else None
+    if task:
+        p = Path(repo) / ".hwf/tmp" / task
+        return p if p.is_dir() else None
+    m = RELEASE_IID_RE.search((release or "").strip())
+    if not m:
+        return None
+    iid = m.group(1)
+    tmp_root = Path(repo) / ".hwf/tmp"
+    if not tmp_root.is_dir():
+        return None
+    matches = [
+        d for d in sorted(tmp_root.iterdir())
+        if d.is_dir() and d.name.endswith(f"-{iid}") and any(d.glob("loop-*/run-*/summary.json"))
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def release_review_approval_problems(
+    repo: str,
+    release: str,
+    commits: Sequence[str],
+    *,
+    task: Optional[str] = None,
+    task_dir: Optional[str] = None,
+) -> list[str]:
+    """核验待上线提交在闭环评审记录中确实获得 approved，防止未过审提交被合入 release / main。"""
+    tdir = _infer_task_dir_for_release(repo, release, task=task, task_dir=task_dir)
+    if tdir is None:
+        return []
+    state_file = tdir / "STATE.md"
+    if state_file.is_file():
+        st = state_file.read_text(encoding="utf-8")
+        if DEBUG_OR_TINY_MODE_RE.search(st):
+            return []
+    summaries = _scan_loop_summaries(tdir)
+    if not summaries:
+        return []
+
+    approved_records = [r for r in summaries if r["outcome"] == "approved" and r["review_rounds"] >= 1 and r["final_sha"]]
+    approved_shas = [r["final_sha"] for r in approved_records]
+    approved_trees = {t for sha in approved_shas if (t := _git_try_rev_parse(repo, sha, "tree"))}
+
+    problems: list[str] = []
+    for sha in commits:
+        if _sha_matches_any(sha, approved_shas):
+            continue
+        commit_tree = _git_try_rev_parse(repo, sha, "tree")
+        if commit_tree and commit_tree in approved_trees:
+            continue
+        # 找出针对该 SHA 的最近一次未过审记录，给出精确诊断
+        matching = [r for r in summaries if _sha_matches_any(sha, [r["final_sha"]])]
+        if matching:
+            last = matching[-1]
+            problems.append(
+                f"待上线提交 {sha[:12]} 未通过独立代码评审（最近闭环结果：{last['outcome']}/{last['reason']}，"
+                f"见 {last['path']}），禁止合入 release 或提 main MR"
+            )
+        else:
+            ap_hint = ", ".join(s[:12] for s in dict.fromkeys(approved_shas)) if approved_shas else "无"
+            problems.append(
+                f"待上线提交 {sha[:12]} 没有任何通过独立代码评审（approved）的闭环记录"
+                f"（当前已过审 SHA：{ap_hint}），禁止跳过评审直接合入 release"
+            )
+    return problems
+
+
 def release_check(repo: str, release: str, base: str, commits: Sequence[str],
-                  develop: Optional[str] = None, fetch: bool = True) -> dict[str, Any]:
-    """对照基准分支（origin/main）、已批准步骤提交与测试分支，核对汇总分支完整性。"""
+                  develop: Optional[str] = None, fetch: bool = True,
+                  task: Optional[str] = None, task_dir: Optional[str] = None) -> dict[str, Any]:
+    """对照基准分支（origin/main）、已批准步骤提交与测试分支，核对汇总分支完整性与闭环评审通过状态。"""
     if not commits:
         raise RecordError("release-check 至少要给一个 --commit")
     if fetch:
@@ -821,6 +972,7 @@ def release_check(repo: str, release: str, base: str, commits: Sequence[str],
         problems.append(f"{release_ref} 相对 {base} 没有任何文件改动")
     if develop_diff_files:
         problems.append(f"改动文件与 {develop} 内容不同（需 code-review 逐个核对）：" + ", ".join(develop_diff_files))
+    problems.extend(release_review_approval_problems(repo, release, unique_approved, task=task, task_dir=task_dir))
 
     return {
         "release_ref": release_ref,
@@ -1750,6 +1902,215 @@ def independence_problems(
     return problems
 
 
+def _latest_manual_review_verdict(task_dir: Path) -> tuple[Optional[str], Optional[Path]]:
+    """无 dev-review-loop 产物时，兜底检查 reviews/ 目录最新手工代码评审稿的结论行。"""
+    rev_dir = task_dir / "reviews"
+    if not rev_dir.is_dir():
+        return None, None
+    candidates: list[Path] = []
+    for p in rev_dir.iterdir():
+        if not p.is_file() or not p.name.endswith(".md"):
+            continue
+        if p.name.endswith(".comment.md"):
+            continue
+        low = p.name.lower()
+        if any(k in low for k in ("review", "cr-", "code-review")):
+            candidates.append(p)
+    if not candidates:
+        return None, None
+    latest = max(candidates, key=lambda x: x.stat().st_mtime)
+    verdict: Optional[str] = None
+    try:
+        for raw in latest.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if REVIEW_PASS_LINE_RE.match(line):
+                verdict = "pass"
+            elif REVIEW_FAIL_LINE_RE.match(line):
+                verdict = "needs_fix"
+    except OSError:
+        return None, None
+    return verdict, latest
+
+
+def _resolve_issue_release_head(repo: Optional[str], task: Optional[str], issue_url: str) -> tuple[str, str]:
+    """若当前仓库存在本单对应的 release-<iid>（或 origin/release-<iid>）分支，返回 (ref, head_sha)。"""
+    if not repo or not Path(repo).exists():
+        return "", ""
+    m = ISSUE_IID_RE.search(issue_url or "")
+    iid = m.group(1) if m else ""
+    if not iid and task:
+        tm = re.search(r"-(\d+)$", task)
+        if tm:
+            iid = tm.group(1)
+    if not iid:
+        return "", ""
+    for ref in (f"release-{iid}", f"origin/release-{iid}"):
+        sha = _git_try_rev_parse(repo, ref, "commit")
+        if sha:
+            return ref, sha
+    return "", ""
+
+
+def _release_tip_commits(repo: str, release_sha: str) -> list[str]:
+    """取 release 分支最新 HEAD 或 merge 提交各父分支上相对 main/origin/main 的最新非 merge 提交。"""
+    base_sha = _git_try_rev_parse(repo, "origin/main", "commit") or _git_try_rev_parse(repo, "main", "commit")
+    if not base_sha:
+        return [release_sha]
+    res = _WR.git(repo, "rev-list", "--no-merges", "-n", "1", f"{base_sha}..{release_sha}")
+    if res.returncode != 0 or not res.stdout.strip():
+        return []
+    return [line.strip() for line in res.stdout.splitlines() if line.strip()]
+
+
+def delivery_review_approval_problems(
+    body: str,
+    *,
+    repo: Optional[str],
+    task: Optional[str],
+    issue_url: str,
+) -> list[str]:
+    """交卷硬校验：核对终版 HEAD 在闭环评审摘要（或手工评审稿）中确实已通过，拦截未过审提交合入主线。"""
+    if not repo or not task:
+        return []
+    task_dir = Path(repo) / ".hwf/tmp" / task
+    if not task_dir.is_dir():
+        return []
+
+    outer = _strip_folded_and_fences(body)
+    sp = state_path(repo, task)
+    state_text = sp.read_text(encoding="utf-8") if sp.is_file() else ""
+    child_tags = _load_related_child_issue_tags(repo, task)
+    is_debug_only = bool(DEBUG_ONLY_MODE_RE.search(state_text) or DEBUG_ONLY_MODE_RE.search(outer))
+    is_debug_or_tiny = bool(DEBUG_OR_TINY_MODE_RE.search(state_text) or DEBUG_OR_TINY_MODE_RE.search(outer))
+    if is_debug_only if child_tags else is_debug_or_tiny:
+        return []
+
+    summaries = _scan_loop_summaries(task_dir)
+    problems: list[str] = []
+    if not summaries:
+        verdict, rev_file = _latest_manual_review_verdict(task_dir)
+        if verdict == "needs_fix" and rev_file is not None:
+            problems.append(
+                f"最新代码评审稿（{rev_file}）结论为「需修改」，尚无通过评审记录，禁止直接交卷"
+            )
+        return problems
+
+    approved_records = [r for r in summaries if r["outcome"] == "approved" and r["review_rounds"] >= 1 and r["final_sha"]]
+    approved_shas = [r["final_sha"] for r in approved_records]
+    if not approved_shas:
+        last = summaries[-1]
+        problems.append(
+            f"本任务闭环记录中没有任何通过独立代码评审（approved）的提交（最近一次：{last['outcome']}/{last['reason']}，"
+            f"见 {last['path']}），禁止交卷"
+        )
+        return problems
+
+    # 1) 检查每个分组（worktree / 仓库前缀）的最近一趟闭环：不得停留在未过审的悬空提交上
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for rec in summaries:
+        grouped.setdefault(_loop_group_key(rec), []).append(rec)
+
+    rel_ref, rel_sha = _resolve_issue_release_head(repo, task, issue_url)
+    rel_tip_shas = _release_tip_commits(repo, rel_sha) if rel_sha else []
+    approved_trees = {t for sha in approved_shas if (t := _git_try_rev_parse(repo, sha, "tree"))}
+    rel_tree = _git_try_rev_parse(repo, rel_sha, "tree") if rel_sha else None
+    rel_head_approved = bool(
+        rel_sha and (
+            _sha_matches_any(rel_sha, approved_shas)
+            or (rel_tree and rel_tree in approved_trees)
+            or (rel_tip_shas and all(_sha_matches_any(t, approved_shas) for t in rel_tip_shas))
+        )
+    )
+
+    for _gkey, recs in grouped.items():
+        latest = recs[-1]
+        if latest["outcome"] == "approved":
+            continue
+        rej_sha = latest["final_sha"]
+        if not rej_sha:
+            continue
+        if _sha_matches_any(rej_sha, approved_shas):
+            continue
+        extra_repos = [latest["worktree"]] if latest.get("worktree") else []
+        if _git_is_ancestor_any(repo, rej_sha, approved_shas, extra_repos=extra_repos):
+            continue
+        # 若该组更晚没有 approved，检查是否存在其他同仓分组更晚的 approved（兼容同一仓库换 stage_tag 后真正过审）
+        # 但如果 rej_sha 本身存在于当前仓库且是 release 分支的祖先、或根本不是任何 approved 的祖先，绝不放行
+        sha_in_repo = _git_try_rev_parse(repo, rej_sha, "commit") is not None
+        if sha_in_repo and rel_sha and rel_head_approved and not _git_is_ancestor_any(repo, rej_sha, [rel_sha]):
+            # 该未过审提交已被丢弃且未进入已过审的 release 分支
+            continue
+        problems.append(
+            f"最新一轮代码评审未通过（{latest['stage_tag']} 提交 {rej_sha[:12]}，结果={latest['outcome']}/{latest['reason']}，"
+            f"见 {latest['path']}），且该提交未被后续过审版本覆盖，禁止交卷"
+        )
+
+    # 2) 若当前仓库存在 release-<iid> 分支且相对 main 有改动，核对终版 HEAD 已过审
+    if rel_sha and rel_tip_shas and not rel_head_approved:
+        tip = rel_tip_shas[0]
+        ap_hint = ", ".join(s[:12] for s in dict.fromkeys(approved_shas))
+        problems.append(
+            f"待上线分支 {rel_ref} 的终版提交 {tip[:12]} 未在代码评审闭环中获得 approved"
+            f"（已过审 SHA：{ap_hint}），禁止跳过评审直接交卷"
+        )
+
+    return problems
+
+
+def _delivery_fingerprint(repo: Optional[str], task: Optional[str], issue_url: str, body: str) -> tuple[str, dict[str, Any]]:
+    """提取本次 delivery-done 的版本指纹（release HEAD / 过审 SHA / MR 链接），用于防同版本重复交卷。"""
+    outer = _strip_folded_and_fences(body)
+    mr_urls = sorted({m.group(0) for m in MR_URL.finditer(outer)})
+    rel_ref, rel_sha = _resolve_issue_release_head(repo, task, issue_url)
+    approved_shas: list[str] = []
+    if repo and task:
+        summaries = _scan_loop_summaries(Path(repo) / ".hwf/tmp" / task)
+        latest_by_group: dict[str, str] = {}
+        for r in summaries:
+            if r["outcome"] == "approved" and r["final_sha"]:
+                latest_by_group[_loop_group_key(r)] = r["final_sha"]
+        approved_shas = sorted(set(latest_by_group.values()))
+    meta = {
+        "release_ref": rel_ref,
+        "release_sha": rel_sha,
+        "approved_shas": approved_shas,
+        "mr_urls": mr_urls,
+    }
+    if not (rel_sha or approved_shas or mr_urls):
+        return "", meta
+    raw = json.dumps(meta, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16], meta
+
+
+def _duplicate_delivery_reason(
+    sent: Sequence[Mapping[str, Any]],
+    issue_url: str,
+    delivery_key: str,
+    delivery_meta: Mapping[str, Any],
+) -> Optional[str]:
+    if not delivery_key:
+        return None
+    for item in reversed(sent):
+        if item.get("issue") != issue_url or item.get("kind") != "delivery-done":
+            continue
+        prev_key = str(item.get("delivery_key") or "")
+        if prev_key and prev_key == delivery_key:
+            parts: list[str] = []
+            if delivery_meta.get("release_sha"):
+                parts.append(f"HEAD {str(delivery_meta['release_sha'])[:12]}")
+            elif delivery_meta.get("approved_shas"):
+                parts.append("SHA " + ",".join(s[:12] for s in delivery_meta["approved_shas"]))
+            if delivery_meta.get("mr_urls"):
+                parts.append(", ".join(delivery_meta["mr_urls"]))
+            desc = " / ".join(parts) or delivery_key
+            return (
+                f"没发：同一交付版本（{desc}）已发过整项交卷 {item.get('link', '')}，"
+                "禁止重复发送 delivery-done；如需补充说明请改用 --kind answer 或 --kind risk，"
+                "或在有新过审提交后重发"
+            )
+    return None
+
+
 # ---------- 评论 ----------
 
 def format_kind_tag(kind: str) -> str:
@@ -1895,6 +2256,16 @@ def note(repo: str, task: str, issue_url: str, kind: str, body: str, wills: Sequ
         ind_problems = independence_problems(body, kind=kind, repo=repo, task=task, issue_url=issue_url)
         if ind_problems:
             return EXIT_HELD, "没发：交卷未通过「作者 ≠ 审者 ≠ 真机验者」独立性硬门禁：\n- " + "\n- ".join(ind_problems)
+        rev_problems = delivery_review_approval_problems(body, repo=repo, task=task, issue_url=issue_url)
+        if rev_problems:
+            return EXIT_HELD, "没发：交卷未通过「终版 HEAD 已过审」硬门禁：\n- " + "\n- ".join(rev_problems)
+    delivery_key = ""
+    delivery_meta: dict[str, Any] = {}
+    if kind == "delivery-done":
+        delivery_key, delivery_meta = _delivery_fingerprint(repo, task, issue_url, body)
+        dup_delivery = _duplicate_delivery_reason(sent, issue_url, delivery_key, delivery_meta)
+        if dup_delivery:
+            return EXIT_HELD, dup_delivery
     guard_problems = note_content_guard_problems(body, kind=kind, jev=jev)
     if guard_problems:
         return EXIT_HELD, "没发：评论内容未通过出门安全与可读性把关：\n- " + "\n- ".join(guard_problems)
@@ -1908,9 +2279,18 @@ def note(repo: str, task: str, issue_url: str, kind: str, body: str, wills: Sequ
         return EXIT_HELD, f"没发：同样的内容已经发过 {same['link']}"
     link = _WR.post_note(_WR.parse_issue(issue_url), f"{body}\n\n{format_kind_tag(kind)}")
     log.parent.mkdir(parents=True, exist_ok=True)
+    note_record: dict[str, Any] = {
+        "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "issue": issue_url,
+        "kind": kind,
+        "link": link,
+        "sha256": digest,
+    }
+    if delivery_key:
+        note_record["delivery_key"] = delivery_key
+        note_record["delivery_meta"] = delivery_meta
     with log.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps({"at": time.strftime("%Y-%m-%d %H:%M:%S"), "issue": issue_url, "kind": kind,
-                                 "link": link, "sha256": digest}, ensure_ascii=False) + "\n")
+        handle.write(json.dumps(note_record, ensure_ascii=False) + "\n")
     # 免打扰下 step-done 与 record 仅留 GitLab 存档，不更新「最近用户通知」，以免冲掉上一条真正发给用户的待办或答复记录。
     if kind != "record" and (mode == VERBOSE or kind in QUIET_NOTIFY_KINDS):
         state_set(repo, task, "最近用户通知", f"{link} 类别={KINDS[kind]}")
@@ -2339,6 +2719,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     rel.add_argument("--base", default="origin/main", help="上线基准引用，默认 origin/main")
     rel.add_argument("--develop", help="测试分支引用，如 origin/develop")
     rel.add_argument("--commit", action="append", required=True, help="已批准的步骤源 SHA（可多次传入）")
+    rel.add_argument("--task", help="可选任务标识（缺省按 release-<编号> 自动匹配 .hwf/tmp/ 下任务目录核验过审状态）")
+    rel.add_argument("--task-dir", help="可选任务临时目录绝对路径（跨仓任务指向主仓 .hwf/tmp/<任务> 以核验闭环过审记录）")
     rel.add_argument("--no-fetch", action="store_true", help="跳过 git fetch origin")
     prog = sub.add_parser("progress", parents=[common])
     prog.add_argument("--issue", help="根 issue URL；第一次必填")
@@ -2403,7 +2785,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(sections["验收前提"])
         elif opts.command == "release-check":
             report = release_check(opts.repo, opts.release, opts.base, opts.commit,
-                                   develop=opts.develop, fetch=not opts.no_fetch)
+                                   develop=opts.develop, fetch=not opts.no_fetch,
+                                   task=opts.task, task_dir=opts.task_dir)
             print(format_release_check(report))
             return EXIT_HELD if report["problems"] else EXIT_OK
         elif opts.command == "brief-html":

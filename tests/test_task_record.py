@@ -1236,6 +1236,128 @@ class ContentGuardTests(Case):
             probs2 = TR.independence_problems("整项交付完成", kind="delivery-done", repo=self.repo, task=TASK, issue_url=ISSUE)
             self.assertTrue(any("真机验收者" in p and "重合" in p for p in probs2), probs2)
 
+    def test_release_check_and_delivery_done_enforce_approved_head_and_dedup(self) -> None:
+        import subprocess
+        # 复现 #549：先过审 c1，后续又提交 c2 但 r5 评审打回（escalate）未过审，再测同版本防重复交卷
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            origin = root / "origin.git"
+            repo = root / "repo"
+            subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(origin), str(repo)], check=True, capture_output=True)
+            def git(*args: str) -> str:
+                r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True)
+                return r.stdout.strip()
+            git("config", "user.email", "t@example.com")
+            git("config", "user.name", "T")
+            git("checkout", "-b", "main")
+            (repo / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
+            git("add", "app.ts")
+            git("commit", "-m", "init")
+            git("push", "-u", "origin", "main")
+            git("push", "origin", "main:develop")
+            git("push", "origin", "main:release-549")
+
+            git("checkout", "-b", "feat-549", "origin/release-549")
+            (repo / "app.ts").write_text("export const x = 2;\n", encoding="utf-8")
+            git("add", "app.ts")
+            git("commit", "-m", "feat: approved c1")
+            c1 = git("rev-parse", "HEAD")
+
+            (repo / "app.ts").write_text("export const x = 3;\n", encoding="utf-8")
+            git("add", "app.ts")
+            git("commit", "-m", "fix: unapproved c2")
+            c2 = git("rev-parse", "HEAD")
+            git("push", "origin", f"{c2}:refs/heads/release-549")
+            git("branch", "-f", "release-549", c2)
+
+            task = "frontend-web-v1-549"
+            issue = "https://git.example.com/frontend/web-v1/-/issues/549"
+            tdir = repo / ".hwf/tmp" / task
+            (tdir / "loop-web-v1-r4/run-001").mkdir(parents=True)
+            (tdir / "loop-web-v1-r5/run-001").mkdir(parents=True)
+            (tdir / "loop-web-v1-r4/run-001/summary.json").write_text(json.dumps({
+                "outcome": "approved",
+                "reason": "review_approved",
+                "final_sha": c1,
+                "review_rounds": 1,
+                "stage_tag": "web-v1-r4",
+                "finished_at": 1000.0,
+            }), encoding="utf-8")
+            (tdir / "loop-web-v1-r5/run-001/summary.json").write_text(json.dumps({
+                "outcome": "escalate",
+                "reason": "max_review_rounds_reached",
+                "final_sha": c2,
+                "review_rounds": 1,
+                "stage_tag": "web-v1-r5",
+                "finished_at": 2000.0,
+            }), encoding="utf-8")
+
+            # 1) release-check 核验未过审的 c2 -> 拦死
+            rel_bad = TR.release_check(str(repo), "release-549", "origin/main", [c2], fetch=False)
+            self.assertTrue(any("未通过独立代码评审" in p for p in rel_bad["problems"]), rel_bad["problems"])
+
+            # 2) delivery-done 同样被「终版 HEAD 已过审」硬门禁拦死
+            body1 = "\n".join([
+                "整项交付完成，MR：https://git.example.com/frontend/web-v1/-/merge_requests/2410",
+                "",
+                "| 验收项 | 结果 | 录屏与时间段（或免录说明） |",
+                "| --- | --- | --- |",
+                "| 1. 优惠券口径 | 通过 | 纯单测：`pnpm test:vitest` 16 条通过 |",
+            ])
+            state_dir = root / "hwf-state"
+            state_dir.mkdir()
+            (state_dir / "role-ledger.jsonl").write_text("\n".join([
+                json.dumps({"issue": "#549", "profile": "dev", "name": "i549-dev", "pane_id": "p1", "session": "s1"}),
+                json.dumps({"issue": "#549", "profile": "code-review", "name": "i549-cr", "pane_id": "p2", "session": "s2"}),
+            ]) + "\n", encoding="utf-8")
+
+            with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir)}):
+                TR.state_set(str(repo), task, "当前阶段", "待上线")
+                code_bad, msg_bad = TR.note(str(repo), task, issue, "delivery-done", body1, [], jev=None)
+                self.assertEqual(code_bad, TR.EXIT_HELD)
+                self.assertIn("终版 HEAD 已过审", msg_bad)
+
+                # 3) 补齐 c2 的过审闭环记录 -> release-check 与首次 delivery-done 均放行
+                (tdir / "loop-web-v1-r6/run-001").mkdir(parents=True)
+                (tdir / "loop-web-v1-r6/run-001/summary.json").write_text(json.dumps({
+                    "outcome": "approved",
+                    "reason": "review_approved",
+                    "final_sha": c2,
+                    "review_rounds": 1,
+                    "stage_tag": "web-v1-r6",
+                    "finished_at": 3000.0,
+                }), encoding="utf-8")
+                rel_ok = TR.release_check(str(repo), "release-549", "origin/main", [c2], fetch=False)
+                self.assertEqual(rel_ok["problems"], [])
+
+                code_ok, link1 = TR.note(str(repo), task, issue, "delivery-done", body1, [], jev=None)
+                self.assertEqual(code_ok, TR.EXIT_OK, link1)
+
+                # 4) 同一版本微调正文措辞再次发 delivery-done -> 被防重复交卷拦截
+                body2 = body1 + "\n\n补充说明：再次确认待合主线。"
+                code_dup, msg_dup = TR.note(str(repo), task, issue, "delivery-done", body2, [], jev=None)
+                self.assertEqual(code_dup, TR.EXIT_HELD)
+                self.assertIn("同一交付版本", msg_dup)
+
+                # 5) 合入新过审提交 c3 更新 release-549 -> 允许发送新的 delivery-done
+                (repo / "app.ts").write_text("export const x = 4;\n", encoding="utf-8")
+                git("add", "app.ts")
+                git("commit", "-m", "fix: approved c3")
+                c3 = git("rev-parse", "HEAD")
+                git("branch", "-f", "release-549", c3)
+                (tdir / "loop-web-v1-r7/run-001").mkdir(parents=True)
+                (tdir / "loop-web-v1-r7/run-001/summary.json").write_text(json.dumps({
+                    "outcome": "approved",
+                    "reason": "review_approved",
+                    "final_sha": c3,
+                    "review_rounds": 1,
+                    "stage_tag": "web-v1-r7",
+                    "finished_at": 4000.0,
+                }), encoding="utf-8")
+                code_ok2, _ = TR.note(str(repo), task, issue, "delivery-done", body2, [], jev=None)
+                self.assertEqual(code_ok2, TR.EXIT_OK)
+
 
 if __name__ == "__main__":
     unittest.main()

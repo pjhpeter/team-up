@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import glob
 import json
 import os
@@ -46,6 +47,11 @@ FULL_LINE = re.compile(r"^\s*(?:#{1,4}\s+|\*\*\s*)完整内容\s*(?:[:：]\s*)?\
 SUMMARY_MAX_LINES = 15
 MEMORY_CHECK_MARK = "[记忆检查]"
 MEMORY_SKIP_RE = re.compile(r"^\s*无需记忆(?:\b|[。！!，,：:.\s]|$)")
+SCROLL_BACK_RE = re.compile(
+    r"(?:↓\s*Back to bottom|Back to bottom\s*·\s*esc|New activity\s*·\s*enter/esc latest)",
+    re.IGNORECASE,
+)
+SCROLL_FRESH_MAX_AGE_SECONDS = 1800
 
 
 def run(*args: str) -> str:
@@ -202,10 +208,8 @@ def _is_memory_skip_reply(text: str) -> bool:
     return bool(MEMORY_SKIP_RE.match(text)) and text_lines(text) <= 5
 
 
-def _pick_main_assistant_reply(messages: list[tuple[str, str]]) -> str | None:
-    """从按时间正序排列的 (role, text) 序列中取最后一条真正的成员主汇报；
-    若末尾回复由 Stop Hook 的「[记忆检查]」追加触发，则自动回溯到被拦截前的主汇报，避免正文被顶成 1 行「无需记忆」。
-    """
+def _pick_main_assistant_index(messages: list[tuple[str, str]]) -> int | None:
+    """返回最后一条真正成员主汇报在 messages 中的索引（自动跳过 Stop Hook 的「[记忆检查]」追加回复）。"""
     asst_indices = [i for i, (role, text) in enumerate(messages) if role == "assistant" and text.strip()]
     if not asst_indices:
         return None
@@ -221,7 +225,15 @@ def _pick_main_assistant_reply(messages: list[tuple[str, str]]) -> str | None:
             pos -= 1
             continue
         break
-    return messages[asst_indices[pos]][1]
+    return asst_indices[pos]
+
+
+def _pick_main_assistant_reply(messages: list[tuple[str, str]]) -> str | None:
+    """从按时间正序排列的 (role, text) 序列中取最后一条真正的成员主汇报；
+    若末尾回复由 Stop Hook 的「[记忆检查]」追加触发，则自动回溯到被拦截前的主汇报，避免正文被顶成 1 行「无需记忆」。
+    """
+    idx = _pick_main_assistant_index(messages)
+    return messages[idx][1] if idx is not None else None
 
 
 def _extract_pb_utf8_strings(buf: bytes, depth: int = 0) -> list[str]:
@@ -387,26 +399,109 @@ def record_text(record: dict) -> tuple[str, str] | None:
     return entry[1], entry[2]
 
 
-def last_reply(path: str) -> str | None:
-    """取最后一条成员主回复（跳过 Stop Hook 的「[记忆检查]」追加回复）。agy 读 SQLite steps；其余读 JSONL。"""
+def _parse_record_timestamp(record: dict) -> float | None:
+    """从会话记录中解析 Unix 时间戳（秒），兼容 ISO-8601 字符串与数字时间戳。"""
+    raw = record.get("timestamp")
+    if raw is None:
+        msg = record.get("message")
+        if isinstance(msg, dict):
+            raw = msg.get("timestamp") or msg.get("created_at")
+    if raw is None:
+        raw = record.get("created_at")
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val / 1000.0 if val > 1e12 else val
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            if text.endswith("Z"):
+                text = text[:-1] + "+00:00"
+            return datetime.fromisoformat(text).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def last_reply_with_meta(path: str) -> tuple[str | None, dict[str, object]]:
+    """提取最后一条成员主回复及元信息（时间戳、是否位于最新非记忆检查用户指令之后等）。"""
+    file_mtime: float | None = None
+    try:
+        file_mtime = os.path.getmtime(path)
+    except OSError:
+        file_mtime = None
+
     if path.endswith(".db"):
-        return last_agy_reply(path)
-    grouped: list[list[object]] = []  # [role, message_id, [parts]]
+        rows = _query_sqlite_rows(path, "SELECT step_type, step_payload FROM steps WHERE step_type IN (14, 15) ORDER BY idx ASC")
+        messages: list[tuple[str, str]] = []
+        for step_type, payload in rows:
+            if not payload:
+                continue
+            buf = bytes(payload)
+            if step_type == 14:
+                joined = "\n".join(_extract_pb_utf8_strings(buf))
+                if joined.strip():
+                    messages.append(("user", joined))
+            elif step_type == 15:
+                txt = _decode_agy_reply_step(buf)
+                if txt:
+                    messages.append(("assistant", txt))
+        picked_idx = _pick_main_assistant_index(messages)
+        real_users = [i for i, (role, txt) in enumerate(messages) if role == "user" and txt.strip() and not _is_memory_check_prompt(txt)]
+        after_last_user = picked_idx is not None and (not real_users or picked_idx > real_users[-1])
+        return (
+            messages[picked_idx][1] if picked_idx is not None else None,
+            {
+                "reply_ts": None,
+                "file_mtime": file_mtime,
+                "after_last_user": after_last_user,
+                "last_user_text": messages[real_users[-1]][1] if real_users else "",
+            },
+        )
+
+    grouped: list[list[object]] = []  # [role, message_id, [parts], last_ts]
     with open(path, encoding="utf-8") as handle:
         for line in handle:
             try:
-                found = record_entry(json.loads(line))
+                rec = json.loads(line)
+                found = record_entry(rec)
             except (ValueError, AttributeError):
                 continue  # 成员还在写的半行，或不是对象的记录
             if not found:
                 continue
             role, message_id, text = found
+            rec_ts = _parse_record_timestamp(rec) if isinstance(rec, dict) else None
             if grouped and grouped[-1][0] == role and message_id and message_id == grouped[-1][1]:
                 grouped[-1][2].append(text)  # type: ignore[union-attr]
+                if rec_ts is not None:
+                    grouped[-1][3] = rec_ts
             else:
-                grouped.append([role, message_id, [text]])
-    messages: list[tuple[str, str]] = [(str(role), "".join(parts)) for role, _, parts in grouped]  # type: ignore[arg-type]
-    return _pick_main_assistant_reply(messages)
+                grouped.append([role, message_id, [text], rec_ts])
+    messages = [(str(role), "".join(parts)) for role, _, parts, _ in grouped]  # type: ignore[arg-type]
+    picked_idx = _pick_main_assistant_index(messages)
+    real_users = [i for i, (role, txt) in enumerate(messages) if role == "user" and txt.strip() and not _is_memory_check_prompt(txt)]
+    after_last_user = picked_idx is not None and (not real_users or picked_idx > real_users[-1])
+    reply_ts = grouped[picked_idx][3] if picked_idx is not None else None
+    return (
+        messages[picked_idx][1] if picked_idx is not None else None,
+        {
+            "reply_ts": reply_ts,
+            "file_mtime": file_mtime,
+            "after_last_user": after_last_user,
+            "last_user_text": messages[real_users[-1]][1] if real_users else "",
+        },
+    )
+
+
+def last_reply(path: str) -> str | None:
+    """取最后一条成员主回复（跳过 Stop Hook 的「[记忆检查]」追加回复）。agy 读 SQLite steps；其余读 JSONL。"""
+    if path.endswith(".db"):
+        return last_agy_reply(path)
+    reply, _ = last_reply_with_meta(path)
+    return reply
 
 
 def squeeze(text: str) -> str:
@@ -414,19 +509,51 @@ def squeeze(text: str) -> str:
     return re.sub(r"[\s*_`#>|~\\-]", "", text)
 
 
+def screen_is_scrolled_back(screen: str) -> bool:
+    """检测 TUI 终端是否停在半屏未滚到底（如 Codex 的 ↓ Back to bottom · esc）。"""
+    return bool(SCROLL_BACK_RE.search(screen or ""))
+
+
+def _prompt_visible_on_screen(user_text: str, screen: str) -> bool:
+    """核对本轮用户派活指令的特征行是否已出现在屏幕上（排除系统/模板空行）。"""
+    if not user_text or not screen:
+        return False
+    sq_screen = squeeze(screen)
+    candidates = [
+        line.strip() for line in user_text.splitlines()
+        if len(squeeze(line)) >= 12 and not line.strip().startswith("```")
+    ]
+    for cand in candidates[:6]:
+        sq = squeeze(cand)
+        if sq[:24] in sq_screen:
+            return True
+    return False
+
+
 def on_screen(reply: str, screen: str) -> bool:
     """确认会话记录里的回复就是屏幕上这一轮的，防止取到上一轮的旧回复（如新任务还没开始写）。"""
-    lines = [
+    all_lines = [
         line for line in reply.split("\n")
         if line.strip() and not line.lstrip().startswith("|") and "](" not in line and "<" not in line
         and not line.strip().startswith("```")
-    ][-10:]  # 只看结尾附近：长回复的开头可能已滚出读屏范围
-    if not lines:
+    ]
+    if not all_lines:
         return True  # 整条都是表格等无法比对的内容，不据此拒绝
-    return squeeze(max(lines, key=len)) in squeeze(screen)
+    sq_screen = squeeze(screen)
+    tail_lines = all_lines[-10:]  # 优先看结尾附近：常规场景最新内容在屏幕底部
+    if squeeze(max(tail_lines, key=len)) in sq_screen:
+        return True
+    # 长回复滚在半屏/中段时，检查前中段高信息量特征行（squeeze 后 ≥16 字符防短句误撞）
+    distinctive = [line for line in all_lines[:-10] if len(squeeze(line)) >= 16]
+    if distinctive:
+        step = max(1, len(distinctive) // 6)
+        sampled = distinctive[::step][:6]
+        if any(squeeze(line) in sq_screen for line in sampled):
+            return True
+    return False
 
 
-def read_reply(info: dict, screen: str) -> tuple[str | None, str]:
+def read_reply(info: dict, screen: str, *, min_reply_ts: float | None = None) -> tuple[str | None, str]:
     """返回 (原始 Markdown, 说明)。取不到时原始 Markdown 为 None，说明写原因。不因此让核对失败。"""
     session = info.get("agent_session")
     if isinstance(session, dict):
@@ -434,14 +561,46 @@ def read_reply(info: dict, screen: str) -> tuple[str | None, str]:
         if not path:
             return None, f"找不到 {session.get('agent')} 的会话记录文件"
         try:
-            reply = last_reply(path)
+            reply, meta = last_reply_with_meta(path)
         except (OSError, sqlite3.Error) as error:
             return None, f"读会话记录失败：{error}"
         if not reply:
             return None, f"会话记录里没有回复：{path}"
-        if not on_screen(reply, screen):
-            return None, f"会话记录最后一条回复与屏幕对不上（可能是旧回复）：{path}"
-        return reply, path
+
+        raw_reply_ts = meta.get("reply_ts")
+        raw_mtime = meta.get("file_mtime")
+        effective_ts = float(raw_reply_ts) if isinstance(raw_reply_ts, (int, float)) else (
+            float(raw_mtime) if isinstance(raw_mtime, (int, float)) else None
+        )
+        after_last_user = bool(meta.get("after_last_user", True))
+
+        # 若会话记录中最新用户指令后尚无助手新回复，即使屏幕残留上一轮文字也绝不把旧回复当本轮
+        if not after_last_user:
+            return None, f"会话记录中最新用户指令后尚无新回复（旧回复）：{path}"
+
+        # 若调用方提供本轮派活时间戳，硬拦截明显早于本轮发活的旧回复
+        if min_reply_ts is not None and effective_ts is not None and effective_ts < min_reply_ts - 2.0:
+            return None, f"会话记录最后一条回复早于本轮派活时间（旧回复）：{path}"
+
+        if on_screen(reply, screen):
+            return reply, path
+
+        # 滚屏未到底或调用方带本轮时间锚点时，按 session_id + 轮次 + 时间戳保留完整 Markdown 原文
+        if after_last_user:
+            if min_reply_ts is not None and effective_ts is not None and effective_ts >= min_reply_ts - 2.0:
+                return reply, f"{path}（已按会话 ID 与派活时间戳核验）"
+            if screen_is_scrolled_back(screen):
+                last_user = str(meta.get("last_user_text") or "")
+                prompt_hit = _prompt_visible_on_screen(last_user, screen)
+                fresh_idle = (
+                    status(info) in {"idle", "done"}
+                    and effective_ts is not None
+                    and (time.time() - effective_ts) <= SCROLL_FRESH_MAX_AGE_SECONDS
+                )
+                if prompt_hit or fresh_idle:
+                    return reply, f"{path}（屏幕滚屏未到底，已按会话 ID 与时间戳核验）"
+
+        return None, f"会话记录最后一条回复与屏幕对不上（可能是旧回复）：{path}"
 
     if info.get("agent") == "agy":
         candidates = agy_candidate_dbs(info)
@@ -494,8 +653,9 @@ def resolve_session_id(info: dict, reply: str | None, source: str) -> str:
         val = str(session.get("value") or "").strip()
         if val:
             return val
-    if reply is not None and source.endswith(".db"):
-        return Path(source).stem
+    raw_source = source.split("（", 1)[0].strip()
+    if reply is not None and raw_source.endswith(".db"):
+        return Path(raw_source).stem
     return ""
 
 
@@ -547,6 +707,7 @@ def main() -> int:
     parser.add_argument("--lines", type=int, default=400)
     parser.add_argument("--tail", type=int, default=40)
     parser.add_argument("--interval", type=int, default=15)
+    parser.add_argument("--min-reply-ts", type=float, default=None, help="本轮派活时间戳（Unix 秒），滚屏对不上时按会话 ID 与时间戳核验")
     opts = parser.parse_args()
 
     sleep_s = max(opts.interval, 15)
@@ -567,7 +728,7 @@ def main() -> int:
             second_status = status(info)
             screen = read_screen(opts.target, opts.lines)
 
-        reply, source = read_reply(info, screen)
+        reply, source = read_reply(info, screen, min_reply_ts=opts.min_reply_ts)
         session_id = resolve_session_id(info, reply, source)
         if session_id:
             backfill_role_ledger_session(str(info.get("pane_id") or ""), session_id)

@@ -256,7 +256,7 @@ class DevReviewLoopFlowTests(unittest.TestCase):
         self.assertEqual(list(LOOP.active_loops_dir().glob("*.json")), [])
         # summary.json 与 latest.json 均完整落盘
         self.assertTrue((Path(res.run_dir) / "summary.json").is_file())
-        self.assertTrue((self.repo / ".hwf/tmp/demo-484/loop-dev/latest.json").is_file())
+        self.assertTrue((self.repo / ".hwf/tmp/demo-484/loop-wt-484-dev/latest.json").is_file())
         # 评审成员领取时排除了 dev 成员
         self.assertEqual(runner.start_calls[1]["profile"], "code-review")
         self.assertIn(res.dev_member, runner.start_calls[1]["exclude"])
@@ -482,7 +482,7 @@ class DevReviewLoopFlowTests(unittest.TestCase):
         self.assertEqual(res2.exit_code, LOOP.EXIT_NEED_USER)
         self.assertEqual(res2.outcome, "need_user")
         self.assertTrue(res2.run_dir.endswith("run-002"))
-        self.assertTrue((self.repo / ".hwf/tmp/demo-484/loop-dev/run-001/summary.json").is_file())
+        self.assertTrue((self.repo / ".hwf/tmp/demo-484/loop-wt-484-dev/run-001/summary.json").is_file())
 
     def test_skip_initial_dev_starts_directly_at_lint_and_review(self) -> None:
         self._commit_change("app.py", "def greet():\n    return 'pre-committed'\n", "feat: ready")
@@ -564,6 +564,235 @@ class DevReviewLoopFlowTests(unittest.TestCase):
             "--base", "release-99", "--dispatch-file", str(self.dispatch), "--release-mode", "shared",
         ])
         self.assertEqual(parsed.release_mode, "shared")
+
+    def test_derive_stage_tag_auto_isolates_multi_repo_worktrees(self) -> None:
+        t1 = LOOP.derive_stage_tag("/Users/demo/.herdr/worktrees/web-v1/frontend-web-v1-549-dev", "dev", "frontend-web-v1-549")
+        t2 = LOOP.derive_stage_tag("/Users/demo/.herdr/worktrees/look-monorepo/frontend-web-v1-549-dev", "dev", "frontend-web-v1-549")
+        t3 = LOOP.derive_stage_tag("/Users/demo/.herdr/worktrees/web-v1/frontend-web-v1-549-fe", "dev-fe", "frontend-web-v1-549")
+        self.assertEqual(t1, "web-v1-dev")
+        self.assertEqual(t2, "look-monorepo-dev")
+        self.assertNotEqual(t1, t2)
+        self.assertEqual(t3, "web-v1-fe")
+
+    def test_review_budget_blocks_stage_tag_bypass_and_unlocks_single_arch_ruling_round(self) -> None:
+        def on_prompt_reject(target: str, _text: str, turn: int) -> None:
+            if turn in (1, 3):
+                self._commit_change("app.py", f"def greet():\n    return 'v{turn}'\n", f"feat: v{turn}")
+                runner1.set_next_reply(target, "改完了。\n")
+            else:
+                runner1.set_next_reply(target, "仍有缺陷。\n常规评审需修改\n是否需要升级架构师：否\n")
+
+        # 1) 跑满 2 轮未收敛，review-budget.json 记录 used_rounds=2
+        runner1 = FakeLoopRunner(on_prompt=on_prompt_reject)
+        cfg1 = LOOP.LoopConfig(
+            repo=str(self.repo),
+            task="demo-549",
+            worktree=str(self.wt),
+            base="release-484",
+            dispatch_file=str(self.dispatch),
+            stage_tag="web-v1-r1",
+            max_review_rounds=2,
+        )
+        res1 = LOOP.run_loop(cfg1, runner=runner1)
+        self.assertEqual(res1.exit_code, LOOP.EXIT_ESCALATE)
+        self.assertEqual(res1.reason, "max_review_rounds_reached")
+        self.assertEqual(res1.cumulative_review_rounds, 2)
+
+        # 2) 试图复现 #549 换 --stage-tag 绕过 2 轮上限 -> 立即硬拒退出 3，且 0 次派发成员
+        runner_bypass = FakeLoopRunner(on_prompt=lambda *_a: None)
+        cfg_bypass = LOOP.LoopConfig(
+            repo=str(self.repo),
+            task="demo-549",
+            worktree=str(self.wt),
+            base="release-484",
+            dispatch_file=str(self.dispatch),
+            stage_tag="web-v1-r2",
+            max_review_rounds=1,
+        )
+        res_bypass = LOOP.run_loop(cfg_bypass, runner=runner_bypass)
+        self.assertEqual(res_bypass.exit_code, LOOP.EXIT_ESCALATE)
+        self.assertEqual(res_bypass.reason, "review_budget_exhausted")
+        self.assertEqual(runner_bypass.start_calls, [])
+
+        # 3) 传入过短占位裁定文件 -> 拒绝
+        tiny_ruling = self.repo / ".hwf/tmp/demo-549/tiny.md"
+        tiny_ruling.parent.mkdir(parents=True, exist_ok=True)
+        tiny_ruling.write_text("ok", encoding="utf-8")
+        res_tiny = LOOP.run_loop(
+            LOOP.LoopConfig(
+                repo=str(self.repo),
+                task="demo-549",
+                worktree=str(self.wt),
+                base="release-484",
+                dispatch_file=str(self.dispatch),
+                stage_tag="web-v1-ruling-bad",
+                arch_ruling_file=str(tiny_ruling),
+            ),
+            runner=FakeLoopRunner(on_prompt=lambda *_a: None),
+        )
+        self.assertEqual(res_tiny.exit_code, LOOP.EXIT_ERROR)
+        self.assertEqual(res_tiny.reason, "invalid_arch_ruling_file")
+
+        # 4) 传入有效 arch-ruling.md -> 解锁唯一 1 轮按裁定封闭核验（即便 max_review_rounds=5 也只给 1 轮）
+        ruling_file = self.repo / ".hwf/tmp/demo-549/arch-ruling.md"
+        ruling_file.write_text(
+            "# 架构师最终裁定\n1. 国际 PC 唯一选券口径统一使用 yearly-discount-60。\n2. 仅核对本条与回归单测。\n",
+            encoding="utf-8",
+        )
+        captured_prompts: list[str] = []
+
+        def on_prompt_ruling(target: str, text: str, turn: int) -> None:
+            captured_prompts.append(text)
+            if turn == 1:
+                self._commit_change("app.py", "def greet():\n    return 'arch-ruled'\n", "fix: follow arch ruling")
+                runner_ruling.set_next_reply(target, "已按架构师裁定一次修齐。\n")
+            else:
+                runner_ruling.set_next_reply(target, "裁定点名项全部落实。\n常规评审通过\n是否需要升级架构师：否\n")
+
+        runner_ruling = FakeLoopRunner(on_prompt=on_prompt_ruling)
+        res_ruling = LOOP.run_loop(
+            LOOP.LoopConfig(
+                repo=str(self.repo),
+                task="demo-549",
+                worktree=str(self.wt),
+                base="release-484",
+                dispatch_file=str(self.dispatch),
+                stage_tag="web-v1-ruling",
+                max_review_rounds=5,
+                arch_ruling_file=str(ruling_file),
+            ),
+            runner=runner_ruling,
+        )
+        self.assertEqual(res_ruling.exit_code, LOOP.EXIT_OK)
+        self.assertEqual(res_ruling.review_rounds, 1)
+        self.assertEqual(res_ruling.cumulative_review_rounds, 3)
+        self.assertIn(str(ruling_file.resolve()), captured_prompts[1])
+        rev_prompt_file = Path(res_ruling.run_dir) / "prompt-review-r1.md"
+        self.assertIn("封闭核验硬约束", rev_prompt_file.read_text(encoding="utf-8"))
+
+        # 5) 唯一 1 轮裁定核验用完后，再次传新裁定文件也硬拒退出 3
+        ruling_file2 = self.repo / ".hwf/tmp/demo-549/arch-ruling-2.md"
+        ruling_file2.write_text("# 第二份裁定\n试图再解锁额外评审轮次的测试内容。\n", encoding="utf-8")
+        res_again = LOOP.run_loop(
+            LOOP.LoopConfig(
+                repo=str(self.repo),
+                task="demo-549",
+                worktree=str(self.wt),
+                base="release-484",
+                dispatch_file=str(self.dispatch),
+                stage_tag="web-v1-ruling-2",
+                arch_ruling_file=str(ruling_file2),
+            ),
+            runner=FakeLoopRunner(on_prompt=lambda *_a: None),
+        )
+        self.assertEqual(res_again.exit_code, LOOP.EXIT_ESCALATE)
+        self.assertEqual(res_again.reason, "arch_ruling_budget_exhausted")
+
+        # 6) 另一独立 worktree（双仓并行）仍享有独立预算
+        wt2 = self.root / "wt-monorepo"
+        _git(self.repo, "worktree", "add", "-b", "feat-549-mono", str(wt2), "release-484")
+
+        def on_prompt_wt2(target: str, _text: str, turn: int) -> None:
+            if turn == 1:
+                (wt2 / "app.py").write_text("def greet():\n    return 'mono'\n", encoding="utf-8")
+                _git(wt2, "add", "app.py")
+                _git(wt2, "commit", "-m", "feat: mono")
+                runner_wt2.set_next_reply(target, "完成。\n")
+            else:
+                runner_wt2.set_next_reply(target, "常规评审通过\n是否需要升级架构师：否\n")
+
+        runner_wt2 = FakeLoopRunner(on_prompt=on_prompt_wt2)
+        res_wt2 = LOOP.run_loop(
+            LOOP.LoopConfig(
+                repo=str(self.repo),
+                task="demo-549",
+                worktree=str(wt2),
+                base="release-484",
+                dispatch_file=str(self.dispatch),
+            ),
+            runner=runner_wt2,
+        )
+        self.assertEqual(res_wt2.exit_code, LOOP.EXIT_OK)
+        self.assertEqual(res_wt2.cumulative_review_rounds, 1)
+
+    def test_pending_arch_escalation_blocks_rerun_without_arch_ruling(self) -> None:
+        def on_prompt_esc(target: str, _text: str, turn: int) -> None:
+            if turn == 1:
+                self._commit_change("app.py", "def greet():\n    return 'v1'\n", "feat: v1")
+                runner1.set_next_reply(target, "开发完成。\n")
+            else:
+                runner1.set_next_reply(
+                    target,
+                    "跨端隔离边界冲突。\n常规评审需修改\n是否需要升级架构师（越界/违背决策/不可逆风险）：是 + 需要 arch 定唯一选券口径\n",
+                )
+
+        runner1 = FakeLoopRunner(on_prompt=on_prompt_esc)
+        res1 = LOOP.run_loop(
+            LOOP.LoopConfig(
+                repo=str(self.repo),
+                task="demo-esc",
+                worktree=str(self.wt),
+                base="release-484",
+                dispatch_file=str(self.dispatch),
+            ),
+            runner=runner1,
+        )
+        self.assertEqual(res1.exit_code, LOOP.EXIT_ESCALATE)
+        self.assertEqual(res1.reason, "review_requested_arch_escalation")
+
+        # 即便只用了 1 轮，未传 --arch-ruling 换标签重跑立刻被拦
+        runner2 = FakeLoopRunner(on_prompt=lambda *_a: None)
+        res2 = LOOP.run_loop(
+            LOOP.LoopConfig(
+                repo=str(self.repo),
+                task="demo-esc",
+                worktree=str(self.wt),
+                base="release-484",
+                dispatch_file=str(self.dispatch),
+                stage_tag="bypass-r2",
+            ),
+            runner=runner2,
+        )
+        self.assertEqual(res2.exit_code, LOOP.EXIT_ESCALATE)
+        self.assertEqual(res2.reason, "arch_escalation_ruling_required")
+        self.assertEqual(runner2.start_calls, [])
+
+    def test_review_rejects_screen_fallback_and_passes_lint_cache_file(self) -> None:
+        self._commit_change("app.py", "def greet():\n    return 'ready'\n", "feat: ready")
+        seen_cache_files: list[Path | None] = []
+        seen_min_ts: list[float | None] = []
+
+        class InspectRunner(FakeLoopRunner):
+            def semantic_lint(self, worktree: str, base: str, *, cache_file: Path | None = None) -> tuple[int, dict[str, Any], str]:
+                seen_cache_files.append(cache_file)
+                return super().semantic_lint(worktree, base)
+
+            def member_settle(self, target: str, outfile: Path, *, min_reply_ts: float | None = None) -> tuple[int, str]:
+                seen_min_ts.append(min_reply_ts)
+                outfile.parent.mkdir(parents=True, exist_ok=True)
+                # 故意写入含旧轮结论的折行截屏，验证闭环拒绝盲解
+                outfile.write_text("旧轮屏幕残留\n常规评审通过\n是否需要升级架构师：否\n", encoding="utf-8")
+                return 0, f"status: idle -> idle | screen stable: yes | finished: yes\nsaved: {outfile} (3 lines)\nformat: screen（屏幕文字）\n"
+
+        runner = InspectRunner(on_prompt=lambda *_a: None)
+        res = LOOP.run_loop(
+            LOOP.LoopConfig(
+                repo=str(self.repo),
+                task="demo-screen",
+                worktree=str(self.wt),
+                base="release-484",
+                acceptance_file=str(self.dispatch),
+                dev_member="i484-dev",
+                skip_initial_dev=True,
+            ),
+            runner=runner,
+        )
+        self.assertEqual(res.exit_code, LOOP.EXIT_ESCALATE)
+        self.assertEqual(res.reason, "review_settle_screen_fallback")
+        # 绝不误判成 approved，也不消耗常规评审预算
+        self.assertEqual(res.cumulative_review_rounds, 0)
+        self.assertTrue(seen_cache_files and seen_cache_files[0] == self.repo / ".hwf/tmp/demo-screen/semantic-lint-cache.json")
+        self.assertTrue(seen_min_ts and seen_min_ts[0] is not None)
 
 
 if __name__ == "__main__":

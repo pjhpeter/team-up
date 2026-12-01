@@ -506,6 +506,65 @@ class DevReviewLoopFlowTests(unittest.TestCase):
         self.assertEqual(runner.start_calls[0]["profile"], "code-review")
         self.assertIn("i484-dev", runner.start_calls[0]["exclude"])
 
+    def test_shared_subtask_approved_next_action_auto_and_explicit(self) -> None:
+        self._commit_change("app.py", "def greet():\n    return 'subtask'\n", "feat: subtask")
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "gitlab-inbox.json").write_text(json.dumps({
+            "origins": {
+                "https://git.example/frontend/web-v1/-/issues/542": {
+                    "project": "frontend/web-v1",
+                    "iid": 542,
+                    "repo": str(self.repo),
+                    "is_subtask": True,
+                    "parent_iid": 530,
+                    "parent_task": "frontend-web-v1-530",
+                    "release_mode": "shared",
+                }
+            }
+        }, ensure_ascii=False), encoding="utf-8")
+
+        def on_prompt(target: str, _text: str, _turn: int) -> None:
+            runner.set_next_reply(target, "常规评审通过\n是否需要升级架构师：否\n")
+
+        # 1. auto 模式自动从 gitlab-inbox.json 识别为 shared 子单，不再误导合 develop + 派 test
+        runner = FakeLoopRunner(on_prompt=on_prompt)
+        cfg = LOOP.LoopConfig(
+            repo=str(self.repo),
+            task="frontend-web-v1-542",
+            worktree=str(self.wt),
+            base="release-484",
+            acceptance_file=str(self.dispatch),
+            dev_member="i542-dev",
+            skip_initial_dev=True,
+        )
+        res = LOOP.run_loop(cfg, runner=runner)
+        self.assertEqual(res.exit_code, LOOP.EXIT_OK)
+        self.assertIn("release-530", res.next_action)
+        self.assertIn("step-done", res.next_action)
+        self.assertIn("免单独合 develop", res.next_action)
+
+        # 2. 若父单 progress.json 显式开启 deploy_develop=True，则回到标准 develop+test 提示
+        parent_prog = self.repo / ".hwf/tmp/frontend-web-v1-530/progress.json"
+        parent_prog.parent.mkdir(parents=True, exist_ok=True)
+        parent_prog.write_text(json.dumps({
+            "release_mode": "shared",
+            "steps": [{"child": 542, "deploy_develop": True}],
+        }), encoding="utf-8")
+        def on_prompt2(target: str, _text: str, _turn: int) -> None:
+            runner2.set_next_reply(target, "常规评审通过\n是否需要升级架构师：否\n")
+
+        runner2 = FakeLoopRunner(on_prompt=on_prompt2)
+        res2 = LOOP.run_loop(cfg, runner=runner2)
+        self.assertEqual(res2.exit_code, LOOP.EXIT_OK)
+        self.assertIn("可合并 develop 部署并派独立 test 真机验收", res2.next_action)
+
+        # 3. 显式 --release-mode shared 参数被 CLI 解析并生效
+        parsed = LOOP.build_parser().parse_args([
+            "--repo", str(self.repo), "--task", "demo-1", "--worktree", str(self.wt),
+            "--base", "release-99", "--dispatch-file", str(self.dispatch), "--release-mode", "shared",
+        ])
+        self.assertEqual(parsed.release_mode, "shared")
+
 
 if __name__ == "__main__":
     unittest.main()

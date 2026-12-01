@@ -42,6 +42,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 from datetime import datetime
@@ -1686,7 +1687,14 @@ class Inbox:
             closed_origin = self.state["origins"].pop(url)
             closed_origin["closed_at"] = time.time()
             closed[url] = closed_origin  # 保留水位：用户重开后接着处理关闭后的评论。
-            self.state["watched_issues"].pop(GP.canon_issue_url(url), None)
+            canon_url = GP.canon_issue_url(url)
+            self.state["watched_issues"].pop(canon_url, None)
+            self.state["subtasks"].pop(url, None)
+            self.state["subtasks"].pop(canon_url, None)
+            if not closed_origin.get("is_subtask"):
+                _, all_children_closed = self._close_shared_subtasks_for_parent(url, closed_origin)
+                if all_children_closed:
+                    self._unregister_split_plan(url)
             for stale in list(closed)[:-CLOSED_CAP]:
                 del closed[stale]
             save_state(self.state)
@@ -2017,8 +2025,162 @@ class Inbox:
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp, path)
 
-    def _collect_split_plans(self) -> list[tuple[Path, dict[str, Any], dict[str, Any]]]:
-        """收集所有已获用户批准的父子单拆分计划：(progress_path, plan_dict, parent_origin)。"""
+    @staticmethod
+    def _as_str_list(raw: Any) -> list[str]:
+        """将拆单步骤中的字符串或列表统一转为非空字符串列表，避免字符串被逐字符遍历拆碎。"""
+        if raw is None:
+            return []
+        if isinstance(raw, str):
+            return [line.strip() for line in raw.splitlines() if line.strip()]
+        if isinstance(raw, (list, tuple)):
+            return [str(x).strip() for x in raw if str(x).strip()]
+        text = str(raw).strip()
+        return [text] if text else []
+
+    @staticmethod
+    def _unregister_split_plan(parent_url: str) -> bool:
+        """从 $HWF_STATE_DIR/split-plans.json 原子移除已完结或已关闭父单的拆解索引。"""
+        reg_path = _split_plans_path()
+        if not reg_path.is_file():
+            return False
+        canon = GP.canon_issue_url(parent_url)
+        removed = False
+        with reg_path.with_suffix(".lock").open("a+", encoding="utf-8") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                data = json.loads(reg_path.read_text(encoding="utf-8")) if reg_path.is_file() else {}
+                if not isinstance(data, dict):
+                    data = {}
+            except (OSError, ValueError):
+                data = {}
+            for k in [key for key in data if GP.canon_issue_url(str(key)) == canon]:
+                del data[k]
+                removed = True
+            if removed:
+                tmp = reg_path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                os.replace(tmp, reg_path)
+        return removed
+
+    def _find_closed_origin(self, canon_url: str) -> dict[str, Any] | None:
+        closed = self.state.get("closed_origins") or {}
+        if canon_url in closed and isinstance(closed[canon_url], dict):
+            return closed[canon_url]
+        for k, v in closed.items():
+            if GP.canon_issue_url(str(k)) == canon_url and isinstance(v, dict):
+                return v
+        return None
+
+    def _close_shared_subtasks_for_parent(
+        self,
+        parent_url: str,
+        parent_origin: Mapping[str, Any] | None = None,
+        plan: Mapping[str, Any] | None = None,
+    ) -> tuple[int, bool]:
+        """父单关闭后联动收口全部 shared 子单：清阶段标签、关闭 GitLab 子 issue 并移出 origins/subtasks。"""
+        canon_parent = GP.canon_issue_url(parent_url)
+        if plan is None and parent_origin:
+            repo = str(parent_origin.get("repo") or "")
+            task = default_task_id(parent_origin) or ""
+            if repo and task:
+                pf = Path(repo) / ".hwf" / "tmp" / task / "progress.json"
+                if pf.is_file():
+                    try:
+                        loaded = json.loads(pf.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict):
+                            plan = loaded
+                    except (OSError, ValueError):
+                        pass
+
+        children: dict[str, dict[str, Any]] = {}
+        default_project = str((parent_origin or {}).get("project") or GP.extract_project_from_web_url(canon_parent) or "")
+        default_project_id = (parent_origin or {}).get("project_id") or (quote(default_project, safe="") if default_project else "")
+
+        for curl, orig in list(self.state["origins"].items()):
+            if not isinstance(orig, Mapping) or not orig.get("is_subtask"):
+                continue
+            if str(orig.get("release_mode") or "").lower() != "shared":
+                continue
+            if GP.canon_issue_url(str(orig.get("parent_url") or "")) != canon_parent:
+                continue
+            canon_child = GP.canon_issue_url(curl)
+            children[canon_child] = {
+                "origin_key": curl,
+                "project_id": orig.get("project_id") or default_project_id,
+                "iid": orig.get("iid"),
+            }
+
+        for curl, meta in list(self.state["subtasks"].items()):
+            if not isinstance(meta, Mapping):
+                continue
+            if str(meta.get("release_mode") or "").lower() != "shared":
+                continue
+            if GP.canon_issue_url(str(meta.get("parent_url") or "")) != canon_parent:
+                continue
+            canon_child = GP.canon_issue_url(curl)
+            entry = children.setdefault(canon_child, {"origin_key": curl, "project_id": default_project_id, "iid": None})
+            entry.setdefault("subtask_key", curl)
+            if not entry.get("iid") and meta.get("child_iid"):
+                entry["iid"] = meta.get("child_iid")
+
+        if isinstance(plan, Mapping) and str(plan.get("release_mode") or "").lower() == "shared":
+            base = canon_parent.split("/-/issues/")[0] if "/-/issues/" in canon_parent else f"https://{self.host}/{default_project}"
+            for step in plan.get("steps") or []:
+                if not isinstance(step, Mapping):
+                    continue
+                child_iid = step.get("child")
+                raw_curl = str(step.get("child_url") or "")
+                if not raw_curl and child_iid:
+                    raw_curl = f"{base}/-/issues/{child_iid}"
+                if not raw_curl:
+                    continue
+                canon_child = GP.canon_issue_url(raw_curl)
+                entry = children.setdefault(canon_child, {"origin_key": canon_child, "project_id": default_project_id, "iid": child_iid})
+                if not entry.get("iid") and child_iid:
+                    entry["iid"] = child_iid
+
+        closed_count = 0
+        all_ok = True
+        closed_map: dict[str, Any] = self.state["closed_origins"]
+        for canon_child, info in children.items():
+            project_id = info.get("project_id")
+            child_iid = info.get("iid")
+            if project_id and child_iid:
+                where = {"project_id": project_id, "iid": child_iid}
+                try:
+                    issue = self.api(f"projects/{project_id}/issues/{child_iid}")
+                except InboxError as exc:
+                    log(f"fetch shared subtask #{child_iid} before auto-close failed: {exc}")
+                    all_ok = False
+                    continue
+                if isinstance(issue, dict):
+                    self.clear_stage_labels(canon_child, where, issue.get("labels"))
+                    if issue.get("state") == "opened":
+                        try:
+                            self.api(f"projects/{project_id}/issues/{child_iid}?state_event=close", "PUT")
+                        except InboxError as exc:
+                            log(f"auto-close shared subtask #{child_iid} failed: {exc}")
+                            all_ok = False
+                            continue
+                        closed_count += 1
+                        log(f"auto-closed shared subtask #{child_iid} after parent closed: {canon_child}")
+
+            for k in (info.get("origin_key"), canon_child):
+                if k and k in self.state["origins"]:
+                    popped = self.state["origins"].pop(k)
+                    popped["closed_at"] = time.time()
+                    closed_map[canon_child] = popped
+            self.state["watched_issues"].pop(canon_child, None)
+            for k in (info.get("subtask_key"), info.get("origin_key"), canon_child):
+                if k:
+                    self.state["subtasks"].pop(k, None)
+
+        for stale in list(closed_map)[:-CLOSED_CAP]:
+            del closed_map[stale]
+        return closed_count, all_ok
+
+    def _collect_split_plans(self) -> tuple[list[tuple[Path, dict[str, Any], dict[str, Any]]], list[tuple[str, dict[str, Any], dict[str, Any]]]]:
+        """收集所有已获用户批准的父子单拆分计划：返回 (活跃计划列表, 已关闭父单待善后列表)。"""
         candidates: list[tuple[Path, str, str, str]] = []
         seen: set[str] = set()
 
@@ -2030,9 +2192,17 @@ class Inbox:
                     for parent_url, item in reg.items():
                         if not isinstance(item, dict):
                             continue
-                        p = Path(str(item.get("progress_path") or ""))
+                        # 兼容 task-record.py 写入的 progress_file 与历史 progress_path 键名
+                        raw_path = str(item.get("progress_file") or item.get("progress_path") or "").strip()
+                        if not raw_path:
+                            self._unregister_split_plan(str(parent_url))
+                            continue
+                        p = Path(raw_path)
+                        if not p.is_file():
+                            self._unregister_split_plan(str(parent_url))
+                            continue
                         key = str(p)
-                        if p.is_file() and key not in seen:
+                        if key not in seen:
                             seen.add(key)
                             candidates.append((p, str(parent_url), str(item.get("repo") or ""), str(item.get("task") or "")))
             except (OSError, ValueError):
@@ -2052,6 +2222,7 @@ class Inbox:
                 candidates.append((p, url, repo, task))
 
         collected: list[tuple[Path, dict[str, Any], dict[str, Any]]] = []
+        closed_plans: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
         for path, parent_url, repo, task in candidates:
             try:
                 plan = json.loads(path.read_text(encoding="utf-8"))
@@ -2069,7 +2240,14 @@ class Inbox:
             canon_parent = GP.canon_issue_url(str(plan.get("issue") or parent_url))
             origin = self.state["origins"].get(canon_parent) or self.state["origins"].get(parent_url)
             if not origin:
-                # 允许从注册表补齐最小 parent_origin
+                closed_parent = self._find_closed_origin(canon_parent)
+                if closed_parent is not None:
+                    plan.setdefault("issue", canon_parent)
+                    plan.setdefault("repo", repo or str(closed_parent.get("repo") or ""))
+                    plan.setdefault("task", task or default_task_id(closed_parent) or "")
+                    closed_plans.append((canon_parent, plan, closed_parent))
+                    continue
+                # 允许从注册表补齐最小 parent_origin（如非收件箱入口登记的计划）
                 project = GP.extract_project_from_web_url(canon_parent)
                 m = re.search(r"/issues/(\d+)$", canon_parent)
                 if not project or not m or not repo:
@@ -2087,7 +2265,7 @@ class Inbox:
             plan.setdefault("repo", repo or str(origin.get("repo") or ""))
             plan.setdefault("task", task or default_task_id(origin) or "")
             collected.append((path, plan, origin))
-        return collected
+        return collected, closed_plans
 
     def _gitlab_commit_in_branch(self, project_id: Any, commit: str, branch: str) -> bool:
         try:
@@ -2214,9 +2392,9 @@ class Inbox:
         title = f"[父#{parent_iid} · 子{step_idx}] {step.get('title') or f'子任务 {step_idx}'}"
         deps = step.get("blocked_by") or []
         dep_text = "、".join(f"子{d}" for d in deps) if deps else "无"
-        files = step.get("writable_files") or []
+        files = self._as_str_list(step.get("writable_files"))
         files_text = "、".join(f"`{f}`" for f in files) if files else "由子单范围自定（不越权改其他子单模块）"
-        acc = step.get("acceptance") or []
+        acc = self._as_str_list(step.get("acceptance"))
         acc_lines = "\n".join(f"- {a}" for a in acc) if acc else "- 参见父单对应验收条目"
         deploy_dev = bool(step.get("deploy_develop", release_mode == "independent"))
         body = (
@@ -2266,8 +2444,8 @@ class Inbox:
         release_mode = str(plan.get("release_mode") or "shared")
         main_branch = str(plan.get("main_branch") or "main")
         deploy_dev = bool(step.get("deploy_develop", release_mode == "independent"))
-        files = ", ".join(str(f) for f in (step.get("writable_files") or [])) or "按子单范围"
-        acc = "; ".join(str(a) for a in (step.get("acceptance") or [])) or "见父单对应验收条目"
+        files = ", ".join(self._as_str_list(step.get("writable_files"))) or "按子单范围"
+        acc = "; ".join(self._as_str_list(step.get("acceptance"))) or "见父单对应验收条目"
 
         if release_mode == "shared":
             branch_rule = (
@@ -2294,7 +2472,7 @@ class Inbox:
             f"子单目标：{step.get('title')}\n"
             f"可写文件边界：{files}\n"
             f"验收条目：{acc}\n"
-            f"角色记录：请在自身任务目录正常执行 task-record.py role-set（父单最终交付会跨子单校验开发≠评审）。\n"
+            f"角色记录：所有成员一律经 member-start.py 领取（自动登记 role-ledger.jsonl，父单最终交付会跨子单校验开发≠评审）。\n"
             f"{branch_rule}"
         )
 
@@ -2311,25 +2489,71 @@ class Inbox:
         if res.returncode != 0:
             log(f"sync parent progress failed for {task}: {(res.stderr or res.stdout).strip()[:160]}")
 
+    def _resolve_subtask_key(self, parent_url: str, step: Mapping[str, Any]) -> str:
+        """解析步骤在 state['subtasks'] 中的键：优先 child_url，缺失时按 parent_url + child_iid 匹配。"""
+        raw_curl = str(step.get("child_url") or "").strip()
+        if raw_curl:
+            if raw_curl in self.state["subtasks"]:
+                return raw_curl
+            canon = GP.canon_issue_url(raw_curl)
+            if canon in self.state["subtasks"]:
+                return canon
+        child_iid = step.get("child")
+        if child_iid is not None:
+            canon_parent = GP.canon_issue_url(parent_url)
+            for k, meta in self.state["subtasks"].items():
+                if not isinstance(meta, Mapping):
+                    continue
+                if GP.canon_issue_url(str(meta.get("parent_url") or "")) == canon_parent and str(meta.get("child_iid")) == str(child_iid):
+                    return k
+        return ""
+
     def orchestrate_split_plans(self) -> int:
         """巡检已批准的父子单拆解计划：同步子单完成态、按依赖与并发上限解锁新子单、齐活后唤醒父单。"""
-        plans = self._collect_split_plans()
-        if not plans:
-            return 0
-
-        merged_mr_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
-        issue_cache: dict[str, dict[str, Any] | None] = {}
+        plans, closed_plans = self._collect_split_plans()
         state_changed = False
         actions = 0
 
-        # 第一遍：先刷新所有计划中 running 步骤的真实完成态，避免刚合并完成的子单继续占并发槽
+        # 对已关闭但仍滞留在 split-plans.json 中的父单做善后收口（联动关闭 shared 子单并摘除注册表项）
+        for canon_parent, closed_plan, closed_parent_origin in closed_plans:
+            before_origins = len(self.state["origins"])
+            before_subtasks = len(self.state["subtasks"])
+            closed_n, all_ok = self._close_shared_subtasks_for_parent(canon_parent, closed_parent_origin, closed_plan)
+            if closed_n > 0 or len(self.state["origins"]) != before_origins or len(self.state["subtasks"]) != before_subtasks:
+                state_changed = True
+                actions += max(1, closed_n)
+            if all_ok:
+                if self._unregister_split_plan(canon_parent):
+                    actions += 1
+                    log(f"pruned closed parent split-plan registry entry: {canon_parent}")
+
+        if not plans:
+            if state_changed:
+                save_state(self.state)
+            return actions
+
+        merged_mr_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        issue_cache: dict[str, dict[str, Any] | None] = {}
+
+        # 第一遍：先刷新所有计划中 done/running 步骤的真实完成态，避免已完结子单滞留 running 占槽或空打 API
         plan_dirty: dict[Path, bool] = {}
         for progress_path, plan, parent_origin in plans:
             dirty = False
+            parent_url = str(plan.get("issue") or "")
             steps: list[dict[str, Any]] = plan["steps"]
             for idx, step in enumerate(steps, 1):
                 st = str(step.get("state") or "pending")
+                sub_key = self._resolve_subtask_key(parent_url, step)
                 if st == "done":
+                    if sub_key and isinstance(self.state["subtasks"].get(sub_key), dict):
+                        if self.state["subtasks"][sub_key].get("status") != "done":
+                            self.state["subtasks"][sub_key]["status"] = "done"
+                            state_changed = True
+                            actions += 1
+                            log(
+                                f"split-plan parent #{parent_origin['iid']} step {idx} "
+                                f"(child #{step.get('child')}) synced subtask status -> done"
+                            )
                     continue
                 if st == "running" and self._step_merged_in_gitlab(parent_origin, plan, step, merged_mr_cache):
                     step["state"] = "done"
@@ -2338,9 +2562,8 @@ class Inbox:
                         step["merged_to_release"] = True
                     else:
                         step["merged_to_main"] = True
-                    child_url = str(step.get("child_url") or "")
-                    if child_url and child_url in self.state["subtasks"]:
-                        self.state["subtasks"][child_url]["status"] = "done"
+                    if sub_key and isinstance(self.state["subtasks"].get(sub_key), dict):
+                        self.state["subtasks"][sub_key]["status"] = "done"
                         state_changed = True
                     dirty = True
                     actions += 1

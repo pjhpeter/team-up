@@ -2658,6 +2658,251 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         # 7. 热重载监视列表包含 active_locks.py
         self.assertIn("active_locks.py", {p.name for p in INBOX.watched_scripts()})
 
+    def test_split_plan_registry_progress_file_string_acceptance_and_prompt_contract(self) -> None:
+        """回归 #530：读 progress_file 主键（无 origins 兜底）、字符串 acceptance 不拆单字、Prompt 不含无效 role-set。"""
+        parent_url = "https://git.example/frontend/web-v1/-/issues/530"
+        task = "frontend-web-v1-530"
+        p = self.repo / ".hwf" / "tmp" / task / "progress.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({
+            "issue": parent_url,
+            "repo": str(self.repo),
+            "task": task,
+            "release_mode": "shared",
+            "main_branch": "main",
+            "max_concurrency": 2,
+            "approved_by": f"{parent_url}#note_31385",
+            "steps": [
+                {
+                    "title": "拆分工具文件",
+                    "state": "pending",
+                    "blocked_by": [],
+                    "writable_files": "src/utils/image.ts\nsrc/types/canvas.ts",
+                    "acceptance": "1. 文件均 <= 1000 行\n2. 显式 any 清零",
+                },
+                {
+                    "title": "拆分词典文件",
+                    "state": "pending",
+                    "blocked_by": [],
+                    "acceptance": ["8 语词典结构一致"],
+                },
+            ],
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        # 刻意使用 task-record.py 写入的 progress_file 键名，且 state["origins"] 为空（验证主表直读）
+        reg_path = self.state_dir / "split-plans.json"
+        reg_path.write_text(json.dumps({
+            parent_url: {
+                "repo": str(self.repo),
+                "task": task,
+                "progress_file": str(p),
+                "release_mode": "shared",
+            }
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        created_endpoints: list[str] = []
+        launched_prompts: list[str] = []
+        next_iid = 541
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal next_iid
+            if cmd[:2] == ["glab", "api"]:
+                method = cmd[cmd.index("-X") + 1] if "-X" in cmd else "GET"
+                endpoint = cmd[-1]
+                if method == "POST" and "/issues?" in endpoint:
+                    created_endpoints.append(endpoint)
+                    next_iid += 1
+                    web_url = f"https://git.example/frontend/web-v1/-/issues/{next_iid}"
+                    return subprocess.CompletedProcess(
+                        cmd, 0, json.dumps({"iid": next_iid, "state": "opened", "labels": ["子任务"], "web_url": web_url}), ""
+                    )
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        state: dict[str, Any] = {"origins": {}}
+        inbox = INBOX.Inbox({**CONFIG, "max_active_subtasks": 2}, state, run=fake_run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.launch = lambda repo, prompt, key, url=None: (launched_prompts.append(prompt) or True)  # type: ignore[method-assign]
+
+        inbox.orchestrate_split_plans()
+        self.assertEqual(len(launched_prompts), 2)
+        from urllib.parse import unquote
+        desc1 = unquote(created_endpoints[0])
+        self.assertIn("- 1. 文件均 <= 1000 行\n- 2. 显式 any 清零", desc1)
+        self.assertNotIn("- 1\n- .", desc1)
+        self.assertIn("`src/utils/image.ts`、`src/types/canvas.ts`", desc1)
+
+        prompt1 = launched_prompts[0]
+        self.assertIn("验收条目：1. 文件均 <= 1000 行; 2. 显式 any 清零", prompt1)
+        self.assertNotIn("1; .;", prompt1)
+        self.assertNotIn("role-set", prompt1)
+        self.assertIn("member-start.py", prompt1)
+
+    def test_direct_done_syncs_subtasks_and_parent_close_cascades_shared_cleanup(self) -> None:
+        """回归 #530：子单直写 state=done 时同步 subtasks 状态；父单关闭联动关 shared 子单并清理 split-plans.json。"""
+        parent_url = "https://git.example/frontend/web-v1/-/issues/530"
+        child1_url = "https://git.example/frontend/web-v1/-/issues/542"
+        child2_url = "https://git.example/frontend/web-v1/-/issues/543"
+        task = "frontend-web-v1-530"
+        progress_path = self.repo / ".hwf" / "tmp" / task / "progress.json"
+        progress_path.parent.mkdir(parents=True, exist_ok=True)
+        progress_path.write_text(json.dumps({
+            "issue": parent_url,
+            "repo": str(self.repo),
+            "task": task,
+            "release_mode": "shared",
+            "main_branch": "main",
+            "max_concurrency": 2,
+            "approved_by": f"{parent_url}#note_31385",
+            "parent_notified_at": "2026-12-01T07:01:51Z",
+            "steps": [
+                {"title": "子1", "state": "done", "child": 542, "child_url": child1_url, "merged_to_release": True},
+                {"title": "子2", "state": "done", "child": 543, "child_url": child2_url, "merged_to_release": True},
+            ],
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+        reg_path = self.state_dir / "split-plans.json"
+        reg_path.write_text(json.dumps({
+            parent_url: {
+                "repo": str(self.repo),
+                "task": task,
+                "progress_file": str(progress_path),
+                "release_mode": "shared",
+            }
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        issues_db: dict[int, dict[str, Any]] = {
+            530: {"iid": 530, "state": "closed", "labels": ["状态:待上线"]},
+            542: {"iid": 542, "state": "opened", "labels": ["子任务", "状态:待上线"]},
+            543: {"iid": 543, "state": "opened", "labels": ["子任务", "状态:待上线"]},
+        }
+        put_calls: list[str] = []
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["glab", "api"]:
+                method = cmd[cmd.index("-X") + 1] if "-X" in cmd else "GET"
+                endpoint = cmd[-1]
+                if method == "PUT":
+                    put_calls.append(endpoint)
+                    m = re.search(r"/issues/(\d+)", endpoint)
+                    if m and "state_event=close" in endpoint:
+                        issues_db[int(m.group(1))]["state"] = "closed"
+                    return subprocess.CompletedProcess(cmd, 0, "{}", "")
+                if "/notes?" in endpoint:
+                    return subprocess.CompletedProcess(cmd, 0, "[]", "")
+                m = re.search(r"/issues/(\d+)$", endpoint)
+                if m:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(issues_db[int(m.group(1))]), "")
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+        state: dict[str, Any] = {
+            "origins": {
+                parent_url: {
+                    "project": "frontend/web-v1", "project_id": 10, "iid": 530,
+                    "repo": str(self.repo), "initiator": "pengjh", "last_note_id": 10,
+                    "mode": INBOX.DELIVER, "notify": INBOX.QUIET,
+                },
+                child1_url: {
+                    "project": "frontend/web-v1", "project_id": 10, "iid": 542,
+                    "repo": str(self.repo), "initiator": "pengjh", "last_note_id": 0,
+                    "mode": INBOX.DELIVER, "notify": INBOX.QUIET,
+                    "is_subtask": True, "parent_url": parent_url, "parent_iid": 530, "release_mode": "shared",
+                },
+                child2_url: {
+                    "project": "frontend/web-v1", "project_id": 10, "iid": 543,
+                    "repo": str(self.repo), "initiator": "pengjh", "last_note_id": 0,
+                    "mode": INBOX.DELIVER, "notify": INBOX.QUIET,
+                    "is_subtask": True, "parent_url": parent_url, "parent_iid": 530, "release_mode": "shared",
+                },
+            },
+            "subtasks": {
+                child1_url: {"parent_url": parent_url, "parent_iid": 530, "child_iid": 542, "release_mode": "shared", "status": "running"},
+                child2_url: {"parent_url": parent_url, "parent_iid": 530, "child_iid": 543, "release_mode": "shared", "status": "running"},
+            },
+        }
+        inbox = INBOX.Inbox(CONFIG, state, run=fake_run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.owner_info = lambda _repo, _url: {"task": task, "pane": None, "status": "closed"}  # type: ignore[method-assign]
+
+        # 第一步：子单已自改 progress.json state=done -> orchestrate 立即同步 subtasks 状态为 done
+        inbox.orchestrate_split_plans()
+        self.assertEqual(state["subtasks"][child1_url]["status"], "done")
+        self.assertEqual(state["subtasks"][child2_url]["status"], "done")
+
+        # 第二步：父单 #530 关闭 -> 联动清标签并关闭 #542/#543，移出 origins/subtasks，且从 split-plans.json 摘除 #530
+        inbox.poll_origin(parent_url, state["origins"][parent_url])
+        self.assertEqual(issues_db[542]["state"], "closed")
+        self.assertEqual(issues_db[543]["state"], "closed")
+        self.assertTrue(any("issues/542?state_event=close" in ep for ep in put_calls))
+        self.assertTrue(any("issues/543?state_event=close" in ep for ep in put_calls))
+        self.assertNotIn(child1_url, state["origins"])
+        self.assertNotIn(child2_url, state["origins"])
+        self.assertEqual(state["subtasks"], {})
+        self.assertIn(child1_url, state["closed_origins"])
+        self.assertEqual(json.loads(reg_path.read_text(encoding="utf-8")), {})
+
+    def test_orchestrate_sweeps_already_closed_parent_in_registry(self) -> None:
+        """父单此前已迁入 closed_origins 但仍滞留在 split-plans.json 时，巡检自动补完 shared 子单收口与摘除。"""
+        parent_url = "https://git.example/frontend/web-v1/-/issues/530"
+        child_url = "https://git.example/frontend/web-v1/-/issues/544"
+        task = "frontend-web-v1-530"
+        progress_path = self.repo / ".hwf" / "tmp" / task / "progress.json"
+        progress_path.parent.mkdir(parents=True, exist_ok=True)
+        progress_path.write_text(json.dumps({
+            "issue": parent_url,
+            "repo": str(self.repo),
+            "task": task,
+            "release_mode": "shared",
+            "approved_by": f"{parent_url}#note_1",
+            "steps": [
+                {"title": "子1", "state": "done", "child": 544, "child_url": child_url},
+                {"title": "子2", "state": "done", "child": 545},
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+        reg_path = self.state_dir / "split-plans.json"
+        reg_path.write_text(json.dumps({
+            parent_url: {"repo": str(self.repo), "task": task, "progress_file": str(progress_path), "release_mode": "shared"}
+        }, ensure_ascii=False), encoding="utf-8")
+
+        closed_iids: list[int] = []
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["glab", "api"]:
+                method = cmd[cmd.index("-X") + 1] if "-X" in cmd else "GET"
+                endpoint = cmd[-1]
+                m = re.search(r"/issues/(\d+)", endpoint)
+                iid = int(m.group(1)) if m else 0
+                if method == "PUT":
+                    if "state_event=close" in endpoint:
+                        closed_iids.append(iid)
+                    return subprocess.CompletedProcess(cmd, 0, "{}", "")
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"iid": iid, "state": "opened" if iid == 544 else "closed", "labels": ["子任务", "状态:待上线"]}), ""
+                )
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+        state: dict[str, Any] = {
+            "origins": {
+                child_url: {
+                    "project": "frontend/web-v1", "project_id": 10, "iid": 544,
+                    "repo": str(self.repo), "initiator": "pengjh", "last_note_id": 0,
+                    "mode": INBOX.DELIVER, "notify": INBOX.QUIET,
+                    "is_subtask": True, "parent_url": parent_url, "parent_iid": 530, "release_mode": "shared",
+                }
+            },
+            "closed_origins": {
+                parent_url: {"project": "frontend/web-v1", "project_id": 10, "iid": 530, "repo": str(self.repo)}
+            },
+            "subtasks": {
+                child_url: {"parent_url": parent_url, "parent_iid": 530, "child_iid": 544, "release_mode": "shared", "status": "running"}
+            },
+        }
+        inbox = INBOX.Inbox(CONFIG, state, run=fake_run, jev=None)
+        inbox.orchestrate_split_plans()
+        self.assertEqual(closed_iids, [544])
+        self.assertNotIn(child_url, state["origins"])
+        self.assertEqual(state["subtasks"], {})
+        self.assertEqual(json.loads(reg_path.read_text(encoding="utf-8")), {})
+
 
 
 

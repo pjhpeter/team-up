@@ -573,6 +573,97 @@ class LoopConfig:
     max_wait_chunks: int = DEFAULT_MAX_WAIT_CHUNKS
     stage_tag: Optional[str] = None
     require_test_evidence: bool = False
+    release_mode: str = "auto"
+
+
+def _resolve_release_context(cfg: LoopConfig) -> tuple[str, str]:
+    """判断本任务是否为一起上线（shared）子单，返回 (mode, target_release_branch)。
+
+    - 显式传入 --release-mode shared 时直接返回 shared；
+    - 默认 auto 时自动读取本地 gitlab-inbox.json / split-plans.json，
+      让既有子单调度者无需改参数也能收到准确的下一步提示。
+    """
+    explicit = str(cfg.release_mode or "auto").strip().lower()
+    if explicit == "shared":
+        return "shared", cfg.base
+    if explicit in ("standard", "independent"):
+        return "standard", ""
+
+    repo_real = Path(cfg.repo).resolve()
+    task_iid_match = re.search(r"-(\d+)$", str(cfg.task or "").strip())
+    task_iid = task_iid_match.group(1) if task_iid_match else ""
+
+    def _step_requires_develop(parent_task: str, child_iid: str, progress_file: Optional[Path] = None) -> bool:
+        pf = progress_file or (repo_real / ".hwf" / "tmp" / parent_task / "progress.json")
+        if not pf.is_file():
+            return False
+        try:
+            plan = json.loads(pf.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        for step in (plan.get("steps") or []) if isinstance(plan, dict) else []:
+            if isinstance(step, Mapping) and str(step.get("child") or "") == child_iid:
+                return bool(step.get("deploy_develop"))
+        return False
+
+    inbox_path = state_dir() / "gitlab-inbox.json"
+    if inbox_path.is_file():
+        try:
+            origins = json.loads(inbox_path.read_text(encoding="utf-8")).get("origins", {})
+        except (OSError, ValueError):
+            origins = {}
+        if isinstance(origins, dict):
+            for origin in origins.values():
+                if not isinstance(origin, Mapping) or not origin.get("is_subtask"):
+                    continue
+                if str(origin.get("release_mode") or "").lower() != "shared":
+                    continue
+                orig_repo = origin.get("repo")
+                if not orig_repo or Path(str(orig_repo)).resolve() != repo_real:
+                    continue
+                project = str(origin.get("project") or "")
+                iid = str(origin.get("iid") or "")
+                expected_task = f"{project.replace('/', '-')}-{iid}" if project and iid else ""
+                if (expected_task and expected_task == cfg.task) or (task_iid and iid == task_iid):
+                    parent_task = str(origin.get("parent_task") or "")
+                    if parent_task and _step_requires_develop(parent_task, iid):
+                        return "standard", ""
+                    parent_iid = origin.get("parent_iid")
+                    return "shared", (f"release-{parent_iid}" if parent_iid else cfg.base)
+
+    reg_path = state_dir() / "split-plans.json"
+    if reg_path.is_file() and task_iid:
+        try:
+            reg = json.loads(reg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            reg = {}
+        if isinstance(reg, dict):
+            for item in reg.values():
+                if not isinstance(item, Mapping):
+                    continue
+                if str(item.get("release_mode") or "").lower() != "shared":
+                    continue
+                item_repo = item.get("repo")
+                if not item_repo or Path(str(item_repo)).resolve() != repo_real:
+                    continue
+                raw_pf = str(item.get("progress_file") or item.get("progress_path") or "").strip()
+                if not raw_pf:
+                    continue
+                pf = Path(raw_pf)
+                if not pf.is_file():
+                    continue
+                try:
+                    plan = json.loads(pf.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                for step in (plan.get("steps") or []) if isinstance(plan, dict) else []:
+                    if isinstance(step, Mapping) and str(step.get("child") or "") == task_iid:
+                        if step.get("deploy_develop"):
+                            return "standard", ""
+                        parent_iid = item.get("iid")
+                        return "shared", (f"release-{parent_iid}" if parent_iid else cfg.base)
+
+    return "standard", ""
 
 
 @dataclass
@@ -1077,12 +1168,22 @@ def run_loop(cfg: LoopConfig, runner: Optional[LoopRunner] = None) -> LoopResult
                     )
 
                 if parsed_rev["verdict"] == "pass":
+                    rel_mode, target_rel = _resolve_release_context(cfg)
+                    if rel_mode == "shared":
+                        next_msg = (
+                            f"第 {round_no} 轮独立代码评审通过（SHA {final_sha[:8]}，semantic-lint={lint_status}），"
+                            f"可合入 {target_rel or cfg.base}、更新父单 progress.json 并在子单留档 step-done（一起上线子单免单独合 develop 与真机验收）"
+                        )
+                    else:
+                        next_msg = (
+                            f"第 {round_no} 轮独立代码评审通过（SHA {final_sha[:8]}，semantic-lint={lint_status}），"
+                            "可合并 develop 部署并派独立 test 真机验收"
+                        )
                     return finalize(
                         EXIT_OK,
                         "approved",
                         "review_approved",
-                        f"第 {round_no} 轮独立代码评审通过（SHA {final_sha[:8]}，semantic-lint={lint_status}），"
-                        "可合并 develop 部署并派独立 test 真机验收",
+                        next_msg,
                     )
 
                 if parsed_rev["verdict"] != "needs_fix":
@@ -1218,6 +1319,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-wait-chunks", type=int, default=DEFAULT_MAX_WAIT_CHUNKS, help="单回合最多连续等待几个 10 分钟窗口，默认 6（60 分钟）")
     parser.add_argument("--stage-tag", help="产物子目录标签（前后端并行时用于隔离，默认同 --dev-role）")
     parser.add_argument("--require-test-evidence", action="store_true", help="要求 dev 与评审按 test-first-evidence 核对先红后绿留证")
+    parser.add_argument("--release-mode", default="auto", choices=("auto", "standard", "shared", "independent"), help="发布模式提示（默认 auto 自动识别一起上线子单）")
     parser.add_argument("--json", action="store_true", help="输出结构化 JSON 摘要")
     return parser
 
@@ -1254,6 +1356,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_wait_chunks=int(opts.max_wait_chunks),
         stage_tag=opts.stage_tag,
         require_test_evidence=bool(opts.require_test_evidence),
+        release_mode=str(opts.release_mode),
     )
     res = run_loop(cfg)
     if opts.json:

@@ -1128,6 +1128,35 @@ class ContentGuardTests(Case):
             ))
             self.assertIn("已合入 main", md_ind)
 
+            # 字符串形态 acceptance / writable_files 自动规范化为非空列表，绝不按单字拆碎
+            norm_str = TR.validate_split_plan({
+                "release_mode": "shared",
+                "approved_by": f"{ISSUE}#note_12",
+                "steps": [
+                    {
+                        "title": "子1",
+                        "acceptance": "1. src/a.ts <= 1000 行\n2. 显式 any 清零",
+                        "writable_files": "src/a.ts\nsrc/b.ts",
+                    },
+                    {"title": "子2", "acceptance": ["单测全绿"]},
+                ],
+            })
+            self.assertEqual(norm_str["steps"][0]["acceptance"], ["1. src/a.ts <= 1000 行", "2. 显式 any 清零"])
+            self.assertEqual(norm_str["steps"][0]["writable_files"], ["src/a.ts", "src/b.ts"])
+
+            with self.assertRaises(TR.RecordError):
+                TR.validate_split_plan({
+                    "release_mode": "shared",
+                    "approved_by": f"{ISSUE}#note_12",
+                    "steps": [{"title": "子1", "acceptance": 123}, {"title": "子2"}],
+                })
+
+            # 注销拆单注册表后条目被移除
+            self.assertTrue(TR.unregister_split_plan(ISSUE))
+            self.assertFalse(TR.unregister_split_plan(ISSUE))
+            reg_after = json.loads((state_dir / "split-plans.json").read_text(encoding="utf-8"))
+            self.assertNotIn(ISSUE, reg_after)
+
     def test_card_check_enforces_explicit_release_mode_when_split_present(self) -> None:
         base_card = (
             "## 现状\n- 参考 src/app.ts:12\n\n"

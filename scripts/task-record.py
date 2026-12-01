@@ -928,6 +928,17 @@ def _validate_dag(steps: Sequence[dict[str, Any]]) -> None:
         raise RecordError("子单拆解存在循环依赖（blocked_by 成环），请拆开依赖后再落盘")
 
 
+def _normalize_step_str_list(raw: Any, field_name: str, step_idx: int) -> list[str]:
+    """将步骤中的字符串或列表统一规范为非空字符串列表，避免纯字符串被后续逐字符遍历拆碎。"""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        return [line.strip() for line in raw.splitlines() if line.strip()]
+    if isinstance(raw, (list, tuple)):
+        return [str(item).strip() for item in raw if str(item).strip()]
+    raise RecordError(f"第 {step_idx} 步 {field_name} 必须是字符串列表或字符串（当前 {type(raw).__name__}）")
+
+
 def validate_split_plan(plan: Mapping[str, Any]) -> dict[str, Any]:
     """校验并规范化大任务拆解计划（双发布模式、用户批准凭据、并发上限与无环依赖）。"""
     release_mode = _normalize_release_mode(plan.get("release_mode"))
@@ -956,6 +967,10 @@ def validate_split_plan(plan: Mapping[str, Any]) -> dict[str, Any]:
         step["id"] = idx
         step["title"] = title
         step["blocked_by"] = [int(d) for d in (raw_step.get("blocked_by") or [])]
+        if "acceptance" in raw_step:
+            step["acceptance"] = _normalize_step_str_list(raw_step.get("acceptance"), "acceptance", idx)
+        if "writable_files" in raw_step:
+            step["writable_files"] = _normalize_step_str_list(raw_step.get("writable_files"), "writable_files", idx)
         step.setdefault("status", "未开始")
         step.setdefault("state", "pending")
         if "deploy_develop" not in step:
@@ -1003,6 +1018,31 @@ def register_split_plan(repo: str, task: str, issue_url: str, record: Mapping[st
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         tmp.replace(reg_path)
     return reg_path
+
+
+def unregister_split_plan(issue_url: str) -> bool:
+    """从 $HWF_STATE_DIR/split-plans.json 原子移除已完结或已关闭父单的拆解索引。"""
+    reg_path = split_plans_registry_path()
+    if not reg_path.is_file():
+        return False
+    clean_url = issue_url.split("#", 1)[0].rstrip("/")
+    removed = False
+    with reg_path.with_suffix(".lock").open("a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            data = json.loads(reg_path.read_text(encoding="utf-8")) if reg_path.is_file() else {}
+            if not isinstance(data, dict):
+                data = {}
+        except ValueError:
+            data = {}
+        for k in [key for key in data if str(key).split("#", 1)[0].rstrip("/") == clean_url]:
+            del data[k]
+            removed = True
+        if removed:
+            tmp = reg_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(reg_path)
+    return removed
 
 
 def split_plan(

@@ -284,6 +284,33 @@ class OriginBindingTests(CleanRepo):
         rc, out, _, _ = run_cli(fake_herdr([candidate()]))
         self.assertEqual((rc, out), (0, "w9:p2"))
 
+    def test_shared_subtask_frees_scheduler_after_done_while_open_and_independent_still_bind(self) -> None:
+        child_shared = "https://git.example/frontend/web-v1/-/issues/542"
+        child_ind = "https://git.example/frontend/web-v1/-/issues/543"
+        DISCOVERY.INBOX_STATE.write_text(json.dumps({
+            "origins": {
+                child_shared: {"repo": ROOT, "is_subtask": True, "release_mode": "shared"},
+                child_ind: {"repo": ROOT, "is_subtask": True, "release_mode": "independent"},
+            }
+        }))
+        # 1. shared 子单尚在开发中（INDEX 非终态）：仍受保护，绝不提前复用
+        write_index([("frontend-web-v1-542", "delivery-scheduler-w9-p2", "in-progress")])
+        rc, out, err, _ = run_cli(fake_herdr([candidate()]))
+        self.assertEqual((rc, out), (0, ""))
+        self.assertIn("open delivery", err)
+
+        # 2. shared 子单已 wrapup 写入 done：即使 GitLab 子单仍在 origins，调度者立即释放可复用
+        write_index([("frontend-web-v1-542", "delivery-scheduler-w9-p2", "done（已合入 release-530）")])
+        rc, out, _, _ = run_cli(fake_herdr([candidate()]))
+        self.assertEqual((rc, out), (0, "w9:p2"))
+        DISCOVERY.CLAIMS_PATH.unlink(missing_ok=True)
+
+        # 3. independent 子单独立提 main MR：用户未关闭前仍保持绑定不复用
+        write_index([("frontend-web-v1-543", "delivery-scheduler-w9-p2", "done（待用户合并关单）")])
+        rc, out, err, _ = run_cli(fake_herdr([candidate()]))
+        self.assertEqual((rc, out), (0, ""))
+        self.assertIn("open delivery", err)
+
 
 class OwnerTests(CleanRepo):
     URL = "https://git.example/frontend/web-v1/-/issues/{}"

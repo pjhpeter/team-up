@@ -119,14 +119,21 @@ def scheduler_names(cell: str) -> list[str]:
 
 
 def open_origin_tasks(repo: str) -> frozenset[str]:
-    """收件箱中属于本仓库、仍打开的发起 issue 对应的任务标识。文件不存在视为没有。"""
+    """收件箱中属于本仓库、仍打开的发起 issue 对应的任务标识。文件不存在视为没有。
+
+    例外：一起上线（shared）模式的子单合入父单 release 并 wrapup（INDEX 进入终态）后，
+    由父单统一收口，不再因 GitLab 子 issue 尚未关闭而永久锁死空闲子调度者；
+    子单进行中时仍受 INDEX 非终态保护。
+    """
     if not INBOX_STATE.exists():
         return frozenset()
     origins = json.loads(INBOX_STATE.read_text()).get("origins", {})
     target = Path(repo).resolve()
     return frozenset(
         task for url, origin in origins.items()
-        if Path(origin["repo"]).resolve() == target and (task := task_id_for(url))
+        if Path(origin["repo"]).resolve() == target
+        and not (origin.get("is_subtask") and str(origin.get("release_mode") or "").lower() == "shared")
+        and (task := task_id_for(url))
     )
 
 

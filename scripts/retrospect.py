@@ -1517,6 +1517,7 @@ def format_feishu_markdown(
     report_path: Path,
     *,
     gate_evolution: Optional[Mapping[str, Any]] = None,
+    report_url: str = "",
 ) -> str:
     win = digest["window"]
     items: Sequence[Mapping[str, str]] = analysis["items"]
@@ -1546,7 +1547,9 @@ def format_feishu_markdown(
             lines.append(f"- {a.get('summary')}：{a.get('reason')}")
     if rejected:
         lines.append(f"- 另有 {len(rejected)} 项关卡提议因触碰红线护栏或未达客观门槛已自动拦截（详见 HTML 报告）。")
-    lines.append(f"\n详细图文报告（本机双击打开）：{report_path}")
+    if report_url:
+        lines.append(f"\n详细图文报告（点开即看）：{report_url}")
+    lines.append(f"\n本机备份：{report_path}" if report_url else f"\n详细图文报告（本机双击打开）：{report_path}")
     return "\n".join(lines)
 
 
@@ -1745,6 +1748,9 @@ class Retrospect:
         report_path.write_text(html_doc)
         self.files.latest_report.write_text(html_doc)
 
+        # 本机配置了 html_reports 托管服务时自动上传获取直开网址，失败不阻塞本地落盘与通知。
+        report_url = self._upload_html_report(report_path)
+
         record = {
             "slot": slot_id or f"manual-{stamp}",
             "at": iso_local(now_ts),
@@ -1756,6 +1762,7 @@ class Retrospect:
             "gate_applied_count": len(gate_evolution.get("applied") or []),
             "gate_evolution": gate_evolution,
             "report_path": str(report_path),
+            "report_url": report_url,
         }
         self.files.append_jsonl(self.files.history, record)
         log(
@@ -1766,13 +1773,14 @@ class Retrospect:
         if notify:
             key = f"retro-{slot_id or stamp}"
             feishu_md = format_feishu_markdown(
-                digest, analysis, self.files.latest_report, gate_evolution=gate_evolution
+                digest, analysis, self.files.latest_report, gate_evolution=gate_evolution, report_url=report_url
             )
             applied_cnt = len(gate_evolution.get("applied") or [])
             gate_suffix = f"，自动更新关卡 {applied_cnt} 项" if applied_cnt else ""
+            ntfy_target = report_url or str(self.files.latest_report)
             ntfy_body = (
                 f"✅ 完成: 周期复盘已生成（{len(analysis['items'])} 个可优化点{gate_suffix}） | "
-                f"{analysis['headline'][:90]} | 报告: {self.files.latest_report}"
+                f"{analysis['headline'][:90]} | 报告: {ntfy_target}"
             )
             self.state["pending_notify"] = {
                 "key": key,
@@ -1789,7 +1797,32 @@ class Retrospect:
             "analysis": analysis,
             "gate_evolution": gate_evolution,
             "report_path": str(report_path),
+            "report_url": report_url,
         }
+
+    def _upload_html_report(self, report_path: Path) -> str:
+        """若本机配置了 html_reports 托管服务则上传复盘报告并返回直开链接，否则静默跳过。"""
+        hr_cfg = self.raw_config.get("html_reports")
+        if not isinstance(hr_cfg, Mapping) or not str(hr_cfg.get("base_url") or "").strip():
+            return ""
+        script = self.hwf_home / "scripts" / "upload-html.py"
+        if not script.is_file():
+            return ""
+        try:
+            res = self.run(
+                [sys.executable, str(script), "create", "--file", str(report_path)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if res.returncode != 0:
+                log(f"html report upload failed rc={res.returncode}: {(res.stdout or res.stderr or '')[:200]}")
+                return ""
+            data = json.loads((res.stdout or "").strip() or "{}")
+            return str(data.get("url") or "").strip() if data.get("ok") else ""
+        except Exception as exc:  # noqa: BLE001 - 上传异常绝不阻断周期复盘通知
+            log(f"html report upload error: {exc}")
+            return ""
 
     def ask_model(self, prompt_path: Path) -> str:
         """按 roles.yaml 的 services.retrospect 调用已配置的工具、模型与思考强度执行只读分析。"""

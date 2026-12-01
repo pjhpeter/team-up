@@ -77,6 +77,8 @@ RESET_SESSION = HWF_HOME / "scripts" / "reset-session.py"
 CLEAN_TMP = Path(__file__).resolve().with_name("clean-tmp.py")
 TASK_RECORD = Path(__file__).resolve().with_name("task-record.py")
 DEFAULT_MAX_ACTIVE_SUBTASKS = 2
+DEFAULT_MAX_IDLE_SCHEDULERS_PER_REPO = 1
+REAP_LAUNCH_GRACE_S = 120
 SCHEDULER_MAX_TURNS = 12
 SCHEDULER_MAX_AGE_S = 4 * 3600
 READY_TO_SHIP_LABEL = "状态:待上线"
@@ -291,6 +293,9 @@ class Inbox:
         self.me: str = ""
         self.me_id: int | None = None
         self.max_active_subtasks: int = max(1, int(config.get("max_active_subtasks", DEFAULT_MAX_ACTIVE_SUBTASKS)))
+        self.max_idle_schedulers_per_repo: int = max(
+            0, int(config.get("max_idle_schedulers_per_repo", DEFAULT_MAX_IDLE_SCHEDULERS_PER_REPO))
+        )
         self.scheduler_max_turns: int = max(1, int(config.get("scheduler_max_turns", SCHEDULER_MAX_TURNS)))
         self.scheduler_max_age_s: int = max(60, int(config.get("scheduler_max_age_s", SCHEDULER_MAX_AGE_S)))
         self.labels_seen: dict[str, list[str]] = {}  # 本轮查到的发起 issue 标签，省一次查询
@@ -545,6 +550,209 @@ class Inbox:
                 return True
         return False
 
+    def _busy_scheduler_names(self, agents: Sequence[Mapping[str, Any]], fs: Any) -> set[str]:
+        """收集当前仍占用调度者的登记名：INDEX 未收尾行 + 仍打开的非 shared-subtask 发起 issue。"""
+        repo_paths = set(self.projects.values()) | {
+            str(origin.get("repo")) for origin in self.state["origins"].values() if origin.get("repo")
+        } | {
+            str(agent.get("cwd"))
+            for agent in agents
+            if str(agent.get("name") or "").startswith("delivery-scheduler-") and agent.get("cwd")
+        }
+        busy_names = {
+            row.scheduler
+            for repo_path in repo_paths
+            for row in fs.active_rows(repo_path)
+            if row.scheduler
+        }
+        for url, origin in self.state["origins"].items():
+            # shared 子单合入父单 release 并 wrapup（INDEX 终态）后即完成，不再靠未关闭的子 issue 锁死调度者
+            if origin.get("is_subtask") and str(origin.get("release_mode") or "").lower() == "shared":
+                continue
+            repo_path = origin.get("repo")
+            if repo_path:
+                try:
+                    owner_sched = fs.owner_of(url, repo_path, agents).get("scheduler")
+                except Exception:
+                    owner_sched = None
+                if owner_sched:
+                    busy_names.add(str(owner_sched))
+        return busy_names
+
+    @staticmethod
+    def _active_claimed_panes(fs: Any, now: float) -> set[str]:
+        """读取 find-scheduler.py 仍在占座期内的 pane id，避免回收刚被入口选中的调度者。"""
+        claims_path = getattr(fs, "CLAIMS_PATH", None)
+        ttl_s = float(getattr(fs, "CLAIM_TTL_S", 600))
+        if not claims_path or not Path(claims_path).is_file():
+            return set()
+        try:
+            raw = json.loads(Path(claims_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return set()
+        if not isinstance(raw, dict):
+            return set()
+        claimed: set[str] = set()
+        for pane, at in raw.items():
+            try:
+                if now - float(at) < ttl_s:
+                    claimed.add(str(pane))
+            except (TypeError, ValueError):
+                continue
+        return claimed
+
+    def _known_subtask_tasks(self, fs: Any) -> set[str]:
+        """收集收件箱已知的全部子单任务标识（涵盖在途、已关与 subtasks 索引）。"""
+        tasks: set[str] = set()
+        for bucket in ("origins", "closed_origins"):
+            for url, origin in (self.state.get(bucket) or {}).items():
+                if not isinstance(origin, Mapping) or not origin.get("is_subtask"):
+                    continue
+                tid = default_task_id(origin)
+                if tid:
+                    tasks.add(tid)
+                url_tid = fs.task_id_for(str(url))
+                if url_tid:
+                    tasks.add(url_tid)
+        for curl, meta in (self.state.get("subtasks") or {}).items():
+            url_tid = fs.task_id_for(str(curl))
+            if url_tid:
+                tasks.add(url_tid)
+            if isinstance(meta, Mapping):
+                child_iid = meta.get("child_iid")
+                parent_url = str(meta.get("parent_url") or "")
+                project = GP.extract_project_from_web_url(parent_url) if parent_url else ""
+                if project and child_iid is not None:
+                    tasks.add(f"{project.replace('/', '-')}-{child_iid}")
+        return tasks
+
+    def reap_idle_schedulers(self) -> list[str]:
+        """自动关闭已完工的空闲子调度窗格，并按仓库上限回收多余的空闲普通调度者。
+
+        安全护栏：近期刚走入口（launch 宽限期）、仍在占座期、名下有未收尾任务或活跃成员/后台锁、
+        所在 tab 含其他窗格、或是 workspace 最后一个窗格时一律跳过，绝不误关。
+        """
+        now = float(self.now())
+        for ts in (self.state.get("launched_at") or {}).values():
+            try:
+                if 0 <= now - float(ts) < REAP_LAUNCH_GRACE_S:
+                    return []
+            except (TypeError, ValueError):
+                continue
+
+        agents_res = self._exec(["herdr", "agent", "list"])
+        if agents_res.returncode != 0 or not agents_res.stdout.strip():
+            return []
+        panes_res = self._exec(["herdr", "pane", "list"])
+        if panes_res.returncode != 0 or not panes_res.stdout.strip():
+            return []
+        try:
+            agents = json.loads(agents_res.stdout)["result"]["agents"]
+            panes = json.loads(panes_res.stdout)["result"]["panes"]
+        except (ValueError, KeyError, TypeError):
+            return []
+
+        ws_pane_count: dict[str, int] = {}
+        tab_pane_count: dict[str, int] = {}
+        for p in panes:
+            if not isinstance(p, Mapping):
+                continue
+            ws_id = str(p.get("workspace_id") or "")
+            tab_id = str(p.get("tab_id") or "")
+            if ws_id:
+                ws_pane_count[ws_id] = ws_pane_count.get(ws_id, 0) + 1
+            if tab_id:
+                tab_pane_count[tab_id] = tab_pane_count.get(tab_id, 0) + 1
+
+        fs = find_scheduler_module()
+        busy_names = self._busy_scheduler_names(agents, fs)
+        claimed = self._active_claimed_panes(fs, now)
+        subtask_tasks = self._known_subtask_tasks(fs)
+
+        latest_by_repo_sched: dict[tuple[str, str], Any] = {}
+        repo_paths = {
+            str(agent.get("cwd"))
+            for agent in agents
+            if str(agent.get("name") or "").startswith("delivery-scheduler-") and agent.get("cwd")
+        }
+        for repo_path in repo_paths:
+            real_repo = os.path.realpath(repo_path)
+            for row in fs.read_index(repo_path):
+                if row.scheduler:
+                    latest_by_repo_sched[(real_repo, row.scheduler)] = row
+
+        subtask_targets: list[tuple[Mapping[str, Any], str]] = []
+        normal_by_repo: dict[str, list[tuple[Mapping[str, Any], str]]] = {}
+        for agent in agents:
+            name = str(agent.get("name") or "")
+            pane = str(agent.get("pane_id") or "")
+            status = str(agent.get("agent_status") or "")
+            ws_id = str(agent.get("workspace_id") or "")
+            tab_id = str(agent.get("tab_id") or "")
+            cwd = str(agent.get("cwd") or "")
+            if not name.startswith("delivery-scheduler-") or not pane:
+                continue
+            if status not in ("idle", "done"):
+                continue
+            if pane in claimed or name in busy_names:
+                continue
+            if self._scheduler_has_active_members(name, pane, agents):
+                continue
+            if not tab_id or tab_pane_count.get(tab_id, 0) != 1:
+                continue
+            if not ws_id or ws_pane_count.get(ws_id, 0) <= 1:
+                continue
+            real_cwd = os.path.realpath(cwd) if cwd else ""
+            latest_row = latest_by_repo_sched.get((real_cwd, name)) if real_cwd else None
+            if latest_row is not None and latest_row.open:
+                continue
+            last_task = str(latest_row.task) if latest_row is not None else ""
+            if last_task and last_task in subtask_tasks:
+                subtask_targets.append((agent, last_task))
+            else:
+                normal_by_repo.setdefault(real_cwd, []).append((agent, last_task))
+
+        sessions: dict[str, Any] = self.state.get("scheduler_sessions") or {}
+        close_plan: list[tuple[Mapping[str, Any], str, str]] = [
+            (agent, "subtask", last_task) for agent, last_task in subtask_targets
+        ]
+        keep = self.max_idle_schedulers_per_repo
+        for _repo_key, idle_items in normal_by_repo.items():
+            if len(idle_items) <= keep:
+                continue
+            ordered = sorted(
+                idle_items,
+                key=lambda item: (
+                    float((sessions.get(str(item[0].get("pane_id") or "")) or {}).get("last_activity_at") or 0.0),
+                    str(item[0].get("pane_id") or ""),
+                ),
+            )
+            surplus = ordered[:-keep] if keep > 0 else ordered
+            for agent, last_task in surplus:
+                close_plan.append((agent, "surplus", last_task))
+
+        if not close_plan:
+            return []
+
+        closed: list[str] = []
+        for agent, kind, last_task in close_plan:
+            name = str(agent["name"])
+            pane = str(agent["pane_id"])
+            ws_id = str(agent.get("workspace_id") or "")
+            if ws_pane_count.get(ws_id, 0) <= 1:
+                continue
+            res = self._exec(["herdr", "pane", "close", pane])
+            if res.returncode == 0:
+                ws_pane_count[ws_id] -= 1
+                sessions.pop(pane, None)
+                closed.append(name)
+                log(f"closed idle {kind} scheduler {name} ({pane}, task={last_task or '-'})")
+            else:
+                log(f"failed to close idle {kind} scheduler {name} ({pane}): {(res.stderr or res.stdout).strip()[:160]}")
+        if closed:
+            save_state(self.state)
+        return closed
+
     def rotate_oversized_idle_schedulers(self) -> list[str]:
         """接新单或轮询收尾时，为名下无任何在途任务且超限/曾跑过活的空闲调度者自动开新会话（兼容 agy）。"""
         result = self._exec(["herdr", "agent", "list"])
@@ -589,24 +797,7 @@ class Inbox:
         if not candidates:
             return []
         fs = find_scheduler_module()
-        repo_paths = set(self.projects.values()) | {
-            str(origin.get("repo")) for origin in self.state["origins"].values() if origin.get("repo")
-        }
-        busy_names = {
-            row.scheduler
-            for repo_path in repo_paths
-            for row in fs.active_rows(repo_path)
-            if row.scheduler
-        }
-        for url, origin in self.state["origins"].items():
-            repo_path = origin.get("repo")
-            if repo_path:
-                try:
-                    owner_sched = fs.owner_of(url, repo_path, agents).get("scheduler")
-                except Exception:
-                    owner_sched = None
-                if owner_sched:
-                    busy_names.add(str(owner_sched))
+        busy_names = self._busy_scheduler_names(agents, fs)
         rotated: list[str] = []
         for agent, reason in candidates:
             name = str(agent["name"])
@@ -2733,6 +2924,7 @@ class Inbox:
         self.poll_followed()
         self.poll_user_items()
         self.prune_closed_watched(time.time())
+        self.reap_idle_schedulers()
         self.rotate_oversized_idle_schedulers()
         self.auto_clear_long_schedulers()
         self.maybe_clean_tmp(time.time())

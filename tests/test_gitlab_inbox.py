@@ -2903,6 +2903,153 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         self.assertEqual(state["subtasks"], {})
         self.assertEqual(json.loads(reg_path.read_text(encoding="utf-8")), {})
 
+    def test_reap_idle_schedulers_closes_finished_subtasks_and_surplus_but_guards_active(self) -> None:
+        """已完成子调度一律自动关闭，普通空闲调度按仓库上限保留 1 个；在途/占座/多窗格 tab/独立未关子单绝不误关。"""
+        # 造 6 个调度者：
+        # p1: shared 子单 #542 已 done（子单 issue 仍 opened）→ 应立即关闭（subtask）
+        # p2: independent 子单 #543 已 done 但 issue 仍 opened → 必须保留直到用户关单
+        # p3: independent 子单 #544 已 closed（在 closed_origins 中）→ 应立即关闭（subtask）
+        # p4: 普通单 #540 已 closed（较早活跃）→ 超出每仓保留 1 个上限，应关闭（surplus）
+        # p5: 普通单 #545 已 closed（最近活跃）→ 作为本仓库唯一保留的常驻空闲调度者，必须保留
+        # p6: 普通单 #546 已 closed，但同 tab 内还有另一个窗格 → 必须跳过保护
+        index_dir = self.repo / ".hwf" / "tmp"
+        index_dir.mkdir(parents=True, exist_ok=True)
+        (index_dir / "INDEX.md").write_text(
+            "# 调度登记\n\n"
+            "| 任务标识 | 需求摘要 | 调度者 | 状态 |\n"
+            "| --- | --- | --- | --- |\n"
+            "| `frontend-web-v1-542` | #542 | `delivery-scheduler-w18-p1` / `w18:p1` | done（已合入 release-530） |\n"
+            "| `frontend-web-v1-543` | #543 | `delivery-scheduler-w18-p2` / `w18:p2` | done（待用户关单） |\n"
+            "| `frontend-web-v1-544` | #544 | `delivery-scheduler-w18-p3` / `w18:p3` | closed |\n"
+            "| `frontend-web-v1-540` | #540 | `delivery-scheduler-w18-p4` / `w18:p4` | closed |\n"
+            "| `frontend-web-v1-545` | #545 | `delivery-scheduler-w18-p5` / `w18:p5` | closed |\n"
+            "| `frontend-web-v1-546` | #546 | `delivery-scheduler-w18-p6` / `w18:p6` | closed |\n",
+            encoding="utf-8",
+        )
+
+        agents = [
+            {"name": f"delivery-scheduler-w18-p{i}", "pane_id": f"w18:p{i}", "workspace_id": "w18",
+             "tab_id": f"w18:t{i}", "cwd": str(self.repo), "agent_status": "idle"}
+            for i in range(1, 7)
+        ]
+        panes = [
+            {"pane_id": f"w18:p{i}", "workspace_id": "w18", "tab_id": f"w18:t{i}"}
+            for i in range(1, 7)
+        ] + [
+            {"pane_id": "w18:p6b", "workspace_id": "w18", "tab_id": "w18:t6"},  # 同 tab 额外窗格保护 p6
+            {"pane_id": "w18:p0", "workspace_id": "w18", "tab_id": "w18:t0"},   # 常驻桥接窗格
+        ]
+
+        closed_panes: list[str] = []
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["herdr", "agent", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"agents": agents}}), "")
+            if cmd[:3] == ["herdr", "pane", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"panes": panes}}), "")
+            if cmd[:3] == ["herdr", "pane", "close"]:
+                closed_panes.append(cmd[3])
+                return subprocess.CompletedProcess(cmd, 0, "{}", "")
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+        u542 = "https://git.bootingai.net/frontend/web-v1/-/issues/542"
+        u543 = "https://git.bootingai.net/frontend/web-v1/-/issues/543"
+        u544 = "https://git.bootingai.net/frontend/web-v1/-/issues/544"
+        state: dict[str, Any] = {
+            "origins": {
+                u542: {"project": "frontend/web-v1", "project_id": 10, "iid": 542, "repo": str(self.repo),
+                       "is_subtask": True, "release_mode": "shared"},
+                u543: {"project": "frontend/web-v1", "project_id": 10, "iid": 543, "repo": str(self.repo),
+                       "is_subtask": True, "release_mode": "independent"},
+            },
+            "closed_origins": {
+                u544: {"project": "frontend/web-v1", "project_id": 10, "iid": 544, "repo": str(self.repo),
+                       "is_subtask": True, "release_mode": "independent"},
+            },
+            "scheduler_sessions": {
+                "w18:p1": {"last_activity_at": 100.0},
+                "w18:p4": {"last_activity_at": 200.0},
+                "w18:p5": {"last_activity_at": 500.0},
+            },
+            "launched_at": {"old-task": 100.0},
+        }
+        inbox = INBOX.Inbox(CONFIG, state, run=fake_run, jev=None)
+        inbox.now = lambda: 1000.0
+
+        # 刚走入口的宽限期内绝不回收
+        state["launched_at"]["fresh"] = 950.0
+        self.assertEqual(inbox.reap_idle_schedulers(), [])
+        self.assertEqual(closed_panes, [])
+
+        # 宽限期过后正常回收：关闭 p1(shared subtask)、p3(closed independent subtask)、p4(较旧多余普通空闲)
+        del state["launched_at"]["fresh"]
+        reaped = inbox.reap_idle_schedulers()
+        self.assertEqual(
+            set(reaped),
+            {"delivery-scheduler-w18-p1", "delivery-scheduler-w18-p3", "delivery-scheduler-w18-p4"},
+        )
+        self.assertEqual(set(closed_panes), {"w18:p1", "w18:p3", "w18:p4"})
+        self.assertNotIn("w18:p1", state["scheduler_sessions"])
+        self.assertNotIn("w18:p4", state["scheduler_sessions"])
+        self.assertIn("w18:p5", state["scheduler_sessions"])
+
+    def test_reap_idle_schedulers_respects_claims_and_last_workspace_pane(self) -> None:
+        """占座期内的 pane 与 workspace 最后一个 pane 即使对应已完工子单也绝不关闭。"""
+        index_dir = self.repo / ".hwf" / "tmp"
+        index_dir.mkdir(parents=True, exist_ok=True)
+        (index_dir / "INDEX.md").write_text(
+            "# 调度登记\n\n"
+            "| 任务标识 | 需求摘要 | 调度者 | 状态 |\n"
+            "| --- | --- | --- | --- |\n"
+            "| `frontend-web-v1-601` | #601 | `delivery-scheduler-w1-p1` / `w1:p1` | done |\n"
+            "| `frontend-web-v1-602` | #602 | `delivery-scheduler-w2-p1` / `w2:p1` | done |\n",
+            encoding="utf-8",
+        )
+        agents = [
+            {"name": "delivery-scheduler-w1-p1", "pane_id": "w1:p1", "workspace_id": "w1",
+             "tab_id": "w1:t1", "cwd": str(self.repo), "agent_status": "idle"},
+            {"name": "delivery-scheduler-w2-p1", "pane_id": "w2:p1", "workspace_id": "w2",
+             "tab_id": "w2:t1", "cwd": str(self.repo), "agent_status": "idle"},
+        ]
+        panes = [
+            {"pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t1"},
+            {"pane_id": "w1:p0", "workspace_id": "w1", "tab_id": "w1:t0"},  # w1 有两个窗格，但 p1 在占座期
+            {"pane_id": "w2:p1", "workspace_id": "w2", "tab_id": "w2:t1"},  # w2 只有这最后一个窗格
+        ]
+        claims_file = self.state_dir / "scheduler-claims.json"
+        claims_file.write_text(json.dumps({"w1:p1": 950.0}), encoding="utf-8")
+
+        closed_panes: list[str] = []
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["herdr", "agent", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"agents": agents}}), "")
+            if cmd[:3] == ["herdr", "pane", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"panes": panes}}), "")
+            if cmd[:3] == ["herdr", "pane", "close"]:
+                closed_panes.append(cmd[3])
+                return subprocess.CompletedProcess(cmd, 0, "{}", "")
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+        u601 = "https://git.bootingai.net/frontend/web-v1/-/issues/601"
+        u602 = "https://git.bootingai.net/frontend/web-v1/-/issues/602"
+        state: dict[str, Any] = {
+            "closed_origins": {
+                u601: {"project": "frontend/web-v1", "project_id": 10, "iid": 601, "repo": str(self.repo), "is_subtask": True},
+                u602: {"project": "frontend/web-v1", "project_id": 10, "iid": 602, "repo": str(self.repo), "is_subtask": True},
+            },
+        }
+        fs = INBOX.find_scheduler_module()
+        inbox = INBOX.Inbox(CONFIG, state, run=fake_run, jev=None)
+        inbox.now = lambda: 1000.0
+        with unittest.mock.patch.object(fs, "CLAIMS_PATH", claims_file):
+            self.assertEqual(inbox.reap_idle_schedulers(), [])
+            self.assertEqual(closed_panes, [])
+            # 占座过期后，w1:p1 可安全关闭，w2:p1 因是 w2 最后一个窗格仍不关闭
+            claims_file.write_text(json.dumps({"w1:p1": 100.0}), encoding="utf-8")
+            self.assertEqual(inbox.reap_idle_schedulers(), ["delivery-scheduler-w1-p1"])
+            self.assertEqual(closed_panes, ["w1:p1"])
+
 
 
 

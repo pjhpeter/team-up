@@ -50,6 +50,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Mapping, Optional, Sequence
 from urllib.parse import quote
@@ -77,6 +78,7 @@ RESET_SESSION = HWF_HOME / "scripts" / "reset-session.py"
 CLEAN_TMP = Path(__file__).resolve().with_name("clean-tmp.py")
 TASK_RECORD = Path(__file__).resolve().with_name("task-record.py")
 DEFAULT_MAX_ACTIVE_SUBTASKS = 2
+SUBTASK_FAIL_ESCALATE_THRESHOLD = 2
 DEFAULT_MAX_IDLE_SCHEDULERS_PER_REPO = 1
 REAP_LAUNCH_GRACE_S = 120
 SCHEDULER_MAX_TURNS = 12
@@ -289,6 +291,7 @@ class Inbox:
         state.setdefault("user_todo_watermark", None)
         state.setdefault("user_assigned_since", "")
         state.setdefault("subtasks", {})           # 子单规范 URL → 父子元数据与调度状态
+        state.setdefault("split_step_failures", {})  # 父单规范 URL#步骤号 → 子单创建/拉起连续失败记录与升级标记
         state.setdefault("scheduler_sessions", {}) # 调度者 pane_id → {started_at, turns, last_activity_at, task, repo, url}
         self.run = run
         self.sleep: Callable[[float], None] = time.sleep
@@ -329,18 +332,43 @@ class Inbox:
             kw["env"] = dict(env)
         return self.run(list(argv), **kw)
 
-    def api(self, path: str, method: str = "GET", *, env: Mapping[str, str] | None = None) -> Any:
-        result = GP.run_glab_api(
-            ["glab", "api", "--hostname", self.host, "-X", method, path],
-            method=method,
-            run=self.run,
-            timeout=CMD_TIMEOUT_S,
-            env=env,
-            sleep_fn=self.sleep,
-            log_fn=log,
-        )
+    def api(
+        self,
+        path: str,
+        method: str = "GET",
+        *,
+        env: Mapping[str, str] | None = None,
+        payload: Mapping[str, Any] | None = None,
+    ) -> Any:
+        argv = ["glab", "api", "--hostname", self.host, "-X", method, path]
+        if payload is not None:
+            # 长正文与数组字段必须经 JSON 请求体发送（--input + Content-Type），避免拼进 URL 触发 HTTP/2 头超限（ENHANCE_YOUR_CALM）
+            with tempfile.TemporaryDirectory(prefix="hwf-inbox-api-") as tmp:
+                body_file = Path(tmp) / "payload.json"
+                body_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                argv += ["--input", str(body_file), "-H", "Content-Type: application/json"]
+                result = GP.run_glab_api(
+                    argv,
+                    method=method,
+                    run=self.run,
+                    timeout=CMD_TIMEOUT_S,
+                    env=env,
+                    sleep_fn=self.sleep,
+                    log_fn=log,
+                )
+        else:
+            result = GP.run_glab_api(
+                argv,
+                method=method,
+                run=self.run,
+                timeout=CMD_TIMEOUT_S,
+                env=env,
+                sleep_fn=self.sleep,
+                log_fn=log,
+            )
         if result.returncode != 0:
-            raise InboxError(f"glab api {method} {path} failed: {result.stderr.strip()}")
+            detail = (result.stderr or result.stdout).strip()
+            raise InboxError(f"glab api {method} {path} failed: {detail}")
         return json.loads(result.stdout) if result.stdout.strip() else None
 
     def _user_token(self) -> str:
@@ -983,7 +1011,11 @@ class Inbox:
 
     def comment(self, where: Mapping[str, Any], body: str) -> None:
         """在 issue 下评论；where 只需 project_id 与 iid（发起 issue 记录和待办 target 都有）。"""
-        self.api(f"projects/{where['project_id']}/issues/{where['iid']}/notes?body={quote(body)}", "POST")
+        self.api(
+            f"projects/{where['project_id']}/issues/{where['iid']}/notes",
+            "POST",
+            payload={"body": body},
+        )
 
     # ---- 投递 ----
 
@@ -1929,6 +1961,7 @@ class Inbox:
                 _, all_children_closed = self._close_shared_subtasks_for_parent(url, closed_origin)
                 if all_children_closed:
                     self._unregister_split_plan(url)
+                    self._clear_split_step_failure(canon_url)
             for stale in list(closed)[:-CLOSED_CAP]:
                 del closed[stale]
             save_state(self.state)
@@ -2605,8 +2638,8 @@ class Inbox:
         plan: Mapping[str, Any],
         step: dict[str, Any],
         step_idx: int,
-    ) -> tuple[int, str] | None:
-        """确保步骤对应的 GitLab 子 issue 存在，返回 (child_iid, canon_child_url)。"""
+    ) -> tuple[int, str]:
+        """确保步骤对应的 GitLab 子 issue 存在，返回 (child_iid, canon_child_url)；建单失败抛 InboxError。"""
         project = str(parent_origin["project"])
         project_id = parent_origin.get("project_id") or quote(project, safe="")
         parent_iid = parent_origin["iid"]
@@ -2640,20 +2673,22 @@ class Inbox:
             f"是否单独进 develop 录屏：{'是' if deploy_dev else '否（合并至 release-' + str(parent_iid) + ' 后由父单统一全链路真机验收）'}\n\n"
             f"## 本子单验收条目\n{acc_lines}\n"
         )
-        labels = f"{SUBTASK_LABEL},状态:待开始"
-        query = (
-            f"projects/{project_id}/issues?"
-            f"title={quote(title)}&description={quote(body)}&labels={quote(labels)}"
-        )
+        payload: dict[str, Any] = {
+            "title": title,
+            "description": body,
+            "labels": f"{SUBTASK_LABEL},状态:待开始",
+        }
         if self.me_id:
-            query += f"&assignee_ids[]={self.me_id}"
+            payload["assignee_ids"] = [self.me_id]
         try:
-            created = self.api(query, "POST")
+            created = self.api(f"projects/{project_id}/issues", "POST", payload=payload)
         except InboxError as exc:
             log(f"create child issue failed for parent #{parent_iid} step {step_idx}: {exc}")
-            return None
+            raise
         if not isinstance(created, dict) or not created.get("iid"):
-            return None
+            err = f"invalid create child issue response: {str(created)[:200]}"
+            log(f"create child issue failed for parent #{parent_iid} step {step_idx}: {err}")
+            raise InboxError(err)
         child_iid = int(created["iid"])
         child_url = GP.canon_issue_url(
             str(created.get("web_url") or f"https://{self.host}/{project}/-/issues/{child_iid}")
@@ -2742,6 +2777,94 @@ class Inbox:
                     return k
         return ""
 
+    @staticmethod
+    def _split_step_failure_key(parent_url: str, step_idx: int) -> str:
+        return f"{GP.canon_issue_url(parent_url)}#{step_idx}"
+
+    def _clear_split_step_failure(self, parent_url: str, step_idx: int | None = None) -> bool:
+        """清除单个步骤或整张父单的连续建单/拉起失败计数，返回是否有实际清理。"""
+        failures: dict[str, Any] = self.state["split_step_failures"]
+        if step_idx is not None:
+            return failures.pop(self._split_step_failure_key(parent_url, step_idx), None) is not None
+        prefix = f"{GP.canon_issue_url(parent_url)}#"
+        removed = False
+        for k in [key for key in failures if key.startswith(prefix)]:
+            failures.pop(k, None)
+            removed = True
+        return removed
+
+    def _record_split_step_failure(
+        self,
+        parent_origin: Mapping[str, Any],
+        plan: Mapping[str, Any],
+        progress_path: Path,
+        step: Mapping[str, Any],
+        step_idx: int,
+        *,
+        stage: str,
+        error: str,
+    ) -> bool:
+        """累计子单创建/拉起连续失败次数；达阈值后唤醒一次父调度者兜底，避免静默卡死且不重复刷屏。"""
+        parent_url = str(plan.get("issue") or "")
+        parent_repo = str(plan.get("repo") or parent_origin.get("repo") or "")
+        parent_iid = parent_origin["iid"]
+        key = self._split_step_failure_key(parent_url, step_idx)
+        now = float(self.now())
+        brief_err = " ".join((error or "unknown error").split())[:300]
+        failures: dict[str, Any] = self.state["split_step_failures"]
+        prev = failures.get(key)
+        # 切换失败阶段（例如建单恢复后改在拉起阶段失败）按新阶段重新累计与升级
+        if isinstance(prev, dict) and prev.get("stage") == stage:
+            count = int(prev.get("count") or 0) + 1
+            first_at = float(prev.get("first_at") or now)
+            escalated_at = prev.get("escalated_at")
+        else:
+            count = 1
+            first_at = now
+            escalated_at = None
+        entry: dict[str, Any] = {
+            "parent_url": GP.canon_issue_url(parent_url),
+            "parent_iid": parent_iid,
+            "step_index": step_idx,
+            "child_iid": step.get("child"),
+            "stage": stage,
+            "count": count,
+            "error": brief_err,
+            "first_at": first_at,
+            "last_at": now,
+            "escalated_at": escalated_at,
+        }
+        failures[key] = entry
+        if count < SUBTASK_FAIL_ESCALATE_THRESHOLD or escalated_at:
+            return False
+        if not parent_repo or not parent_url:
+            return False
+        child_iid = step.get("child")
+        child_url = str(step.get("child_url") or "")
+        stage_cn = "创建子单 issue" if stage == "create" else f"拉起子单 #{child_iid} 独立调度者"
+        child_hint = f"（子单 #{child_iid} {child_url}）".strip() if child_iid else ""
+        step_title = str(step.get("title") or f"子任务 {step_idx}")
+        escalation = (
+            f"[子任务编排阻塞] 父单 #{parent_iid} 第 {step_idx} 号子单「{step_title}」{child_hint}"
+            f"连续 {count} 次{stage_cn}失败，请立即排查并接手推进：\n"
+            f"- 失败阶段：{stage}\n"
+            f"- 最近错误：{brief_err}\n"
+            f"- 父单进度文件：{progress_path}\n"
+            "请核查失败原因并处置（例如补建/回填进度文件后由收件箱继续拉起，或无法自动恢复时用 "
+            "task-record.py note --kind risk 通知用户并按规则发 ntfy）。"
+        )
+        try:
+            delivered = self.deliver(parent_repo, parent_url, escalation, DELIVER)
+        except InboxError as exc:
+            log(f"escalate split-plan parent #{parent_iid} step {step_idx} {stage} failure failed: {exc}")
+            return False
+        if delivered is None:
+            log(f"escalate split-plan parent #{parent_iid} step {step_idx} {stage} failure deferred: deliver returned None")
+            return False
+        entry["escalated_at"] = now
+        log(f"escalated split-plan parent #{parent_iid} step {step_idx} {stage} failure ({count}x) to parent scheduler")
+        return True
+
     def orchestrate_split_plans(self) -> int:
         """巡检已批准的父子单拆解计划：同步子单完成态、按依赖与并发上限解锁新子单、齐活后唤醒父单。"""
         plans, closed_plans = self._collect_split_plans()
@@ -2757,6 +2880,8 @@ class Inbox:
                 state_changed = True
                 actions += max(1, closed_n)
             if all_ok:
+                if self._clear_split_step_failure(canon_parent):
+                    state_changed = True
                 if self._unregister_split_plan(canon_parent):
                     actions += 1
                     log(f"pruned closed parent split-plan registry entry: {canon_parent}")
@@ -2777,6 +2902,8 @@ class Inbox:
             steps: list[dict[str, Any]] = plan["steps"]
             for idx, step in enumerate(steps, 1):
                 st = str(step.get("state") or "pending")
+                if st in ("running", "done") and self._clear_split_step_failure(parent_url, idx):
+                    state_changed = True
                 sub_key = self._resolve_subtask_key(parent_url, step)
                 if st == "done":
                     if sub_key and isinstance(self.state["subtasks"].get(sub_key), dict):
@@ -2832,10 +2959,21 @@ class Inbox:
                         f"active_slots={active_slots} >= cap={plan_cap}"
                     )
                     break
-                ensured = self._ensure_child_issue(parent_origin, plan, step, idx)
-                if not ensured:
+                try:
+                    child_iid, child_url = self._ensure_child_issue(parent_origin, plan, step, idx)
+                except InboxError as exc:
+                    if self._record_split_step_failure(
+                        parent_origin,
+                        plan,
+                        progress_path,
+                        step,
+                        idx,
+                        stage="create",
+                        error=str(exc),
+                    ):
+                        actions += 1
+                    state_changed = True
                     continue
-                child_iid, child_url = ensured
                 parent_url = str(plan.get("issue") or "")
                 child_repo = str(parent_origin["repo"])
                 child_origin = self.state["origins"].setdefault(child_url, {
@@ -2861,10 +2999,12 @@ class Inbox:
                 prompt_text = self._build_subtask_prompt(
                     parent_origin, plan, step, idx, child_iid, child_url, progress_path
                 )
+                launch_err = ""
                 try:
                     launched = self.launch(child_repo, prompt_text, child_task, child_url)
                 except InboxError as exc:
                     log(f"launch child #{child_iid} failed: {exc}")
+                    launch_err = str(exc)
                     launched = False
                 if launched:
                     step["state"] = "running"
@@ -2878,6 +3018,7 @@ class Inbox:
                         "status": "running",
                         "launched_at": float(self.now()),
                     }
+                    self._clear_split_step_failure(parent_url, idx)
                     active_slots += 1
                     dirty = True
                     state_changed = True
@@ -2890,6 +3031,16 @@ class Inbox:
                     # 仍先落盘已创建的 child issue 编号，避免下一轮重复建单
                     dirty = True
                     state_changed = True
+                    if self._record_split_step_failure(
+                        parent_origin,
+                        plan,
+                        progress_path,
+                        step,
+                        idx,
+                        stage="launch",
+                        error=launch_err or f"launch child #{child_iid} returned False (entry cooldown or rejected)",
+                    ):
+                        actions += 1
 
             # 全部步骤已完成 → 唤醒一次父调度者收口
             if steps and all(str(s.get("state") or "") == "done" for s in steps) and not plan.get("parent_notified_at"):

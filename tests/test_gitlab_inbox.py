@@ -87,12 +87,19 @@ class FakeWorld:
         self.label_updates: list[str] = []  # PUT 改标签
         self.label_update_rc = 0
 
+    @staticmethod
+    def _read_json_input(argv: list[str]) -> dict[str, Any]:
+        assert "--input" in argv, argv
+        assert "-H" in argv and argv[argv.index("-H") + 1] == "Content-Type: application/json", argv
+        return json.loads(Path(argv[argv.index("--input") + 1]).read_text(encoding="utf-8"))
+
     def __call__(self, argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
         out, rc = "", 0
         if argv[:2] == ["glab", "api"]:
             method, path = argv[5], argv[6]
-            if method == "POST" and "/notes?body=" in path:
-                self.comments.append(unquote(path.split("body=", 1)[1]))
+            if method == "POST" and path.endswith("/notes"):
+                assert "?" not in path, path
+                self.comments.append(str(self._read_json_input(argv)["body"]))
             elif method == "POST":
                 self.done.append(path)
             elif method == "PUT":
@@ -1765,10 +1772,13 @@ class DynamicAllProjectAndAuthBoundaryTests(unittest.TestCase):
                     matched = next((n for n in notes if n["id"] == nid), notes[0])
                     return subprocess.CompletedProcess(cmd, 0, json.dumps(matched), "")
                 if base.endswith("/notes") and method == "POST":
-                    fields = dict(cmd[i + 1].split("=", 1) for i, c in enumerate(cmd) if c == "-f")
-                    body_val = fields.get("body", "")
-                    if not body_val and "body=" in path:
-                        body_val = unquote(path.split("body=", 1)[1])
+                    if "--input" in cmd:
+                        body_val = str(FakeWorld._read_json_input(cmd).get("body", ""))
+                    else:
+                        fields = dict(cmd[i + 1].split("=", 1) for i, c in enumerate(cmd) if c == "-f")
+                        body_val = fields.get("body", "")
+                        if not body_val and "body=" in path:
+                            body_val = unquote(path.split("body=", 1)[1])
                     comments.append(body_val)
                     return subprocess.CompletedProcess(cmd, 0, json.dumps({"id": 999}), "")
                 if base.endswith("/resource_label_events"):
@@ -1892,7 +1902,7 @@ class DynamicAllProjectAndAuthBoundaryTests(unittest.TestCase):
                 launched.append(cmd)
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             if cmd[:2] == ["glab", "api"]:
-                endpoint = cmd[-1]
+                endpoint = cmd[6]
                 if endpoint.endswith("/mark_as_done"):
                     done_todos.append(int(endpoint.split("/")[1]))
                     return subprocess.CompletedProcess(cmd, 0, "{}", "")
@@ -1957,7 +1967,7 @@ class DynamicAllProjectAndAuthBoundaryTests(unittest.TestCase):
 
         def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
             if cmd[:2] == ["glab", "api"]:
-                endpoint = cmd[-1]
+                endpoint = cmd[6]
                 if endpoint in notes:
                     return subprocess.CompletedProcess(cmd, 0, json.dumps(notes[endpoint]), "")
                 if endpoint.endswith("/mark_as_done"):
@@ -2407,8 +2417,10 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
                 method = "GET"
                 if "-X" in cmd:
                     method = cmd[cmd.index("-X") + 1]
-                endpoint = cmd[-1]
-                if method == "POST" and endpoint.startswith("projects/10/issues?"):
+                endpoint = cmd[6]
+                if method == "POST" and endpoint == "projects/10/issues":
+                    payload = FakeWorld._read_json_input(cmd)
+                    self.assertEqual(payload.get("assignee_ids"), [42])
                     next_iid += 1
                     iid = next_iid
                     web_url = f"https://git.example/frontend/web-v1/-/issues/{iid}"
@@ -2518,8 +2530,9 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
             nonlocal next_iid
             if cmd[:2] == ["glab", "api"]:
                 method = cmd[cmd.index("-X") + 1] if "-X" in cmd else "GET"
-                endpoint = cmd[-1]
-                if method == "POST" and endpoint.startswith("projects/10/issues?"):
+                endpoint = cmd[6]
+                if method == "POST" and endpoint == "projects/10/issues":
+                    FakeWorld._read_json_input(cmd)
                     next_iid += 1
                     iid = next_iid
                     issues_db[iid] = {
@@ -2741,7 +2754,7 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
             }
         }, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        created_endpoints: list[str] = []
+        created_payloads: list[dict[str, Any]] = []
         launched_prompts: list[str] = []
         next_iid = 541
 
@@ -2749,9 +2762,10 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
             nonlocal next_iid
             if cmd[:2] == ["glab", "api"]:
                 method = cmd[cmd.index("-X") + 1] if "-X" in cmd else "GET"
-                endpoint = cmd[-1]
-                if method == "POST" and "/issues?" in endpoint:
-                    created_endpoints.append(endpoint)
+                endpoint = cmd[6]
+                if method == "POST" and endpoint.endswith("/issues"):
+                    self.assertNotIn("?", endpoint)
+                    created_payloads.append(FakeWorld._read_json_input(cmd))
                     next_iid += 1
                     web_url = f"https://git.example/frontend/web-v1/-/issues/{next_iid}"
                     return subprocess.CompletedProcess(
@@ -2767,8 +2781,7 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
 
         inbox.orchestrate_split_plans()
         self.assertEqual(len(launched_prompts), 2)
-        from urllib.parse import unquote
-        desc1 = unquote(created_endpoints[0])
+        desc1 = str(created_payloads[0]["description"])
         self.assertIn("- 1. 文件均 <= 1000 行\n- 2. 显式 any 清零", desc1)
         self.assertNotIn("- 1\n- .", desc1)
         self.assertIn("`src/utils/image.ts`、`src/types/canvas.ts`", desc1)
@@ -3090,6 +3103,246 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
             claims_file.write_text(json.dumps({"w1:p1": 100.0}), encoding="utf-8")
             self.assertEqual(inbox.reap_idle_schedulers(), ["delivery-scheduler-w1-p1"])
             self.assertEqual(closed_panes, ["w1:p1"])
+
+    def test_ensure_child_issue_and_comment_send_long_body_via_json_input(self) -> None:
+        """回归 #521：创建子单和发表评论必须走 JSON 请求体（--input + Content-Type），避免长描述触发 HTTP/2 ENHANCE_YOUR_CALM。"""
+        parent_url = "https://git.example/frontend/web-v1/-/issues/521"
+        long_items = [f"验收点 {i}：" + ("验证长中文验收条件与边界行为回归测试" * 20) for i in range(1, 12)]
+        long_comment = "长评论回执：\n" + ("这是一段超过 12KB 的评论内容用于验证请求体传参。" * 200)
+        captured: list[tuple[str, str, dict[str, Any], Path]] = []
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["glab", "api"]:
+                method, endpoint = cmd[5], cmd[6]
+                self.assertNotIn("?", endpoint)
+                payload = FakeWorld._read_json_input(cmd)
+                input_file = Path(cmd[cmd.index("--input") + 1])
+                captured.append((method, endpoint, payload, input_file))
+                if endpoint == "projects/10/issues":
+                    return subprocess.CompletedProcess(
+                        cmd, 0, json.dumps({
+                            "iid": 554, "state": "opened", "labels": ["子任务", "状态:待开始"],
+                            "web_url": "https://git.example/frontend/web-v1/-/issues/554",
+                        }), ""
+                    )
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"id": 999}), "")
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+        inbox = INBOX.Inbox(CONFIG, {"origins": {}}, run=fake_run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.me_id = 42
+        parent_origin = {"project": "frontend/web-v1", "project_id": 10, "iid": 521, "repo": str(self.repo)}
+        plan = {"issue": parent_url, "release_mode": "shared", "approved_by": f"{parent_url}#note_1"}
+        step: dict[str, Any] = {
+            "title": "画布核心模块拆解",
+            "state": "pending",
+            "blocked_by": [1],
+            "writable_files": ["src/views/canvas/index.vue"],
+            "acceptance": long_items,
+        }
+
+        child_iid, child_url = inbox._ensure_child_issue(parent_origin, plan, step, 2)
+        self.assertEqual(child_iid, 554)
+        self.assertEqual(child_url, "https://git.example/frontend/web-v1/-/issues/554")
+        inbox.comment({"project_id": 10, "iid": 521}, long_comment)
+
+        self.assertEqual(len(captured), 2)
+        m1, ep1, p1, tmp1 = captured[0]
+        self.assertEqual((m1, ep1), ("POST", "projects/10/issues"))
+        self.assertEqual(p1["title"], "[父#521 · 子2] 画布核心模块拆解")
+        self.assertEqual(p1["labels"], "子任务,状态:待开始")
+        self.assertEqual(p1["assignee_ids"], [42])
+        self.assertGreater(len(p1["description"].encode("utf-8")), 10000)
+        self.assertIn(long_items[-1], p1["description"])
+        self.assertFalse(tmp1.exists())
+
+        m2, ep2, p2, tmp2 = captured[1]
+        self.assertEqual((m2, ep2), ("POST", "projects/10/issues/521/notes"))
+        self.assertEqual(p2, {"body": long_comment})
+        self.assertFalse(tmp2.exists())
+
+    def test_split_step_create_failure_escalates_parent_once_and_clears_on_recovery(self) -> None:
+        """回归 #521：子单连续建单失败达阈值时必须唤醒父调度者一次兜底（不刷屏），恢复成功后清零失败状态。"""
+        parent_url = "https://git.example/frontend/web-v1/-/issues/521"
+        task = "frontend-web-v1-521"
+        progress_path = self._write_plan(task, {
+            "issue": parent_url,
+            "repo": str(self.repo),
+            "task": task,
+            "release_mode": "shared",
+            "release_branch": "release-521",
+            "max_concurrency": 2,
+            "approved_by": f"{parent_url}#note_10",
+            "steps": [
+                {"title": "子1已完成", "state": "done", "child": 553, "blocked_by": []},
+                {"title": "子2核心收口", "state": "pending", "blocked_by": [1]},
+            ],
+        })
+        fail_create = True
+        deliver_returns: list[Any] = [None, "sent", "sent"]
+        parent_wakeups: list[str] = []
+        launched: list[str] = []
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["glab", "api"]:
+                method, endpoint = cmd[5], cmd[6]
+                if method == "POST" and endpoint == "projects/10/issues":
+                    if fail_create:
+                        return subprocess.CompletedProcess(
+                            cmd, 1, "", "http2: server sent GOAWAY and closed the connection; ErrCode=ENHANCE_YOUR_CALM"
+                        )
+                    return subprocess.CompletedProcess(
+                        cmd, 0, json.dumps({
+                            "iid": 554, "state": "opened", "labels": ["子任务", "状态:待开始"],
+                            "web_url": "https://git.example/frontend/web-v1/-/issues/554",
+                        }), ""
+                    )
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        def fake_deliver(repo: str, url: str, text: str, mode: str = INBOX.CHAT) -> Any:
+            ret = deliver_returns.pop(0) if deliver_returns else "sent"
+            if ret is not None:
+                parent_wakeups.append(text)
+            return ret
+
+        state: dict[str, Any] = {
+            "origins": {
+                parent_url: {
+                    "project": "frontend/web-v1", "project_id": 10, "iid": 521,
+                    "repo": str(self.repo), "initiator": "pengjh", "last_note_id": 10,
+                    "mode": INBOX.DELIVER, "notify": INBOX.QUIET,
+                }
+            }
+        }
+        inbox = INBOX.Inbox(CONFIG, state, run=fake_run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.sleep = lambda _s: None
+        inbox.now = lambda: 1000.0
+        inbox.deliver = fake_deliver  # type: ignore[method-assign]
+        inbox.launch = lambda repo, prompt, key, url=None: (launched.append(url or "") or True)  # type: ignore[method-assign]
+
+        fail_key = f"{parent_url}#2"
+        # 第 1 次失败：仅累计不升级
+        inbox.orchestrate_split_plans()
+        self.assertEqual(parent_wakeups, [])
+        self.assertEqual(state["split_step_failures"][fail_key]["count"], 1)
+        self.assertIsNone(state["split_step_failures"][fail_key]["escalated_at"])
+
+        # 第 2 次失败但 deliver 返回 None（父窗格暂时不可投递）：不标记 escalated_at，下轮继续补发
+        inbox.orchestrate_split_plans()
+        self.assertEqual(parent_wakeups, [])
+        self.assertEqual(state["split_step_failures"][fail_key]["count"], 2)
+        self.assertIsNone(state["split_step_failures"][fail_key]["escalated_at"])
+
+        # 第 3 次失败：deliver 成功，唤醒父调度者一次
+        inbox.orchestrate_split_plans()
+        self.assertEqual(len(parent_wakeups), 1)
+        self.assertIn("[子任务编排阻塞]", parent_wakeups[0])
+        self.assertIn("父单 #521 第 2 号子单「子2核心收口」", parent_wakeups[0])
+        self.assertIn("ENHANCE_YOUR_CALM", parent_wakeups[0])
+        self.assertIn(str(progress_path), parent_wakeups[0])
+        self.assertIsNotNone(state["split_step_failures"][fail_key]["escalated_at"])
+
+        # 第 4 次失败：已升级过，绝不重复刷屏
+        inbox.orchestrate_split_plans()
+        self.assertEqual(len(parent_wakeups), 1)
+        self.assertEqual(state["split_step_failures"][fail_key]["count"], 4)
+
+        # 恢复成功：创建并启动 #554，自动清除失败记录
+        fail_create = False
+        inbox.orchestrate_split_plans()
+        self.assertEqual(launched, ["https://git.example/frontend/web-v1/-/issues/554"])
+        self.assertNotIn(fail_key, state["split_step_failures"])
+        plan_after = json.loads(progress_path.read_text(encoding="utf-8"))
+        self.assertEqual(plan_after["steps"][1]["state"], "running")
+        self.assertEqual(plan_after["steps"][1]["child"], 554)
+
+    def test_split_step_launch_failure_persists_child_and_escalates_parent_once(self) -> None:
+        """子单建单成功但连续拉起失败：先落盘 child 编号不重复建单，达阈值后唤醒父调度者一次，恢复后清零。"""
+        parent_url = "https://git.example/frontend/web-v1/-/issues/522"
+        task = "frontend-web-v1-522"
+        progress_path = self._write_plan(task, {
+            "issue": parent_url,
+            "repo": str(self.repo),
+            "task": task,
+            "release_mode": "shared",
+            "release_branch": "release-522",
+            "max_concurrency": 2,
+            "approved_by": f"{parent_url}#note_1",
+            "steps": [
+                {"title": "子1独立实现", "state": "pending", "blocked_by": []},
+                {"title": "子2收口联动", "state": "pending", "blocked_by": [1]},
+            ],
+        })
+        create_calls = 0
+        launch_mode = "error"
+        parent_wakeups: list[str] = []
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal create_calls
+            if cmd[:2] == ["glab", "api"]:
+                method, endpoint = cmd[5], cmd[6]
+                if method == "POST" and endpoint == "projects/10/issues":
+                    create_calls += 1
+                    return subprocess.CompletedProcess(
+                        cmd, 0, json.dumps({
+                            "iid": 560, "state": "opened", "labels": ["子任务", "状态:待开始"],
+                            "web_url": "https://git.example/frontend/web-v1/-/issues/560",
+                        }), ""
+                    )
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        def fake_launch(repo: str, prompt: str, key: str, url: str | None = None) -> bool:
+            if launch_mode == "error":
+                raise INBOX.InboxError("herdr daemon unavailable")
+            if launch_mode == "false":
+                return False
+            return True
+
+        state: dict[str, Any] = {
+            "origins": {
+                parent_url: {
+                    "project": "frontend/web-v1", "project_id": 10, "iid": 522,
+                    "repo": str(self.repo), "initiator": "pengjh", "last_note_id": 1,
+                    "mode": INBOX.DELIVER, "notify": INBOX.QUIET,
+                }
+            }
+        }
+        inbox = INBOX.Inbox(CONFIG, state, run=fake_run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.now = lambda: 2000.0
+        inbox.launch = fake_launch  # type: ignore[method-assign]
+        inbox.deliver = lambda repo, url, text, mode=INBOX.CHAT: (parent_wakeups.append(text) or "sent")  # type: ignore[method-assign]
+
+        fail_key = f"{parent_url}#1"
+        # 第 1 轮：建单成功落盘 #560，拉起抛错 -> 不重复建单、暂不升级
+        inbox.orchestrate_split_plans()
+        self.assertEqual(create_calls, 1)
+        self.assertEqual(parent_wakeups, [])
+        self.assertEqual(json.loads(progress_path.read_text(encoding="utf-8"))["steps"][0]["child"], 560)
+        self.assertEqual(state["split_step_failures"][fail_key]["stage"], "launch")
+        self.assertEqual(state["split_step_failures"][fail_key]["count"], 1)
+
+        # 第 2 轮：复用已落盘的 #560，launch 返回 False -> 连续 2 次失败，唤醒父调度者一次
+        launch_mode = "false"
+        inbox.orchestrate_split_plans()
+        self.assertEqual(create_calls, 1)
+        self.assertEqual(len(parent_wakeups), 1)
+        self.assertIn("拉起子单 #560 独立调度者失败", parent_wakeups[0])
+        self.assertIn("失败阶段：launch", parent_wakeups[0])
+
+        # 第 3 轮：继续失败，不重复唤醒
+        inbox.orchestrate_split_plans()
+        self.assertEqual(len(parent_wakeups), 1)
+
+        # 第 4 轮：launch 恢复成功 -> 进入 running 并清除失败记录
+        launch_mode = "ok"
+        inbox.orchestrate_split_plans()
+        self.assertEqual(create_calls, 1)
+        self.assertNotIn(fail_key, state["split_step_failures"])
+        self.assertEqual(json.loads(progress_path.read_text(encoding="utf-8"))["steps"][0]["state"], "running")
 
 
 

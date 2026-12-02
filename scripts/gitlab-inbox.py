@@ -1671,8 +1671,32 @@ class Inbox:
         self.state["followed_pruned_at"] = now
         return evicted
 
+    def _evict_watched_keys(
+        self,
+        watched: dict[str, Any],
+        raw_keys: Sequence[str],
+        fallback_label: str,
+        reason: str,
+        *,
+        drop_followed: bool = False,
+    ) -> list[str]:
+        removed_any = False
+        for key in raw_keys:
+            if watched.pop(key, None) is not None:
+                removed_any = True
+            if drop_followed:
+                followed = self.state.get("followed")
+                if isinstance(followed, dict):
+                    followed.pop(key, None)
+                    followed.pop(GP.canon_issue_url(key), None)
+        if not removed_any:
+            return []
+        label_url = GP.canon_issue_url(raw_keys[0]) if raw_keys else fallback_label
+        log(f"evicted {reason} watched issue: {label_url}")
+        return [label_url]
+
     def prune_closed_watched(self, now: float) -> list[str]:
-        """批量核对非发起 watched_issues，关闭后立即移出，不再等 followed 的 7 天窗口或让 standby 单长期滞留。"""
+        """批量核对非发起 watched_issues，关闭或已删除（404）立即移出，不再让失效单长期滞留。"""
         watched: dict[str, Any] = self.state["watched_issues"]
         if not watched:
             return []
@@ -1697,37 +1721,72 @@ class Inbox:
         evicted: list[str] = []
         ok_all = True
         for project, iid_map in sorted(by_proj.items()):
+            pid = quote(project, safe="")
             all_iids = sorted(iid_map)
             for idx in range(0, len(all_iids), 100):
                 batch = all_iids[idx:idx + 100]
                 query = (
-                    f"projects/{quote(project, safe='')}/issues?state=closed&per_page=100"
+                    f"projects/{pid}/issues?state=all&per_page=100"
                     + "".join(f"&iids[]={iid}" for iid in batch)
                 )
                 try:
-                    closed_issues = self.api(query)
+                    found_issues = self.api(query)
                 except InboxError as exc:
+                    if GP.is_gitlab_not_found_error(exc):
+                        for iid in batch:
+                            evicted.extend(
+                                self._evict_watched_keys(
+                                    watched, iid_map.get(iid, ()), f"{project}#{iid}", "missing project (404)",
+                                    drop_followed=True,
+                                )
+                            )
+                        continue
                     log(f"prune watched_issues failed for {project}: {exc}")
                     ok_all = False
                     break
-                if not isinstance(closed_issues, list):
+                if not isinstance(found_issues, list):
                     continue
-                for issue in closed_issues:
-                    if not isinstance(issue, Mapping) or issue.get("state") != "closed":
+                seen_iids: set[int] = set()
+                for issue in found_issues:
+                    if not isinstance(issue, Mapping):
                         continue
                     iid = issue.get("iid")
+                    if isinstance(iid, int):
+                        seen_iids.add(iid)
+                    if issue.get("state") != "closed":
+                        continue
                     raw_keys = list(iid_map.get(int(iid), ())) if isinstance(iid, int) else []
                     web_url = GP.canon_issue_url(str(issue.get("web_url") or ""))
                     if web_url and web_url not in raw_keys:
                         raw_keys.append(web_url)
-                    removed_any = False
-                    for key in raw_keys:
-                        if watched.pop(key, None) is not None:
-                            removed_any = True
-                    if removed_any:
-                        label_url = web_url or (GP.canon_issue_url(raw_keys[0]) if raw_keys else f"{project}#{iid}")
-                        evicted.append(label_url)
-                        log(f"evicted closed watched issue: {label_url}")
+                    evicted.extend(
+                        self._evict_watched_keys(watched, raw_keys, web_url or f"{project}#{iid}", "closed")
+                    )
+                for missing_iid in batch:
+                    if missing_iid in seen_iids:
+                        continue
+                    try:
+                        info = self.api(f"projects/{pid}/issues/{missing_iid}")
+                    except InboxError as exc:
+                        if GP.is_gitlab_not_found_error(exc):
+                            evicted.extend(
+                                self._evict_watched_keys(
+                                    watched, iid_map.get(missing_iid, ()), f"{project}#{missing_iid}", "missing (404)",
+                                    drop_followed=True,
+                                )
+                            )
+                        else:
+                            log(f"verify missing watched issue {project}#{missing_iid} failed: {exc}")
+                            ok_all = False
+                        continue
+                    if isinstance(info, Mapping) and info.get("state") == "closed":
+                        raw_keys = list(iid_map.get(missing_iid, ()))
+                        web_url = GP.canon_issue_url(str(info.get("web_url") or ""))
+                        if web_url and web_url not in raw_keys:
+                            raw_keys.append(web_url)
+                        evicted.extend(
+                            self._evict_watched_keys(watched, raw_keys, web_url or f"{project}#{missing_iid}", "closed")
+                        )
         if ok_all:
             self.state["watched_pruned_at"] = now
         if evicted or ok_all:
@@ -1899,7 +1958,20 @@ class Inbox:
 
     def poll_origin(self, url: str, origin: dict[str, Any]) -> None:
         base = f"projects/{origin['project_id']}/issues/{origin['iid']}"
-        issue = self.api(base)
+        try:
+            issue = self.api(base)
+        except InboxError as exc:
+            if GP.is_gitlab_not_found_error(exc):
+                canon_url = GP.canon_issue_url(url)
+                self.state["origins"].pop(url, None)
+                self.state["watched_issues"].pop(canon_url, None)
+                self.state["watched_issues"].pop(url, None)
+                self.state["subtasks"].pop(url, None)
+                self.state["subtasks"].pop(canon_url, None)
+                save_state(self.state)
+                log(f"origin missing (404), evicted from tracking: {url}")
+                return
+            raise
         self.labels_seen[url] = list(issue.get("labels") or [])
         # 调度者自行收到用户开工确认后会在 STATE.md / notes.jsonl 切入交付；同步滞后的 CHAT 模式，避免后续转发或关单沿用对话提示。
         if origin.get("mode") == CHAT and task_in_delivery_mode(origin["repo"], default_task_id(origin)):

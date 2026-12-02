@@ -265,6 +265,8 @@ class Bridge:
         self.next_history_poll = 0.0
         self._history_tracker = PB.PollFailureTracker(heartbeat_every=0, label="catch-up")
 
+    log = staticmethod(log)
+
     @property
     def secretary(self) -> Any:
         """秘书（私聊窗口，见 secretary.py）；按需创建，只读命令（--split-topic 等）不会碰到它。"""
@@ -1298,12 +1300,20 @@ class Bridge:
             pid = quote(t["project"], safe="")
             # 请求登记后可能停机很久，逐页追到水位，不能只保留最新 50 条。
             notes, page = [], 1
-            while True:
-                batch = self.api(f"projects/{pid}/issues/{t['iid']}/notes?sort=desc&order_by=created_at&per_page=50&page={page}")
-                notes.extend(n for n in batch if n["id"] > t.get("last_note", 0))
-                if len(batch) < 50 or any(n["id"] <= t.get("last_note", 0) for n in batch):
-                    break
-                page += 1
+            try:
+                while True:
+                    batch = self.api(f"projects/{pid}/issues/{t['iid']}/notes?sort=desc&order_by=created_at&per_page=50&page={page}")
+                    notes.extend(n for n in batch if n["id"] > t.get("last_note", 0))
+                    if len(batch) < 50 or any(n["id"] <= t.get("last_note", 0) for n in batch):
+                        break
+                    page += 1
+            except BridgeError as err:
+                if GP.is_gitlab_not_found_error(err):
+                    t["closed"] = True
+                    self.state["history_cursors"].pop(f"thread:{root}", None)
+                    log(f"closed thread {root} for missing issue (404): {t['project']}#{t['iid']}")
+                    continue
+                raise
             private = t["chat_id"] == self.secretary.chat and t["chat_id"] not in self.state["group_chats"]
             if private:
                 self.secretary.forward_private_notes(t, notes)
@@ -1317,7 +1327,15 @@ class Bridge:
                         break  # 发送失败：水位停在这条之前，下一轮按原顺序重试
                 t["last_note"] = n["id"]
                 t.pop("fails", None)
-            issue = self.api(f"projects/{pid}/issues/{t['iid']}")
+            try:
+                issue = self.api(f"projects/{pid}/issues/{t['iid']}")
+            except BridgeError as err:
+                if GP.is_gitlab_not_found_error(err):
+                    t["closed"] = True
+                    self.state["history_cursors"].pop(f"thread:{root}", None)
+                    log(f"closed thread {root} for missing issue (404): {t['project']}#{t['iid']}")
+                    continue
+                raise
             if issue["state"] == "closed":
                 t["closed"] = True
                 self.state["history_cursors"].pop(f"thread:{root}", None)
@@ -1755,12 +1773,19 @@ def main(argv: Optional[list[str]] = None) -> int:
             if poll_err is None or not PB.is_transient_network_error(poll_err):
                 try:
                     bridge.secretary.poll()
-                    bridge.secretary.patrol()
                 except Exception as err:  # 秘书出错不能拖垮桥本身
                     if poll_err is None and PB.is_transient_network_error(err):
                         poll_err = err
                     else:
                         log(f"secretary failed: {err!r}")
+                if poll_err is None or not PB.is_transient_network_error(poll_err):
+                    try:
+                        bridge.secretary.patrol()
+                    except Exception as err:
+                        if poll_err is None and PB.is_transient_network_error(err):
+                            poll_err = err
+                        else:
+                            log(f"secretary patrol failed: {err!r}")
             if poll_err is not None:
                 notice = poll_tracker.record_failure(poll_err)
                 if notice:

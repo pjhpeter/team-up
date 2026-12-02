@@ -885,6 +885,20 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.w.chat_list_calls[-3:], ["oc_1", "oc_2", "oc_3"])
         self.assertEqual(self.b._history_tracker.consecutive_failures, 0)
 
+    def test_poll_gitlab_closes_deleted_issue_404_without_blocking_other_threads(self):
+        self.state["threads"] = {
+            "om_del": {"project": "frontend/web-v1", "iid": 999, "chat_id": "oc_g", "last_note": 1, "closed": False},
+            "om_ok": {"project": "frontend/web-v1", "iid": 7, "chat_id": "oc_g", "last_note": 70, "closed": False},
+        }
+        self.state["history_cursors"]["thread:om_del"] = 1000
+        self.w.gitlab_comment(7, "后续正常回复")
+
+        self.b.poll_gitlab()
+
+        self.assertTrue(self.state["threads"]["om_del"]["closed"])
+        self.assertNotIn("thread:om_del", self.state["history_cursors"])
+        self.assertTrue(any("后续正常回复" in r["text"] for r in self.w.replies))
+
 
 if __name__ == "__main__":
     unittest.main()

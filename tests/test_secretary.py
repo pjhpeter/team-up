@@ -1078,6 +1078,115 @@ class SecretaryTest(unittest.TestCase):
         self.assertIsNotNone(forced)
         self.assertIn("卡在确认界面", forced)
 
+    def test_deleted_issue_404_does_not_block_subsequent_issues_or_patrol(self) -> None:
+        url537 = "https://git.example.com/frontend/web-v1/-/issues/537"
+        url538 = "https://git.example.com/frontend/web-v1/-/issues/538"
+        url539 = "https://git.example.com/frontend/web-v1/-/issues/539"
+        url557 = "https://git.example.com/frontend/web-v1/-/issues/557"
+        self.w.issues[557] = {"iid": 557, "title": "处理上面提出的问题", "state": "opened", "notes": [
+            {"id": 90, "body": "先分析一下", "system": False, "author": {"username": "pengjh", "name": "彭嘉辉"}}]}
+        # #537 已掉出 watched 但返回 404；#538 未播报且返回 404；#539 在 watched 前排且返回 404
+        self.state["secretary"]["issues"][url537] = {"project": "frontend/web-v1", "iid": 537, "title": "已删旧单", "last_note": 10}
+        self.state["secretary"]["issues"][url539] = {"project": "frontend/web-v1", "iid": 539, "title": "已删单", "last_note": 20}
+        self.state["secretary"]["issues"][url557] = {"project": "frontend/web-v1", "iid": 557, "title": "处理上面提出的问题", "last_note": 90}
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {URL7: {"project": "frontend/web-v1", "iid": 7, "repo": str(self.home / "repo")}},
+            "watched_issues": {
+                url538: {"url": url538, "project": "frontend/web-v1", "iid": 538, "title": "未播报已删",
+                         "kind": "assigned_user", "actor": "nm", "event_key": "user-todo:538", "status": "standby"},
+                url539: {"url": url539, "project": "frontend/web-v1", "iid": 539, "title": "已删单",
+                         "kind": "assigned_user", "actor": "nm", "event_key": "user-todo:539", "status": "standby"},
+                url557: {"url": url557, "project": "frontend/web-v1", "iid": 557, "title": "处理上面提出的问题",
+                         "kind": "assigned_user", "actor": "nm", "event_key": "user-todo:557", "status": "active"},
+            },
+        }))
+        self.state["secretary"]["announced"][url539] = "user-todo:539"
+        self.state["secretary"]["announced"][url557] = "user-todo:557"
+        self.w.agent_note(557, "@pengjh 以下是 arch 的分析结论。\n<!-- hwf-kind:answer -->")
+
+        self.sec.poll()
+
+        self.assertNotIn(url537, self.state["secretary"]["issues"])
+        self.assertNotIn(url539, self.state["secretary"]["issues"])
+        self.assertEqual(self.state["secretary"]["announced"].get(url538), "user-todo:538")
+        self.assertTrue(any("#557" in m["text"] and "arch 的分析结论" in m["text"] for m in self.forwarded()))
+
+    def test_relay_tracks_unregistered_watched_issue_and_forwards_agent_reply(self) -> None:
+        url557 = "https://git.example.com/frontend/web-v1/-/issues/557"
+        self.w.issues[557] = {"iid": 557, "title": "处理上面提出的问题", "state": "opened", "notes": []}
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {URL7: {"project": "frontend/web-v1", "iid": 7, "repo": str(self.home / "repo")}},
+            "watched_issues": {
+                url557: {"url": url557, "project": "frontend/web-v1", "iid": 557, "title": "处理上面提出的问题",
+                         "kind": "assigned_user", "actor": "nm", "event_key": "user-todo:557", "status": "standby"},
+            },
+        }))
+        self.state["secretary"]["announced"][url557] = "user-todo:557"
+
+        self.sec.relay(url557, msg("om_r557", "先分析一下"), "先分析一下")
+        self.assertIn(url557, self.state["secretary"]["issues"])
+        user_note_id = self.w.issues[557]["notes"][-1]["id"]
+        self.assertEqual(self.state["secretary"]["issues"][url557]["last_note"], user_note_id)
+
+        self.w.agent_note(557, "@pengjh 只读分析已完成。\n<!-- hwf-kind:answer -->")
+        self.sec.poll()
+        self.assertTrue(any("#557" in m["text"] and "只读分析已完成" in m["text"] for m in self.forwarded()))
+
+    def test_first_poll_for_issue_with_posted_note_forwards_subsequent_agent_reply(self) -> None:
+        url556 = "https://git.example.com/frontend/web-v1/-/issues/556"
+        self.w.issues[556] = {"iid": 556, "title": "参数快照", "state": "opened", "notes": [
+            {"id": 32050, "body": "@pengjh 很早的旧评论\n<!-- hwf-kind:answer -->", "system": False,
+             "author": {"username": "pjhagent", "name": "pjhagent"}},
+            {"id": 32057, "body": "@pjhagent 先分析一下\n\n_（来自飞书秘书）_", "system": False,
+             "author": {"username": "pengjh", "name": "彭嘉辉"}},
+            {"id": 32076, "body": "@pengjh 架构师（arch）的只读分析结果。\n<!-- hwf-kind:answer -->", "system": False,
+             "author": {"username": "pjhagent", "name": "pjhagent"}},
+        ]}
+        self.state["posted_notes"].append(32057)
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {URL7: {"project": "frontend/web-v1", "iid": 7, "repo": str(self.home / "repo")}},
+            "watched_issues": {
+                url556: {"url": url556, "project": "frontend/web-v1", "iid": 556, "title": "参数快照",
+                         "kind": "assigned_user", "actor": "nm", "event_key": "user-todo:556", "status": "active"},
+            },
+        }))
+        self.state["secretary"]["announced"][url556] = "user-todo:556"
+
+        self.sec.poll()
+
+        texts = [m["text"] for m in self.forwarded()]
+        self.assertTrue(any("#556" in t and "架构师（arch）的只读分析结果" in t for t in texts))
+        self.assertFalse(any("很早的旧评论" in t for t in texts))
+        self.assertEqual(self.state["secretary"]["issues"][url556]["last_note"], 32076)
+
+    def test_non_404_single_issue_error_still_polls_other_issues(self) -> None:
+        url557 = "https://git.example.com/frontend/web-v1/-/issues/557"
+        self.w.issues[557] = {"iid": 557, "title": "正常单", "state": "opened", "notes": [
+            {"id": 90, "body": "提问", "system": False, "author": {"username": "pengjh", "name": "彭嘉辉"}}]}
+        self.state["secretary"]["issues"][url557] = {"project": "frontend/web-v1", "iid": 557, "title": "正常单", "last_note": 90}
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {URL7: {"project": "frontend/web-v1", "iid": 7, "repo": str(self.home / "repo")}},
+            "watched_issues": {
+                url557: {"url": url557, "project": "frontend/web-v1", "iid": 557, "title": "正常单",
+                         "kind": "assigned_user", "actor": "nm", "event_key": "user-todo:557", "status": "active"},
+            },
+        }))
+        self.state["secretary"]["announced"][url557] = "user-todo:557"
+        self.w.agent_note(557, "@pengjh 正常单结论。\n<!-- hwf-kind:answer -->")
+        orig_notes_of = self.sec.notes_of
+
+        def flaky_notes_of(w: dict) -> list[dict]:
+            if int(w["iid"]) == 7:
+                raise FB.BridgeError("glab api 失败：403 Forbidden (HTTP 403)")
+            return orig_notes_of(w)
+
+        with unittest.mock.patch.object(self.sec, "notes_of", side_effect=flaky_notes_of):
+            with self.assertRaises(FB.BridgeError):
+                self.sec.poll()
+
+        self.assertIn(URL7, self.state["secretary"]["issues"])
+        self.assertTrue(any("#557" in m["text"] and "正常单结论" in m["text"] for m in self.forwarded()))
+
 
 if __name__ == "__main__":
     unittest.main()

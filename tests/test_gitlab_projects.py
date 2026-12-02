@@ -224,6 +224,16 @@ class GitLabProjectsTest(unittest.TestCase):
         self.assertEqual(calls, 1)
         self.assertEqual(sleeps, [])
 
+    def test_is_gitlab_not_found_error(self) -> None:
+        self.assertTrue(GP.is_gitlab_not_found_error("glab api --hostname git.bootingai.net 失败：glab: 404 Not found (HTTP 404)"))
+        self.assertTrue(GP.is_gitlab_not_found_error(RuntimeError("404 Not Found")))
+        self.assertTrue(GP.is_gitlab_not_found_error('{"message":"404 Issue Not Found"}'))
+        self.assertTrue(GP.is_gitlab_not_found_error('{"message":"404 Project Not Found"}'))
+        self.assertFalse(GP.is_gitlab_not_found_error("glab: 502 Bad Gateway (HTTP 502)"))
+        self.assertFalse(GP.is_gitlab_not_found_error("glab: 403 Forbidden (HTTP 403)"))
+        self.assertFalse(GP.is_gitlab_not_found_error("TLS handshake timeout"))
+        self.assertFalse(GP.is_gitlab_not_found_error("issue #404 failed to parse"))
+
 
 if __name__ == "__main__":
     unittest.main()

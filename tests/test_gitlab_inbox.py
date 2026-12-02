@@ -2048,18 +2048,19 @@ class DynamicAllProjectAndAuthBoundaryTests(unittest.TestCase):
             if cmd[:2] == ["glab", "api"]:
                 endpoint = cmd[-1]
                 queries.append(endpoint)
-                if endpoint.startswith("projects/backend%2Fuser/issues?state=closed"):
+                if endpoint.startswith("projects/backend%2Fuser/issues?state=all"):
                     return subprocess.CompletedProcess(
                         cmd, 0,
                         json.dumps([{"iid": 1, "web_url": orphan_url, "state": "closed", "closed_at": "2026-10-22T07:55:39Z"}]),
                         "",
                     )
-                if endpoint.startswith("projects/frontend%2Fweb-v1/issues?state=closed"):
+                if endpoint.startswith("projects/frontend%2Fweb-v1/issues?state=all"):
                     return subprocess.CompletedProcess(
                         cmd, 0,
                         json.dumps([
                             {"iid": 513, "web_url": recent_followed_url, "state": "closed", "closed_at": "2026-11-26T10:41:10Z"},
                             {"iid": 485, "web_url": closed_standby_url, "state": "closed", "closed_at": "2026-11-26T11:20:00Z"},
+                            {"iid": 490, "web_url": open_standby_url, "state": "opened"},
                         ]),
                         "",
                     )
@@ -2109,7 +2110,7 @@ class DynamicAllProjectAndAuthBoundaryTests(unittest.TestCase):
         # followed 不受影响，仍保留刚关闭的 #513 承接 7 天内尾随评论
         self.assertIn(recent_followed_url, state["followed"])
         # 发起单 #494 交给 poll_origin 查，不放进 prune_closed_watched 的 iids[]
-        fe_queries = [q for q in queries if q.startswith("projects/frontend%2Fweb-v1/issues?state=closed")]
+        fe_queries = [q for q in queries if q.startswith("projects/frontend%2Fweb-v1/issues?state=all")]
         self.assertEqual(len(fe_queries), 1)
         self.assertNotIn("iids[]=494", fe_queries[0])
 
@@ -3343,6 +3344,99 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         self.assertEqual(create_calls, 1)
         self.assertNotIn(fail_key, state["split_step_failures"])
         self.assertEqual(json.loads(progress_path.read_text(encoding="utf-8"))["steps"][0]["state"], "running")
+
+    def test_prune_closed_watched_evicts_deleted_issue_404_and_keeps_unconfirmed(self) -> None:
+        open_url = "https://git.example/frontend/web-v1/-/issues/556"
+        closed_url = "https://git.example/frontend/web-v1/-/issues/485"
+        deleted_url = "https://git.example/frontend/web-v1/-/issues/539"
+        flaky_url = "https://git.example/frontend/web-v1/-/issues/557"
+        queries: list[str] = []
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["glab", "api"]:
+                endpoint = cmd[-1]
+                queries.append(endpoint)
+                if endpoint.startswith("projects/frontend%2Fweb-v1/issues?state=all"):
+                    return subprocess.CompletedProcess(
+                        cmd, 0,
+                        json.dumps([
+                            {"iid": 556, "web_url": open_url, "state": "opened"},
+                            {"iid": 485, "web_url": closed_url, "state": "closed"},
+                        ]),
+                        "",
+                    )
+                if endpoint == "projects/frontend%2Fweb-v1/issues/539":
+                    return subprocess.CompletedProcess(cmd, 1, "", "glab: 404 Not found (HTTP 404)")
+                if endpoint == "projects/frontend%2Fweb-v1/issues/557":
+                    return subprocess.CompletedProcess(cmd, 1, "", "glab: 500 Internal Server Error (HTTP 500)")
+            return subprocess.CompletedProcess(cmd, 0, "[]", "")
+
+        cfg = {
+            "host": "git.example",
+            "agent_user": "pjhagent",
+            "allowed_users": ["pengjh"],
+            "label": "herdr-auto",
+            "projects": {},
+            "dynamic_projects": True,
+            "code_root": str(self.tmp),
+            "local_config_path": str(self.tmp / "local.json"),
+        }
+        state: dict[str, Any] = {
+            "origins": {},
+            "followed": {deleted_url: {"project": "frontend/web-v1", "iid": 539}},
+            "watched_issues": {
+                open_url: {"url": open_url, "project": "frontend/web-v1", "project_id": 10, "iid": 556,
+                           "title": "在途", "kind": "assigned_user", "actor": "nm", "event_key": "user-todo:1", "status": "active"},
+                closed_url: {"url": closed_url, "project": "frontend/web-v1", "project_id": 10, "iid": 485,
+                             "title": "已关闭", "kind": "assigned_user", "actor": "nm", "event_key": "user-todo:2", "status": "standby"},
+                deleted_url: {"url": deleted_url, "project": "frontend/web-v1", "project_id": 10, "iid": 539,
+                              "title": "已删除", "kind": "assigned_user", "actor": "nm", "event_key": "user-todo:3", "status": "standby"},
+                flaky_url: {"url": flaky_url, "project": "frontend/web-v1", "project_id": 10, "iid": 557,
+                            "title": "复核失败", "kind": "assigned_user", "actor": "nm", "event_key": "user-todo:4", "status": "active"},
+            },
+        }
+        inbox = INBOX.Inbox(cfg, state, run=fake_run, jev=None)
+        evicted = inbox.prune_closed_watched(1_800_000_000.0)
+        self.assertEqual(set(evicted), {closed_url, deleted_url})
+        self.assertEqual(set(state["watched_issues"]), {open_url, flaky_url})
+        self.assertNotIn(deleted_url, state["followed"])
+        self.assertIn("projects/frontend%2Fweb-v1/issues/539", queries)
+        self.assertIn("projects/frontend%2Fweb-v1/issues/557", queries)
+
+    def test_poll_origin_evicts_deleted_issue_404(self) -> None:
+        deleted_url = "https://git.example/frontend/web-v1/-/issues/539"
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["glab", "api"]:
+                return subprocess.CompletedProcess(cmd, 1, "", "glab: 404 Not found (HTTP 404)")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        cfg = {
+            "host": "git.example",
+            "agent_user": "pjhagent",
+            "allowed_users": ["pengjh"],
+            "label": "herdr-auto",
+            "projects": {},
+            "dynamic_projects": True,
+            "code_root": str(self.tmp),
+            "local_config_path": str(self.tmp / "local.json"),
+        }
+        state: dict[str, Any] = {
+            "origins": {
+                deleted_url: {"project": "frontend/web-v1", "project_id": 10, "iid": 539,
+                              "repo": str(self.tmp), "initiator": "pengjh", "last_note_id": 1},
+            },
+            "watched_issues": {
+                deleted_url: {"url": deleted_url, "project": "frontend/web-v1", "project_id": 10, "iid": 539,
+                              "title": "已删除", "kind": "assigned_agent", "actor": "pengjh", "event_key": "todo:1", "status": "active"},
+            },
+            "subtasks": {deleted_url: {"parent": "https://git.example/frontend/web-v1/-/issues/500"}},
+        }
+        inbox = INBOX.Inbox(cfg, state, run=fake_run, jev=None)
+        inbox.poll_origin(deleted_url, state["origins"][deleted_url])
+        self.assertNotIn(deleted_url, state["origins"])
+        self.assertNotIn(deleted_url, state["watched_issues"])
+        self.assertNotIn(deleted_url, state["subtasks"])
 
 
 

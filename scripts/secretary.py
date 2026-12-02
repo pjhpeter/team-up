@@ -117,6 +117,7 @@ _GP = _load("gitlab_projects", "gitlab_projects.py")
 _INTENT = _load("hwf_task_intent", "task_intent.py")
 _JC = _load("jev_client", "jev_client.py")
 _JG = _load("jev_gates", "jev_gates.py")
+_PB = _load("poll_backoff", "poll_backoff.py")
 _RC = _load("role_config", "role_config.py")
 
 JEV_RELAY_PROB_MIN = 0.76
@@ -173,6 +174,11 @@ class Secretary:
         )
         self.cfg = cfg
         return cfg
+
+    def _log(self, message: str) -> None:
+        log_fn = getattr(self.bridge, "log", None)
+        if callable(log_fn):
+            log_fn(message)
 
     def ref(self, project: str, iid: int) -> str:
         return _GP.format_issue_ref(project, iid, getattr(self.bridge, "project", ""))
@@ -355,7 +361,19 @@ class Secretary:
                 continue
             ref = self.ref(project, iid)
             pid = quote(project, safe="")
-            info = self.bridge.api(f"projects/{pid}/issues/{iid}")
+            try:
+                info = self.bridge.api(f"projects/{pid}/issues/{iid}")
+            except Exception as err:
+                if _GP.is_gitlab_not_found_error(err):
+                    announced[url] = event_key
+                    for old in list(announced)[:-300]:
+                        del announced[old]
+                    self._log(f"secretary skipped missing watched issue (404): {url}")
+                    continue
+                if _PB.is_transient_network_error(err):
+                    raise
+                self._log(f"secretary announce check failed for {url}: {err}")
+                continue
             if info.get("state") == "closed":
                 announced[url] = event_key
                 for old in list(announced)[:-300]:
@@ -399,33 +417,77 @@ class Secretary:
         self.announce_watched_issues()
         issues, held = self.state["issues"], self.state["held"]
         watched = self.watched()
+        first_err: Optional[Exception] = None
         for url in [u for u in issues if u not in watched]:
             # 关闭后才掉出名单：调度者常发完最后几条评论就立刻关 issue（#481），先把没转的补发完再放手。
-            # 读评论失败就抛出去、记录不删，下一轮再补。
+            # 已删除（404）直接摘除；其他读评论失败保留记录、隔离继续处理其余单并把首错抛给上层。
             known = issues[url]
-            self.flush(url, known, held.get(url, []) + self.fresh_entries(url, known, self.notes_of(known), forward))
+            try:
+                notes = self.notes_of(known)
+                self.flush(url, known, held.get(url, []) + self.fresh_entries(url, known, notes, forward))
+            except Exception as err:
+                if _GP.is_gitlab_not_found_error(err):
+                    self._log(f"secretary dropped missing issue (404): {url}")
+                    del issues[url]
+                    held.pop(url, None)
+                    continue
+                if _PB.is_transient_network_error(err):
+                    raise
+                self._log(f"secretary dropped-issue flush failed for {url}: {err}")
+                if first_err is None:
+                    first_err = err
+                continue
             del issues[url]
             held.pop(url, None)
+        posted_notes = set(self.bridge.state.get("posted_notes") or [])
         for url, w in watched.items():
             known = issues.get(url)
             pid = quote(w["project"], safe="")
-            notes = self.notes_of(w)
+            try:
+                notes = self.notes_of(w)
+                issue = self.bridge.api(f"projects/{pid}/issues/{w['iid']}") if known is None else None
+            except Exception as err:
+                if _GP.is_gitlab_not_found_error(err):
+                    self._log(f"secretary dropped missing issue (404): {url}")
+                    issues.pop(url, None)
+                    held.pop(url, None)
+                    continue
+                if _PB.is_transient_network_error(err):
+                    raise
+                self._log(f"secretary poll failed for {url}: {err}")
+                if first_err is None:
+                    first_err = err
+                continue
             if known is None:
-                issue = self.bridge.api(f"projects/{pid}/issues/{w['iid']}")
+                assert issue is not None
                 if issue.get("state") == "closed":
                     continue  # 已关闭的单子不再纳入活跃跟踪
                 issue_labels = list(issue.get("labels") or [])
-                issues[url] = {**w, "title": issue.get("title", "") or w.get("title", ""),
-                               "state": issue.get("state", "opened"),
-                               "labels": issue_labels,
-                               "waiting_user": WAITING_LABEL in issue_labels,
-                               "last_note": max([n["id"] for n in notes] or [0]),
-                               "last_agent_at": self.bridge.now()}
-                continue  # 第一次看到只记水位，不回放旧评论
-            known.update(w)
+                posted_ids = [n["id"] for n in notes if n["id"] in posted_notes]
+                # 用户此前已通过飞书桥在该单发言、但当时尚未建水位时，以用户那条评论为起点补转后续 Agent 答复。
+                known = {**w, "title": issue.get("title", "") or w.get("title", ""),
+                         "state": issue.get("state", "opened"),
+                         "labels": issue_labels,
+                         "waiting_user": WAITING_LABEL in issue_labels,
+                         "last_note": max(posted_ids) if posted_ids else max([n["id"] for n in notes] or [0]),
+                         "last_agent_at": self.bridge.now()}
+                issues[url] = known
+                if not posted_ids:
+                    continue  # 第一次看到且无桥转达历史，只记水位、不回放旧评论
+            else:
+                known.update(w)
             pending = held.get(url, []) + self.fresh_entries(url, known, notes, forward)
             if pending:
-                self.flush(url, known, pending)
+                try:
+                    self.flush(url, known, pending)
+                except Exception as err:
+                    if _PB.is_transient_network_error(err):
+                        raise
+                    self._log(f"secretary flush failed for {url}: {err}")
+                    if first_err is None:
+                        first_err = err
+        if first_err is not None:
+            raise first_err
 
     def forward_private_notes(self, thread: dict[str, Any], notes: list[dict[str, Any]]) -> None:
         """私聊话题与秘书共用同一进度、待发队列和消息 ID，不再各发一份。"""
@@ -992,21 +1054,28 @@ class Secretary:
     def relay(self, url: str, msg: Mapping[str, Any], text: str, ack: str = "", *, mode: str = "analyze") -> None:
         mid = msg["message_id"]
         thread = bool(msg.get("thread_id"))
-        issue = self.state["issues"].get(url)
+        canon_url = canon(url)
+        issue = self.state["issues"].get(canon_url) or self.state["issues"].get(url)
         if issue:
             project, iid = str(issue["project"]), int(issue["iid"])
         else:
             try:
-                project, iid = _GP.parse_issue_url(self.bridge.host, url)
+                project, iid = _GP.parse_issue_url(self.bridge.host, canon_url)
             except ValueError:
-                project, iid = self.bridge.project, int(url.rsplit("/", 1)[-1])
+                project, iid = self.bridge.project, int(canon_url.rsplit("/", 1)[-1])
         body = self.relay_body(msg, text, mode=mode, project=project)
         if not body:
             self.bridge.reply(mid, "这条没有内容，没转。", f"sec-empty-{mid}", in_thread=thread)
             return
-        self.bridge.note_as_user(project, iid, f"@{self.bridge.agent} {body}")
+        note_id = self.bridge.note_as_user(project, iid, f"@{self.bridge.agent} {body}")
+        if issue is None:
+            watched_entry = self.watched().get(canon_url)
+            meta = dict(watched_entry) if watched_entry else {"project": project, "iid": iid}
+            meta.setdefault("project", project)
+            meta.setdefault("iid", iid)
+            issue = self.track(canon_url, meta, last_note=note_id if isinstance(note_id, int) else None)
         ref = self.ref(project, iid)
-        title = f" {issue.get('title', '')}" if issue else ""
+        title = f" {issue['title']}" if issue and issue.get("title") else ""
         self.bridge.reply(mid, f"已转给 [{ref}]({url}){title}。{ack}", f"sec-relayed-{mid}", in_thread=thread)
 
     def linkify(self, text: str) -> str:

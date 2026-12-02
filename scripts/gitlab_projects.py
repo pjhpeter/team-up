@@ -23,6 +23,15 @@ ISSUE_PATH_RE = re.compile(r"^/(.+)/-/(?:issues|work_items)/([1-9]\d*)/?$")
 PROJECT_CACHE_TTL_S = 600.0
 GITLAB_RETRY_DELAYS_S: tuple[float, ...] = (3.0, 8.0, 15.0)
 _IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "PUT", "DELETE"})
+_GITLAB_NOT_FOUND_RE = re.compile(
+    r"\bHTTP\s*404\b|\b404\s+(?:issue\s+|project\s+|merge request\s+)?not\s+found\b",
+    re.I,
+)
+
+
+def is_gitlab_not_found_error(error: BaseException | str) -> bool:
+    """判断 GitLab API 报错是否属于目标资源已删除/不存在（HTTP 404）。"""
+    return bool(_GITLAB_NOT_FOUND_RE.search(str(error or "")))
 
 
 def is_retryable_gitlab_error(method: str, error: BaseException | str) -> bool:

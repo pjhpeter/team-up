@@ -123,7 +123,8 @@ HELP_TEXT = (
     "2. 发「#123 <补充>」→ 关联已有 issue，之后在话题里回复就会同步过去\n"
     "3. 在话题里说「开始修复」或「开工」即可交付，也支持 /go、/status 看进度、/new 重开会话\n"
     "4. 嫌消息多就回复 /免打扰（只在步骤完成、交付完成和要你处理时发），想看每一步就回复 /详尽\n"
-    "5. 私聊窗口就是秘书：各需求的进度都会转到这里，对转达点「回复」就能回给那个需求，发「进度」看总览，其他话直接问\n"
+    "5. 私聊窗口就是秘书：各需求的进度都会转到这里，对转达点「回复」就能回给那个需求，发「进度」看总览；"
+    "已暂停的需求可发「/暂停巡检 #编号」或直接说「把 #编号 移出巡检」，发「/恢复巡检」查看或恢复，其他话直接问\n"
     "在群里每句话（包括话题里的回复）都要 @我，我才收得到"
 )
 
@@ -386,6 +387,8 @@ class Bridge:
 
     def recover_task_reply(self, msg: dict[str, Any]) -> Optional[str]:
         """恢复可信引用的目标，不替用户决定回答、转交还是另起需求。"""
+        if self.secretary.patrol_targets(msg):
+            return None
         quoted = msg.get("reply_to") or ""
         if (not quoted or quoted == msg["message_id"]) and not msg.get("context_warning"):
             return None
@@ -420,6 +423,11 @@ class Bridge:
                         self._bot_app_id = identity["appId"]
                     own_bot = sender.get("id") == self._bot_app_id
             target = self.secretary.single_task_url(content) if own_bot else None
+            if target is None and own_bot:
+                patrol_urls = self.secretary.patrol_message_urls(content)
+                if patrol_urls:
+                    msg["patrol_target_urls"] = patrol_urls
+                    return None
             if target:
                 project, iid = topics_module().parse_issue_url(self.cfg, target)
                 if not self.is_project_allowed(project):
@@ -599,6 +607,16 @@ class Bridge:
                     target = None
             except topics_module().TopicError:
                 target = None
+        command_text = self.strip_images(text)
+        patrol_cmd = self._parse_patrol_command(command_text)
+        if patrol_cmd is not None:
+            if self.handle_patrol_command(msg, patrol_cmd[0], patrol_cmd[1],
+                                          linked=linked, target=target, private=private):
+                return
+            # 携带非编号自然语言名称（如「/暂停巡检 画布同步」）时交统一意图识别解析目标，不转发到 GitLab。
+            target = target or (None if linked else self.recover_task_reply(msg))
+            self.natural_entry(msg, text, user, linked=linked, target=target)
+            return
         if text.startswith("/") and (linked or target):
             if linked:
                 self.follow_up(linked, msg, text)
@@ -606,12 +624,17 @@ class Bridge:
                 self.secretary.relay(target, msg, text)
             return
         # 只有开头明确选另一个 issue 才分流；普通正文提到编号仍是当前话题的回复。
-        command_text = self.strip_images(text)
         c = CREATE_RE.match(command_text)
         candidate = command_text[c.end():] if c else command_text
         m = BIND_RE.match(candidate)
-        if m and not c and (self.pending_keys(msg) or len(set(ISSUE_NUMBER_RE.findall(command_text))) > 1):
-            # 补充编号和多目标句子都须完整理解，不能静默只绑定第一个。
+        rest_after_bind = candidate[m.end():].strip() if m else ""
+        if m and not c and (
+            self.pending_keys(msg)
+            or len(set(ISSUE_NUMBER_RE.findall(command_text))) > 1
+            or self._is_patrol_natural_text(rest_after_bind)
+        ):
+            # 补充编号、多目标句子或巡检移出/恢复诉求须走统一意图识别，不能直接绑定并向 GitLab 发评论。
+            target = target or (None if linked else self.recover_task_reply(msg))
             self.natural_entry(msg, text, user, linked=linked, target=target)
             return
         bind_project: Optional[str] = None
@@ -706,12 +729,284 @@ class Bridge:
         for old in list(self.state["recent_targets"])[:-200]:
             del self.state["recent_targets"][old]
 
+    @staticmethod
+    def _is_patrol_natural_text(text: str) -> bool:
+        return any(token in (text or "") for token in secretary_module().PATROL_NATURAL_HINTS)
+
+    def _parse_patrol_command(self, text: str) -> Optional[tuple[str, str]]:
+        """识别秘书本地巡检斜杠命令：支持「/暂停巡检 ...」「/恢复巡检 ...」以及「#编号 /暂停巡检」。"""
+        stripped = (text or "").strip()
+        if not stripped:
+            return None
+        sec_mod = secretary_module()
+        if stripped.startswith("/"):
+            parts = stripped.split(None, 1)
+            head = parts[0].lower()
+            rest = parts[1].strip() if len(parts) > 1 else ""
+            if head in sec_mod.PATROL_PAUSE_COMMANDS:
+                return "pause", rest
+            if head in sec_mod.PATROL_RESUME_COMMANDS:
+                return "resume", rest
+            return None
+        bm = BIND_RE.match(stripped)
+        if bm:
+            tail = stripped[bm.end():].strip()
+            if tail.startswith("/"):
+                parts = tail.split(None, 1)
+                head = parts[0].lower()
+                rest = parts[1].strip() if len(parts) > 1 else ""
+                prefix = stripped[:bm.end()].strip()
+                combined = f"{prefix} {rest}".strip() if rest else prefix
+                if head in sec_mod.PATROL_PAUSE_COMMANDS:
+                    return "pause", combined
+                if head in sec_mod.PATROL_RESUME_COMMANDS:
+                    return "resume", combined
+        return None
+
+    def _resolve_command_iid_project(self, iid: int, *, private: bool, chat: str) -> tuple[Optional[str], list[str]]:
+        """按当前聊天权限范围把裸编号解析成唯一项目；多项目同名编号时返回歧义列表。"""
+        projs: set[str] = set()
+        if private:
+            for item in self.secretary.known_tasks().values():
+                if item.get("iid") == iid and item.get("project"):
+                    projs.add(str(item["project"]))
+            for _, item in self.secretary.patrol_paused_items():
+                if item.get("iid") == iid and item.get("project"):
+                    projs.add(str(item["project"]))
+        else:
+            for item in self.state["threads"].values():
+                proj = str(item.get("project") or self.project)
+                if item.get("chat_id") == chat and item.get("iid") == iid and self.is_project_allowed(proj):
+                    projs.add(proj)
+        if len(projs) == 1:
+            return next(iter(projs)), []
+        if len(projs) > 1:
+            return None, sorted(projs)
+        return self.project, []
+
+    def handle_patrol_command(
+        self,
+        msg: dict[str, Any],
+        op: str,
+        args_text: str,
+        *,
+        linked: Optional[str] = None,
+        target: Optional[str] = None,
+        private: bool = True,
+    ) -> bool:
+        """执行秘书本地巡检暂停/恢复命令；返回 False 表示参数为任务名称需转交自然语言意图解析。"""
+        mid, chat = msg["message_id"], msg.get("chat_id", "")
+        in_thread = bool(msg.get("thread_id"))
+        sec_mod = secretary_module()
+        raw_args = (args_text or "").strip()
+        items: list[dict[str, Any]] = []
+        seen_keys: set[tuple[str, int]] = set()
+
+        def add_item(project: str, iid: int) -> None:
+            if (project, iid) not in seen_keys:
+                seen_keys.add((project, iid))
+                items.append({"op": op, "project": project, "iid": iid})
+
+        if raw_args:
+            # 依次解析完整 URL、项目路径#编号与裸编号；每类命中后剥离文本，剩余若有实质名称则交自然语言解析。
+            remaining = raw_args
+            for url in re.findall(r"https?://[^\s<>()\[\]\"，。；！？]+", raw_args):
+                if "/-/issues/" not in url and "/-/work_items/" not in url:
+                    continue
+                try:
+                    proj, iid = topics_module().parse_issue_url(self.cfg, url)
+                except topics_module().TopicError:
+                    self.reply(mid, "该链接不是当前 GitLab 实例的合法 issue 链接，巡检状态未变更。",
+                               f"patrol-bad-url-{mid}", in_thread=in_thread)
+                    return True
+                if not self.is_project_allowed(proj):
+                    self.reply(mid, f"项目 {proj} 已归档或机器人没有权限，巡检状态未变更。",
+                               f"patrol-bad-proj-{mid}", in_thread=in_thread)
+                    return True
+                add_item(proj, iid)
+                remaining = remaining.replace(url, " ")
+            for qm in QUALIFIED_ISSUE_RE.finditer(remaining):
+                proj, iid = qm.group(1), int(qm.group(2))
+                if not self.is_project_allowed(proj):
+                    self.reply(mid, f"项目 {proj} 已归档或机器人没有权限，巡检状态未变更。",
+                               f"patrol-bad-proj-{mid}", in_thread=in_thread)
+                    return True
+                add_item(proj, iid)
+            remaining = QUALIFIED_ISSUE_RE.sub(" ", remaining)
+            for nm in re.finditer(r"(?<![0-9A-Za-z_./])#?([1-9][0-9]*)(?![0-9A-Za-z_])", remaining):
+                iid = int(nm.group(1))
+                proj, ambig = self._resolve_command_iid_project(iid, private=private, chat=chat)
+                if ambig:
+                    self.reply(
+                        mid,
+                        f"多个项目都有 #{iid}（{'、'.join(ambig)}），请写明 `项目路径#{iid}` 或贴出完整链接。",
+                        f"patrol-ambig-{mid}",
+                        in_thread=in_thread,
+                    )
+                    return True
+                assert proj is not None
+                add_item(proj, iid)
+            leftover = re.sub(r"(?<![0-9A-Za-z_./])#?[1-9][0-9]*(?![0-9A-Za-z_])", "", remaining)
+            leftover = re.sub(r"[\s,，、。:：;；/]+", "", leftover)
+            if not items:
+                if raw_args.lower() in sec_mod.PATROL_ALL_WORDS:
+                    if op == "pause":
+                        if private:
+                            for url, info in sorted(
+                                self.secretary.state["issues"].items(),
+                                key=lambda kv: (kv[1].get("project", ""), int(kv[1]["iid"])),
+                            ):
+                                proj = str(info.get("project") or "")
+                                iid = info.get("iid")
+                                if info.get("state") == "closed" or not proj or not isinstance(iid, int):
+                                    continue
+                                if self.is_project_allowed(proj) and not self.secretary.is_patrol_paused(url):
+                                    add_item(proj, iid)
+                        else:
+                            for t in self.state["threads"].values():
+                                proj = str(t.get("project") or self.project)
+                                if t.get("chat_id") == chat and not t.get("closed") and self.is_project_allowed(proj):
+                                    url = self.issue_url(proj, int(t["iid"]))
+                                    if not self.secretary.is_patrol_paused(url):
+                                        add_item(proj, int(t["iid"]))
+                        if not items:
+                            self.reply(mid, "当前没有可移出巡检的进行中任务。", f"patrol-none-{mid}", in_thread=in_thread)
+                            return True
+                    else:
+                        if private:
+                            for _, info in self.secretary.patrol_paused_items():
+                                add_item(str(info["project"]), int(info["iid"]))
+                        else:
+                            chat_keys = {
+                                (str(t.get("project") or self.project), int(t["iid"]))
+                                for t in self.state["threads"].values()
+                                if t.get("chat_id") == chat
+                            }
+                            for _, info in self.secretary.patrol_paused_items():
+                                key_pair = (str(info["project"]), int(info["iid"]))
+                                if key_pair in chat_keys:
+                                    add_item(*key_pair)
+                        if not items:
+                            self.reply(mid, "当前没有已暂停巡检的任务。", f"patrol-none-{mid}", in_thread=in_thread)
+                            return True
+                else:
+                    return False
+            elif leftover:
+                # 既带编号又带自然语言补充（极少见），仍按解析到的明确编号执行。
+                pass
+        else:
+            if linked:
+                t = self.state["threads"][linked]
+                add_item(str(t.get("project") or self.project), int(t["iid"]))
+            else:
+                if not target and not self.secretary.patrol_targets(msg):
+                    target = self.recover_task_reply(msg)
+                if target:
+                    proj, iid = topics_module().parse_issue_url(self.cfg, target)
+                    add_item(proj, iid)
+                else:
+                    for u in self.secretary.patrol_targets(msg):
+                        try:
+                            proj, iid = topics_module().parse_issue_url(self.cfg, u)
+                        except topics_module().TopicError:
+                            continue
+                        add_item(proj, iid)
+            if not items:
+                paused_urls = [u for u, _ in self.secretary.patrol_paused_items()] if private else []
+                body = (
+                    (self.secretary.format_paused_list() + "\n\n" if private else "")
+                    + "用法：发「/暂停巡检 #编号」或直接回复某条巡检/任务消息发「/暂停巡检」移出巡检；"
+                    "发「/恢复巡检 #编号」或「/恢复巡检 全部」恢复。"
+                )
+                reply_id = self.reply(mid, body, f"patrol-list-{mid}", in_thread=in_thread)
+                if reply_id and paused_urls:
+                    self.secretary.remember_patrol_msg(reply_id, paused_urls)
+                return True
+
+        self.apply_patrol_actions(msg, items, send_reply=True)
+        return True
+
+    def apply_patrol_actions(
+        self,
+        msg: dict[str, Any],
+        items: list[dict[str, Any]],
+        *,
+        send_reply: bool = True,
+    ) -> list[str]:
+        """执行已校验的秘书本地暂停/恢复巡检动作，不向 GitLab 写入任何评论，避免唤醒空闲或已退出调度者。"""
+        sec_mod = secretary_module()
+        known_tasks = self.secretary.known_tasks()
+        paused_map = self.secretary.state.get("patrol_paused", {})
+        lines: list[str] = []
+        affected_urls: list[str] = []
+        any_paused = False
+        for item in items:
+            op = item["op"]
+            proj = str(item.get("project") or self.project)
+            iid = int(item["iid"])
+            url = sec_mod.canon(self.issue_url(proj, iid))
+            ref = self.issue_ref(proj, iid)
+            known = known_tasks.get(url) or paused_map.get(url)
+            title = str((known or {}).get("title") or "")
+            if op == "pause":
+                if known is None:
+                    try:
+                        fetched = self.api(f"projects/{quote(proj, safe='')}/issues/{iid}")
+                    except BridgeError:
+                        lines.append(f"{ref}：没找到这张任务，未加入暂停列表。")
+                        continue
+                    if not fetched or fetched.get("iid") != iid:
+                        lines.append(f"{ref}：没找到这张任务，未加入暂停列表。")
+                        continue
+                    if fetched.get("state") == "closed":
+                        lines.append(f"[{ref}]({url})：已关闭，本来就不在巡检中。")
+                        continue
+                    title = str(fetched.get("title") or "")
+                elif known.get("state") == "closed":
+                    lines.append(f"[{ref}]({url})：已关闭，本来就不在巡检中。")
+                    continue
+                newly, entry = self.secretary.pause_patrol(url, project=proj, iid=iid, title=title)
+                t_text = f" {entry['title']}" if entry.get("title") else ""
+                if newly:
+                    any_paused = True
+                    lines.append(f"[{ref}]({url}){t_text}：已暂停移出巡检。")
+                else:
+                    lines.append(f"[{ref}]({url}){t_text}：本来就已暂停巡检。")
+                affected_urls.append(url)
+                self.remember_target(msg, {"project": proj, "iid": iid, "title": entry.get("title", "")})
+            else:
+                resumed, entry = self.secretary.resume_patrol(url)
+                t_val = (entry or {}).get("title") or title
+                t_text = f" {t_val}" if t_val else ""
+                if resumed:
+                    lines.append(f"[{ref}]({url}){t_text}：已恢复巡检。")
+                else:
+                    lines.append(f"[{ref}]({url}){t_text}：当前本来就在巡检中（未暂停）。")
+                affected_urls.append(url)
+                self.remember_target(msg, {"project": proj, "iid": iid, "title": t_val})
+        if any_paused:
+            lines.append("后续半小时巡检与空转告警不再提醒这些任务；发「/恢复巡检」或直接给任务发消息即可恢复。")
+        self.persist()
+        if send_reply:
+            mid = msg["message_id"]
+            reply_id = self.reply(
+                mid,
+                "\n".join(lines) or "巡检状态未变更。",
+                f"patrol-act-{mid}",
+                in_thread=bool(msg.get("thread_id")),
+            )
+            if reply_id and affected_urls:
+                self.secretary.remember_patrol_msg(reply_id, affected_urls)
+        return lines
+
     def intent_candidates(
         self,
         msg: dict[str, Any],
         text: str,
         linked_issue: Optional[int],
         linked_project: Optional[str] = None,
+        *,
+        extra_urls: Optional[list[str]] = None,
     ) -> list[dict]:
         """编号仅扩大只读候选，不等于转交许可；群候选绝不从私聊全量登记取。"""
         group = msg.get("chat_type") == "group" or msg.get("chat_id") in self.state["group_chats"]
@@ -720,6 +1015,9 @@ class Bridge:
             for item in self.secretary.known_tasks().values():
                 proj = str(item.get("project") or self.project)
                 known[(proj, int(item["iid"]))] = dict(item, project=proj)
+            for _, item in self.secretary.patrol_paused_items():
+                proj = str(item.get("project") or self.project)
+                known.setdefault((proj, int(item["iid"])), dict(item, project=proj))
         for item in self.state["threads"].values():
             if item.get("closed"):
                 continue  # 已关闭话题默认不进路由候选；若用户显式点名编号或回复原消息，下方 explicit_refs 会再查回。
@@ -733,6 +1031,13 @@ class Bridge:
 
         # 解析跨项目 URL 与 group/repo#iid 显式引用
         explicit_refs: set[tuple[str, int]] = set()
+        for url in (extra_urls or []):
+            try:
+                proj, iid = topics_module().parse_issue_url(self.cfg, url)
+            except topics_module().TopicError:
+                continue
+            if self.is_project_allowed(proj):
+                explicit_refs.add((proj, iid))
         for url in re.findall(r"https?://[^\s<>，。；]+", text):
             if "/-/issues/" in url or "/-/work_items/" in url:
                 try:
@@ -771,12 +1076,17 @@ class Bridge:
         candidates: list[dict],
         linked_project: Optional[str],
         linked_issue: Optional[int],
+        *,
+        linked_projects_by_iid: Optional[dict[int, str]] = None,
     ) -> Optional[str]:
         """根据引用来源与候选任务确定唯一目标项目；跨项目同号无法唯一确定时返回 None。"""
         ref = action_item.get("reference")
         ev = str(action_item.get("evidence") or "")
-        if ref == "linked" and linked_project and linked_issue == iid:
-            return linked_project
+        if ref == "linked":
+            if linked_project and linked_issue == iid:
+                return linked_project
+            if linked_projects_by_iid and iid in linked_projects_by_iid:
+                return linked_projects_by_iid[iid]
         for url in re.findall(r"https?://[^\s<>()\[\]\"，。；！？]+", ev):
             if "/-/issues/" in url or "/-/work_items/" in url:
                 try:
@@ -796,7 +1106,8 @@ class Bridge:
         return linked_project if linked_issue == iid and linked_project else self.project
 
     def classify_message(self, msg: dict[str, Any], text: str, *, candidates: list[dict],
-                         linked_issue: Optional[int] = None, recent: list[dict]) -> Optional[dict]:
+                         linked_issue: Optional[int] = None, recent: list[dict],
+                         linked_issues: Optional[set[int]] = None) -> Optional[dict]:
         context = self.message_context(msg, self.project, include_thread=True, upload=False)
         if msg.get("intent_question"):
             context += "\n\n机器人上次追问（仅作背景）：\n" + msg["intent_question"]
@@ -805,10 +1116,15 @@ class Bridge:
         if msg.get("relay_plan"):
             context += "\n\n本次转告的逐项状态（sent 已成功，不要重复；其余仍待处理）：\n" + json.dumps(
                 msg["relay_plan"], ensure_ascii=False)
+        paused_lines = self.secretary.paused_summary_lines(candidates=candidates)
+        if paused_lines:
+            context += "\n\n## 当前已暂停巡检的任务\n" + "\n".join(paused_lines)
         context += "\n\n## 机器人用法\n" + HELP_TEXT
         context += "\n\n## 候选任务最近评论\n" + "\n".join(self.secretary.recent_notes(candidates=candidates))
-        return self.secretary.classify_intent(text, context, candidates=candidates,
-                                             linked_issue=linked_issue, recent=recent)
+        kwargs: dict[str, Any] = {"candidates": candidates, "linked_issue": linked_issue, "recent": recent}
+        if linked_issues:
+            kwargs["linked_issues"] = linked_issues
+        return self.secretary.classify_intent(text, context, **kwargs)
 
     def pending_keys(self, msg: dict[str, Any]) -> list[str]:
         """按存量记录的范围匹配，旧版引用 ID 作键也不影响重启后承接。"""
@@ -877,9 +1193,28 @@ class Bridge:
                 if not self.is_project_allowed(u_proj):
                     self.reply(mid, f"项目 {u_proj} 已归档或机器人没有权限，这条消息未转发。", f"wrong-project-{mid}", in_thread=in_thread)
                     return
-        candidates = self.intent_candidates(msg, request, linked_issue, linked_project)
+        patrol_urls = self.secretary.patrol_targets(msg) if not linked else []
+        parsed_patrol: list[tuple[str, int]] = []
+        for u in patrol_urls:
+            try:
+                parsed_patrol.append(topics_module().parse_issue_url(self.cfg, u))
+            except topics_module().TopicError:
+                continue
+        linked_issues: set[int] = set()
+        linked_projects_by_iid: dict[int, str] = {}
+        if linked_issue is None and len(parsed_patrol) == 1:
+            linked_project, linked_issue = parsed_patrol[0]
+        elif len(parsed_patrol) >= 2:
+            linked_issues = {i for _, i in parsed_patrol}
+            by_iid: dict[int, set[str]] = {}
+            for p, i in parsed_patrol:
+                by_iid.setdefault(i, set()).add(p)
+            linked_projects_by_iid = {i: next(iter(ps)) for i, ps in by_iid.items() if len(ps) == 1}
+
+        candidates = self.intent_candidates(msg, request, linked_issue, linked_project, extra_urls=patrol_urls)
         recent = self.recent_targets(msg)
-        intent = self.classify_message(source, request, candidates=candidates, linked_issue=linked_issue, recent=recent)
+        intent = self.classify_message(source, request, candidates=candidates, linked_issue=linked_issue,
+                                       recent=recent, linked_issues=linked_issues or None)
         if intent is None:
             # 内部故障不等于用户没说清，也不能擅自转给引用里的另一张任务。
             reason = self.secretary.intent_error or "invalid_decision"
@@ -897,24 +1232,75 @@ class Bridge:
                       "reply": "没能确认引用对应哪张任务，尚未新建或转交。请写明任务编号或链接。"}
         if intent["action"] == "batch" or intent["action"] == "relay" and previous and previous.get("relay_plan"):
             if intent["action"] == "batch":
-                actions = [
-                    {**act, "project": self.resolve_relay_project(act["issue"], act, candidates, linked_project, linked_issue) or self.project}
-                    for act in intent["actions"]
-                ]
+                patrol_batch: list[dict[str, Any]] = []
+                relay_batch: list[dict[str, Any]] = []
+                for act in intent["actions"]:
+                    resolved_proj = self.resolve_relay_project(
+                        act["issue"], act, candidates, linked_project, linked_issue,
+                        linked_projects_by_iid=linked_projects_by_iid,
+                    )
+                    if resolved_proj is None:
+                        act_iid = act["issue"]
+                        projs = "、".join(sorted({str(c.get("project") or self.project) for c in candidates if c.get("iid") == act_iid}))
+                        q = f"多个项目都有 #{act_iid}（{projs}），请写明 `项目路径#{act_iid}` 或贴出完整链接。"
+                        item = self.save_pending_intent(key, msg, previous, linked_issue=linked_issue,
+                                                        linked_project=linked_project, status="clarify", question=q)
+                        self.persist()
+                        reply_id = self.reply(mid, q, f"intent-ambig-{mid}", in_thread=in_thread)
+                        if reply_id:
+                            item["reply_ids"].append(reply_id)
+                        return
+                    if act["action"] in ("pause_patrol", "resume_patrol"):
+                        patrol_batch.append({
+                            "op": "pause" if act["action"] == "pause_patrol" else "resume",
+                            "project": resolved_proj,
+                            "iid": act["issue"],
+                        })
+                    else:
+                        relay_batch.append({**act, "project": resolved_proj})
+                if patrol_batch and not relay_batch:
+                    self.apply_patrol_actions(msg, patrol_batch, send_reply=True)
+                    pending.pop(key, None)
+                    self.persist()
+                    return
+                prefix_lines = self.apply_patrol_actions(msg, patrol_batch, send_reply=False) if patrol_batch else []
+                actions = relay_batch
             else:
+                prefix_lines = []
                 old = next((item for item in previous["relay_plan"] if item["issue"] == intent["issue"]), None)
                 directive = (old["text"] + "\n\n用户补充（以本次为准）：\n" + text) if old else text
                 proj = (old.get("project") if old else None) or self.resolve_relay_project(
-                    intent["issue"], intent, candidates, linked_project, linked_issue) or self.project
+                    intent["issue"], intent, candidates, linked_project, linked_issue,
+                    linked_projects_by_iid=linked_projects_by_iid) or self.project
                 actions = [{**intent, "text": directive, "project": proj}]
             item = self.save_pending_intent(key, msg, previous, linked_issue=linked_issue,
                                             linked_project=linked_project, status="partial")
-            self.deliver_relay_plan(key, source, actions, item)
+            self.deliver_relay_plan(key, source, actions, item, prefix_lines=prefix_lines)
             return
         if intent["action"] == "answer" and (intent["issue"] or linked_issue):
             # 已确定任务的提问由该任务调度者回答：秘书只原文转交，不凭材料代答。
             intent = {**intent, "action": "relay", "issue": intent["issue"] or linked_issue, "mode": "analyze"}
         action, mode, iid = intent["action"], intent["mode"], intent["issue"]
+        if action in ("pause_patrol", "resume_patrol"):
+            target_project = self.resolve_relay_project(
+                iid, intent, candidates, linked_project, linked_issue,
+                linked_projects_by_iid=linked_projects_by_iid,
+            )
+            if not target_project:
+                projs = "、".join(sorted({str(c.get("project") or self.project) for c in candidates if c.get("iid") == iid}))
+                q = f"多个项目都有 #{iid}（{projs}），请写明 `项目路径#{iid}` 或贴出完整链接。"
+                item = self.save_pending_intent(key, msg, previous, linked_issue=linked_issue,
+                                                linked_project=linked_project, status="clarify", question=q)
+                self.persist()
+                reply_id = self.reply(mid, q, f"intent-ambig-{mid}", in_thread=in_thread)
+                if reply_id:
+                    item["reply_ids"].append(reply_id)
+                return
+            op = "pause" if action == "pause_patrol" else "resume"
+            self.apply_patrol_actions(msg, [{"op": op, "project": target_project, "iid": iid}], send_reply=True)
+            pending.pop(key, None)
+            self.persist()
+            return
         if action in ("answer", "clarify"):
             if action == "clarify":
                 item = self.save_pending_intent(key, msg, previous, linked_issue=linked_issue,
@@ -930,7 +1316,10 @@ class Bridge:
             return
         try:
             if action == "relay":
-                target_project = self.resolve_relay_project(iid, intent, candidates, linked_project, linked_issue)
+                target_project = self.resolve_relay_project(
+                    iid, intent, candidates, linked_project, linked_issue,
+                    linked_projects_by_iid=linked_projects_by_iid,
+                )
                 if not target_project:
                     projs = "、".join(sorted({str(c.get("project") or self.project) for c in candidates if c.get("iid") == iid}))
                     q = f"多个项目都有 #{iid}（{projs}），请写明 `项目路径#{iid}` 或贴出完整链接。"
@@ -966,7 +1355,15 @@ class Bridge:
                 )
                 self.remember_target(msg, issue)
 
-    def deliver_relay_plan(self, key: str, source: dict, actions: list[dict], pending: dict) -> None:
+    def deliver_relay_plan(
+        self,
+        key: str,
+        source: dict,
+        actions: list[dict],
+        pending: dict,
+        *,
+        prefix_lines: Optional[list[str]] = None,
+    ) -> None:
         plan = pending.setdefault("relay_plan", [])
         by_issue = {(item.get("project") or self.project, item["issue"]): item for item in plan}
         for action in actions:
@@ -1027,6 +1424,8 @@ class Bridge:
                 self.persist()
                 note_id = self.note_as_user(proj, iid, f"@{self.agent} {body}\n\n{marker}")
                 item.update(status="sent", note_id=note_id)
+                if self.secretary.auto_resume_patrol(self.issue_url(proj, iid), item["text"]):
+                    item["patrol_resumed"] = True
                 self.remember_target(source, {**issue, "project": proj})
                 self.secretary.track(self.issue_url(proj, iid), {**issue, "project": proj},
                                      last_note=note_id)
@@ -1037,12 +1436,13 @@ class Bridge:
                 log(f"relay failed mid={pending['origin']} issue={proj}#{iid} status={item['status']}")
             finally:
                 self.persist()
-        lines = []
+        lines = list(prefix_lines or [])
         for item in plan:
             proj = str(item.get("project") or self.project)
             iid = item["issue"]
             label = f"[{self.issue_ref(proj, iid)}]({self.issue_url(proj, iid)})"
-            result = ("已转交" if item["status"] == "sent" else
+            resumed_note = "（已自动恢复巡检）" if item.get("patrol_resumed") else ""
+            result = (f"已转交{resumed_note}" if item["status"] == "sent" else
                       "发送结果待核实，请先查看任务评论，不要重复发送" if item["status"] == "unknown" else
                       "任务已关闭，未转交" if item.get("error") == "closed" else "未转交")
             lines.append(f"{label}：{result}。")
@@ -1227,11 +1627,13 @@ class Bridge:
         notes = self.api(f"projects/{pid}/issues/{iid}/notes?sort=desc&per_page=1")
         context = self.message_context(msg, target_project, self.take_pending_images(chat), include_thread=True) if msg else ""
         rest = self.strip_images(rest)
+        auto_resumed = False
         if rest or context:
             # 已有 issue 未必在收件箱跟踪范围内，@Agent 保证转交。
             body = "\n\n".join(x for x in (rest, context) if x)
             body = self.execution_body(body, mode)
             self.note_as_user(target_project, iid, f"@{self.agent} {body}\n\n_（来自飞书）_")
+            auto_resumed = self.secretary.auto_resume_patrol(self.issue_url(target_project, iid), rest or body)
         # 评论发出去才算关联成功：失败时要用户重发，不能留一个半截的话题
         self.state["threads"][mid] = {"project": target_project, "iid": iid, "chat_id": chat,
                                       "last_note": notes[0]["id"] if notes else 0,
@@ -1240,8 +1642,9 @@ class Bridge:
         if msg:
             self.remember_target(msg, {**issue, "project": target_project})
         ref = self.issue_ref(target_project, iid)
+        resume_note = "\n已自动恢复巡检。" if auto_resumed else ""
         self.reply(mid, f"已关联 [{ref}]({self.issue_url(target_project, iid)})：{issue['title']}\n"
-                        "之后在这个话题里回复会同步成评论，issue 里的新评论也会发到这里。", f"bound-{mid}")
+                        f"之后在这个话题里回复会同步成评论，issue 里的新评论也会发到这里。{resume_note}", f"bound-{mid}")
         self.link_thread(mid, mid)
         log(f"bound {mid} → {target_project}#{iid} by {user}")
 
@@ -1281,6 +1684,8 @@ class Bridge:
         t["last_active_at"] = int(self.now())
         if mode in ("deliver", "debug"):
             t.pop("execution_pending", None)
+        if self.secretary.auto_resume_patrol(self.issue_url(t["project"], t["iid"]), text):
+            self.reply(mid, "已自动恢复该任务的巡检。", f"patrol-auto-resume-{mid}", in_thread=True)
 
     @staticmethod
     def _parse_gitlab_iso(raw: Any) -> Optional[float]:

@@ -455,6 +455,106 @@ class TaskIntentTest(unittest.TestCase):
         self.assertEqual(res, expected_create)
         self.assertEqual(len(self.model.calls), 1)
 
+    def test_patrol_control_actions_validate_mode_linked_issues_and_bypass_jev(self) -> None:
+        cands = [
+            {"iid": 494, "title": "画布同步"},
+            {"iid": 538, "title": "支付回调"},
+            {"iid": 556, "title": "参数快照"},
+        ]
+
+        # 1. 单项 pause_patrol / resume_patrol 合法放行，非 analyze 模式一律拦截
+        pause_ok = {"action": "pause_patrol", "issue": 494, "mode": "analyze", "reply": "",
+                    "reference": "explicit", "evidence": "494"}
+        self.model.respond(pause_ok)
+        self.assertEqual(self.sec.classify_intent("把 494 移出巡检", candidates=cands), pause_ok)
+
+        resume_ok = {"action": "resume_patrol", "issue": 538, "mode": "analyze", "reply": "",
+                     "reference": "name", "evidence": "支付回调"}
+        self.model.respond(resume_ok)
+        self.assertEqual(self.sec.classify_intent("支付回调恢复巡检", candidates=cands), resume_ok)
+
+        for bad_mode in ("deliver", "debug"):
+            self.model.respond({**pause_ok, "mode": bad_mode})
+            self.assertIsNone(self.sec.classify_intent("把 494 移出巡检", candidates=cands))
+
+        # 未在候选和 linked_issues 里的编号不能执行 pause_patrol
+        self.model.respond({**pause_ok, "issue": 999, "evidence": "999"})
+        self.assertIsNone(self.sec.classify_intent("把 999 移出巡检", candidates=cands))
+
+        # 2. 回复多任务巡检消息：linked_issues 允许 batch 内使用 reference="linked"
+        batch_linked = {
+            "action": "batch",
+            "actions": [
+                {"action": "pause_patrol", "issue": 494, "mode": "analyze", "reply": "",
+                 "reference": "linked", "evidence": "这三个都移出巡检", "text": "这三个都移出巡检"},
+                {"action": "pause_patrol", "issue": 538, "mode": "analyze", "reply": "",
+                 "reference": "linked", "evidence": "这三个都移出巡检", "text": "这三个都移出巡检"},
+                {"action": "pause_patrol", "issue": 556, "mode": "analyze", "reply": "",
+                 "reference": "linked", "evidence": "这三个都移出巡检", "text": "这三个都移出巡检"},
+            ],
+        }
+        self.model.respond(batch_linked)
+        self.assertEqual(
+            self.sec.classify_intent("这三个都移出巡检", candidates=cands, linked_issues={494, 538, 556}),
+            batch_linked,
+        )
+        sent_material = json.loads(self.model.calls[-1][0][-1])
+        self.assertEqual(sent_material["linked_issues"], [494, 538, 556])
+
+        # 不在 linked_issues 里的编号即使出现在 candidates，也不能冒充 reference="linked"
+        self.model.respond({
+            "action": "pause_patrol", "issue": 556, "mode": "analyze", "reply": "",
+            "reference": "linked", "evidence": "都移出巡检",
+        })
+        self.assertIsNone(self.sec.classify_intent("都移出巡检", candidates=cands, linked_issues={494, 538}))
+
+        # 3. 混合 batch（pause_patrol + relay）合法通过
+        mixed = {
+            "action": "batch",
+            "actions": [
+                {"action": "pause_patrol", "issue": 494, "mode": "analyze", "reply": "",
+                 "reference": "explicit", "evidence": "494", "text": "494 移出巡检"},
+                {"action": "relay", "issue": 538, "mode": "analyze", "reply": "",
+                 "reference": "explicit", "evidence": "538", "text": "538 继续验证"},
+            ],
+        }
+        self.model.respond(mixed)
+        self.assertEqual(self.sec.classify_intent("494 移出巡检，538 继续验证", candidates=cands), mixed)
+
+        # 4. 涉及巡检/取消跟踪或带 linked_issues 时必须绕开 Jev 快转，防止误写成 GitLab 评论
+        jev_calls: list[dict] = []
+
+        def fake_jev_transport(*args):
+            jev_calls.append({"args": args})
+            return {
+                "model": "jev-1.14.0",
+                "answers": {
+                    "action": {"type": "choice", "choice": "relay", "confidence": 0.99, "probabilities": {"relay": 0.99}},
+                    "target": {"type": "choice", "choice": "494", "confidence": 0.99, "probabilities": {"494": 0.99}},
+                    "mode": {"type": "choice", "choice": "analyze", "confidence": 0.99, "probabilities": {"analyze": 0.99}},
+                    "auth_now": {"type": "noul", "noul": 0.01},
+                },
+                "usage": {"input_tokens": 100, "output_tokens": 0},
+            }
+
+        self.sec.jev = SEC._JC.JevClient({"api_key": "ts-test"}, transport=fake_jev_transport, sleep_fn=lambda _: None)
+        self.model.respond(pause_ok)
+        self.assertEqual(self.sec.classify_intent("494 不要再跟踪了", candidates=cands), pause_ok)
+        self.assertEqual(jev_calls, [])
+        batch_linked_alt = {
+            "action": "batch",
+            "actions": [
+                {**act, "evidence": "这三个都别管了", "text": "这三个都别管了"}
+                for act in batch_linked["actions"]
+            ],
+        }
+        self.model.respond(batch_linked_alt)
+        self.assertEqual(
+            self.sec.classify_intent("这三个都别管了", candidates=cands, linked_issues={494, 538, 556}),
+            batch_linked_alt,
+        )
+        self.assertEqual(jev_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

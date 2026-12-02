@@ -40,7 +40,16 @@ STALL_ALERT_S = 15 * 60  # 进行中交付的调度者空闲且 0 活跃成员�
 STALL_CHECK_S = 5 * 60  # 未到定时巡检时，按 5 分钟间隔快检调度者空转
 REVIEW_WIP_LIMIT = 3  # 同时等待用户拍板或确认上线的任务达到此阈值时，在总览与巡检顶部发出审核过载提醒
 MSG_MAP_CAP = 500
+PATROL_MSG_CAP = 50
 RECENT_CAP = 20
+PATROL_PAUSE_COMMANDS = frozenset({"/暂停巡检", "/移出巡检", "/暂停跟踪", "/mute-patrol", "/patrol-pause"})
+PATROL_RESUME_COMMANDS = frozenset({"/恢复巡检", "/加入巡检", "/恢复跟踪", "/unmute-patrol", "/patrol-resume"})
+PATROL_ALL_WORDS = frozenset({"全部", "所有", "all", "*"})
+# 自然语言触发巡检移出/恢复的共享词干，供飞书桥分流与 Jev 快转回退共用，避免各写一套。
+PATROL_NATURAL_HINTS = ("巡检", "取消跟踪", "停止跟踪", "移出跟踪", "恢复跟踪", "不再跟踪", "别再跟踪", "不要再跟踪", "别跟踪", "不用跟踪")
+# 纯查询或切通知粒度的斜杠命令不代表恢复推进，不自动解除暂停巡检。
+NON_RESUMING_SLASH_COMMANDS = frozenset({"/status", "/免打扰", "/quiet", "/详尽", "/verbose"})
+PATROL_MSG_MARKERS = ("半小时巡检", "已暂停巡检", "移出巡检", "暂停巡检", "恢复巡检")
 SUMMARY_CAP = 600  # 转达只放开头一段，全文给链接
 # 只认 gitlab-inbox.py deliver() 的两种整条回执；调度者以「已收到」开头的实质答复（#483 note_25889）照常转
 RECEIPT = re.compile(r"^(@\S+\s+)?已收到(，已转交目标 issue \S+ 的消息，等待调度者回复。"
@@ -90,7 +99,7 @@ DEFAULT_MODEL = {"tool": "omp", "model": "jc-gpt/gpt-6-luna", "thinking": "mediu
 INTRO = (
     "以后我也是你的秘书，所有在跑的需求都在这个窗口跟进：\n"
     "1. 需要你拍板、答复你的问题和整项交卷的消息，我马上转到这里（默认免打扰，步骤汇总与过程存档留 GitLab；发 /详尽 则每条都转）\n"
-    "2. 白天每半小时看一遍总览，有变化或卡住了才汇报（23:00-次日 09:00 停止巡检播报）\n"
+    "2. 白天每半小时看一遍总览，有变化或卡住了才汇报（23:00-次日 09:00 停止巡检播报）；已暂停的需求可发「/暂停巡检 #编号」或直接说「把 #编号 移出巡检」，发「/恢复巡检」恢复\n"
     "3. 对某条转达点「回复」，我把你的话转给那个需求；也可以发「#编号 内容」\n"
     "4. 想问某个需求的调度者，直接说「帮我问 481 的调度…」，我替你问，回复会转到这里\n"
     "5. 发「进度」看总览，发「帮助」看用法，其他话直接问我"
@@ -155,6 +164,9 @@ class Secretary:
         self.state.setdefault("held", {})     # issue URL → 飞书没发出去、下一轮重发的 Agent 发言
         self.state.setdefault("recent", [])   # 最近转达的摘要，回答提问时当材料
         self.state.setdefault("announced", {})  # 已推送到飞书的新登记提醒：canon URL → event_key
+        self.state.setdefault("patrol_paused", {})  # canon URL → {project, iid, title, paused_at}（移出定时巡检与空转告警）
+        self.state.setdefault("patrol_msgs", {})  # 巡检/暂停列表消息 id → [canon URL, ...]（供直接引用回复批量操作）
+        self._last_overview_urls: list[str] = []
         self.merge_link_forms()
         self._explicit_cfg: dict[str, Any] = dict(bridge.cfg.get("secretary") or {})
         self.cfg = self.effective_model_cfg()
@@ -215,6 +227,14 @@ class Secretary:
             held[canon(url)] = [e for e in sorted(merged, key=lambda e: e["id"]) if not (e["id"] in seen or seen.add(e["id"]))]
         for mid, url in list(msgs.items()):
             msgs[mid] = canon(url)
+        paused = self.state.setdefault("patrol_paused", {})
+        for url in [u for u in paused if canon(u) != u]:
+            old = paused.pop(url)
+            paused.setdefault(canon(url), old)
+        patrol_msgs = self.state.setdefault("patrol_msgs", {})
+        for mid, urls in list(patrol_msgs.items()):
+            if isinstance(urls, list):
+                patrol_msgs[mid] = list(dict.fromkeys(canon(str(u)) for u in urls if u))
 
     # ---------- 私聊窗口 ----------
     @property
@@ -355,6 +375,12 @@ class Secretary:
             event_key = str(item.get("event_key") or "")
             if not event_key or announced.get(url) == event_key:
                 continue
+            if self.is_patrol_paused(url):
+                # 已手动移出巡检的任务不因新事件键反复弹 standby 提醒，避免打扰。
+                announced[url] = event_key
+                for old in list(announced)[:-300]:
+                    del announced[old]
+                continue
             project = str(item.get("project") or "")
             iid = item.get("iid")
             if not project or not isinstance(iid, int):
@@ -368,6 +394,7 @@ class Secretary:
                     announced[url] = event_key
                     for old in list(announced)[:-300]:
                         del announced[old]
+                    self.state["patrol_paused"].pop(url, None)
                     self._log(f"secretary skipped missing watched issue (404): {url}")
                     continue
                 if _PB.is_transient_network_error(err):
@@ -378,6 +405,7 @@ class Secretary:
                 announced[url] = event_key
                 for old in list(announced)[:-300]:
                     del announced[old]
+                self.state["patrol_paused"].pop(url, None)
                 continue
             title = str(item.get("title") or "")
             actor = str(item.get("actor") or "")
@@ -430,6 +458,7 @@ class Secretary:
                     self._log(f"secretary dropped missing issue (404): {url}")
                     del issues[url]
                     held.pop(url, None)
+                    self.state["patrol_paused"].pop(url, None)
                     continue
                 if _PB.is_transient_network_error(err):
                     raise
@@ -439,6 +468,7 @@ class Secretary:
                 continue
             del issues[url]
             held.pop(url, None)
+            self.state["patrol_paused"].pop(url, None)
         posted_notes = set(self.bridge.state.get("posted_notes") or [])
         for url, w in watched.items():
             known = issues.get(url)
@@ -451,6 +481,7 @@ class Secretary:
                     self._log(f"secretary dropped missing issue (404): {url}")
                     issues.pop(url, None)
                     held.pop(url, None)
+                    self.state["patrol_paused"].pop(url, None)
                     continue
                 if _PB.is_transient_network_error(err):
                     raise
@@ -461,6 +492,7 @@ class Secretary:
             if known is None:
                 assert issue is not None
                 if issue.get("state") == "closed":
+                    self.state["patrol_paused"].pop(url, None)
                     continue  # 已关闭的单子不再纳入活跃跟踪
                 issue_labels = list(issue.get("labels") or [])
                 posted_ids = [n["id"] for n in notes if n["id"] in posted_notes]
@@ -680,6 +712,180 @@ class Secretary:
             for old in list(msgs)[:-MSG_MAP_CAP]:
                 del msgs[old]
 
+    # ---------- 巡检暂停与恢复 ----------
+    def is_patrol_paused(self, url: str) -> bool:
+        return canon(url) in self.state.get("patrol_paused", {})
+
+    @staticmethod
+    def should_auto_resume_text(text: str) -> bool:
+        """用户向已暂停任务发出实质指令时自动恢复巡检；纯查询状态或切通知粒度不解除暂停。"""
+        stripped = (text or "").strip()
+        if not stripped:
+            return False
+        first = stripped.split(None, 1)[0].lower()
+        return first not in NON_RESUMING_SLASH_COMMANDS
+
+    def pause_patrol(
+        self,
+        url: str,
+        *,
+        project: str = "",
+        iid: Optional[int] = None,
+        title: str = "",
+    ) -> tuple[bool, dict[str, Any]]:
+        """把指定任务移出半小时巡检与空转快检，不向 GitLab 发评论，不唤醒空闲/已退出调度者。"""
+        cu = canon(url)
+        known = self.state["issues"].get(cu) or self.watched().get(cu) or {}
+        if not project or iid is None:
+            if known.get("project") and isinstance(known.get("iid"), int):
+                project = project or str(known["project"])
+                iid = iid if iid is not None else int(known["iid"])
+            elif hasattr(self.bridge, "host"):
+                parsed_proj, parsed_iid = _GP.parse_issue_url(self.bridge.host, cu)
+                project = project or parsed_proj
+                iid = iid if iid is not None else parsed_iid
+        if not project or iid is None:
+            raise ValueError(f"cannot determine project/iid for patrol pause: {url}")
+        resolved_title = title or str(known.get("title") or "")
+        paused = self.state.setdefault("patrol_paused", {})
+        existing = paused.get(cu)
+        if existing is not None:
+            if resolved_title and not existing.get("title"):
+                existing["title"] = resolved_title
+            return False, existing
+        now_ts = self.bridge.now() if hasattr(self.bridge, "now") else time.time()
+        entry = {"project": project, "iid": int(iid), "title": resolved_title, "paused_at": now_ts}
+        paused[cu] = entry
+        if cu in self.state["issues"]:
+            self.state["issues"][cu].pop("stall_alerted_activity", None)
+        self._log(f"secretary paused patrol for {project}#{iid}")
+        return True, entry
+
+    def resume_patrol(self, url: str) -> tuple[bool, Optional[dict[str, Any]]]:
+        """将已暂停巡检的任务恢复纳入巡检，并刷新活跃基线避免刚恢复就立刻触发静默或空转误报。"""
+        cu = canon(url)
+        entry = self.state.setdefault("patrol_paused", {}).pop(cu, None)
+        if entry is None:
+            return False, None
+        now_ts = self.bridge.now() if hasattr(self.bridge, "now") else time.time()
+        if cu in self.state["issues"]:
+            issue = self.state["issues"][cu]
+            issue["last_active_at"] = now_ts
+            issue["patrol_resumed_at"] = now_ts
+            issue.pop("stall_alerted_activity", None)
+        self._log(f"secretary resumed patrol for {entry.get('project', '')}#{entry.get('iid', '')}")
+        return True, entry
+
+    def auto_resume_patrol(self, url: str, text: str = "") -> bool:
+        if text and not self.should_auto_resume_text(text):
+            return False
+        resumed, _ = self.resume_patrol(url)
+        return resumed
+
+    def patrol_paused_items(self) -> list[tuple[str, dict[str, Any]]]:
+        items: list[tuple[str, dict[str, Any]]] = []
+        for url, info in self.state.get("patrol_paused", {}).items():
+            if not isinstance(info, Mapping):
+                continue
+            project = str(info.get("project") or "")
+            iid = info.get("iid")
+            if not project or not isinstance(iid, int) or not self._project_allowed(project):
+                continue
+            items.append((canon(url), dict(info)))
+        items.sort(key=lambda kv: (kv[1].get("project", ""), int(kv[1]["iid"])))
+        return items
+
+    def format_paused_list(self) -> str:
+        items = self.patrol_paused_items()
+        if not items:
+            return "当前没有已暂停巡检的任务。"
+        lines = ["当前已暂停巡检的任务："]
+        for url, info in items:
+            ref = self.ref(str(info["project"]), int(info["iid"]))
+            title = f" {info['title']}" if info.get("title") else ""
+            lines.append(f"- [{ref}]({url}){title}")
+        return "\n".join(lines)
+
+    def paused_summary_lines(self, *, candidates: list[dict] | None = None) -> list[str]:
+        """按调用方可见候选范围汇总已暂停巡检的任务，避免群聊泄露私聊登记。"""
+        paused_map = {canon(u): info for u, info in self.patrol_paused_items()}
+        if not paused_map:
+            return []
+        if candidates is not None:
+            allowed_keys = {
+                (str(item.get("project") or getattr(self.bridge, "project", "") or ""), item.get("iid"))
+                for item in candidates
+                if type(item.get("iid")) is int and item["iid"] > 0
+            }
+            entries = [
+                (url, info)
+                for url, info in paused_map.items()
+                if (str(info.get("project") or ""), int(info["iid"])) in allowed_keys
+            ]
+        else:
+            entries = list(paused_map.items())
+        entries.sort(key=lambda kv: (kv[1].get("project", ""), int(kv[1]["iid"])))
+        out = []
+        for url, info in entries:
+            ref = self.ref(str(info["project"]), int(info["iid"]))
+            title = f" {info['title']}" if info.get("title") else ""
+            out.append(f"- {ref}{title}（已暂停巡检）")
+        return out
+
+    def remember_patrol_msg(self, message_id: Optional[str], urls: list[str]) -> None:
+        if not message_id:
+            return
+        cleaned = list(dict.fromkeys(canon(u) for u in urls if u))
+        if not cleaned:
+            return
+        patrol_msgs = self.state.setdefault("patrol_msgs", {})
+        patrol_msgs[message_id] = cleaned
+        for old in list(patrol_msgs)[:-PATROL_MSG_CAP]:
+            del patrol_msgs[old]
+
+    def patrol_targets(self, msg: Mapping[str, Any]) -> list[str]:
+        """解析回复某条巡检消息或暂停列表消息所对应的已核实任务 URL 列表。"""
+        patrol_msgs = self.state.get("patrol_msgs", {})
+        raw_urls: list[str] = []
+        for key in (msg.get("reply_to"), msg.get("root_id")):
+            if key and key in patrol_msgs:
+                raw_urls = list(patrol_msgs[key])
+                break
+        if not raw_urls and isinstance(msg.get("patrol_target_urls"), list):
+            raw_urls = list(msg["patrol_target_urls"])
+        if not raw_urls or not hasattr(self.bridge, "host"):
+            return []
+        verified: list[str] = []
+        for raw in raw_urls:
+            cu = canon(str(raw))
+            try:
+                proj, _ = _GP.parse_issue_url(self.bridge.host, cu)
+            except ValueError:
+                continue
+            if self._project_allowed(proj) and cu not in verified:
+                verified.append(cu)
+        return verified
+
+    def patrol_message_urls(self, text: str) -> list[str]:
+        """兼容升级前已发出的巡检/暂停列表消息：仅识别本机器人含巡检标记的消息里的合法任务链接。"""
+        if not text or not hasattr(self.bridge, "host"):
+            return []
+        if not any(marker in text for marker in PATROL_MSG_MARKERS):
+            return []
+        links = re.findall(r"https?://[^\s<>()\[\]\"，。；！？]+", text)
+        urls: list[str] = []
+        for link in links:
+            if "/-/issues/" not in link and "/-/work_items/" not in link:
+                continue
+            cu = canon(link.split("#", 1)[0].split("?", 1)[0]).rstrip(".,;")
+            try:
+                proj, _ = _GP.parse_issue_url(self.bridge.host, cu)
+            except ValueError:
+                continue
+            if self._project_allowed(proj) and cu not in urls:
+                urls.append(cu)
+        return urls
+
     # ---------- 巡检 ----------
     @staticmethod
     def pending_review_count(lines: list[str]) -> int:
@@ -729,14 +935,26 @@ class Secretary:
         self.state["last_patrol"] = now
         self.state["last_stall_check"] = now
         lines = self.overview()
+        patrol_urls = list(self._last_overview_urls)
         banner = self.review_load_banner(lines)
         body_lines = ([banner, *lines] if banner else lines)
         digest = "\n".join(body_lines)
-        if digest == self.state.get("last_digest"):
+        paused_count = len(self.patrol_paused_items())
+        if not digest and paused_count > 0 and not force:
+            # 剩余跟踪单已全部手动移出巡检时，保持静默不再补发空巡检。
+            self.state["last_digest"] = ""
+            return None
+        if not force and digest == self.state.get("last_digest"):
             return None
         self.state["last_digest"] = digest
-        text = f"**半小时巡检（{time.strftime('%H:%M', time.localtime(now))}）**\n" + (digest or "现在没有在跑的需求。")
-        self.say(text, f"sec-patrol-{int(now)}")
+        empty_text = (
+            f"现在没有巡检中的需求（另有 {paused_count} 个已暂停巡检，发「/恢复巡检」查看或恢复）。"
+            if paused_count else "现在没有在跑的需求。"
+        )
+        text = f"**半小时巡检（{time.strftime('%H:%M', time.localtime(now))}）**\n" + (digest or empty_text)
+        mid = self.say(text, f"sec-patrol-{int(now)}")
+        if mid and patrol_urls:
+            self.remember_patrol_msg(mid, patrol_urls)
         return text
 
     def check_idle_stalls(self, force: bool = False) -> list[str]:
@@ -751,7 +969,7 @@ class Secretary:
         self.state["last_stall_check"] = now
         alerts: list[str] = []
         for url, issue in sorted(self.state["issues"].items(), key=lambda kv: (kv[1].get("project", ""), kv[1]["iid"])):
-            if issue.get("state") == "closed" or not issue.get("repo"):
+            if issue.get("state") == "closed" or not issue.get("repo") or self.is_patrol_paused(url):
                 continue
             try:
                 is_standby, owner = self._resolve_standby_owner(url, issue)
@@ -802,17 +1020,25 @@ class Secretary:
             alerts.append(text)
         return alerts
 
-    def overview(self) -> list[str]:
+    def overview(self, *, include_paused: bool = False) -> list[str]:
         lines = []
+        urls = []
         for url, issue in sorted(self.state["issues"].items(), key=lambda kv: (kv[1].get("project", ""), kv[1]["iid"])):
+            if not include_paused and self.is_patrol_paused(url):
+                continue
             ref = self.ref(str(issue.get("project") or ""), int(issue["iid"]))
             try:
                 line = self.task_line(url, issue)
             except Exception as e:  # 一个需求查不到不影响其他
                 lines.append(f"- [{ref}]({url}) {issue.get('title', '')}：这次没查到（{str(e)[:80]}）")
+                urls.append(canon(url))
                 continue
             if line:
+                if include_paused and self.is_patrol_paused(url):
+                    line += "（已暂停巡检）"
                 lines.append(line)
+                urls.append(canon(url))
+        self._last_overview_urls = urls
         return lines
 
     def _resolve_standby_owner(self, url: str, issue: Mapping[str, Any]) -> tuple[bool, Optional[dict[str, Any]]]:
@@ -900,6 +1126,7 @@ class Secretary:
             issue["labels"] = all_labels
             issue["waiting_user"] = WAITING_LABEL in all_labels
         if info.get("state") == "closed":
+            self.state["patrol_paused"].pop(canon(url), None)
             return ""
         labels = [l for l in all_labels if l.startswith("状态:")]
         ref = self.ref(str(issue.get("project") or ""), int(issue["iid"]))
@@ -939,7 +1166,11 @@ class Secretary:
                             issue["stall_alerted_activity"] = last_activity
             elif not str(owner.get("status") or "").lower().startswith(find_scheduler().TERMINAL_STATUS):
                 alerts.append("调度者已退出，任务还没做完")
-            last = max(float(issue.get("last_agent_at") or 0), self.state_mtime(issue.get("repo") or "", owner["task"]))
+            last = max(
+                float(issue.get("last_agent_at") or 0),
+                float(issue.get("patrol_resumed_at") or 0),
+                self.state_mtime(issue.get("repo") or "", owner["task"]),
+            )
             if info.get("state") == "opened" and WAITING_LABEL not in labels and self.bridge.now() - last > IDLE_ALERT_S:
                 alerts.append(f"超过 {IDLE_ALERT_S // 3600} 小时没有动静")
         line = f"- [{ref}]({url}) {issue.get('title', '')}：{'；'.join(parts)}"
@@ -1074,6 +1305,8 @@ class Secretary:
             meta.setdefault("project", project)
             meta.setdefault("iid", iid)
             issue = self.track(canon_url, meta, last_note=note_id if isinstance(note_id, int) else None)
+        if self.auto_resume_patrol(canon_url, text) and "恢复巡检" not in ack:
+            ack = f"{ack}已自动恢复巡检。"
         ref = self.ref(project, iid)
         title = f" {issue['title']}" if issue and issue.get("title") else ""
         self.bridge.reply(mid, f"已转给 [{ref}]({url}){title}。{ack}", f"sec-relayed-{mid}", in_thread=thread)
@@ -1223,6 +1456,9 @@ class Secretary:
                 ident["recent_question"] = True
             if waiting or recent_q:
                 ident["priority"] = "high"
+            if proj and type(iid) is int and iid > 0 and hasattr(self.bridge, "issue_url"):
+                if self.is_patrol_paused(self.bridge.issue_url(proj, iid)):
+                    ident["patrol_paused"] = True
             # 在途等待用户回复或近期刚发过问句的任务排在前列，降低与无关旧单撞名的概率。
             rank = 0 if (waiting and recent_q) else (1 if (waiting or recent_q) else 2)
             enriched.append((rank, idx, item, ident))
@@ -1233,8 +1469,9 @@ class Secretary:
         return ordered_candidates, filtered_recent, ordered_identities
 
     def classify_intent(self, text: str, context: str = "", *, candidates: list[dict] | None = None,
-                        linked_issue: int | None = None, recent: list[dict] | None = None) -> dict | None:
-        """高频明确单任务转交优先由 Jev 毫秒级判定并经 validate_intent 核验；建单/总览/追问/拆批回退 omp。"""
+                        linked_issue: int | None = None, recent: list[dict] | None = None,
+                        linked_issues: set[int] | None = None) -> dict | None:
+        """高频明确单任务转交优先由 Jev 毫秒级判定并经 validate_intent 核验；建单/总览/追问/拆批/巡检控制回退 omp。"""
         self.intent_error = None
         # 显式空候选是调用方限制范围，不能回退到秘书的全量登记。
         raw_candidates = list(self.known_tasks().values()) if candidates is None else candidates
@@ -1243,11 +1480,17 @@ class Secretary:
         ambiguous_issues = self._ambiguous_iids(candidates)
         fast = self._fast_relay_with_jev(text, context, candidates=candidates, identities=identities,
                                          linked_issue=linked_issue, recent=recent,
-                                         ambiguous_issues=ambiguous_issues)
+                                         ambiguous_issues=ambiguous_issues,
+                                         linked_issues=linked_issues)
         if fast is not None:
             return fast
-        material = json.dumps({"current_message": text, "context": context, "candidates": identities,
-                               "linked_issue": linked_issue, "recent": recent}, ensure_ascii=False)
+        payload: dict[str, Any] = {
+            "current_message": text, "context": context, "candidates": identities,
+            "linked_issue": linked_issue, "recent": recent,
+        }
+        if linked_issues:
+            payload["linked_issues"] = sorted(linked_issues)
+        material = json.dumps(payload, ensure_ascii=False)
         response = self.ask_model(material)
         if response is None:
             self.intent_error = self.intent_error or "no_response"
@@ -1258,7 +1501,8 @@ class Secretary:
             self.intent_error = "invalid_json"
             return None
         result = _INTENT.validate_intent(intent, text, candidates, linked_issue, recent,
-                                         ambiguous_issues=ambiguous_issues)
+                                         ambiguous_issues=ambiguous_issues,
+                                         linked_issues=linked_issues)
         self.intent_error = "invalid_intent" if result is None else None
         return result
 
@@ -1272,11 +1516,15 @@ class Secretary:
         linked_issue: int | None,
         recent: list[dict],
         ambiguous_issues: set[int] | None = None,
+        linked_issues: set[int] | None = None,
     ) -> dict | None:
         if self.jev is None or not text.strip():
             return None
         # 多轮澄清拼接或分段批量续发涉及历史拆句，交由 omp 完整处理。
         if "同一次待澄清请求的用户原话：\n" in text or "本次转告的逐项状态" in context or "引用的任务无法核实" in context:
+            return None
+        # 回复多任务巡检消息或涉及巡检移出/恢复时回退 omp，避免误将秘书本地巡检操作快转成 GitLab 评论唤醒调度者。
+        if linked_issues or any(token in text for token in PATROL_NATURAL_HINTS):
             return None
         # 存在跨项目同名编号冲突时回退重模型/澄清，防止快转错投。
         if ambiguous_issues:
@@ -1312,9 +1560,14 @@ class Secretary:
                 "Classify what the user wants to do in `current_message`.",
                 {
                     "relay": (
-                        "Send a reply, instruction, pause/resume/constraint, progress/reason question, or go-ahead "
-                        "to ONE specific existing task (questions about a specific task MUST be `relay` to its "
-                        "scheduler, never answered by the secretary)."
+                        "Send a reply, instruction, scheduler pause/resume/constraint (NOT secretary patrol muting), "
+                        "progress/reason question, or go-ahead to ONE specific existing task (questions about a "
+                        "specific task MUST be `relay` to its scheduler, never answered by the secretary)."
+                    ),
+                    "patrol_control": (
+                        "Ask the secretary to pause/remove a task from periodic patrol tracking or resume/re-add it "
+                        "to patrol tracking (e.g. '移出巡检', '暂停巡检', '不要再跟踪了', '取消跟踪', '恢复巡检'), "
+                        "rather than sending a comment to the task's scheduler."
                     ),
                     "batch": "Send instructions to TWO OR MORE distinct existing tasks in one message.",
                     "create": "Propose or claim a brand-new feature, bug report, or investigation not tied to an existing task.",

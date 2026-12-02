@@ -1187,6 +1187,240 @@ class SecretaryTest(unittest.TestCase):
         self.assertIn(URL7, self.state["secretary"]["issues"])
         self.assertTrue(any("#557" in m["text"] and "正常单结论" in m["text"] for m in self.forwarded()))
 
+    def test_patrol_pause_excludes_from_patrol_overview_stalls_standby_and_resumes_cleanly(self) -> None:
+        url8 = "https://git.example.com/frontend/web-v1/-/issues/8"
+        self.w.issues[8] = {"iid": 8, "title": "另一个进行中任务", "state": "opened", "labels": ["状态:开发中"], "notes": []}
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {
+                URL7: {"project": "frontend/web-v1", "iid": 7, "repo": str(self.home / "repo")},
+                url8: {"project": "frontend/web-v1", "iid": 8, "repo": str(self.home / "repo")},
+            },
+            "watched_issues": {
+                URL7: {"url": URL7, "project": "frontend/web-v1", "iid": 7, "title": "原有任务",
+                       "kind": "assigned_user", "actor": "nm", "event_key": "standby:7:v1", "status": "standby"},
+            },
+        }))
+        self.sec.poll()
+
+        # 制造 #7 的空转与超 3 小时静默条件（但先用 /暂停巡检 #7 移出巡检）
+        self.w.agent_status = "idle"
+        self.w.agents = [{"pane_id": "w1:p1", "name": "delivery-scheduler-demo", "agent_status": "idle"}]
+        (self.home / "state/members.json").write_text(json.dumps({}))
+        self.state["secretary"]["issues"][URL7]["last_active_at"] = self.now - 20 * 60
+        self.state["secretary"]["issues"][URL7]["last_agent_at"] = self.now - 4 * 3600
+
+        writes_before = len(self.w.writes)
+        self.b.handle(msg("om_pause7", "/暂停巡检 #7"))
+        self.assertEqual(len(self.w.writes), writes_before)  # 本地操作，绝不向 GitLab 写评论
+        self.assertTrue(self.sec.is_patrol_paused(URL7))
+        self.assertIn("已暂停移出巡检", self.w.replies[-1]["text"])
+
+        # overview 默认跳过已暂停项；include_paused=True 时带标记展示
+        ov_default = self.sec.overview()
+        self.assertTrue(all("#7" not in line for line in ov_default))
+        self.assertTrue(any("#8" in line for line in ov_default))
+        ov_all = self.sec.overview(include_paused=True)
+        self.assertTrue(any("#7" in line and "已暂停巡检" in line for line in ov_all))
+
+        # 5 分钟空转快检跳过已暂停的 #7，且 standby 新事件键不再弹提醒
+        self.state["secretary"]["issues"][url8]["last_active_at"] = self.now
+        self.now += 6 * 60
+        self.assertEqual(self.sec.check_idle_stalls(force=True), [])
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {
+                URL7: {"project": "frontend/web-v1", "iid": 7, "repo": str(self.home / "repo")},
+                url8: {"project": "frontend/web-v1", "iid": 8, "repo": str(self.home / "repo")},
+            },
+            "watched_issues": {
+                URL7: {"url": URL7, "project": "frontend/web-v1", "iid": 7, "title": "原有任务",
+                       "kind": "assigned_user", "actor": "nm", "event_key": "standby:7:v2", "status": "standby"},
+            },
+        }))
+        sent_before_announce = len(self.w.sent)
+        self.sec.announce_watched_issues()
+        self.assertEqual(len(self.w.sent), sent_before_announce)
+        self.assertEqual(self.state["secretary"]["announced"].get(URL7), "standby:7:v2")
+
+        # 半小时巡检只报 #8，不报已暂停的 #7，并记下巡检消息对应的任务列表
+        self.now += 30 * 60
+        patrol_text = self.sec.patrol()
+        self.assertIsNotNone(patrol_text)
+        self.assertNotIn("#7", patrol_text)
+        self.assertIn("#8", patrol_text)
+        self.assertIn(url8, next(reversed(self.state["secretary"]["patrol_msgs"].values())))
+
+        # 把最后一个在巡检的 #8 也移出：常规半小时巡检保持静默；force=True 给出暂停提示
+        self.b.handle(msg("om_pause8", "/移出巡检 #8"))
+        self.assertTrue(self.sec.is_patrol_paused(url8))
+        self.now += 31 * 60
+        self.assertIsNone(self.sec.patrol())
+        forced = self.sec.patrol(force=True)
+        self.assertIsNotNone(forced)
+        self.assertIn("另有 2 个已暂停巡检", forced)
+
+        # 恢复 #7 后刷新活跃基线：即便暂停期间已过数小时，刚恢复也不应立刻触发 15 分钟空转或 3 小时静默误报
+        self.now += 4 * 3600
+        self.b.handle(msg("om_resume7", "/恢复巡检 #7"))
+        self.assertEqual(len(self.w.writes), writes_before)
+        self.assertFalse(self.sec.is_patrol_paused(URL7))
+        self.assertIn("已恢复巡检", self.w.replies[-1]["text"])
+        self.assertEqual(self.sec.check_idle_stalls(force=True), [])
+        line7 = self.sec.task_line(URL7, self.state["secretary"]["issues"][URL7])
+        self.assertNotIn("超过 3 小时没有动静", line7)
+        self.assertNotIn("超过 15 分钟没有动静", line7)
+
+    def test_patrol_slash_commands_support_reply_batch_list_all_and_legacy_message(self) -> None:
+        url8 = "https://git.example.com/frontend/web-v1/-/issues/8"
+        self.w.issues[8] = {"iid": 8, "title": "订单导出", "state": "opened", "labels": ["状态:开发中"], "notes": []}
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {
+                URL7: {"project": "frontend/web-v1", "iid": 7, "repo": str(self.home / "repo")},
+                url8: {"project": "frontend/web-v1", "iid": 8, "repo": str(self.home / "repo")},
+            },
+        }))
+        self.sec.poll()
+        self.now += 31 * 60
+        self.assertIsNotNone(self.sec.patrol())
+        patrol_mid = next(reversed(self.state["secretary"]["patrol_msgs"]))
+
+        # 1. 直接回复半小时巡检消息发「/暂停巡检」：整批移出，不写 GitLab
+        writes_before = len(self.w.writes)
+        self.b.handle(msg("om_reply_pause", "/暂停巡检", reply_to=patrol_mid))
+        self.assertEqual(len(self.w.writes), writes_before)
+        self.assertTrue(self.sec.is_patrol_paused(URL7))
+        self.assertTrue(self.sec.is_patrol_paused(url8))
+
+        # 2. 单独发「/恢复巡检」列出暂停清单，再回复该清单发「/恢复巡检」整批恢复
+        self.b.handle(msg("om_list_paused", "/恢复巡检"))
+        self.assertIn("当前已暂停巡检的任务", self.w.replies[-1]["text"])
+        self.assertIn("#7", self.w.replies[-1]["text"])
+        self.assertIn("#8", self.w.replies[-1]["text"])
+        list_mid = next(reversed(self.state["secretary"]["patrol_msgs"]))
+        self.b.handle(msg("om_reply_resume", "/恢复巡检", reply_to=list_mid))
+        self.assertFalse(self.sec.is_patrol_paused(URL7))
+        self.assertFalse(self.sec.is_patrol_paused(url8))
+
+        # 3. 支持「#编号 /暂停巡检」与「/暂停巡检 全部」「/恢复巡检 全部」
+        self.b.handle(msg("om_prefix_pause", "#7 /暂停巡检"))
+        self.assertTrue(self.sec.is_patrol_paused(URL7))
+        self.assertFalse(self.sec.is_patrol_paused(url8))
+        self.b.handle(msg("om_pause_all", "/暂停巡检 全部"))
+        self.assertTrue(self.sec.is_patrol_paused(url8))
+        self.b.handle(msg("om_resume_all", "/恢复巡检 全部"))
+        self.assertFalse(self.sec.is_patrol_paused(URL7))
+        self.assertFalse(self.sec.is_patrol_paused(url8))
+
+        # 4. 升级前已发出的旧巡检消息（不在 patrol_msgs 映射中）也能通过引用恢复批量移出
+        legacy_mid = "om_legacy_patrol"
+        self.w.messages[legacy_mid] = (
+            f"**半小时巡检（09:30）**\n- [#7]({URL7}) 任务七：开发中\n- [#8]({url8}) 订单导出：开发中"
+        )
+        self.w.message_senders[legacy_mid] = {"id": TFB.BOT, "sender_type": "app"}
+        self.b.handle(msg("om_legacy_pause", "/暂停巡检", reply_to=legacy_mid))
+        self.assertTrue(self.sec.is_patrol_paused(URL7))
+        self.assertTrue(self.sec.is_patrol_paused(url8))
+        self.assertEqual(len(self.w.writes), writes_before)
+
+    def test_natural_language_patrol_pause_resume_and_mixed_batch_skip_gitlab_writes(self) -> None:
+        url8 = "https://git.example.com/frontend/web-v1/-/issues/8"
+        self.w.issues[8] = {"iid": 8, "title": "订单导出", "state": "opened", "labels": ["状态:开发中"], "notes": []}
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {
+                URL7: {"project": "frontend/web-v1", "iid": 7, "repo": str(self.home / "repo")},
+                url8: {"project": "frontend/web-v1", "iid": 8, "repo": str(self.home / "repo")},
+            },
+        }))
+        self.sec.poll()
+        writes_before = len(self.w.writes)
+
+        # 1. 「#7 移出巡检」与「#7 不要再跟踪了」均不得走 bind 写评论到 GitLab
+        self.w.respond({"action": "pause_patrol", "issue": 7, "mode": "analyze", "reply": "",
+                        "reference": "explicit", "evidence": "#7"})
+        self.b.handle(msg("om_nat_pause", "#7 移出巡检"))
+        self.assertTrue(self.sec.is_patrol_paused(URL7))
+        self.assertEqual(len(self.w.writes), writes_before)
+        self.assertIn("已暂停移出巡检", self.w.replies[-1]["text"])
+
+        self.w.respond({"action": "resume_patrol", "issue": 7, "mode": "analyze", "reply": "",
+                        "reference": "explicit", "evidence": "#7"})
+        self.b.handle(msg("om_nat_resume", "#7 恢复巡检"))
+        self.assertFalse(self.sec.is_patrol_paused(URL7))
+        self.assertEqual(len(self.w.writes), writes_before)
+
+        self.w.respond({"action": "pause_patrol", "issue": 7, "mode": "analyze", "reply": "",
+                        "reference": "explicit", "evidence": "#7"})
+        self.b.handle(msg("om_nat_stop_track", "#7 不要再跟踪了"))
+        self.assertTrue(self.sec.is_patrol_paused(URL7))
+        self.assertEqual(len(self.w.writes), writes_before)
+
+        # 2. 回复多任务巡检消息用自然语言批量移出
+        self.sec.resume_patrol(URL7)
+        self.now += 31 * 60
+        self.sec.patrol()
+        patrol_mid = next(reversed(self.state["secretary"]["patrol_msgs"]))
+        self.w.respond({
+            "action": "batch",
+            "actions": [
+                {"action": "pause_patrol", "issue": 7, "mode": "analyze", "reply": "",
+                 "reference": "linked", "evidence": "这两个都移出巡检", "text": "这两个都移出巡检"},
+                {"action": "pause_patrol", "issue": 8, "mode": "analyze", "reply": "",
+                 "reference": "linked", "evidence": "这两个都移出巡检", "text": "这两个都移出巡检"},
+            ],
+        })
+        self.b.handle(msg("om_nat_batch_patrol", "这两个都移出巡检", reply_to=patrol_mid))
+        self.assertTrue(self.sec.is_patrol_paused(URL7))
+        self.assertTrue(self.sec.is_patrol_paused(url8))
+        self.assertEqual(len(self.w.writes), writes_before)
+
+        # 3. 混合批量：#7 暂停巡检（本地）+ #8 转交指令（写 GitLab 且自动恢复 #8 的巡检）
+        self.sec.resume_patrol(URL7)
+        self.w.respond({
+            "action": "batch",
+            "actions": [
+                {"action": "pause_patrol", "issue": 7, "mode": "analyze", "reply": "",
+                 "reference": "explicit", "evidence": "7", "text": "7 移出巡检"},
+                {"action": "relay", "issue": 8, "mode": "analyze", "reply": "",
+                 "reference": "explicit", "evidence": "8", "text": "8 继续验证"},
+            ],
+        })
+        self.b.handle(msg("om_nat_mixed", "7 移出巡检，8 继续验证"))
+        self.assertTrue(self.sec.is_patrol_paused(URL7))
+        self.assertFalse(self.sec.is_patrol_paused(url8))
+        self.assertEqual(len(self.w.writes), writes_before + 1)
+        self.assertEqual(self.w.writes[-1][1], "projects/frontend/web-v1/issues/8/notes")
+        reply_text = self.w.replies[-1]["text"]
+        self.assertIn("已暂停移出巡检", reply_text)
+        self.assertIn("已转交（已自动恢复巡检）", reply_text)
+
+    def test_patrol_auto_resume_boundary_and_cleanup_on_closed_issue(self) -> None:
+        self.sec.pause_patrol(URL7, project="frontend/web-v1", iid=7, title="任务七")
+        self.assertTrue(self.sec.is_patrol_paused(URL7))
+
+        # 纯查询或切通知模式（/status、/免打扰）不自动解除暂停
+        self.sec.relay(URL7, msg("om_status_only", "/status"), "/status")
+        self.assertTrue(self.sec.is_patrol_paused(URL7))
+        self.assertNotIn("已自动恢复巡检", self.w.replies[-1]["text"])
+
+        # 向任务发送实质指令自动恢复巡检
+        self.sec.relay(URL7, msg("om_continue_work", "继续推进，按方案 A 做"), "继续推进，按方案 A 做")
+        self.assertFalse(self.sec.is_patrol_paused(URL7))
+        self.assertIn("已自动恢复巡检", self.w.replies[-1]["text"])
+
+        # 绑定话题内的 follow_up 同样遵守：/免打扰 不恢复，实质回复自动恢复
+        self.state["threads"]["om_t7"] = {"project": "frontend/web-v1", "iid": 7, "chat_id": "oc_1", "last_note": 70}
+        self.state["thread_ids"]["omt_7"] = "om_t7"
+        self.sec.pause_patrol(URL7, project="frontend/web-v1", iid=7, title="任务七")
+        self.b.follow_up("om_t7", msg("om_q_cmd", "/免打扰", thread="omt_7"), "/免打扰")
+        self.assertTrue(self.sec.is_patrol_paused(URL7))
+        self.b.follow_up("om_t7", msg("om_real_fu", "补充一下边界条件", thread="omt_7"), "补充一下边界条件")
+        self.assertFalse(self.sec.is_patrol_paused(URL7))
+
+        # 任务关闭后自动清理 patrol_paused
+        self.sec.pause_patrol(URL7, project="frontend/web-v1", iid=7, title="任务七")
+        self.w.issues[7]["state"] = "closed"
+        self.assertEqual(self.sec.task_line(URL7, self.state["secretary"]["issues"][URL7]), "")
+        self.assertFalse(self.sec.is_patrol_paused(URL7))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2598,9 +2598,19 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         state_file.parent.mkdir(parents=True, exist_ok=True)
         state_file.write_text("# STATE\n- 当前阶段：开发中\n", encoding="utf-8")
 
-        # 1. agy 空闲轮转：无 agent_session 文件时，turns==0 不轮转，turns>0 触发轮转并归零
+        # 1. agy 空闲轮转：无 agent_session 或上报 kind=="id" 的 UUID 时，turns==0 不轮转，turns>0 触发轮转并归零
         agents_payload = [
-            {"name": "delivery-scheduler-w1-p1", "pane_id": "w1:p1", "agent_status": "idle", "agent_session": None},
+            {
+                "name": "delivery-scheduler-w1-p1",
+                "pane_id": "w1:p1",
+                "agent_status": "idle",
+                "agent_session": {
+                    "agent": "agy",
+                    "kind": "id",
+                    "source": "herdr:antigravity_cli",
+                    "value": "25072b86-8308-4066-90a4-911ba45240fb",
+                },
+            },
             {"name": "delivery-scheduler-w1-p2", "pane_id": "w1:p2", "agent_status": "idle", "agent_session": None},
         ]
         executed: list[list[str]] = []

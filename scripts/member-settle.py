@@ -433,6 +433,13 @@ def last_reply_with_meta(path: str) -> tuple[str | None, dict[str, object]]:
         file_mtime = os.path.getmtime(path)
     except OSError:
         file_mtime = None
+    if path.endswith(".db"):
+        # SQLite WAL 模式下新回复先写入 -wal，主 .db 的 mtime 可能滞后，取两者较大值避免误判旧回复
+        try:
+            wal_mtime = os.path.getmtime(f"{path}-wal")
+            file_mtime = wal_mtime if file_mtime is None else max(file_mtime, wal_mtime)
+        except OSError:
+            pass
 
     if path.endswith(".db"):
         rows = _query_sqlite_rows(path, "SELECT step_type, step_payload FROM steps WHERE step_type IN (14, 15) ORDER BY idx ASC")

@@ -9,7 +9,7 @@ team-up 入口复用调度者前、GitLab 收件箱处理用户 `/new` 评论时
 
 只在 idle/done 时清空：正在干活时插入清屏命令会丢掉进行中的回合。
 - omp / codex / claude / droid（有 agent_session.value）：发送 `/new` 并轮询等待 agent_session 换新。
-- agy（herdr 返回 agent_session 为 null）：发送 `/clear` 并等待回到 idle/done 且屏幕回到欢迎界面（或新增对话 db）。
+- agy：始终发送 `/clear`（即使已装 herdr antigravity-cli 集成并上报了 agent_session），等待回到 idle/done 且确认会话换新、新增对话 db 或屏幕回到欢迎界面。
 """
 
 from __future__ import annotations
@@ -65,7 +65,7 @@ def _agy_db_snapshot() -> set[str]:
         return set()
 
 
-def _reset_agy(target: str) -> str:
+def _reset_agy(target: str, old_session: str | None = None) -> str:
     before_dbs = _agy_db_snapshot()
     sent = subprocess.run(
         [HERDR, "agent", "prompt", target, "/clear"],
@@ -80,6 +80,10 @@ def _reset_agy(target: str) -> str:
     while time.time() < deadline:
         cur = agent(target)
         if cur.get("agent_status") in ("idle", "done"):
+            cur_session_obj = cur.get("agent_session")
+            cur_session = cur_session_obj.get("value") if isinstance(cur_session_obj, dict) else None
+            if cur_session and old_session and cur_session != old_session:
+                return str(cur_session)
             after_dbs = _agy_db_snapshot()
             screen = screen_text(target, lines=40)
             if (after_dbs - before_dbs) or ("Antigravity CLI" in screen):
@@ -100,9 +104,9 @@ def reset(target: str) -> str:
     session_obj = before.get("agent_session")
     old = session_obj.get("value") if isinstance(session_obj, dict) else None
     kind = str(before.get("agent") or before.get("kind") or "").lower()
+    if kind == "agy":
+        return _reset_agy(target, old_session=str(old) if old else None)
     if not old:
-        if kind == "agy":
-            return _reset_agy(target)
         raise RuntimeError(f"{target} has no agent_session (kind={kind or 'unknown'})")
     sent = subprocess.run([HERDR, "agent", "prompt", target, "/new"], capture_output=True, text=True,
                           timeout=10, check=False)

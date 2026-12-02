@@ -212,6 +212,27 @@ class ResetAndStartSchedulerAgyTests(unittest.TestCase):
         mock_run.assert_called_once()
         self.assertEqual(mock_run.call_args[0][0][-1], "/clear")
 
+    def test_reset_session_supports_agy_clear_even_when_agent_session_reported(self) -> None:
+        fake_agent = {
+            "agent": "agy",
+            "agent_status": "done",
+            "agent_session": {
+                "agent": "agy",
+                "kind": "id",
+                "source": "herdr:antigravity_cli",
+                "value": "25072b86-8308-4066-90a4-911ba45240fb",
+            },
+        }
+        fake_sent = type("R", (), {"returncode": 0, "stdout": "{}", "stderr": ""})()
+        with patch.object(RESET, "agent", return_value=fake_agent), \
+             patch.object(RESET, "_agy_db_snapshot", side_effect=[{"old.db"}, {"old.db"}]), \
+             patch.object(RESET, "screen_text", return_value="Antigravity CLI 1.5.22"), \
+             patch.object(RESET.subprocess, "run", return_value=fake_sent) as mock_run:
+            out = RESET.reset("delivery-scheduler-w18-ps0")
+        self.assertTrue(out.startswith("agy-cleared:"))
+        mock_run.assert_called_once()
+        self.assertEqual(mock_run.call_args[0][0][-1], "/clear")
+
     def test_reset_session_refuses_when_active_wait_or_cooldown_exists(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / "state"

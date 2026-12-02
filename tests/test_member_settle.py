@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -451,6 +452,30 @@ class AgySessionTest(SessionCase):
             # 3) 模拟前两层均失败时，仍可通过第 3 层 immutable=1 兜底读出主库已落盘内容
             with patch.object(SETTLE, "_connect_sqlite_ro", side_effect=sqlite3.OperationalError("database is locked")):
                 self.assertEqual(SETTLE.last_agy_reply(str(db_path)), "旧回复（已落主库）")
+
+            # 4) 已安装 herdr antigravity-cli 集成且上报 agent_session 时，主 .db mtime 滞后但 -wal 更新，
+            #    read_reply(..., min_reply_ts=...) 必须按 -wal 的 mtime 放行最新回复
+            wal_path = Path(f"{db_path}-wal")
+            now = time.time()
+            os.utime(db_path, (now - 300.0, now - 300.0))
+            os.utime(wal_path, (now, now))
+            with patch.dict(os.environ, {"AGY_CONFIG_DIR": str(root)}):
+                reply_wal, src_wal = SETTLE.read_reply(
+                    {
+                        "agent": "agy",
+                        "agent_status": "done",
+                        "agent_session": {
+                            "agent": "agy",
+                            "kind": "id",
+                            "source": "herdr:antigravity_cli",
+                            "value": "conv-wal",
+                        },
+                    },
+                    "只截到残缺的旧表格边界\n",
+                    min_reply_ts=now - 5.0,
+                )
+            self.assertEqual(reply_wal, wal_reply)
+            self.assertIn("派活时间戳核验", src_wal)
         finally:
             writer.close()
 

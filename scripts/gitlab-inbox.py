@@ -808,7 +808,15 @@ class Inbox:
             name = str(agent.get("name") or "")
             pane = str(agent.get("pane_id") or "")
             status = str(agent.get("agent_status") or "")
-            session_file = str((agent.get("agent_session") or {}).get("value") or "")
+            session_obj = agent.get("agent_session") if isinstance(agent.get("agent_session"), Mapping) else {}
+            session_kind = str(session_obj.get("kind") or "")
+            session_val = str(session_obj.get("value") or "")
+            # 仅 kind=="path"（或兼容未标 kind 的绝对路径）按文件大小判定；UUID 类 kind=="id"（如 agy）走轮次与时长判定
+            session_file = (
+                session_val
+                if session_val and (session_kind == "path" or (not session_kind and Path(session_val).is_absolute()))
+                else ""
+            )
             if not name.startswith("delivery-scheduler-") or not pane:
                 continue
             if status == "working":

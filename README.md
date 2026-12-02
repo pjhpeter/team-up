@@ -115,6 +115,45 @@ python3 ~/.hwf/scripts/init-project.py ~/code/<仓库> --apply --smoke "国内=h
 | 手动跑一次并推送飞书私聊 + ntfy | `python3 ~/.hwf/scripts/retrospect.py run --days 3.5` |
 | 只采集本周期过程数据做检查（不调模型） | `python3 ~/.hwf/scripts/retrospect.py collect --days 3.5` |
 
+## Herdr 后台服务管理（macOS LaunchAgent）
+
+**问题**：平时在 iTerm2 里直接敲 `herdr`，后台服务挂在 iTerm2 名下，不小心按 `Cmd+Q` 退出 iTerm2 会把所有正在跑的窗格和会话一起杀掉。
+**办法**：用 macOS 自带的 LaunchAgent（`~/Library/LaunchAgents/dev.herdr.server.plist`）把 `herdr server` 托管给系统后台，登录后自动启动；你在 iTerm2 里敲 `herdr` 只是打开「显示器」连上去看，关掉或退出 iTerm2 后台照常运行。
+**为什么配合集成**：安装 `herdr integration install antigravity-cli` 后，`agy` 窗格也会上报会话 ID；电脑重启或服务重启时，`droid`、`agy`、`codex`、`claude` 窗格都会自动恢复对话上下文。
+
+### 日常管理命令速查
+
+| 要做的事 | 命令 |
+| --- | --- |
+| 打开 Herdr 工作面板（连上后台服务） | `herdr` |
+| 查看 `herdr server` 运行状态 | `herdr status server` |
+| 手动停止后台服务（正常退出，不会自动重拉） | `herdr server stop` |
+| 停掉后重新拉起后台服务 | `launchctl kickstart "gui/$(id -u)/dev.herdr.server"` |
+| 查看后台服务日志 | `tail -n 50 ~/.config/herdr/launchd-server.stderr.log ~/.config/herdr/launchd-server.stdout.log` |
+| 补装或检查 `agy` 会话恢复集成 | `herdr integration install antigravity-cli && herdr integration status` |
+| 重启飞书监听窗格（重拉服务或重启电脑后补跑） | `python3 ~/.hwf/scripts/feishu-bridge.py` |
+| 重启 GitLab 监听窗格（重拉服务或重启电脑后补跑） | `python3 ~/.hwf/scripts/gitlab-inbox.py` |
+| 彻底取消开机自启并移除后台服务 | `launchctl bootout "gui/$(id -u)/dev.herdr.server" && rm ~/Library/LaunchAgents/dev.herdr.server.plist` |
+
+### 核对是否由系统托管（`PPID` 为 `1` 即正常）
+
+```sh
+herdr status server && ps -o pid,ppid,command -p "$(launchctl print "gui/$(id -u)/dev.herdr.server" | awk '/pid =/{print $3; exit}')"
+```
+
+### 从普通 iTerm2 切换为系统后台托管（或改完 plist 后重载）
+
+必须在 **Herdr 外面**新开一个普通终端标签页执行（在 Herdr 里面执行会把当前会话一并停掉）：
+
+```sh
+herdr server stop && while herdr status server | grep -q "status: running"; do sleep 0.3; done && (launchctl bootout "gui/$(id -u)/dev.herdr.server" 2>/dev/null || true) && launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/dev.herdr.server.plist && sleep 1 && herdr status server
+```
+
+> **使用提醒**：
+> 1. 电脑重启并输入密码**登录进桌面**后，`herdr server` 会自动在后台启动；请勿在 macOS「系统设置 → 通用 → 登录项与扩展」中关闭它。
+> 2. 重启电脑或重拉服务后，已记录会话 ID 的 Agent 窗格会自动恢复，但 `feishu-bridge.py` 与 `gitlab-inbox.py` 两个普通 Python 脚本窗格需切回对应标签页重新运行。
+> 3. 升级 `~/.local/bin/herdr` 二进制后若截图或录屏提示无权限，在「系统设置 → 隐私与安全性 → 屏幕录制」重新勾选 `~/.local/bin/herdr` 即可。
+
 ## 怎么改
 
 1. 在 `~/.hwf` 里建分支：`git switch -c <改什么>`。

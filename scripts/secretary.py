@@ -27,7 +27,6 @@ import re
 import subprocess
 import sys
 import time
-from datetime import datetime
 from typing import Any, Mapping, Optional
 from urllib.parse import quote
 
@@ -139,10 +138,7 @@ RECENT_QUESTION_WINDOW_S = 2 * 3600  # 最近 2 小时内向用户提问/发待�
 
 def _ts(value: Any) -> float:
     """GitLab 时间（2026-11-12T10:00:00.000+08:00 / …Z）转成秒；认不出就当 0。"""
-    try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return 0.0
+    return _GP.gitlab_timestamp(value)
 
 
 def canon(url: str) -> str:
@@ -405,15 +401,17 @@ class Secretary:
             event_key = str(item.get("event_key") or "")
             if not event_key or announced.get(url) == event_key:
                 continue
+            project = str(item.get("project") or "")
+            iid = item.get("iid")
+            if not project or not isinstance(iid, int):
+                continue
+            if snapshot is not None and ((project, iid) not in snapshot.floors or project in snapshot.project_errors):
+                continue  # 本轮没有查到这条登记的结果，留待下轮确认。
             if self.is_patrol_paused(url):
                 # 已手动移出巡检的任务不因新事件键反复弹 standby 提醒，避免打扰。
                 announced[url] = event_key
                 for old in list(announced)[:-300]:
                     del announced[old]
-                continue
-            project = str(item.get("project") or "")
-            iid = item.get("iid")
-            if not project or not isinstance(iid, int):
                 continue
             ref = self.ref(project, iid)
             pid = quote(project, safe="")
@@ -469,6 +467,14 @@ class Secretary:
                     del msgs[old]
 
     # ---------- 转达 ----------
+    @staticmethod
+    def standby_note_since(known: Mapping[str, Any]) -> float | None:
+        if "last_note" in known:
+            return None
+        # 旧版只记了首次看到的时间，也能用它补收待命期间的新评论。
+        since = known.get("standby_since") or (known.get("last_agent_at") if known.get("standby") else None)
+        return float(since) if since else None
+
     def poll(self, forward: bool = True, *, snapshot: Any = None, watched: Any = None) -> None:
         """转发新评论；从跟踪名单消失时，补发关单前的最后几条。"""
         if not self.chat:
@@ -485,6 +491,8 @@ class Secretary:
         for url, item in (issues | watched).items():
             known = issues.get(url)
             ref = (item["project"], item["iid"])
+            if ref[0] in snapshot.project_errors:
+                continue
             issue = snapshot.issues.get(ref)
             try:
                 if issue is not None:
@@ -499,15 +507,24 @@ class Secretary:
                         if url in followed:
                             known["private_thread"] = True
                         known["waiting_user"] = WAITING_LABEL in metadata["labels"]
+                    since = self.standby_note_since(known)
+                    if "last_note" not in known and (since is not None or item.get("standby")):
+                        known["standby_since"] = since if since is not None else int(self.bridge.now())
                     known.update(metadata)
                     notes = []
                     if not self.is_patrol_paused(url) and not item.get("standby"):
                         if known.get("note_stamp") != stamp or "last_note" not in known:
                             notes = snapshot.notes_for(ref)
                             if "last_note" not in known:
-                                # 用户从飞书先发过评论时，从那条起补发 Agent 答复。
-                                posted = [n["id"] for n in notes if n["id"] in posted_notes]
-                                known["last_note"] = max(posted or [n["id"] for n in notes], default=0)
+                                if since is not None:
+                                    # 转正后只补发待命登记以来的评论，跳过旧历史。
+                                    latest = max((n["id"] for n in notes), default=0)
+                                    notes = [n for n in notes if _ts(n.get("created_at")) >= since]
+                                    known["last_note"] = 0 if notes else latest
+                                else:
+                                    posted = [n["id"] for n in notes if n["id"] in posted_notes]
+                                    known["last_note"] = max(posted or [n["id"] for n in notes], default=0)
+                                known.pop("standby_since", None)
                         prev_note = known["last_note"]
                         pending = held.get(url, []) + self.fresh_entries(url, known, notes, forward)
                         known["note_stamp"] = stamp
@@ -1363,7 +1380,10 @@ class Secretary:
             meta = dict(watched_entry) if watched_entry else {"project": project, "iid": iid}
             meta.setdefault("project", project)
             meta.setdefault("iid", iid)
-            issue = self.track(canon_url, meta, last_note=note_id if isinstance(note_id, int) else None)
+            issue = self.track(canon_url, meta)
+        if isinstance(note_id, int):
+            issue.setdefault("last_note", note_id)
+            issue.pop("standby_since", None)
         # 飞书已转发用户请求时立即等答复，收件箱可能下轮才更新 standby。
         issue["relayed_from_feishu"] = True
         if self.auto_resume_patrol(canon_url, text) and "恢复巡检" not in ack:

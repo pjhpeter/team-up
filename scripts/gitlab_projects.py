@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -109,7 +110,10 @@ ISSUE_BATCH_SIZE = 40
 NOTE_PAGE_SIZE = 20
 
 
-def batch_issues(api: Callable[[str], Any], refs: Iterable[IssueRef]) -> dict[IssueRef, dict[str, Any]]:
+def batch_issues(
+    api: Callable[[str], Any], refs: Iterable[IssueRef], *,
+    project_errors: dict[str, Exception] | None = None,
+) -> dict[IssueRef, dict[str, Any]]:
     """按项目分批读工单，省去每单一次查询并限制 URL 长度。"""
     by_project: dict[str, set[int]] = {}
     for project, iid in refs:
@@ -123,16 +127,18 @@ def batch_issues(api: Callable[[str], Any], refs: Iterable[IssueRef]) -> dict[Is
             query = "".join(f"&iids[]={iid}" for iid in chunk)
             try:
                 rows = api(base + query) or []
+                if not isinstance(rows, list):
+                    raise ValueError(f"invalid issue list for GitLab project {project}")
+                found.update({(project, issue["iid"]): issue for issue in rows if issue["iid"] in chunk})
             except Exception as exc:
-                if not is_gitlab_not_found_error(exc):
+                if is_gitlab_not_found_error(exc):
+                    continue
+                # 命令启动失败影响所有项目，由轮询主循环统一处理。
+                if (project_errors is None or is_retryable_gitlab_error("GET", exc)
+                        or isinstance(exc, OSError) or isinstance(exc.__cause__, OSError)):
                     raise
-                continue
-            if not isinstance(rows, list):
-                raise ValueError(f"invalid issue list for GitLab project {project}")
-            for issue in rows:
-                iid = issue["iid"]
-                if iid in chunk:
-                    found[project, iid] = issue
+                project_errors[project] = exc
+                break
     return found
 
 
@@ -141,14 +147,33 @@ def issue_stamp(issue: Mapping[str, Any], *, with_state: bool = True) -> list[An
     return [issue.get(field) for field in fields]
 
 
-def notes_since(api: Callable[[str], Any], base: str, last_note: int | None) -> list[dict[str, Any]]:
+def gitlab_timestamp(value: Any) -> float:
+    """把 GitLab 的 ISO 时间转成秒；缺失或无效时返回 0。"""
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def notes_since(
+    api: Callable[[str], Any], base: str, last_note: int | None, *, created_since: float | None = None,
+) -> list[dict[str, Any]]:
     """有水位时逐页追到已读评论，新关注只取首屏作为起点。"""
     notes = []
     page = 1
+    reached_id = last_note is None
+    reached_time = created_since is None
     while True:
         batch = api(f"{base}/notes?sort=desc&order_by=created_at&per_page={NOTE_PAGE_SIZE}&page={page}") or []
         notes.extend(batch)
-        if last_note is None or len(batch) < NOTE_PAGE_SIZE or any(n["id"] <= last_note for n in batch):
+        if len(batch) < NOTE_PAGE_SIZE:
+            return notes
+        # 两个出口可能各有水位，读到两边都覆盖为止。同一秒的评论也要补读。
+        if not reached_id and last_note is not None:
+            reached_id = any(n["id"] <= last_note for n in batch)
+        if not reached_time and created_since is not None:
+            reached_time = any(0 < gitlab_timestamp(n.get("created_at")) < created_since for n in batch)
+        if reached_id and reached_time:
             return notes
         page += 1
 
@@ -157,7 +182,8 @@ class IssuePoll:
     """本轮的工单元数据与评论，给多个转发出口共用。"""
 
     def __init__(
-        self, api: Callable[[str], Any], targets: Iterable[tuple[IssueRef, int | None]],
+        self, api: Callable[[str], Any], targets: Iterable[tuple[IssueRef, int | None]], *,
+        time_floors: Mapping[IssueRef, float],
     ) -> None:
         self.api = api
         self.floors: dict[IssueRef, int | None] = {}
@@ -165,7 +191,9 @@ class IssuePoll:
             old = self.floors.get(ref)
             if ref not in self.floors or (floor is not None and (old is None or floor < old)):
                 self.floors[ref] = floor
-        self.issues = batch_issues(api, self.floors)
+        self.time_floors = time_floors
+        self.project_errors: dict[str, Exception] = {}
+        self.issues = batch_issues(api, self.floors, project_errors=self.project_errors)
         self.notes: dict[IssueRef, list[dict[str, Any]]] = {}
         self.note_errors: dict[IssueRef, Exception] = {}
 
@@ -176,7 +204,9 @@ class IssuePoll:
             project, iid = ref
             base = f"projects/{quote(project, safe='')}/issues/{iid}"
             try:
-                self.notes[ref] = notes_since(self.api, base, self.floors[ref])
+                self.notes[ref] = notes_since(
+                    self.api, base, self.floors[ref], created_since=self.time_floors.get(ref),
+                )
             except Exception as exc:
                 self.note_errors[ref] = exc
                 raise

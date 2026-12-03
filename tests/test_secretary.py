@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 import importlib.util
 import json
 from pathlib import Path
@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 import unittest.mock
+from urllib.parse import unquote
 
 SPEC = importlib.util.spec_from_file_location(
     "test_feishu_bridge_shared", Path(__file__).resolve().parent / "test_feishu_bridge.py")
@@ -102,6 +103,145 @@ class SecretaryTest(unittest.TestCase):
         snapshot = self.b.gitlab_poll_snapshot(watched)
         self.b.poll_gitlab(snapshot, watched)
         self.sec.poll(snapshot=snapshot, watched=watched)
+
+    def watch_for_review(self, iid, *, project="frontend/web-v1", status="standby"):
+        path = self.home / "state/gitlab-inbox.json"
+        inbox = json.loads(path.read_text())
+        url = f"https://git.example.com/{project}/-/issues/{iid}"
+        inbox.setdefault("watched_issues", {})[url] = {
+            "project": project, "iid": iid, "title": f"工单 {iid}", "status": status,
+            "kind": "assigned_user", "actor": "colleague", "event_key": f"todo:{iid}",
+        }
+        path.write_text(json.dumps(inbox))
+        return url
+
+    def test_standby_activation_forwards_all_new_replies_without_replaying_history(self) -> None:
+        self.w.issues[8] = {"iid": 8, "state": "opened", "notes": []}
+        self.watch_for_review(8)
+        old = datetime.fromtimestamp(self.now - 60, timezone.utc).isoformat()
+        self.w.agent_note(8, "旧答复不回放", old)
+        self.w.reads.clear()
+        self.poll_bridge_and_secretary()
+        self.assertFalse(any("/issues/8/notes?" in path for path in self.w.reads))
+        first = datetime.fromtimestamp(self.now, timezone.utc).isoformat()
+        self.w.agent_note(8, "GitLab 新答复 0", first)
+        self.now += 30
+        self.watch_for_review(8, status="active")
+        recent = datetime.fromtimestamp(self.now, timezone.utc).isoformat()
+        for i in range(1, 23):
+            self.w.agent_note(8, f"GitLab 新答复 {i}", recent)
+        before = len(self.w.sent)
+        self.poll_bridge_and_secretary()
+        self.poll_bridge_and_secretary()
+        actual = [m["text"].splitlines()[-1] for m in self.w.sent[before:]]
+        self.assertEqual(actual, [f"GitLab 新答复 {i}" for i in range(23)])
+
+    def test_legacy_standby_record_can_recover_replies_after_activation(self) -> None:
+        self.w.issues[8] = {"iid": 8, "state": "opened", "notes": []}
+        url = self.watch_for_review(8, status="active")
+        self.sec.state["issues"][url] = {
+            "project": "frontend/web-v1", "iid": 8, "standby": True, "last_agent_at": self.now,
+        }
+        old = datetime.fromtimestamp(self.now - 60, timezone.utc).isoformat()
+        recent = datetime.fromtimestamp(self.now + 5, timezone.utc).isoformat()
+        self.w.agent_note(8, "旧答复不回放", old)
+        self.w.agent_note(8, "升级后收到答复", recent)
+        self.poll_bridge_and_secretary()
+        self.assertEqual([m["text"].splitlines()[-1] for m in self.forwarded() if "答复" in m["text"]],
+                         ["升级后收到答复"])
+
+    def test_relay_sets_note_cursor_on_existing_standby_issue(self) -> None:
+        self.w.issues[8] = {"iid": 8, "state": "opened", "notes": []}
+        url = self.watch_for_review(8)
+        self.poll_bridge_and_secretary()
+        self.sec.relay(url, msg("om_standby", "先分析一下"), "先分析一下")
+        self.assertEqual(self.sec.state["issues"][url].get("last_note"), self.state["posted_notes"][-1])
+        self.w.agent_note(8, "已回复飞书的请求")
+        cursor = self.sec.state["issues"][url]["last_note"]
+        self.sec.relay(url, msg("om_followup", "继续分析"), "继续分析")
+        self.assertEqual(self.sec.state["issues"][url]["last_note"], cursor)
+        before = len(self.w.sent)
+        self.poll_bridge_and_secretary()
+        self.assertEqual([m["text"].splitlines()[-1] for m in self.w.sent[before:]], ["已回复飞书的请求"])
+
+    def test_group_sync_continues_while_secretary_is_standby_or_paused(self) -> None:
+        self.state["group_chats"].append("oc_group")
+        for iid, state in ((8, "standby"), (9, "paused")):
+            with self.subTest(state=state):
+                self.w.issues[iid] = {"iid": iid, "state": "opened", "notes": []}
+                url = self.watch_for_review(iid, status="standby" if state == "standby" else "active")
+                if state == "paused":
+                    self.sec.state["patrol_paused"][url] = {}
+                root = f"om_group_{iid}"
+                self.state["threads"][root] = {
+                    "project": "frontend/web-v1", "iid": iid, "chat_id": "oc_group", "last_note": 0,
+                }
+                body = f"群聊同步 {state}"
+                self.w.agent_note(iid, body)
+                self.w.reads.clear()
+                self.poll_bridge_and_secretary()
+                self.poll_bridge_and_secretary()
+                self.assertEqual(sum(body in r["text"] for r in self.w.replies), 1)
+                self.assertFalse(any(body in m["text"] for m in self.w.sent))
+                self.assertEqual(sum(f"/issues/{iid}/notes?" in path for path in self.w.reads), 1)
+
+    def test_batch_project_403_preserves_tracking_and_other_project_deliveries(self) -> None:
+        project = "restricted/project"
+        self.w.extra_issues[(project, 8)] = {"iid": 8, "state": "opened", "notes": []}
+        url = self.watch_for_review(8, project=project, status="active")
+        self.state["group_chats"].append("oc_group")
+        for root, path, iid, last_note in (("om_bad", project, 8, 0), ("om_ok", "frontend/web-v1", 7, 70)):
+            self.state["threads"][root] = {
+                "project": path, "iid": iid, "chat_id": "oc_group", "last_note": last_note,
+            }
+        self.poll_bridge_and_secretary()
+        inbox_path = self.home / "state/gitlab-inbox.json"
+        inbox = json.loads(inbox_path.read_text())
+        inbox["watched_issues"][url]["event_key"] = "todo:retry"
+        inbox_path.write_text(json.dumps(inbox))
+        original = self.b.run
+
+        def fail_project(cmd, **kwargs):
+            if cmd[:2] == ["glab", "api"] and unquote(cmd[6]).startswith(f"projects/{project}/issues?"):
+                return subprocess.CompletedProcess(cmd, 1, "", "403 Forbidden (HTTP 403)")
+            return original(cmd, **kwargs)
+
+        self.b.run = fail_project
+        self.w.agent_note(7, "正常项目的新答复")
+        self.poll_bridge_and_secretary()
+        self.assertFalse(self.state["threads"]["om_bad"].get("closed"))
+        self.assertIn(url, self.sec.state["issues"])
+        self.assertEqual(self.sec.state["announced"][url], "todo:8")
+        self.assertIn("正常项目的新答复", self.forwarded()[-1]["text"])
+        self.assertIn("正常项目的新答复", self.w.replies[-1]["text"])
+        self.b.run = original
+        self.poll_bridge_and_secretary()
+        self.assertEqual(self.sec.state["announced"][url], "todo:retry")
+
+    def test_batch_project_transient_error_reaches_outer_backoff(self) -> None:
+        self.watch_for_review(8, project="overloaded/project")
+        original = self.b.run
+        for failure in ("HTTP 429", "HTTP 500", "HTTP 502", "TLS handshake timeout"):
+            with self.subTest(failure=failure):
+                def fail_project(cmd, **kwargs):
+                    if cmd[:2] == ["glab", "api"] and "overloaded/project" in unquote(cmd[6]):
+                        return subprocess.CompletedProcess(cmd, 1, "", failure)
+                    return original(cmd, **kwargs)
+
+                self.b.run = fail_project
+                with self.assertRaisesRegex(FB.BridgeError, failure):
+                    self.poll_bridge_and_secretary()
+
+    def test_new_watch_registered_after_snapshot_is_announced_next_round(self) -> None:
+        watched = self.sec.watched()
+        snapshot = self.b.gitlab_poll_snapshot(watched)
+        self.w.issues[8] = {"iid": 8, "state": "opened", "notes": []}
+        url = self.watch_for_review(8)
+        self.sec.poll(snapshot=snapshot, watched=watched)
+        self.assertNotIn(url, self.sec.state["announced"])
+        self.poll_bridge_and_secretary()
+        self.assertEqual(self.sec.state["announced"][url], "todo:8")
+        self.assertIn("新登记待你处理", self.forwarded()[-1]["text"])
 
     def test_shared_round_batches_status_and_reads_one_note_page_per_changed_issue(self) -> None:
         self.state["group_chats"].append("oc_group")

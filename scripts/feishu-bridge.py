@@ -1820,13 +1820,22 @@ class Bridge:
     # ---------- GitLab → 飞书 ----------
     def gitlab_poll_snapshot(self, watched: dict[str, Any]) -> GP.IssuePoll:
         targets = []
+        time_floors: dict[GP.IssueRef, float] = {}
         for t in self.state["threads"].values():
             if not t.get("closed"):
                 targets.append(((t["project"], t["iid"]), t.get("last_note", 0)))
         for url, item in (self.secretary.state["issues"] | watched).items():
             known = self.secretary.state["issues"].get(url) or {}
-            targets.append(((item["project"], item["iid"]), known.get("last_note")))
-        return GP.IssuePoll(lambda path: self.api(path, polling=True), targets)
+            ref = (item["project"], item["iid"])
+            targets.append((ref, known.get("last_note")))
+            if not item.get("standby") and not self.secretary.is_patrol_paused(url):
+                since = self.secretary.standby_note_since(known)
+                if since is not None:
+                    time_floors[ref] = min(since, time_floors.get(ref, since))
+        snapshot = GP.IssuePoll(lambda path: self.api(path, polling=True), targets, time_floors=time_floors)
+        for project, err in snapshot.project_errors.items():
+            log(f"GitLab issue batch failed for {project}: {err}")
+        return snapshot
 
     def poll_gitlab(
         self, snapshot: Optional[GP.IssuePoll] = None, watched: Optional[dict[str, Any]] = None,
@@ -1841,6 +1850,8 @@ class Bridge:
             if t.get("closed"):
                 continue
             ref = (t["project"], t["iid"])
+            if ref[0] in snapshot.project_errors:
+                continue
             issue = snapshot.issues.get(ref)
             if issue is None:
                 t["closed"] = True
@@ -1851,7 +1862,9 @@ class Bridge:
             private = t["chat_id"] == self.secretary.chat and t["chat_id"] not in self.state["group_chats"]
             stamp = GP.issue_stamp(issue)
             notes = []
-            if not self.secretary.is_patrol_paused(url) and not watched_issues.get(url, {}).get("standby"):
+            if not private or (
+                not self.secretary.is_patrol_paused(url) and not watched_issues.get(url, {}).get("standby")
+            ):
                 if t.get("note_stamp") != stamp:
                     try:
                         notes = [n for n in snapshot.notes_for(ref) if n["id"] > t.get("last_note", 0)]

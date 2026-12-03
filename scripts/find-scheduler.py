@@ -55,6 +55,7 @@ HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
 INBOX_STATE = HWF_HOME / "state" / "gitlab-inbox.json"
 # 入口选中调度者后的占座记录：pane id → 选中时间戳；见文件头「占座」。
 CLAIMS_PATH = INBOX_STATE.parent / "scheduler-claims.json"
+_DEFAULT_CLAIMS_PATH = CLAIMS_PATH
 CLAIM_TTL_S = 600  # 与收件箱的 LAUNCH_COOLDOWN_S 一致：新调度者通常几分钟内写好 INDEX
 
 EXIT_OK = 0
@@ -201,23 +202,56 @@ def select_scheduler(
     return selection
 
 
+def claims_path() -> Path:
+    """返回占座文件路径；显式覆写 CLAIMS_PATH 优先，其次遵循 HWF_STATE_DIR 隔离。"""
+    if CLAIMS_PATH != _DEFAULT_CLAIMS_PATH:
+        return CLAIMS_PATH
+    env_dir = os.environ.get("HWF_STATE_DIR")
+    return Path(env_dir) / "scheduler-claims.json" if env_dir else CLAIMS_PATH
+
+
 @contextmanager
 def claims_locked() -> Iterator[dict[str, float]]:
     """独占读写占座记录：进入时去掉过期的，退出时写回。同一时刻只有一个入口在挑调度者。"""
-    CLAIMS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(CLAIMS_PATH.with_suffix(".lock"), "w") as lock:
+    path = claims_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_suffix(".lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         now = time.time()
         try:
-            raw = json.loads(CLAIMS_PATH.read_text()) if CLAIMS_PATH.exists() else {}
+            raw = json.loads(path.read_text()) if path.exists() else {}
         except ValueError:
             print("Scheduler claims unreadable, starting empty", file=sys.stderr)
             raw = {}
         claims = {pane: float(at) for pane, at in raw.items() if now - float(at) < CLAIM_TTL_S}
         yield claims
-        tmp = CLAIMS_PATH.with_suffix(".tmp")
+        tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(claims))
-        tmp.replace(CLAIMS_PATH)
+        tmp.replace(path)
+
+
+def claim_pane(pane: str, *, now: float | None = None) -> float:
+    """为刚选中或新启动的调度者 pane 登记占座，避免尚未写 INDEX 前被回收或重复选中。"""
+    ts = time.time() if now is None else float(now)
+    if not pane:
+        return ts
+    with claims_locked() as claims:
+        claims[pane] = ts
+    return ts
+
+
+def release_claim(pane: str, *, only_before: float | None = None) -> bool:
+    """释放指定调度者 pane 的占座；传 only_before 时只清早于该时刻的旧占座，避免误删并发新入口。"""
+    if not pane or not claims_path().exists():
+        return False
+    with claims_locked() as claims:
+        recorded = claims.get(pane)
+        if recorded is None:
+            return False
+        if only_before is not None and recorded > only_before:
+            return False
+        claims.pop(pane, None)
+        return True
 
 
 def load_inventory() -> list[dict[str, Any]]:

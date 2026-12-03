@@ -673,6 +673,27 @@ class WrapupTest(Case):
         self.assertEqual(WR.saved_ref(dev_wt, release=None), "origin/develop")
         self.assertEqual(WR.saved_ref(master_wt, release=None), "origin/master")
 
+    def test_wrapup_releases_prior_scheduler_claim_when_no_open_siblings(self) -> None:
+        claims_file = self.state / "scheduler-claims.json"
+        now = WR.time.time()
+        claims_file.write_text(json.dumps({"w1:pS": now - 30, "w1:pOTHER": now - 10}), encoding="utf-8")
+        code, out = self.run_wrapup(FakeHerdr([agent(SCHED, "w1:pS")]))
+        self.assertEqual(code, 0, out)
+        saved = json.loads(claims_file.read_text(encoding="utf-8"))
+        self.assertNotIn("w1:pS", saved)
+        self.assertIn("w1:pOTHER", saved)
+
+        # 若名下仍有其他未收尾兄弟任务，不释放占座
+        index_path = Path(self.repo, ".hwf/tmp/INDEX.md")
+        index_path.write_text(
+            INDEX + f"| `proj-49` | 兄弟任务 | `{SCHED}` / `w1:pS` | in-progress |\n",
+            encoding="utf-8",
+        )
+        claims_file.write_text(json.dumps({"w1:pS": WR.time.time() - 5}), encoding="utf-8")
+        code2, out2 = self.run_wrapup(FakeHerdr([agent(SCHED, "w1:pS")]))
+        self.assertEqual(code2, 0, out2)
+        self.assertIn("w1:pS", json.loads(claims_file.read_text(encoding="utf-8")))
+
 
 if __name__ == "__main__":
     unittest.main()

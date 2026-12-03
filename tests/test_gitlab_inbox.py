@@ -3196,14 +3196,14 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         self.assertEqual(state["subtasks"], {})
         self.assertEqual(json.loads(reg_path.read_text(encoding="utf-8")), {})
 
-    def test_reap_idle_schedulers_closes_finished_subtasks_and_surplus_but_guards_active(self) -> None:
-        """已完成子调度一律自动关闭，普通空闲调度按仓库上限保留 1 个；在途/占座/多窗格 tab/独立未关子单绝不误关。"""
+    def test_reap_idle_schedulers_closes_all_finished_by_default_and_supports_explicit_keep(self) -> None:
+        """默认每仓保留 0 个：已完工的子单与普通单调度者全部自动关闭；显式配置保留 1 个时兼容保留最近活跃者；在途/多窗格 tab/未关单绝不误关。"""
         # 造 6 个调度者：
         # p1: shared 子单 #542 已 done（子单 issue 仍 opened）→ 应立即关闭（subtask）
         # p2: independent 子单 #543 已 done 但 issue 仍 opened → 必须保留直到用户关单
         # p3: independent 子单 #544 已 closed（在 closed_origins 中）→ 应立即关闭（subtask）
-        # p4: 普通单 #540 已 closed（较早活跃）→ 超出每仓保留 1 个上限，应关闭（surplus）
-        # p5: 普通单 #545 已 closed（最近活跃）→ 作为本仓库唯一保留的常驻空闲调度者，必须保留
+        # p4: 普通单 #540 已 closed（较早活跃）→ 默认关闭；keep=1 时亦作为多余空闲关闭
+        # p5: 普通单 #545 已 closed（最近活跃）→ 默认关闭；仅在显式配置 max_idle_schedulers_per_repo=1 时保留
         # p6: 普通单 #546 已 closed，但同 tab 内还有另一个窗格 → 必须跳过保护
         index_dir = self.repo / ".hwf" / "tmp"
         index_dir.mkdir(parents=True, exist_ok=True)
@@ -3248,43 +3248,61 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         u542 = "https://git.bootingai.net/frontend/web-v1/-/issues/542"
         u543 = "https://git.bootingai.net/frontend/web-v1/-/issues/543"
         u544 = "https://git.bootingai.net/frontend/web-v1/-/issues/544"
-        state: dict[str, Any] = {
-            "origins": {
-                u542: {"project": "frontend/web-v1", "project_id": 10, "iid": 542, "repo": str(self.repo),
-                       "is_subtask": True, "release_mode": "shared"},
-                u543: {"project": "frontend/web-v1", "project_id": 10, "iid": 543, "repo": str(self.repo),
-                       "is_subtask": True, "release_mode": "independent"},
-            },
-            "closed_origins": {
-                u544: {"project": "frontend/web-v1", "project_id": 10, "iid": 544, "repo": str(self.repo),
-                       "is_subtask": True, "release_mode": "independent"},
-            },
-            "scheduler_sessions": {
-                "w18:p1": {"last_activity_at": 100.0},
-                "w18:p4": {"last_activity_at": 200.0},
-                "w18:p5": {"last_activity_at": 500.0},
-            },
-            "launched_at": {"old-task": 100.0},
-        }
+
+        def make_state() -> dict[str, Any]:
+            return {
+                "origins": {
+                    u542: {"project": "frontend/web-v1", "project_id": 10, "iid": 542, "repo": str(self.repo),
+                           "is_subtask": True, "release_mode": "shared"},
+                    u543: {"project": "frontend/web-v1", "project_id": 10, "iid": 543, "repo": str(self.repo),
+                           "is_subtask": True, "release_mode": "independent"},
+                },
+                "closed_origins": {
+                    u544: {"project": "frontend/web-v1", "project_id": 10, "iid": 544, "repo": str(self.repo),
+                           "is_subtask": True, "release_mode": "independent"},
+                },
+                "scheduler_sessions": {
+                    "w18:p1": {"last_activity_at": 100.0},
+                    "w18:p4": {"last_activity_at": 200.0},
+                    "w18:p5": {"last_activity_at": 500.0},
+                },
+                "launched_at": {"old-task": 100.0},
+            }
+
+        # 1. 默认配置（max_idle_schedulers_per_repo = 0）：关闭全部已完工调度者（p1、p3、p4、p5）
+        state = make_state()
         inbox = INBOX.Inbox(CONFIG, state, run=fake_run, jev=None)
         inbox.now = lambda: 1000.0
+        self.assertEqual(inbox.max_idle_schedulers_per_repo, 0)
 
         # 刚走入口的宽限期内绝不回收
         state["launched_at"]["fresh"] = 950.0
         self.assertEqual(inbox.reap_idle_schedulers(), [])
         self.assertEqual(closed_panes, [])
 
-        # 宽限期过后正常回收：关闭 p1(shared subtask)、p3(closed independent subtask)、p4(较旧多余普通空闲)
         del state["launched_at"]["fresh"]
         reaped = inbox.reap_idle_schedulers()
         self.assertEqual(
             set(reaped),
+            {"delivery-scheduler-w18-p1", "delivery-scheduler-w18-p3",
+             "delivery-scheduler-w18-p4", "delivery-scheduler-w18-p5"},
+        )
+        self.assertEqual(set(closed_panes), {"w18:p1", "w18:p3", "w18:p4", "w18:p5"})
+        for pid in ("w18:p1", "w18:p4", "w18:p5"):
+            self.assertNotIn(pid, state["scheduler_sessions"])
+
+        # 2. 显式配置 max_idle_schedulers_per_repo = 1：仍兼容保留最近活跃的普通空闲调度者 p5
+        closed_panes.clear()
+        state_keep = make_state()
+        inbox_keep = INBOX.Inbox({**CONFIG, "max_idle_schedulers_per_repo": 1}, state_keep, run=fake_run, jev=None)
+        inbox_keep.now = lambda: 1000.0
+        reaped_keep = inbox_keep.reap_idle_schedulers()
+        self.assertEqual(
+            set(reaped_keep),
             {"delivery-scheduler-w18-p1", "delivery-scheduler-w18-p3", "delivery-scheduler-w18-p4"},
         )
         self.assertEqual(set(closed_panes), {"w18:p1", "w18:p3", "w18:p4"})
-        self.assertNotIn("w18:p1", state["scheduler_sessions"])
-        self.assertNotIn("w18:p4", state["scheduler_sessions"])
-        self.assertIn("w18:p5", state["scheduler_sessions"])
+        self.assertIn("w18:p5", state_keep["scheduler_sessions"])
 
     def test_reap_idle_schedulers_respects_claims_and_last_workspace_pane(self) -> None:
         """占座期内的 pane 与 workspace 最后一个 pane 即使对应已完工子单也绝不关闭。"""
@@ -3338,10 +3356,84 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         with unittest.mock.patch.object(fs, "CLAIMS_PATH", claims_file):
             self.assertEqual(inbox.reap_idle_schedulers(), [])
             self.assertEqual(closed_panes, [])
+            # 占座期内同样跳过 rotate_oversized_idle_schedulers，不误清刚分配的调度者
+            state["scheduler_sessions"] = {"w1:p1": {"started_at": 100.0, "turns": 3, "last_activity_at": 200.0}}
+            self.assertEqual(inbox.rotate_oversized_idle_schedulers(), [])
+
             # 占座过期后，w1:p1 可安全关闭，w2:p1 因是 w2 最后一个窗格仍不关闭
             claims_file.write_text(json.dumps({"w1:p1": 100.0}), encoding="utf-8")
             self.assertEqual(inbox.reap_idle_schedulers(), ["delivery-scheduler-w1-p1"])
             self.assertEqual(closed_panes, ["w1:p1"])
+
+    def test_poll_closes_finished_normal_scheduler_without_spurious_clear_during_grace(self) -> None:
+        """默认 keep=0：启动宽限期内暂缓关闭也暂缓 /clear；宽限期过后直接关闭 tab，不再清脑留空壳。"""
+        index_dir = self.repo / ".hwf" / "tmp"
+        index_dir.mkdir(parents=True, exist_ok=True)
+        (index_dir / "INDEX.md").write_text(
+            "# 调度登记\n\n"
+            "| 任务标识 | 需求摘要 | 调度者 | 状态 |\n"
+            "| --- | --- | --- | --- |\n"
+            "| `frontend-web-v1-701` | #701 | `delivery-scheduler-w18-p70` / `w18:p70` | closed |\n",
+            encoding="utf-8",
+        )
+        agents = [
+            {"name": "delivery-scheduler-w18-p70", "pane_id": "w18:p70", "workspace_id": "w18",
+             "tab_id": "w18:t70", "cwd": str(self.repo), "agent_status": "idle"},
+        ]
+        panes = [
+            {"pane_id": "w18:p70", "workspace_id": "w18", "tab_id": "w18:t70"},
+            {"pane_id": "w18:p0", "workspace_id": "w18", "tab_id": "w18:t0"},
+        ]
+        closed_panes: list[str] = []
+        reset_panes: list[str] = []
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["herdr", "agent", "list"]:
+                alive = [a for a in agents if a["pane_id"] not in closed_panes]
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"agents": alive}}), "")
+            if cmd[:3] == ["herdr", "pane", "list"]:
+                alive = [p for p in panes if p["pane_id"] not in closed_panes]
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"panes": alive}}), "")
+            if cmd[:3] == ["herdr", "pane", "close"]:
+                closed_panes.append(cmd[3])
+                return subprocess.CompletedProcess(cmd, 0, "{}", "")
+            if len(cmd) >= 2 and cmd[1].endswith("reset-session.py"):
+                reset_panes.append(cmd[2])
+                return subprocess.CompletedProcess(cmd, 0, "agy-cleared:1\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "[]", "")
+
+        now_box = [1000.0]
+        state: dict[str, Any] = {
+            "origins": {},
+            "launched_at": {"other-fresh": 950.0},
+            "scheduler_sessions": {
+                "w18:p70": {"started_at": 100.0, "turns": 3, "last_activity_at": 500.0},
+            },
+        }
+        inbox = INBOX.Inbox(CONFIG, state, run=fake_run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.me_id = 1
+        inbox.now = lambda: now_box[0]  # type: ignore[method-assign]
+        with patch.object(inbox, "notify_protocol_change"), \
+             patch.object(inbox, "track_reopened"), \
+             patch.object(inbox, "poll_api", return_value=[]), \
+             patch.object(inbox, "poll_origins", return_value={}), \
+             patch.object(inbox, "orchestrate_split_plans", return_value=0), \
+             patch.object(inbox, "poll_followed"), \
+             patch.object(inbox, "poll_user_items"), \
+             patch.object(inbox, "prune_closed_watched"), \
+             patch.object(inbox, "maybe_clean_tmp"):
+            # 1. 宽限期内：既不关也不白跑 reset-session.py
+            inbox.poll()
+            self.assertEqual(closed_panes, [])
+            self.assertEqual(reset_panes, [])
+
+            # 2. 宽限期结束后：直接关闭 tab，依然不白跑 reset-session.py
+            now_box[0] = 1200.0
+            inbox.poll()
+            self.assertEqual(closed_panes, ["w18:p70"])
+            self.assertEqual(reset_panes, [])
+            self.assertNotIn("w18:p70", state["scheduler_sessions"])
 
     def test_ensure_child_issue_and_comment_send_long_body_via_json_input(self) -> None:
         """回归 #521：创建子单和发表评论必须走 JSON 请求体（--input + Content-Type），避免长描述触发 HTTP/2 ENHANCE_YOUR_CALM。"""

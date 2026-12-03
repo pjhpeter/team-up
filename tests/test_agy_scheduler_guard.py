@@ -270,6 +270,39 @@ class ResetAndStartSchedulerAgyTests(unittest.TestCase):
             payload = json.loads(args[args.index("--settings") + 1])
             self.assertIn(str(repo), payload["trustedWorkspaces"])
 
+    def test_start_scheduler_claims_pane_and_releases_claim_on_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "my-repo"
+            state_dir = Path(tmp) / "state"
+            repo.mkdir()
+            state_dir.mkdir()
+            claims_file = state_dir / "scheduler-claims.json"
+
+            def fake_herdr_ok(*args: str, **_kw: object) -> dict[str, object]:
+                if args[:2] == ("tab", "create"):
+                    return {"result": {"tab": {"tab_id": "w9:t1"}, "root_pane": {"pane_id": "w9:p1"}}}
+                return {"result": {}}
+
+            with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir)}), \
+                 patch.object(START, "resolve_scheduler_launch", return_value=("agy", ["--model", "m"])), \
+                 patch.object(START, "herdr", side_effect=fake_herdr_ok):
+                name = START.start(str(repo), "", "", "run task")
+            self.assertEqual(name, "delivery-scheduler-w9-p1")
+            self.assertIn("w9:p1", json.loads(claims_file.read_text(encoding="utf-8")))
+
+            def fake_herdr_fail(*args: str, **_kw: object) -> dict[str, object]:
+                if args[:2] == ("tab", "create"):
+                    return {"result": {"tab": {"tab_id": "w9:t2"}, "root_pane": {"pane_id": "w9:p2"}}}
+                raise RuntimeError("boom")
+
+            with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir)}), \
+                 patch.object(START, "resolve_scheduler_launch", return_value=("agy", ["--model", "m"])), \
+                 patch.object(START, "herdr", side_effect=fake_herdr_fail), \
+                 patch.object(START.subprocess, "run"):
+                with self.assertRaises(RuntimeError):
+                    START.start(str(repo), "", "", "run task")
+            self.assertNotIn("w9:p2", json.loads(claims_file.read_text(encoding="utf-8")))
+
 
 if __name__ == "__main__":
     unittest.main()

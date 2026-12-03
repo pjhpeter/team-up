@@ -27,6 +27,12 @@ _RC = importlib.util.module_from_spec(_RC_SPEC)
 sys.modules.setdefault("hwf_role_config", _RC)
 _RC_SPEC.loader.exec_module(_RC)
 
+_FS_SPEC = importlib.util.spec_from_file_location("hwf_find_scheduler", Path(__file__).with_name("find-scheduler.py"))
+assert _FS_SPEC is not None and _FS_SPEC.loader is not None
+_FS = importlib.util.module_from_spec(_FS_SPEC)
+sys.modules.setdefault("hwf_find_scheduler", _FS)
+_FS_SPEC.loader.exec_module(_FS)
+
 HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
 HERDR = os.environ.get("HERDR_DISCOVERY_BIN") or os.environ.get("HERDR_BIN_PATH") or "herdr"
 START_TIMEOUT_MS = 90000
@@ -96,6 +102,8 @@ def start(repo: str, model: str, thinking: str, prompt: str) -> str:
     tab, pane = created["tab"]["tab_id"], created["root_pane"]["pane_id"]
     name = f"delivery-scheduler-{handle(pane)}"
     try:
+        # 新建调度者尚未写入 INDEX 前先写占座，避免收件箱回收机制（尤其保留上限为 0 时）误关刚起的 tab。
+        _FS.claim_pane(pane)
         if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", name):
             raise RuntimeError(f"registration name too long or invalid: {name}")
         for attempt in range(SHELL_RETRIES):
@@ -114,6 +122,10 @@ def start(repo: str, model: str, thinking: str, prompt: str) -> str:
         return name
     except (RuntimeError, ValueError, KeyError, OSError, subprocess.SubprocessError):
         subprocess.run([HERDR, "tab", "close", tab], capture_output=True, timeout=10, check=False)
+        try:
+            _FS.release_claim(pane)
+        except OSError:
+            pass
         raise
 
 

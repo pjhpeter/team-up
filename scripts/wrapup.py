@@ -873,6 +873,7 @@ def write_index_status(repo: str, task: str, scheduler: str, status: str) -> Non
 # ---------- 主流程 ----------
 
 def wrapup(opts: argparse.Namespace) -> int:
+    started_at = time.time()
     repo = os.path.realpath(opts.repo)
     issue = parse_issue(opts.issue)
     if not opts.status.strip().lower().startswith(_FS.TERMINAL_STATUS):
@@ -1009,6 +1010,15 @@ def wrapup(opts: argparse.Namespace) -> int:
         return 1
     write_index_status(repo, opts.task, scheduler, opts.status)
     state_synced = update_state_top_closed(repo, opts.task, opts.status)
+    if not siblings:
+        # 仅释放本次收尾开始前的旧占座，让短任务收尾关单后无需苦等 10 分钟占座 TTL 即可被自动关闭 tab。
+        scheduler_panes = {p for p in (os.environ.get("HERDR_PANE_ID"),) if p}
+        scheduler_panes |= {str(a.get("pane_id")) for a in agents if a.get("name") == scheduler and a.get("pane_id")}
+        for spane in scheduler_panes:
+            try:
+                _FS.release_claim(spane, only_before=started_at)
+            except OSError:
+                pass
     suffix = "（已同步更新 STATE.md 顶部状态）" if state_synced else ""
     print(f"7. INDEX 已改为：{opts.status}{suffix}")
     return 0

@@ -257,6 +257,17 @@ class ClaimTests(CleanRepo):
         self.assertFalse(DISCOVERY.CLAIMS_PATH.exists())
         self.assertEqual(run_cli(fake_herdr([candidate()]))[1], "w9:p2")
 
+    def test_claim_pane_and_release_claim_respect_only_before(self) -> None:
+        now = DISCOVERY.time.time()
+        DISCOVERY.claim_pane("w9:p7", now=now - 20)
+        self.assertIn("w9:p7", json.loads(DISCOVERY.CLAIMS_PATH.read_text()))
+        # only_before 早于已记录占座时不得误删并发新入口占座
+        self.assertFalse(DISCOVERY.release_claim("w9:p7", only_before=now - 30))
+        self.assertIn("w9:p7", json.loads(DISCOVERY.CLAIMS_PATH.read_text()))
+        # only_before 不早于旧占座时准确释放
+        self.assertTrue(DISCOVERY.release_claim("w9:p7", only_before=now - 10))
+        self.assertNotIn("w9:p7", json.loads(DISCOVERY.CLAIMS_PATH.read_text()))
+
 
 class OriginBindingTests(CleanRepo):
     ORIGIN = "https://git.example/frontend/web-v1/-/work_items/7"

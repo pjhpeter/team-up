@@ -78,7 +78,8 @@ CLEAN_TMP = Path(__file__).resolve().with_name("clean-tmp.py")
 TASK_RECORD = Path(__file__).resolve().with_name("task-record.py")
 DEFAULT_MAX_ACTIVE_SUBTASKS = 2
 SUBTASK_FAIL_ESCALATE_THRESHOLD = 2
-DEFAULT_MAX_IDLE_SCHEDULERS_PER_REPO = 1
+# 任务结束收尾并关单后默认不保留空转调度者 tab；确需按仓常驻复用时可在 gitlab-inbox.local.json 显式配置。
+DEFAULT_MAX_IDLE_SCHEDULERS_PER_REPO = 0
 REAP_LAUNCH_GRACE_S = 120
 SCHEDULER_MAX_TURNS = 12
 SCHEDULER_MAX_DISPATCHES = 8
@@ -679,8 +680,9 @@ class Inbox:
 
     @staticmethod
     def _active_claimed_panes(fs: Any, now: float) -> set[str]:
-        """读取 find-scheduler.py 仍在占座期内的 pane id，避免回收刚被入口选中的调度者。"""
-        claims_path = getattr(fs, "CLAIMS_PATH", None)
+        """读取 find-scheduler.py 仍在占座期内的 pane id，避免回收刚被入口选中或刚启动的调度者。"""
+        claims_fn = getattr(fs, "claims_path", None)
+        claims_path = claims_fn() if callable(claims_fn) else getattr(fs, "CLAIMS_PATH", None)
         ttl_s = float(getattr(fs, "CLAIM_TTL_S", 600))
         if not claims_path or not Path(claims_path).is_file():
             return set()
@@ -724,19 +726,24 @@ class Inbox:
                     tasks.add(f"{project.replace('/', '-')}-{child_iid}")
         return tasks
 
+    def _in_reap_launch_grace(self, now: float) -> bool:
+        for ts in (self.state.get("launched_at") or {}).values():
+            try:
+                if 0 <= now - float(ts) < REAP_LAUNCH_GRACE_S:
+                    return True
+            except (TypeError, ValueError):
+                continue
+        return False
+
     def reap_idle_schedulers(self) -> list[str]:
-        """自动关闭已完工的空闲子调度窗格，并按仓库上限回收多余的空闲普通调度者。
+        """自动关闭已完工的空闲调度者窗格（含子单与普通单；默认每仓保留 0 个，关闭单窗格 tab）。
 
         安全护栏：近期刚走入口（launch 宽限期）、仍在占座期、名下有未收尾任务或活跃成员/后台锁、
         所在 tab 含其他窗格、或是 workspace 最后一个窗格时一律跳过，绝不误关。
         """
         now = float(self.now())
-        for ts in (self.state.get("launched_at") or {}).values():
-            try:
-                if 0 <= now - float(ts) < REAP_LAUNCH_GRACE_S:
-                    return []
-            except (TypeError, ValueError):
-                continue
+        if self._in_reap_launch_grace(now):
+            return []
 
         agents_res = self._exec(["herdr", "agent", "list"])
         if agents_res.returncode != 0 or not agents_res.stdout.strip():
@@ -826,8 +833,9 @@ class Inbox:
                 ),
             )
             surplus = ordered[:-keep] if keep > 0 else ordered
+            reason_kind = "surplus" if keep > 0 else "finished"
             for agent, last_task in surplus:
-                close_plan.append((agent, "surplus", last_task))
+                close_plan.append((agent, reason_kind, last_task))
 
         if not close_plan:
             return []
@@ -905,11 +913,12 @@ class Inbox:
             return []
         fs = find_scheduler_module()
         busy_names = self._busy_scheduler_names(agents, fs)
+        claimed = self._active_claimed_panes(fs, now)
         rotated: list[str] = []
         for agent, reason in candidates:
             name = str(agent["name"])
             pane = str(agent["pane_id"])
-            if name in busy_names:
+            if pane in claimed or name in busy_names:
                 continue
             if self._scheduler_has_active_members(name, pane, agents):
                 log(f"skip rotating scheduler {name} ({pane}): active member or background wait still running")
@@ -3353,7 +3362,9 @@ class Inbox:
         self.poll_user_items()
         self.prune_closed_watched(time.time())
         self.reap_idle_schedulers()
-        self.rotate_oversized_idle_schedulers()
+        # 默认不留空闲调度者（keep=0）时，启动宽限期内暂缓轮转，避免马上要关闭的空闲 tab 被白白 /clear。
+        if not (self.max_idle_schedulers_per_repo == 0 and self._in_reap_launch_grace(float(self.now()))):
+            self.rotate_oversized_idle_schedulers()
         self.auto_clear_long_schedulers()
         self.maybe_clean_tmp(time.time())
 

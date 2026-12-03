@@ -97,6 +97,65 @@ class SecretaryTest(unittest.TestCase):
     def forwarded(self) -> list[dict]:
         return self.w.sent[1:]
 
+    def poll_bridge_and_secretary(self) -> None:
+        watched = self.sec.watched()
+        snapshot = self.b.gitlab_poll_snapshot(watched)
+        self.b.poll_gitlab(snapshot, watched)
+        self.sec.poll(snapshot=snapshot, watched=watched)
+
+    def test_shared_round_batches_status_and_reads_one_note_page_per_changed_issue(self) -> None:
+        self.state["group_chats"].append("oc_group")
+        self.state["threads"]["om_7"] = {"project": "frontend/web-v1", "iid": 7, "chat_id": "oc_group",
+                                          "last_note": 70}
+        self.w.agent_note(7, "@pengjh 已完成分析。\n<!-- hwf-kind:answer -->")
+        self.w.reads.clear()
+        self.poll_bridge_and_secretary()
+        self.assertEqual(len(self.w.reads), 2)
+        self.assertIn("/issues?state=all&per_page=100&iids[]=7", self.w.reads[0])
+        self.assertIn("/issues/7/notes?sort=desc&order_by=created_at&per_page=20&page=1", self.w.reads[1])
+        self.assertIn("已完成分析", self.w.replies[-1]["text"])
+        self.assertIn("已完成分析", self.forwarded()[-1]["text"])
+        self.w.reads.clear()
+        self.poll_bridge_and_secretary()
+        self.assertEqual(len(self.w.reads), 1)
+        self.assertIn("&iids[]=7", self.w.reads[0])
+
+    def test_paused_and_standby_issues_only_refresh_status_in_background(self) -> None:
+        url8 = "https://git.example.com/frontend/web-v1/-/issues/8"
+        self.w.issues[8] = {"iid": 8, "title": "待开工", "state": "opened", "notes": []}
+        self.sec.state["patrol_paused"][URL7] = {}
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {URL7: {"project": "frontend/web-v1", "iid": 7}},
+            "watched_issues": {url8: {"project": "frontend/web-v1", "iid": 8, "status": "standby"}},
+        }))
+        self.w.agent_note(7, "@pengjh 暂停期间的消息")
+        self.w.agent_note(8, "@pengjh 未启动")
+        self.w.reads.clear()
+        self.poll_bridge_and_secretary()
+        self.assertEqual(len(self.w.reads), 1)
+        self.assertIn("&iids[]=7&iids[]=8", self.w.reads[0])
+        self.assertEqual(self.forwarded(), [])
+        self.w.issues[8]["state"] = "closed"
+        self.poll_bridge_and_secretary()
+        self.assertNotIn(url8, self.sec.state["issues"])
+        self.assertFalse(any("/notes?" in path for path in self.w.reads))
+
+    def test_shared_round_catches_up_multiple_pages_once_for_both_consumers(self) -> None:
+        self.state["group_chats"].append("oc_group")
+        self.state["threads"]["om_7"] = {"project": "frontend/web-v1", "iid": 7, "chat_id": "oc_group",
+                                          "last_note": 70}
+        for i in range(23):
+            self.w.agent_note(7, f"@pengjh 第 {i} 条\n<!-- hwf-kind:answer -->")
+        groups_before = len(self.w.replies)
+        self.w.reads.clear()
+        self.poll_bridge_and_secretary()
+        note_pages = [path for path in self.w.reads if "/notes?" in path]
+        self.assertEqual([path.rsplit("=", 1)[-1] for path in note_pages], ["1", "2"])
+        self.assertEqual(len(self.w.replies) - groups_before, 23)
+        self.assertEqual(len(self.forwarded()), 23)
+        self.assertIn("第 0 条", self.forwarded()[0]["text"])
+        self.assertIn("第 22 条", self.forwarded()[-1]["text"])
+
     def test_record_without_watermark_does_not_stop_forwarding(self) -> None:
         # 外部登记只带身份时按第一次看到处理：不回放旧评论，也不能让整轮巡检崩掉。
         self.state["secretary"]["issues"][URL7] = {"project": "frontend/web-v1", "iid": 7, "title": "x"}
@@ -602,10 +661,11 @@ class SecretaryTest(unittest.TestCase):
     def test_dropped_issue_is_kept_when_notes_cannot_be_read(self) -> None:
         self.w.agent_note(7, "交付收尾")
         (self.home / "state/gitlab-inbox.json").write_text(json.dumps({"origins": {}}))
-        with unittest.mock.patch.object(self.sec, "notes_of", side_effect=FB.BridgeError("timeout")):
-            with self.assertRaises(FB.BridgeError):
-                self.sec.poll()
+        self.w.note_errors[7] = "HTTP 502"
+        with self.assertRaises(FB.BridgeError):
+            self.sec.poll()
         self.assertIn(URL7, self.state["secretary"]["issues"])
+        self.w.note_errors.clear()
         self.sec.poll()
         self.assertIn("交付收尾", self.forwarded()[-1]["text"])
         self.assertEqual(self.state["secretary"]["issues"], {})
@@ -1175,16 +1235,10 @@ class SecretaryTest(unittest.TestCase):
         }))
         self.state["secretary"]["announced"][url557] = "user-todo:557"
         self.w.agent_note(557, "@pengjh 正常单结论。\n<!-- hwf-kind:answer -->")
-        orig_notes_of = self.sec.notes_of
-
-        def flaky_notes_of(w: dict) -> list[dict]:
-            if int(w["iid"]) == 7:
-                raise FB.BridgeError("glab api 失败：403 Forbidden (HTTP 403)")
-            return orig_notes_of(w)
-
-        with unittest.mock.patch.object(self.sec, "notes_of", side_effect=flaky_notes_of):
-            with self.assertRaises(FB.BridgeError):
-                self.sec.poll()
+        self.w.agent_note(7, "这条评论暂时读不到")
+        self.w.note_errors[7] = "403 Forbidden (HTTP 403)"
+        with self.assertRaises(FB.BridgeError):
+            self.sec.poll()
 
         self.assertIn(URL7, self.state["secretary"]["issues"])
         self.assertTrue(any("#557" in m["text"] and "正常单结论" in m["text"] for m in self.forwarded()))

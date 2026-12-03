@@ -206,17 +206,19 @@ def task_in_delivery_mode(repo: str, task: str | None) -> bool:
 STATUS_WORDS = {"working": "正在干活", "idle": "空闲", "done": "空闲",
                 "blocked": "卡在确认界面（需要到电脑上处理）", "unknown": "状态无法判断"}
 # 参与 issue 按 updated_after 增量查询；往回多看一段，抵消本机与 GitLab 的时钟差，重复的评论靠 forwarded 去重。
-FOLLOW_OVERLAP_S = 300
+FOLLOW_OVERLAP_S = 90
+REOPEN_POLL_INTERVAL_S = 300
+REOPEN_OVERLAP_S = 300
 FOLLOWED_CAP = 100  # 用户 @ 过本账号的非发起 issue，一次 iids[] 查询能装下的量
 FOLLOWED_CLOSED_RETENTION_S = 7 * 86400  # 已关闭满 7 天的跟进 issue 自动移出 followed，再次 @ 时会自动接回
 FOLLOWED_PRUNE_INTERVAL_S = 3600  # 低频批量巡检久未更新的已关跟进单
-WATCHED_PRUNE_INTERVAL_S = 60  # 每分钟批量核对非发起 watched_issues，关闭后立刻停推秘书巡检
+WATCHED_PRUNE_INTERVAL_S = 600  # 秘书自己批量检测关单，收件箱只需低频清理。
 CLEAN_TMP_INTERVAL_S = 86400  # 每天低频触发一次 clean-tmp.py，回收过期 tmp 目录与干净/纯缓存卡死的旧 worktree
 CLEAN_TMP_TIMEOUT_S = 120
 MAX_IDLE_SCHEDULER_SESSION_BYTES = 30 * 1024 * 1024  # 完全空闲且无在途任务的调度者会话超过 30MB 时自动轮换
 CLOSED_CAP = 200  # 已关闭的发起 issue 只为“用户重开后接着跟踪”保留，留最近的即可。
 CLOSED_ORIGIN_RETENTION_S = 14 * 86400  # 关闭满 14 天的发起 issue 自动移出重开巡检；之后若重开并 @机器人 仍可接回
-CLOSED_ORIGIN_QUERY_BATCH = 40  # 单次 iids[] 批量上限，防止超长 URL 引发 414 或超时
+CLOSED_ORIGIN_QUERY_BATCH = GP.ISSUE_BATCH_SIZE  # 单次 iids[] 批量上限，防止超长 URL 引发 414 或超时
 # 发起 issue 描述里指定调度者参数的行：`/model jc-gpt/gpt-6.1-sol`、`/thinking high`（2026-10-22 用户指示）。
 PARAM_LINE = re.compile(r"^\s*/(model|thinking)\s+(\S+)\s*$", re.IGNORECASE)
 # 卡住界面的单选题：选项行是「编号.」或「○ ●」开头，光标行前有「❯」等标记；外框「│」先去掉。
@@ -271,7 +273,7 @@ def log(message: str) -> None:
 
 
 class Inbox:
-    def __init__(self, config: Mapping[str, Any], state: dict[str, Any], run: Runner = subprocess.run,
+    def __init__(self, config: Mapping[str, Any], state: dict[str, Any], run: GP.Runner = subprocess.run,
                  *, jev: Optional[JC.JevClient] = None):
         self.host: str = config["host"]
         self.allowed = set(config["allowed_users"])
@@ -340,6 +342,7 @@ class Inbox:
         *,
         env: Mapping[str, str] | None = None,
         payload: Mapping[str, Any] | None = None,
+        polling: bool = False,
     ) -> Any:
         argv = ["glab", "api", "--hostname", self.host, "-X", method, path]
         if payload is not None:
@@ -364,6 +367,7 @@ class Inbox:
                 run=self.run,
                 timeout=CMD_TIMEOUT_S,
                 env=env,
+                polling=polling,
                 sleep_fn=self.sleep,
                 log_fn=log,
             )
@@ -371,6 +375,9 @@ class Inbox:
             detail = (result.stderr or result.stdout).strip()
             raise InboxError(f"glab api {method} {path} failed: {detail}")
         return json.loads(result.stdout) if result.stdout.strip() else None
+
+    def poll_api(self, path: str, *, env: Mapping[str, str] | None = None) -> Any:
+        return self.api(path, env=env, polling=True)
 
     def _user_token(self) -> str:
         """按需读取本人只读 GitLab token，仅用于 GET 拉取指派/提及本人的 issue，绝不改本人待办状态。"""
@@ -1651,10 +1658,10 @@ class Inbox:
         if not self.dynamic_projects:
             for project, repo in self.projects.items():
                 base = f"projects/{quote(project, safe='')}/issues?scope=all&updated_after={after}&per_page=100"
-                issues = list(self.api(f"{base}&author_username={self.me}"))
+                issues = list(self.poll_api(f"{base}&author_username={self.me}"))
                 iids = [f["iid"] for f in self.state["followed"].values() if f["project"] == project]
                 if iids:
-                    issues += self.api(base + "".join(f"&iids[]={iid}" for iid in iids))
+                    issues += self.poll_api(base + "".join(f"&iids[]={iid}" for iid in iids))
                 seen: set[str] = set()
                 for issue in issues:
                     url = issue["web_url"]
@@ -1672,7 +1679,7 @@ class Inbox:
                         log(f"evicted closed followed issue: {url}")
         else:
             seen: set[str] = set()
-            issues = list(self.api(f"issues?scope=all&updated_after={after}&author_username={self.me}&per_page=100") or [])
+            issues = list(self.poll_api(f"issues?scope=all&updated_after={after}&author_username={self.me}&per_page=100") or [])
             by_proj: dict[str, list[int]] = {}
             for meta in self.state["followed"].values():
                 if isinstance(meta, dict) and meta.get("project") and meta.get("iid") is not None:
@@ -1681,7 +1688,7 @@ class Inbox:
                 if not self.is_project_allowed(project):
                     continue
                 base = f"projects/{quote(project, safe='')}/issues?scope=all&updated_after={after}&per_page=100"
-                issues += self.api(base + "".join(f"&iids[]={iid}" for iid in sorted(set(iids)))) or []
+                issues += self.poll_api(base + "".join(f"&iids[]={iid}" for iid in sorted(set(iids)))) or []
             for issue in issues:
                 url = GP.canon_issue_url(str(issue.get("web_url") or ""))
                 if not url or url in seen or url in self.state["origins"]:
@@ -1751,7 +1758,7 @@ class Inbox:
                 f"projects/{quote(project, safe='')}/issues?state=closed&per_page=100"
                 + "".join(f"&iids[]={iid}" for iid in sorted(entries))
             )
-            closed_issues = self.api(query)
+            closed_issues = self.poll_api(query)
             if not isinstance(closed_issues, list):
                 continue
             for issue in closed_issues:
@@ -1827,7 +1834,7 @@ class Inbox:
                     + "".join(f"&iids[]={iid}" for iid in batch)
                 )
                 try:
-                    found_issues = self.api(query)
+                    found_issues = self.poll_api(query)
                 except InboxError as exc:
                     if GP.is_gitlab_not_found_error(exc):
                         for iid in batch:
@@ -1863,7 +1870,7 @@ class Inbox:
                     if missing_iid in seen_iids:
                         continue
                     try:
-                        info = self.api(f"projects/{pid}/issues/{missing_iid}")
+                        info = self.poll_api(f"projects/{pid}/issues/{missing_iid}")
                     except InboxError as exc:
                         if GP.is_gitlab_not_found_error(exc):
                             evicted.extend(
@@ -1893,14 +1900,16 @@ class Inbox:
     def poll_followed_issue(
         self, url: str, repo: str, issue: Mapping[str, Any], floor: float, *, project: str = ""
     ) -> bool:
-        notes = self.api(f"projects/{issue['project_id']}/issues/{issue['iid']}/notes?sort=desc&per_page=100")
+        processed = self.state.setdefault("follow_processed", {})
+        updated_at = issue.get("updated_at")
+        if updated_at and processed.get(url) == updated_at:
+            return True
+        notes = self.poll_api(f"projects/{issue['project_id']}/issues/{issue['iid']}/notes?sort=desc&per_page=100")
         fresh = sorted((n for n in notes
                         if not n.get("system") and n["author"]["username"] in self.allowed
                         and n["id"] not in self.state["forwarded"] and parse_time(n["created_at"]) >= floor),
                        key=lambda n: n["id"])
-        if not fresh:
-            return True
-        if not repo and project:
+        if fresh and not repo and project:
             repo = self.ensure_repo(project)
             if not repo:
                 log(f"skip followed issue {url}: failed to resolve or clone local repo for {project}")
@@ -1913,6 +1922,11 @@ class Inbox:
                 return False
             self.remember(note["id"])
             save_state(self.state)
+        if updated_at:
+            processed.pop(url, None)
+            processed[url] = updated_at
+            if len(processed) > FORWARDED_CAP:
+                del processed[next(iter(processed))]
         return True
 
     def prune_closed_origins(self, now: float) -> None:
@@ -1945,7 +1959,7 @@ class Inbox:
             for idx in range(0, len(all_iids), CLOSED_ORIGIN_QUERY_BATCH):
                 chunk = all_iids[idx : idx + CLOSED_ORIGIN_QUERY_BATCH]
                 try:
-                    rows = self.api(
+                    rows = self.poll_api(
                         f"projects/{quote(project, safe='')}/issues?state=closed&per_page=100"
                         + "".join(f"&iids[]={iid}" for iid in chunk)
                     ) or []
@@ -1994,22 +2008,18 @@ class Inbox:
     def track_reopened(self) -> None:
         """把被用户重新打开的发起 issue 接回跟踪（关闭时移到 closed_origins 保留水位）。"""
         now = time.time()
+        last_check = self.state.get("last_reopen_poll")
+        if last_check is not None and now - last_check < REOPEN_POLL_INTERVAL_S:
+            return
+        self.state["last_reopen_poll"] = now
         self.prune_closed_origins(now)
         if not self.dynamic_projects:
             for project, repo in self.projects.items():
-                issues = self.api(f"projects/{quote(project, safe='')}/issues?state=opened&assignee_username={self.me}"
+                issues = self.poll_api(f"projects/{quote(project, safe='')}/issues?state=opened&assignee_username={self.me}"
                                   f"&labels={quote(self.label)}&per_page=100")
                 for issue in issues:
                     url = issue["web_url"]
-                    if url in self.state["origins"]:
-                        continue
-                    origin = self.state["closed_origins"].pop(url, None)
-                    if origin is None:
-                        continue  # 不是关闭过的发起 issue：新指派交给指派待办处理。
-                    origin.pop("closed_at", None)
-                    self.state["origins"][url] = origin
-                    save_state(self.state)
-                    log(f"origin reopened by user: {url}")
+                    self.restore_reopened_origin(url)
             return
         by_proj: dict[str, list[int]] = {}
         for url, origin in self.state["closed_origins"].items():
@@ -2027,7 +2037,7 @@ class Inbox:
         since = self.state.get("reopen_since")
         after_param = ""
         if isinstance(since, (int, float)) and since > 0:
-            after_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(max(0.0, float(since) - FOLLOW_OVERLAP_S)))
+            after_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(max(0.0, float(since) - REOPEN_OVERLAP_S)))
             after_param = f"&updated_after={quote(after_iso)}"
         for project, iids in by_proj.items():
             if not self.is_project_allowed(project):
@@ -2035,28 +2045,41 @@ class Inbox:
             unique_iids = sorted(set(iids))
             for idx in range(0, len(unique_iids), CLOSED_ORIGIN_QUERY_BATCH):
                 chunk = unique_iids[idx : idx + CLOSED_ORIGIN_QUERY_BATCH]
-                issues = self.api(
+                issues = self.poll_api(
                     f"projects/{quote(project, safe='')}/issues?state=opened&per_page=100{after_param}"
                     + "".join(f"&iids[]={iid}" for iid in chunk)
                 ) or []
                 for issue in issues:
                     url = GP.canon_issue_url(str(issue.get("web_url") or ""))
-                    if not url or url in self.state["origins"]:
-                        continue
-                    origin = self.state["closed_origins"].pop(url, None)
-                    if origin is None:
-                        continue
-                    origin.pop("closed_at", None)
-                    self.state["origins"][url] = origin
-                    save_state(self.state)
-                    log(f"origin reopened by user: {url}")
+                    self.restore_reopened_origin(url)
         self.state["reopen_since"] = now
         save_state(self.state)
 
-    def poll_origin(self, url: str, origin: dict[str, Any]) -> None:
+    def restore_reopened_origin(self, url: str) -> None:
+        if not url or url in self.state["origins"]:
+            return
+        origin = self.state["closed_origins"].pop(url, None)
+        if origin is None:
+            return
+        origin.pop("closed_at", None)
+        self.state["origins"][url] = origin
+        save_state(self.state)
+        log(f"origin reopened by user: {url}")
+
+    def poll_origins(self) -> None:
+        origins = list(self.state["origins"].items())
+        issues = GP.batch_issues(
+            self.poll_api, ((str(origin["project_id"]), origin["iid"]) for _, origin in origins),
+        )
+        for url, origin in origins:
+            self.poll_origin(url, origin, issues.get((str(origin["project_id"]), origin["iid"])))
+
+    def poll_origin(self, url: str, origin: dict[str, Any], issue: dict[str, Any] | None = None) -> None:
         base = f"projects/{origin['project_id']}/issues/{origin['iid']}"
         try:
-            issue = self.api(base)
+            if issue is None:
+                # 批量缺席时复核单条 404，再清理本地的跟踪记录。
+                issue = self.poll_api(base)
         except InboxError as exc:
             if GP.is_gitlab_not_found_error(exc):
                 canon_url = GP.canon_issue_url(url)
@@ -2069,6 +2092,8 @@ class Inbox:
                 log(f"origin missing (404), evicted from tracking: {url}")
                 return
             raise
+        if issue is None:
+            raise InboxError(f"empty GitLab issue response: {base}")
         self.labels_seen[url] = list(issue.get("labels") or [])
         # 调度者自行收到用户开工确认后会在 STATE.md / notes.jsonl 切入交付；同步滞后的 CHAT 模式，避免后续转发或关单沿用对话提示。
         if origin.get("mode") == CHAT and task_in_delivery_mode(origin["repo"], default_task_id(origin)):
@@ -2077,17 +2102,23 @@ class Inbox:
             log(f"origin mode synced chat -> deliver from local STATE: {url}")
         # 先处理新评论再看是否关闭：GitLab「评论并关闭」会同时产生评论和关闭，先关会丢掉这条评论
         # （例如 `/new`）。评论没处理完就不做关闭收尾，下一轮接着来，调度者在此期间保持占用。
-        notes = self.api(f"{base}/notes?sort=desc&per_page=100")
+        stamp = GP.issue_stamp(issue, with_state=False)
+        notes = []
+        if origin.get("note_stamp") != stamp or origin.get("note_retry"):
+            notes = GP.notes_since(self.poll_api, base, origin["last_note_id"])
         fresh = sorted((n for n in notes if n["id"] > origin["last_note_id"]), key=lambda n: n["id"])
         for note in fresh:
             wanted = (not note.get("system") and note["author"]["username"] in self.allowed
                       and note["id"] not in self.state["forwarded"])
             if wanted:
+                origin["note_retry"] = True
                 if not self.handle_note(url, origin["repo"], note, origin):
                     return  # 水位停在这里，下一轮从这条继续。
                 self.remember(note["id"])
             origin["last_note_id"] = note["id"]
             save_state(self.state)
+        origin["note_stamp"] = stamp
+        origin.pop("note_retry", None)
         if issue.get("state") != "opened":
             self.clear_stage_labels(url, origin, issue.get("labels"))
             # 关闭是平台状态，不是交付结论；若 INDEX 已由 wrapup.py 置为终态则静默迁入 closed_origins，避免重复唤醒调度者。
@@ -2292,8 +2323,10 @@ class Inbox:
         env = {**os.environ, "GITLAB_TOKEN": user_token}
         changed = False
         try:
-            todos = self.api("todos?state=pending&type=Issue&per_page=100", env=env) or []
+            todos = self.poll_api("todos?state=pending&type=Issue&per_page=100", env=env) or []
         except InboxError as exc:
+            if PB.is_transient_network_error(exc):
+                raise
             log(f"poll user todos failed: {exc}")
             todos = []
         origins_canon = {GP.canon_issue_url(u) for u in self.state["origins"]}
@@ -2358,7 +2391,7 @@ class Inbox:
             ok_all = True
             for user in sorted(self.allowed):
                 try:
-                    issues = self.api(
+                    issues = self.poll_api(
                         f"issues?scope=all&state=opened&assignee_username={quote(user)}"
                         f"&updated_after={quote(assigned_since)}&per_page=100",
                         env=env,
@@ -3265,7 +3298,7 @@ class Inbox:
         self.notify_protocol_change()
         # 先接回重开的发起 issue：同一轮里的 @ 待办（如 `/new @本账号`）才会按发起 issue 处理。
         self.track_reopened()
-        todos = self.api("todos?state=pending&type=Issue&per_page=100")
+        todos = self.poll_api("todos?state=pending&type=Issue&per_page=100")
         for todo in todos:
             actor = todo["author"]["username"]
             project = todo["project"]["path_with_namespace"]
@@ -3277,12 +3310,13 @@ class Inbox:
             if not relevant:
                 continue  # 非范围项目或自指派：不处理也不标记，留给人看。
             action = todo["action_name"]
+            if (todo.get("target") or {}).get("state") == "opened":
+                self.restore_reopened_origin(GP.canon_issue_url(todo["target_url"]))
             if action == "assigned":
                 self.handle_assignment(todo)
             elif action in ("mentioned", "directly_addressed"):
                 self.handle_mention(todo)
-        for url, origin in list(self.state["origins"].items()):
-            self.poll_origin(url, origin)
+        self.poll_origins()
         self.orchestrate_split_plans()
         self.poll_followed()
         self.poll_user_items()
@@ -3473,6 +3507,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     tracker = PollFailureTracker()
     base_interval = int(config.get("interval_seconds", 60))
     while True:
+        round_started = time.monotonic()
         poll_ok = False
         try:
             inbox.poll()
@@ -3500,7 +3535,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 scout.tick_in_background()  # 主动接活（observe 档）仅在收件箱连通轮次后台触发
             if retro is not None:
                 retro.tick_in_background()  # 周期复盘（周二/周五 12:00）在连通轮次后台触发
-        time.sleep(compute_poll_backoff(base_interval, tracker.consecutive_failures))
+        wait_s = compute_poll_backoff(base_interval, tracker.consecutive_failures)
+        # 正常轮次按开始时间对齐，避免每轮请求耗时累加到 60 秒间隔上。
+        elapsed = time.monotonic() - round_started if poll_ok else 0.0
+        time.sleep(max(0.0, wait_s - elapsed))
 
 
 def start_scout(config: Mapping[str, Any]) -> Any:

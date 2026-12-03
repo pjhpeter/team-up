@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 from urllib.parse import quote, urlsplit
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
@@ -20,7 +20,7 @@ import poll_backoff as PB
 Runner = Callable[..., "subprocess.CompletedProcess[Any]"]
 
 ISSUE_PATH_RE = re.compile(r"^/(.+)/-/(?:issues|work_items)/([1-9]\d*)/?$")
-PROJECT_CACHE_TTL_S = 600.0
+PROJECT_CACHE_TTL_S = 3600.0
 GITLAB_RETRY_DELAYS_S: tuple[float, ...] = (3.0, 8.0, 15.0)
 _IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "PUT", "DELETE"})
 _GITLAB_NOT_FOUND_RE = re.compile(
@@ -61,6 +61,7 @@ def run_glab_api(
     text: bool = True,
     retry_delays: Sequence[float] = GITLAB_RETRY_DELAYS_S,
     sleep_fn: Callable[[float], None] = time.sleep,
+    polling: bool = False,
     log_fn: Optional[Callable[[str], None]] = None,
 ) -> subprocess.CompletedProcess[Any]:
     """统一执行 glab api，并在内网 DNS/TLS/网关瞬断时自动按退避阶梯短重试（默认 3s -> 8s -> 15s）。"""
@@ -72,7 +73,8 @@ def run_glab_api(
         kw["env"] = dict(env)
     if cwd is not None:
         kw["cwd"] = str(cwd)
-    delays = tuple(retry_delays)
+    # 常驻读取交给外层退避，写入和关键读取沿用原来的重试。
+    delays = () if polling and method.upper() == "GET" else tuple(retry_delays)
     max_attempts = len(delays) + 1
     for attempt in range(1, max_attempts + 1):
         try:
@@ -100,6 +102,85 @@ def run_glab_api(
             )
         sleep_fn(delay)
     raise AssertionError("unreachable")
+
+
+IssueRef = tuple[str, int]
+ISSUE_BATCH_SIZE = 40
+NOTE_PAGE_SIZE = 20
+
+
+def batch_issues(api: Callable[[str], Any], refs: Iterable[IssueRef]) -> dict[IssueRef, dict[str, Any]]:
+    """按项目分批读工单，省去每单一次查询并限制 URL 长度。"""
+    by_project: dict[str, set[int]] = {}
+    for project, iid in refs:
+        by_project.setdefault(project, set()).add(iid)
+    found = {}
+    for project, requested in by_project.items():
+        iids = sorted(requested)
+        base = f"projects/{quote(project, safe='')}/issues?state=all&per_page=100"
+        for start in range(0, len(iids), ISSUE_BATCH_SIZE):
+            chunk = iids[start:start + ISSUE_BATCH_SIZE]
+            query = "".join(f"&iids[]={iid}" for iid in chunk)
+            try:
+                rows = api(base + query) or []
+            except Exception as exc:
+                if not is_gitlab_not_found_error(exc):
+                    raise
+                continue
+            if not isinstance(rows, list):
+                raise ValueError(f"invalid issue list for GitLab project {project}")
+            for issue in rows:
+                iid = issue["iid"]
+                if iid in chunk:
+                    found[project, iid] = issue
+    return found
+
+
+def issue_stamp(issue: Mapping[str, Any], *, with_state: bool = True) -> list[Any]:
+    fields = ("updated_at", "user_notes_count", "state") if with_state else ("updated_at", "user_notes_count")
+    return [issue.get(field) for field in fields]
+
+
+def notes_since(api: Callable[[str], Any], base: str, last_note: int | None) -> list[dict[str, Any]]:
+    """有水位时逐页追到已读评论，新关注只取首屏作为起点。"""
+    notes = []
+    page = 1
+    while True:
+        batch = api(f"{base}/notes?sort=desc&order_by=created_at&per_page={NOTE_PAGE_SIZE}&page={page}") or []
+        notes.extend(batch)
+        if last_note is None or len(batch) < NOTE_PAGE_SIZE or any(n["id"] <= last_note for n in batch):
+            return notes
+        page += 1
+
+
+class IssuePoll:
+    """本轮的工单元数据与评论，给多个转发出口共用。"""
+
+    def __init__(
+        self, api: Callable[[str], Any], targets: Iterable[tuple[IssueRef, int | None]],
+    ) -> None:
+        self.api = api
+        self.floors: dict[IssueRef, int | None] = {}
+        for ref, floor in targets:
+            old = self.floors.get(ref)
+            if ref not in self.floors or (floor is not None and (old is None or floor < old)):
+                self.floors[ref] = floor
+        self.issues = batch_issues(api, self.floors)
+        self.notes: dict[IssueRef, list[dict[str, Any]]] = {}
+        self.note_errors: dict[IssueRef, Exception] = {}
+
+    def notes_for(self, ref: IssueRef) -> list[dict[str, Any]]:
+        if ref in self.note_errors:
+            raise self.note_errors[ref]
+        if ref not in self.notes:
+            project, iid = ref
+            base = f"projects/{quote(project, safe='')}/issues/{iid}"
+            try:
+                self.notes[ref] = notes_since(self.api, base, self.floors[ref])
+            except Exception as exc:
+                self.note_errors[ref] = exc
+                raise
+        return self.notes[ref]
 
 
 def parse_remote(url: str) -> tuple[str, str]:
@@ -211,7 +292,10 @@ class ProjectActivityCache:
         try:
             info = fetch_project(f"projects/{quote(project, safe='')}")
             active = isinstance(info, Mapping) and not bool(info.get("archived"))
-        except Exception:
+        except Exception as exc:
+            # 过载或超时无法判断项目状态，不能写入一小时的负缓存。
+            if isinstance(exc, subprocess.TimeoutExpired) or PB.is_transient_network_error(exc):
+                return False
             active = False
         self._cache[project] = (active, now)
         return active

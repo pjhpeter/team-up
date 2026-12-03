@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 SPEC = importlib.util.spec_from_file_location(
     "feishu_bridge", Path(__file__).resolve().parents[1] / "scripts/feishu-bridge.py")
@@ -31,6 +31,8 @@ class World:
             {"id": 70, "body": "很早的评论", "system": False, "author": {"name": "某人"}}]}}
         self.next_note = 100
         self.replies: list[dict] = []   # 飞书回帖
+        self.reads: list[str] = []
+        self.note_errors: dict[int, str] = {}
         self.writes: list[tuple] = []   # GitLab 写操作 (method, path, fields, as_user)
         self.history: dict[str, list] = {}  # chat_id → 聊天记录（补漏用）
         self.unreadable_chats: set[str] = set()
@@ -70,6 +72,8 @@ class World:
         base = path.split("?")[0]
         if method != "GET":
             self.writes.append((method, base, fields, as_user))
+        else:
+            self.reads.append(path)
         if base == "user":
             return ok({"username": "pengjh" if as_user else "pjhagent"})
         if base == "users":
@@ -78,6 +82,17 @@ class World:
             iid = max(self.issues) + 1
             self.issues[iid] = {"iid": iid, "title": fields["title"], "state": "opened", "notes": []}
             return ok({"iid": iid})
+        if base.startswith("projects/") and base.endswith("/issues") and method == "GET":
+            proj = base[len("projects/"):-len("/issues")]
+            query = parse_qs(path.partition("?")[2])
+            rows = []
+            for iid in map(int, query.get("iids[]", [])):
+                issue = self.extra_issues.get((proj, iid))
+                if issue is None and proj == "frontend/web-v1":
+                    issue = self.issues.get(iid)
+                if issue is not None:
+                    rows.append(self.issue_metadata(issue))
+            return ok(rows)
         if base.startswith("projects/"):
             rest = base[len("projects/"):]
             if "/issues/" in rest:
@@ -96,15 +111,26 @@ class World:
                     issue["notes"].append(note)
                     return ok(note)
                 if tail.endswith("/notes"):
+                    if iid in self.note_errors:
+                        return subprocess.CompletedProcess(cmd, 1, "", self.note_errors[iid])
                     notes = sorted(issue["notes"], key=lambda n: n["id"], reverse="sort=desc" in path)
-                    return ok(notes[:1] if re.search(r"per_page=1(&|$)", path) else notes)
-                return ok({k: v for k, v in issue.items() if k != "notes"})
+                    query = parse_qs(path.partition("?")[2])
+                    size = int(query.get("per_page", [len(notes) or 1])[0])
+                    start = (int(query.get("page", [1])[0]) - 1) * size
+                    return ok(notes[start:start + size])
+                return ok(self.issue_metadata(issue))
             if "/issues" not in rest and method == "GET":
                 info = self.projects.get(rest)
                 if info is None:
                     return subprocess.CompletedProcess([], 1, "", "404 Not Found")
                 return ok(info)
         raise AssertionError(f"unexpected {method} {path}")
+
+    @staticmethod
+    def issue_metadata(issue):
+        row = {key: value for key, value in issue.items() if key != "notes"}
+        row.setdefault("user_notes_count", sum(not note.get("system") for note in issue.get("notes", [])))
+        return row
 
     def lark(self, cmd, stdin, cwd=None):
         if cmd[1:3] == ["api", "GET"]:

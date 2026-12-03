@@ -122,6 +122,29 @@ class GitLabProjectsTest(unittest.TestCase):
             self.assertEqual(persisted["backend/api-server"], str(code_root / "api-server"))
             self.assertEqual(persisted["team-b/service"], str(code_root / "team-b-service"))
 
+    def test_polling_calls_glab_once_and_leaves_500_429_502_to_outer_backoff(self) -> None:
+        for failure in ("HTTP 500", "HTTP 429", "Too Many Requests", "HTTP 502", "TLS handshake timeout"):
+            with self.subTest(failure=failure):
+                calls, delays = [], []
+
+                def run(cmd, **kwargs):
+                    calls.append(cmd)
+                    return subprocess.CompletedProcess(cmd, 1, "", failure)
+
+                result = GP.run_glab_api(["glab", "api", "todos"], run=run,
+                                         sleep_fn=delays.append, polling=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(delays, [])
+                self.assertTrue(GP.PB.is_transient_network_error(result.stderr))
+                tracker = GP.PB.PollFailureTracker()
+                waits = []
+                for _ in range(3):
+                    tracker.record_failure(RuntimeError(result.stderr))
+                    waits.append(GP.PB.compute_step_backoff(30, tracker.consecutive_failures))
+                self.assertEqual(waits, [30, 60, 180])
+                self.assertIsNotNone(tracker.record_success())
+
     def test_run_glab_api_retries_transient_errors_and_guards_post_idempotency(self) -> None:
         sleeps: list[float] = []
         logs: list[str] = []

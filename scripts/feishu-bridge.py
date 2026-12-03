@@ -27,7 +27,7 @@
     "gitlab_token_keychain": {"service": "hwf-feishu-bridge", "account": "pengjh"}
   }
   可选：gitlab_host（默认取 gitlab-inbox.config.json 的 host）、agent_account（默认 glab 当前账号）、
-        label（默认 herdr-auto）、poll_seconds（默认 15）。
+        label（默认 herdr-auto）、poll_seconds（默认 30）。
 状态：~/.hwf/state/feishu-bridge.json。
 恢复：启动、消息连接恢复后自动补读；运行时每分钟查漏。只查上次读完之后的消息，按消息 ID 去重。
 电脑休眠期间不能实时收信，醒来后补收；补收会照常执行积压指令。
@@ -321,7 +321,7 @@ class Bridge:
         return r.stdout
 
     def api(self, path: str, method: str = "GET", fields: Optional[dict[str, str]] = None,
-            as_user: bool = False) -> Any:
+            as_user: bool = False, *, polling: bool = False) -> Any:
         cmd = ["glab", "api", "--hostname", self.host, "-X", method, path]
         for k, v in (fields or {}).items():
             cmd += ["-f", f"{k}={v}"]
@@ -337,6 +337,7 @@ class Bridge:
                 run=self.run,
                 timeout=CMD_TIMEOUT_S,
                 env=env,
+                polling=polling,
                 sleep_fn=self.sleep,
                 log_fn=log,
             )
@@ -1817,50 +1818,65 @@ class Bridge:
             return None
 
     # ---------- GitLab → 飞书 ----------
-    def poll_gitlab(self) -> None:
+    def gitlab_poll_snapshot(self, watched: dict[str, Any]) -> GP.IssuePoll:
+        targets = []
+        for t in self.state["threads"].values():
+            if not t.get("closed"):
+                targets.append(((t["project"], t["iid"]), t.get("last_note", 0)))
+        for url, item in (self.secretary.state["issues"] | watched).items():
+            known = self.secretary.state["issues"].get(url) or {}
+            targets.append(((item["project"], item["iid"]), known.get("last_note")))
+        return GP.IssuePoll(lambda path: self.api(path, polling=True), targets)
+
+    def poll_gitlab(
+        self, snapshot: Optional[GP.IssuePoll] = None, watched: Optional[dict[str, Any]] = None,
+    ) -> None:
+        watched_issues = watched if watched is not None else (
+            self.secretary.watched() if self.secretary.chat else {}
+        )
+        if snapshot is None:
+            snapshot = self.gitlab_poll_snapshot(watched_issues)
         now = self.now()
         for root, t in list(self.state["threads"].items()):
             if t.get("closed"):
                 continue
-            pid = quote(t["project"], safe="")
-            # 请求登记后可能停机很久，逐页追到水位，不能只保留最新 50 条。
-            notes, page = [], 1
-            try:
-                while True:
-                    batch = self.api(f"projects/{pid}/issues/{t['iid']}/notes?sort=desc&order_by=created_at&per_page=50&page={page}")
-                    notes.extend(n for n in batch if n["id"] > t.get("last_note", 0))
-                    if len(batch) < 50 or any(n["id"] <= t.get("last_note", 0) for n in batch):
-                        break
-                    page += 1
-            except BridgeError as err:
-                if GP.is_gitlab_not_found_error(err):
-                    t["closed"] = True
-                    self.state["history_cursors"].pop(f"thread:{root}", None)
-                    log(f"closed thread {root} for missing issue (404): {t['project']}#{t['iid']}")
-                    continue
-                raise
+            ref = (t["project"], t["iid"])
+            issue = snapshot.issues.get(ref)
+            if issue is None:
+                t["closed"] = True
+                self.state["history_cursors"].pop(f"thread:{root}", None)
+                log(f"closed thread {root} for missing issue: {t['project']}#{t['iid']}")
+                continue
+            url = GP.canon_issue_url(self.issue_url(*ref))
             private = t["chat_id"] == self.secretary.chat and t["chat_id"] not in self.state["group_chats"]
-            if private:
-                self.secretary.forward_private_notes(t, notes)
-            if notes:
-                t["last_active_at"] = int(now)
-            for n in sorted(notes, key=lambda x: x["id"]):
-                if n["id"] <= t.get("last_note", 0):
+            stamp = GP.issue_stamp(issue)
+            notes = []
+            if not self.secretary.is_patrol_paused(url) and not watched_issues.get(url, {}).get("standby"):
+                if t.get("note_stamp") != stamp:
+                    try:
+                        notes = [n for n in snapshot.notes_for(ref) if n["id"] > t.get("last_note", 0)]
+                    except BridgeError as err:
+                        if not GP.is_gitlab_not_found_error(err):
+                            raise
+                        t["closed"] = True
+                        self.state["history_cursors"].pop(f"thread:{root}", None)
+                        continue
+                if private:
+                    self.secretary.forward_private_notes(t, notes, issue, watched_issues.get(url))
+                if notes:
+                    t["last_active_at"] = int(now)
+                for n in sorted(notes, key=lambda x: x["id"]):
+                    if n["id"] <= t.get("last_note", 0):
+                        continue
+                    if not n.get("system") and n["id"] not in self.state["posted_notes"]:
+                        if not self.forward_note(root, t, n):
+                            break  # 评论发送失败时保留旧签名和水位，后续按顺序重试。
+                    t["last_note"] = n["id"]
+                    t.pop("fails", None)
+                else:
+                    t["note_stamp"] = stamp
+                if t.get("note_stamp") != stamp:
                     continue
-                if not n.get("system") and n["id"] not in self.state["posted_notes"]:
-                    if not self.forward_note(root, t, n):
-                        break  # 发送失败：水位停在这条之前，下一轮按原顺序重试
-                t["last_note"] = n["id"]
-                t.pop("fails", None)
-            try:
-                issue = self.api(f"projects/{pid}/issues/{t['iid']}")
-            except BridgeError as err:
-                if GP.is_gitlab_not_found_error(err):
-                    t["closed"] = True
-                    self.state["history_cursors"].pop(f"thread:{root}", None)
-                    log(f"closed thread {root} for missing issue (404): {t['project']}#{t['iid']}")
-                    continue
-                raise
             if issue["state"] == "closed":
                 t["closed"] = True
                 self.state["history_cursors"].pop(f"thread:{root}", None)
@@ -2234,7 +2250,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     save_json(STATE_PATH, state)
     watched = watched_scripts()
     baseline = snapshot_mtimes(watched)
-    poll = int(cfg.get("poll_seconds", 15))
+    poll = int(cfg.get("poll_seconds", 30))
     next_poll = 0.0
     poll_tracker = PB.PollFailureTracker(heartbeat_every=0, label="poll")
     while True:
@@ -2253,16 +2269,20 @@ def main(argv: Optional[list[str]] = None) -> int:
             log(f"catch-up failed: {err}")
         if time.time() >= next_poll:
             poll_err: Optional[BaseException] = None
+            snapshot = None
+            watched_issues: dict[str, Any] = {}
             try:
-                bridge.poll_gitlab()
+                watched_issues = bridge.secretary.watched() if bridge.secretary.chat else {}
+                snapshot = bridge.gitlab_poll_snapshot(watched_issues)
+                bridge.poll_gitlab(snapshot, watched_issues)
             except (BridgeError, KeyError, ValueError) as err:
                 poll_err = err
-            # GitLab 已经瞬时断网时不再紧接着跑秘书轮询，避免同一轮打出双份网络报错。
-            if poll_err is None or not PB.is_transient_network_error(poll_err):
+            # 批量读取失败时，秘书等下一轮再读，避免请求立即翻倍。
+            if snapshot is not None and (poll_err is None or not PB.is_transient_network_error(poll_err)):
                 try:
-                    bridge.secretary.poll()
+                    bridge.secretary.poll(snapshot=snapshot, watched=watched_issues)
                 except Exception as err:  # 秘书出错不能拖垮桥本身
-                    if poll_err is None and PB.is_transient_network_error(err):
+                    if PB.is_transient_network_error(err):
                         poll_err = err
                     else:
                         log(f"secretary failed: {err!r}")
@@ -2270,7 +2290,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     try:
                         bridge.secretary.patrol()
                     except Exception as err:
-                        if poll_err is None and PB.is_transient_network_error(err):
+                        if PB.is_transient_network_error(err):
                             poll_err = err
                         else:
                             log(f"secretary patrol failed: {err!r}")

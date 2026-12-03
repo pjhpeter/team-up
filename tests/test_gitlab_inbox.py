@@ -14,7 +14,7 @@ import tempfile
 from typing import Any
 import unittest
 from unittest.mock import patch
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 SPEC = importlib.util.spec_from_file_location(
     "inbox", Path(__file__).resolve().parents[1] / "scripts/gitlab-inbox.py"
@@ -72,6 +72,7 @@ class FakeWorld:
         self.closed_followed: list[dict[str, Any]] = []  # 低频清理 followed 时按 state=closed 查到的已关单
         self.agents_list: list[dict[str, Any]] = []
         self.issue_queries: list[str] = []
+        self.note_queries: list[str] = []
         self.reset_rc = 0
         self.agent_status = "working"  # herdr agent get 返回的调度者状态
         self.screen = ""  # herdr agent read 返回的屏幕
@@ -112,6 +113,17 @@ class FakeWorld:
                 out = json.dumps({"username": "pjhagent"})
             elif path.startswith("todos?"):
                 out = json.dumps(self.todos)
+            elif "/issues?state=all" in path:
+                self.issue_queries.append(path)
+                base, _, query = path.partition("?")
+                count = sum(not n.get("system") for n in self.notes)
+                rows = []
+                for iid in map(int, parse_qs(query).get("iids[]", [])):
+                    if self.issue_rc != 0 or (iid != 7 and f"{base}/{iid}" not in self.issue_details):
+                        continue
+                    info = self.issue_details.get(f"{base}/{iid}", {"state": self.issue_state, "labels": self.issue_labels})
+                    rows.append({"iid": iid, "user_notes_count": count, **info})
+                out = json.dumps(rows)
             elif "/issues?state=opened" in path:
                 out = json.dumps(self.opened_assigned)
             elif "/issues?state=closed" in path:
@@ -123,7 +135,11 @@ class FakeWorld:
             elif "/notes/" in path:
                 out = json.dumps(next(n for n in self.notes if path.endswith(f"/{n['id']}")))
             elif "/notes?" in path:
-                out = json.dumps(sorted(self.notes, key=lambda n: -n["id"]))
+                self.note_queries.append(path)
+                query = parse_qs(path.partition("?")[2])
+                size = int(query.get("per_page", [100])[0])
+                start = (int(query.get("page", [1])[0]) - 1) * size
+                out = json.dumps(sorted(self.notes, key=lambda n: -n["id"])[start:start + size])
             else:
                 self.detail_queries.append(path)
                 rc = self.issue_rc
@@ -206,6 +222,56 @@ class InboxTests(unittest.TestCase):
         make(world).poll()
         self.assertEqual(len(world.launched), 2)
         self.assertIn("todos/2/mark_as_done", world.done)
+
+    def test_origins_share_one_project_batch_and_only_changed_origin_retries_notes(self) -> None:
+        url8 = URL.replace("/7", "/8")
+        state = {"origins": {
+            URL: {"project": "frontend/web-v1", "project_id": 10, "iid": 7,
+                  "repo": REPO, "last_note_id": 5},
+            url8: {"project": "frontend/web-v1", "project_id": 10, "iid": 8,
+                   "repo": REPO, "last_note_id": 50},
+        }}
+        world = FakeWorld([])
+        world.issue_details["projects/10/issues/8"] = {
+            "state": "opened", "updated_at": "2026-12-03T01:00:00Z", "user_notes_count": 5,
+        }
+        inbox = make(world, state)
+        inbox.poll_origins()
+        self.assertEqual(len(world.note_queries), 2)
+        world.note_queries.clear()
+        world.issue_queries.clear()
+        inbox.poll_origins()
+        self.assertEqual(world.issue_queries, ["projects/10/issues?state=all&per_page=100&iids[]=7&iids[]=8"])
+        self.assertEqual(world.note_queries, [])
+        world.notes.append(note(6))
+        world.prompt_rc = 1
+        inbox.poll_origins()
+        self.assertEqual(state["origins"][URL]["last_note_id"], 5)
+        self.assertTrue(state["origins"][URL]["note_retry"])
+        world.prompt_rc = 0
+        inbox.poll_origins()
+        self.assertEqual(state["origins"][URL]["last_note_id"], 6)
+        self.assertNotIn("note_retry", state["origins"][URL])
+        self.assertEqual(world.note_queries, [
+            "projects/10/issues/7/notes?sort=desc&order_by=created_at&per_page=20&page=1",
+        ] * 2)
+        inbox.poll_origins()
+        self.assertEqual(len(world.note_queries), 2)
+        self.assertIn("body 6", world.prompts[-1])
+
+    def test_follow_overlap_does_not_reread_processed_issue_at_same_updated_at(self) -> None:
+        state: dict[str, Any] = {}
+        world = FakeWorld([], notes=[note(6)])
+        inbox = make(world, state)
+        issue = {"iid": 7, "project_id": 10, "updated_at": "2026-12-03T01:00:00Z"}
+        self.assertTrue(inbox.poll_followed_issue(URL, REPO, issue, 0))
+        self.assertTrue(inbox.poll_followed_issue(URL, REPO, issue, 0))
+        self.assertEqual(len(world.note_queries), 1)
+        self.assertEqual(len(world.prompts), 1)
+        world.notes.append(note(7))
+        self.assertTrue(inbox.poll_followed_issue(URL, REPO, {**issue, "updated_at": "2026-12-03T01:01:00Z"}, 0))
+        self.assertEqual(len(world.note_queries), 2)
+        self.assertIn("body 7", world.prompts[-1])
 
     def test_origin_replies_forward_in_order_and_skip_noise(self) -> None:
         state = {"origins": {URL: {"project": "frontend/web-v1", "project_id": 10, "iid": 7,

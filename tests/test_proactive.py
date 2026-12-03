@@ -77,9 +77,10 @@ class World:
     def __init__(self, *, allow_writes: bool = False) -> None:
         self.allow_writes = allow_writes
         self.calls: list[list[str]] = []
+        self.gitlab_errors: dict[str, str | Exception] = {}
         self.writes: list[tuple[str, str, dict[str, str]]] = []
         self.projects: list[dict] = [
-            {"path_with_namespace": "frontend/web-v1", "archived": False},
+            {"path_with_namespace": "frontend/web-v1", "archived": False, "last_activity_at": P.iso(T0 + 3 * HOUR)},
         ]
         self.issues: dict[tuple[str, int], dict] = {}
         self.notes: dict[tuple[str, int], list[dict]] = {}
@@ -137,6 +138,13 @@ class World:
 
     def gitlab_get(self, path: str, *, as_user: bool = False) -> subprocess.CompletedProcess:
         base = path.split("?")[0]
+        failure = self.gitlab_errors.get(base)
+        if isinstance(failure, Exception):
+            raise failure
+        if failure:
+            return subprocess.CompletedProcess([], 1, "", failure)
+        if base == "issues":
+            return ok(json.dumps([item for item in self.issues.values() if item["state"] == "opened"]))
         if base == "user":
             return ok(json.dumps({"username": "pengjh" if as_user else "pjhagent"}))
         if base == "projects":
@@ -242,7 +250,7 @@ class ScoutTest(unittest.TestCase):
 
     def first_tick(self) -> None:
         self.scout.tick()  # 第一轮只记水位
-        self.t += 601
+        self.t += P.DEFAULTS["gitlab_every_s"] + 1
 
     # ---- 规则 ----
 
@@ -263,6 +271,71 @@ class ScoutTest(unittest.TestCase):
         self.assertEqual(self.records(), [])
         self.assertFalse(any(c[0] == "glab" for c in self.w.calls))  # 第一轮连查都不查
         self.assertIn("issues_after", self.scout.state["gitlab"])
+
+    def test_empty_round_queries_global_issues_and_only_three_of_93_projects(self) -> None:
+        self.scout = self.make(cfg_extra={"projects": []}, user_token="user-tok")
+        self.first_tick()
+        active = ["group/active-1", "group/active-2", "group/active-3"]
+        self.w.projects = [
+            {"path_with_namespace": path, "last_activity_at": P.iso(self.t)}
+            for path in active
+        ] + [
+            {"path_with_namespace": f"group/old-{i}", "last_activity_at": P.iso(T0 - HOUR)}
+            for i in range(90)
+        ]
+        self.scout.tick()
+        paths = [unquote(cmd[6]) for cmd in self.w.calls if cmd[:2] == ["glab", "api"]]
+        self.assertEqual(len(paths), 8)
+        self.assertLessEqual(len(paths), 15)
+        self.assertEqual(sum(path.startswith("issues?scope=all&state=opened&updated_after=")
+                             for path in paths), 1)
+        self.assertEqual([path.split("?")[0] for path in paths if "/pipelines?" in path],
+                         [f"projects/{project}/pipelines" for project in active])
+        self.assertNotIn("group/old-", " ".join(paths))
+
+    def test_project_failures_retry_independently_without_rewinding_good_projects(self) -> None:
+        self.scout = self.make(cfg_extra={"projects": []})
+        self.first_tick()
+        paths = ["group/a-denied", "group/b-overload", "group/c-timeout", "group/d-good"]
+        self.w.projects = [{"path_with_namespace": path, "last_activity_at": P.iso(self.t)} for path in paths]
+        failures = {
+            f"projects/{paths[0]}/pipelines": "HTTP 403",
+            f"projects/{paths[1]}/pipelines": "HTTP 502",
+            f"projects/{paths[2]}/pipelines": subprocess.TimeoutExpired("glab", 30),
+        }
+        self.w.gitlab_errors.update(failures)
+        self.scout.tick()
+        state = self.scout.state["gitlab"]
+        self.assertEqual(state["pipelines_after"], P.iso(self.t))
+        retries = state["pipeline_retries"]
+        self.assertEqual(set(retries), set(paths[:3]))
+        self.assertTrue(all(entry["after"] == P.iso(T0) for entry in retries.values()))
+        last_calls = len(self.w.calls)
+        self.t += 60
+        self.scout.tick()
+        self.assertEqual(len(self.w.calls), last_calls)
+        self.t += 540
+        self.scout.tick()
+        self.assertEqual([unquote(cmd[6]).split("?")[0] for cmd in self.w.calls[last_calls:]], list(failures))
+        self.assertTrue(all(entry["next_scan_at"] == self.t + 1200 for entry in retries.values()))
+
+    def test_global_scan_failure_keeps_issue_watermark_and_backs_off_to_30_minutes(self) -> None:
+        self.first_tick()
+        self.w.gitlab_errors["issues"] = "HTTP 429 Too Many Requests"
+        state = self.scout.state["gitlab"]
+        for delay in (600, 1200, 1800, 1800):
+            self.scout.tick()
+            self.assertEqual(state["issues_after"], P.iso(T0))
+            self.assertEqual(state["next_scan_at"], self.t + delay)
+            before = len(self.w.calls)
+            self.t += delay - 1
+            self.scout.tick()
+            self.assertEqual(len(self.w.calls), before)
+            self.t += 1
+        self.w.gitlab_errors.clear()
+        self.scout.tick()
+        self.assertEqual(state["issues_after"], P.iso(self.t))
+        self.assertNotIn("next_scan_at", state)
 
     def test_issue_waits_until_delay_then_judged_once(self) -> None:
         self.first_tick()

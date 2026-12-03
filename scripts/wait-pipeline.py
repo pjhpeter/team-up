@@ -33,6 +33,7 @@ Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
 TERMINAL_FAILED = frozenset({"failed", "canceled", "skipped"})
 DEFAULT_INTERVAL_S = 15.0
+PRE_RUNNING = frozenset({"created", "waiting_for_resource", "preparing", "pending", "scheduled"})
 DEFAULT_TIMEOUT_S = 1800.0
 DEFAULT_MAX_NET_ERRORS = 6
 
@@ -134,6 +135,13 @@ def wait_for_pipeline(
     last_status = ""
     resolved_id = pipeline_id
 
+    def wait_next() -> None:
+        now = now_fn()
+        elapsed = now - start
+        multiplier = 1 if elapsed < 60 else 2 if elapsed < 300 else 3
+        sleep_fn(max(0.0, min(interval_s * multiplier, deadline - now)))
+
+
     while True:
         try:
             if resolved_id is None:
@@ -163,7 +171,7 @@ def wait_for_pipeline(
                         }
                     if log_fn:
                         log_fn(f"waiting for pipeline creation on {project} ref={ref or '-'} sha={(sha or '-')[:12]}")
-                    sleep_fn(interval_s)
+                    wait_next()
                     continue
                 resolved_id = int(items[0]["id"])
                 pipeline = items[0]
@@ -177,13 +185,13 @@ def wait_for_pipeline(
                     log_fn=log_fn,
                 )
 
-            consecutive_net_errors = 0
             status = str((pipeline or {}).get("status") or "").lower()
             web_url = str((pipeline or {}).get("web_url") or "")
             p_ref = str((pipeline or {}).get("ref") or ref or "")
             p_sha = str((pipeline or {}).get("sha") or sha or "")
 
-            if job_name:
+            # 等待启动时作业通常尚未执行，运行中或终态再查目标作业。
+            if job_name and status not in PRE_RUNNING:
                 jobs = fetch_json(
                     host,
                     f"projects/{pid_enc}/pipelines/{resolved_id}/jobs?per_page=100",
@@ -233,7 +241,7 @@ def wait_for_pipeline(
                         "reason": f"pipeline ended as {status} before job {job_name} appeared",
                         "elapsed_s": round(now_fn() - start, 1),
                     }
-            else:
+            elif not job_name:
                 if status == "success":
                     return 0, {
                         "ok": True,
@@ -287,6 +295,7 @@ def wait_for_pipeline(
                     log_fn(f"pipeline #{resolved_id} ({p_ref}) status={status}")
                     last_status = status
 
+            consecutive_net_errors = 0
         except WaitPipelineError as exc:
             if not exc.transient:
                 return 4, {"ok": False, "status": "error", "error": str(exc), "pipeline_id": resolved_id}
@@ -311,7 +320,7 @@ def wait_for_pipeline(
                 "last_status": last_status,
                 "elapsed_s": round(now_fn() - start, 1),
             }
-        sleep_fn(interval_s)
+        wait_next()
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

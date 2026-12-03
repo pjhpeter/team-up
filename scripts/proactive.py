@@ -34,7 +34,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 from urllib.parse import quote
 import webbrowser
 
@@ -55,7 +55,7 @@ STATE_DIR = HWF_HOME / "state"
 DEFAULTS: dict[str, Any] = {
     "tool": "omp",
     "model": "jc-gpt/gpt-6-luna", "thinking": "medium",
-    "gitlab_every_s": 600,        # GitLab 每 10 分钟扫一次
+    "gitlab_every_s": 900,        # GitLab 每 15 分钟扫一次
     "issue_delay_s": 7200,        # issue 指派或提及满 2 小时仍未处理才触发主动接活
     "overlap_s": 300,             # 增量查询往回多看一段，抵消时钟差；重复靠 judged 去重
     "release_ref": r"^(main|release-.+)$",
@@ -241,6 +241,7 @@ class ReadOnlyGitLab:
                 run=self.run,
                 timeout=30,
                 env=env,
+                polling=True,
                 sleep_fn=self.sleep_fn,
                 log_fn=log,
             )
@@ -397,8 +398,7 @@ class Scout:
             self.note_rule_versions(active, now)
             if active:
                 kinds = {k for r in active for k in r["sources"]}
-                if kinds & {"gitlab_issue", "gitlab_pipeline"} and \
-                        now - float(self.state["gitlab"].get("last_scan", 0)) >= self.cfg["gitlab_every_s"]:
+                if kinds & {"gitlab_issue", "gitlab_pipeline"}:
                     self.scan_gitlab(now, kinds)
                 self.judge_ready(active)
             self.housekeeping(now)
@@ -441,21 +441,27 @@ class Scout:
                 urls.add(GP.canon_issue_url(str(url)))
         return urls
 
-    def active_projects(self) -> list[str]:
-        if not self.dynamic_projects:
-            return list(self.projects)
-        rows = self.gitlab.json(
-            "projects?membership=true&archived=false&simple=true&order_by=last_activity_at&sort=desc&per_page=100"
-        ) or []
-        result: list[str] = []
-        for item in rows:
-            if not isinstance(item, dict) or item.get("archived"):
-                continue
-            path = str(item.get("path_with_namespace") or "").strip("/")
-            if path and path not in result:
-                self.project_cache.mark(path, True)
-                result.append(path)
-        return result
+    def active_projects(self, since: float) -> Iterable[tuple[str, float]]:
+        page = 1
+        while True:
+            rows = self.gitlab.json(
+                "projects?membership=true&archived=false&simple=true&order_by=last_activity_at&sort=desc&per_page=100"
+                f"&page={page}"
+            ) or []
+            for item in rows:
+                activity = item.get("last_activity_at")
+                if not activity:
+                    continue
+                last_activity = parse_time(activity)
+                if last_activity < since:
+                    return
+                path = str(item.get("path_with_namespace") or "").strip("/")
+                if path and not item.get("archived"):
+                    self.project_cache.mark(path, True)
+                    yield path, last_activity
+            if len(rows) < 100:
+                return
+            page += 1
 
     def _is_project_in_scope(self, project: str) -> bool:
         if not project:
@@ -464,39 +470,68 @@ class Scout:
             return project in self.projects
         return self.project_cache.is_active(project, self.gitlab.json)
 
+    @staticmethod
+    def _defer_scan(state: dict[str, Any], now: float) -> None:
+        failures = int(state.get("scan_failures", 0)) + 1
+        state.update(scan_failures=failures, next_scan_at=now + min(failures, 3) * 600)
+
     def scan_gitlab(self, now: float, kinds: set[str]) -> None:
         g = self.state["gitlab"]
-        first = "issues_after" not in g
-        try:
-            projects = self.active_projects()
-        except (ScoutError, ValueError, KeyError) as e:
-            log(f"list active projects failed: {e}")
+        if now < g.get("next_scan_at", 0):
             return
-        handled_urls = self.inbox_handled_urls()
-        if not first and "gitlab_issue" in kinds:
-            self._collect_issue_todos(handled_urls)
-        for project in projects:
-            pid = quote(project, safe="")
-            try:
-                if first:
-                    continue
-                if "gitlab_issue" in kinds:
-                    self.scan_project_issues(project, pid, handled_urls)
-                if "gitlab_pipeline" in kinds:
-                    self.scan_pipelines(project, pid)
-            except (ScoutError, ValueError, KeyError) as e:
-                log(f"scan {project} failed: {e}")
-                return  # 水位不动，下一轮重试
-        if not first and "gitlab_issue" in kinds:
-            try:
-                self.flush_waiting_issues(now, handled_urls)
-            except (ScoutError, ValueError, KeyError) as e:
-                log(f"flush waiting issues failed: {e}")
-                return
+        regular = now - float(g.get("last_scan", 0)) >= self.cfg["gitlab_every_s"]
+        retries = g.setdefault("pipeline_retries", {})
+        due_retries = {path for path, retry in retries.items() if retry["next_scan_at"] <= now}
+        first = "issues_after" not in g
+        if not first and not regular and not (due_retries and "gitlab_pipeline" in kinds):
+            return
         if first:
-            log(f"first run: watermark set across {len(projects)} active project(s), older events are not judged")
-        g["issues_after"] = g["pipelines_after"] = iso(now)
-        g["last_scan"] = now
+            g.update(issues_after=iso(now), pipelines_after=iso(now), last_scan=now)
+            log("first run: GitLab watermarks set, older events are not judged")
+            return
+        try:
+            projects: set[str] = set()
+            if regular and "gitlab_pipeline" in kinds:
+                since = parse_time(g["pipelines_after"]) - self.cfg["overlap_s"]
+                if self.dynamic_projects:
+                    projects.update(path for path, _ in self.active_projects(since))
+                else:
+                    projects.update(self.projects)
+            if regular and "gitlab_issue" in kinds:
+                handled_urls = self.inbox_handled_urls()
+                self._collect_issue_todos(handled_urls)
+                self.scan_project_issues(handled_urls)
+                self.flush_waiting_issues(now, handled_urls)
+        except (ScoutError, ValueError, KeyError) as exc:
+            self._defer_scan(g, now)
+            log(f"scan GitLab failed: {exc}")
+            return
+        if "gitlab_pipeline" in kinds:
+            for project in sorted((projects - retries.keys()) | due_retries):
+                retry = retries.get(project)
+                after = retry["after"] if retry else g["pipelines_after"]
+                pid = quote(project, safe="")
+                try:
+                    if not self.dynamic_projects:
+                        # 固定配置也支持机器人未加入的公开仓。
+                        item = self.gitlab.json(f"projects/{pid}") or {}
+                        activity = item.get("last_activity_at")
+                        if (item.get("archived") or not activity
+                                or parse_time(activity) < parse_time(after) - self.cfg["overlap_s"]):
+                            retries.pop(project, None)
+                            continue
+                    self.scan_pipelines(project, pid, after=after)
+                except (ScoutError, ValueError, KeyError) as exc:
+                    # 单仓保留自己的旧水位；成功仓不跟着倒回去重扫。
+                    retry = retries.setdefault(project, {"after": after})
+                    self._defer_scan(retry, now)
+                    log(f"scan {project} failed: {exc}")
+                else:
+                    retries.pop(project, None)
+        g.pop("next_scan_at", None)
+        g.pop("scan_failures", None)
+        if regular:
+            g.update(issues_after=iso(now), pipelines_after=iso(now), last_scan=now)
 
     def _collect_issue_todos(self, handled_urls: set[str]) -> None:
         """收集发给机器人或本人的 pending Issue 待办，覆盖评论里 @ 提及的场景。"""
@@ -554,15 +589,22 @@ class Scout:
                     "reason": reason,
                 }
 
-    def scan_project_issues(self, project: str, pid: str, handled_urls: set[str]) -> None:
+    def scan_project_issues(self, handled_urls: set[str]) -> None:
         g = self.state["gitlab"]
         since = iso(parse_time(g["issues_after"]) - self.cfg["overlap_s"])
-        issues = self.gitlab.json(
-            f"projects/{pid}/issues?state=opened&updated_after={since}&order_by=updated_at&sort=asc&per_page=100"
-        ) or []
+        base = f"issues?scope=all&state=opened&updated_after={since}&order_by=updated_at&sort=asc&per_page=100"
+        page = 1
+        issues = []
+        while True:
+            batch = self.gitlab.json(f"{base}&page={page}") or []
+            issues.extend(batch)
+            if len(batch) < 100:
+                break
+            page += 1
         agent = self.agent_name()
         watch = self.watch_users()
         for issue in issues:
+            project = GP.extract_project_from_web_url(str(issue.get("web_url") or ""))
             key = f"issue:{project}#{issue['iid']}"
             if key in self.state["judged"] or key in g["waiting"]:
                 continue
@@ -577,7 +619,7 @@ class Scout:
             assigned_hits = [u for u in assignees if u in watch]
             mentioned_hits = mentions_any(issue.get("description") or "", watch)
             # 没有指派人且没有 @ 本人/机器人的 issue 一律忽略
-            if not assigned_hits and not mentioned_hits:
+            if (not assigned_hits and not mentioned_hits) or not self._is_project_in_scope(project):
                 continue
             author = (issue.get("author") or {}).get("username", "")
             # 机器人自己建的单直接跳过，防止自循环
@@ -680,9 +722,8 @@ class Scout:
                     pass
         return False
 
-    def scan_pipelines(self, project: str, pid: str) -> None:
-        g = self.state["gitlab"]
-        since = iso(parse_time(g["pipelines_after"]) - self.cfg["overlap_s"])
+    def scan_pipelines(self, project: str, pid: str, *, after: str) -> None:
+        since = iso(parse_time(after) - self.cfg["overlap_s"])
         pipelines = self.gitlab.json(
             f"projects/{pid}/pipelines?status=failed&updated_after={since}&order_by=updated_at&sort=asc&per_page=50"
         ) or []
@@ -692,13 +733,14 @@ class Scout:
             key = f"pipeline:{project}:{p['id']}"
             if key in self.state["judged"] or not ref_ok.match(p.get("ref") or ""):
                 continue
-            self.state["judged"] = cap(self.state["judged"] + [key])
             owner, mr_iid = self._pipeline_owner_and_mr(pid, p, watch)
             if not owner:
+                self.state["judged"] = cap(self.state["judged"] + [key])
                 continue  # 不是本人或机器人触发/合并的流水线，不越权插手
             jobs = self.gitlab.json(f"projects/{pid}/pipelines/{p['id']}/jobs?scope[]=failed&per_page=20") or []
             hard = next((j for j in jobs if not is_manual_or_allowed_job(j)), None)
             if jobs and hard is None:
+                self.state["judged"] = cap(self.state["judged"] + [key])
                 continue  # 全是允许失败或手动任务，不触发
             lines = [
                 f"- {j.get('stage')}/{j.get('name')}（允许失败：{'是' if j.get('allow_failure') else '否'}；"
@@ -709,6 +751,7 @@ class Scout:
             if hard:
                 raw = ANSI.sub("", self.gitlab.text(f"projects/{pid}/jobs/{hard['id']}/trace"))
                 trace = "\n".join(raw.splitlines()[-80:])[-6000:]
+            self.state["judged"] = cap(self.state["judged"] + [key])
             self.state["ready"].append({
                 "key": key,
                 "kind": "gitlab_pipeline",
@@ -741,15 +784,18 @@ class Scout:
             try:
                 detail = self.gitlab.json(f"projects/{pid}/pipelines/{pipeline['id']}") or {}
                 trigger_user = ((detail.get("user") or {}).get("username") or "").strip()
-            except (ScoutError, ValueError):
-                trigger_user = ""
+            except ScoutError as exc:
+                if not GP.is_gitlab_not_found_error(exc):
+                    raise
         mr_iid: Optional[int] = None
         mr_owner = ""
         sha = str(pipeline.get("sha") or "").strip()
         if sha:
             try:
                 mrs = self.gitlab.json(f"projects/{pid}/repository/commits/{sha}/merge_requests") or []
-            except (ScoutError, ValueError):
+            except ScoutError as exc:
+                if not GP.is_gitlab_not_found_error(exc):
+                    raise
                 mrs = []
             for mr in mrs:
                 if not isinstance(mr, dict):

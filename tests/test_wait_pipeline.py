@@ -151,6 +151,30 @@ class WaitPipelineTest(unittest.TestCase):
         self.assertEqual(info_net["status"], "network_error")
         self.assertIn("i/o timeout", info_net["error"])
 
+    def test_default_polling_slows_down_and_skips_jobs_until_needed(self) -> None:
+        now = 0.0
+        jobs_at = []
+        pipelines_at = []
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        def run(cmd, **kwargs):
+            if "/jobs?" in cmd[-1]:
+                jobs_at.append(now)
+                return _ok([{"name": "deploy-test", "status": "running" if now < 345 else "success"}])
+            pipelines_at.append(now)
+            return _ok({"id": 700, "status": "pending" if now < 60 else "running"})
+
+        code, result = WP.wait_for_pipeline(
+            "git.example.com", "group/project", pipeline_id=700, job_name="deploy-test",
+            run=run, sleep_fn=sleep, now_fn=lambda: now, log_fn=None,
+        )
+        self.assertEqual((code, result["status"], result["elapsed_s"]), (0, "success", 345))
+        self.assertEqual(pipelines_at, [0, 15, 30, 45, *range(60, 301, 30), 345])
+        self.assertEqual(jobs_at, pipelines_at[4:])
+
     def test_timeout_returns_exit_3(self) -> None:
         now = [0.0]
 

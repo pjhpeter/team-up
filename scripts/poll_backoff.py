@@ -18,6 +18,8 @@ FAILURE_HEARTBEAT_EVERY = 10
 _TRANSIENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("dns-timeout", re.compile(r"lookup\s+\S+.*?(?:i/o timeout|no such host|server misbehaving)|temporary failure in name resolution|nodename nor servname|no such host", re.I)),
     ("tls-timeout", re.compile(r"tls handshake timeout", re.I)),
+    ("rate-limit", re.compile(r"\b(?:http\s+429|too many requests)\b", re.I)),
+    ("server-500", re.compile(r"\b(?:http\s+500|500 internal server error)\b", re.I)),
     ("gateway-5xx", re.compile(r"\b(?:502 bad gateway|503 service unavailable|504 gateway timeout)\b|http\s+50[234]\b", re.I)),
     ("conn-refused", re.compile(r"connection refused", re.I)),
     ("conn-reset", re.compile(r"connection reset by peer|broken pipe", re.I)),

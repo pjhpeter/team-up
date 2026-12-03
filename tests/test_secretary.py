@@ -1852,6 +1852,49 @@ class SecretaryTest(unittest.TestCase):
         self.assertEqual(len(alerts), 1)
         self.assertIn("调度者疑似空转", alerts[0])
 
+    def test_closed_origin_filters_stale_opened_candidate_and_unrefreshed_thread(self) -> None:
+        closed_url = "https://git.example.com/frontend/web-v1/-/issues/566"
+        work_item_url = "https://git.example.com/frontend/web-v1/-/work_items/566"
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {URL7: {"project": "frontend/web-v1", "iid": 7, "repo": str(self.home / "repo")}},
+            "closed_origins": {closed_url: {"project": "frontend/web-v1", "iid": 566}},
+        }))
+        # 飞书桥尚未完成 30s 轮询：threads 仍是 closed=False，候选里仍缓存 state="opened"
+        self.state["threads"]["om_566"] = {
+            "project": "frontend/web-v1", "iid": 566, "chat_id": "oc_1", "closed": False,
+        }
+        candidates = [
+            {"iid": 566, "project": "frontend/web-v1", "title": "编辑文本功能优化", "state": "opened"},
+            {"iid": 7, "project": "frontend/web-v1", "title": "老任务七号", "state": "opened"},
+        ]
+        recent = [{"iid": 566, "project": "frontend/web-v1", "title": "编辑文本功能优化"}]
+
+        f_cands, f_recent, _ = self.sec._prepare_routing_candidates("编辑文本后预览视频不生效", candidates, None, recent)
+        self.assertEqual([c["iid"] for c in f_cands], [7])
+        self.assertEqual(f_recent, [])
+
+        # 显式点名 #566 时仍允许保留
+        f_explicit, _, _ = self.sec._prepare_routing_candidates("帮我看下 #566 结论", candidates, None, recent)
+        self.assertIn(566, [c["iid"] for c in f_explicit])
+
+        # 若收件箱已重开回 origins，不再按 closed_origins 误过滤
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {
+                URL7: {"project": "frontend/web-v1", "iid": 7},
+                closed_url: {"project": "frontend/web-v1", "iid": 566},
+            },
+            "closed_origins": {},
+        }))
+        f_reopened, _, _ = self.sec._prepare_routing_candidates("编辑文本后预览视频不生效", candidates, None, recent)
+        self.assertIn(566, [c["iid"] for c in f_reopened])
+
+        # _drop_issue 同时按规范化键和原始键清理
+        self.state["secretary"]["issues"][closed_url] = {"iid": 566, "project": "frontend/web-v1"}
+        self.state["secretary"]["followed"][work_item_url] = {"iid": 566, "project": "frontend/web-v1"}
+        self.sec._drop_issue(work_item_url)
+        self.assertNotIn(closed_url, self.state["secretary"]["issues"])
+        self.assertNotIn(work_item_url, self.state["secretary"]["followed"])
+
 
 if __name__ == "__main__":
     unittest.main()

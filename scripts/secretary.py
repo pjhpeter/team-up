@@ -562,8 +562,11 @@ class Secretary:
             raise first_err
 
     def _drop_issue(self, url: str) -> None:
+        cu = canon(url)
         for bucket in ("issues", "followed", "held", "patrol_paused"):
-            self.state[bucket].pop(url, None)
+            self.state[bucket].pop(cu, None)
+            if cu != url:
+                self.state[bucket].pop(url, None)
 
     def forward_private_notes(
         self, thread: dict[str, Any], notes: list[dict[str, Any]], info: Mapping[str, Any],
@@ -1626,16 +1629,19 @@ class Secretary:
     def _task_state_sets(self) -> tuple[set[str], set[str]]:
         """汇总收件箱与飞书桥里已关闭与仍活跃的任务 URL，避免已关闭旧单混入路由候选。"""
         inbox = self._inbox_state()
-        active_urls = {canon(u) for u in (inbox.get("origins") or {})}
-        active_urls |= {canon(u) for u in (inbox.get("watched_issues") or {})}
-        closed_urls = {canon(u) for u in (inbox.get("closed_origins") or {})}
+        inbox_active = {canon(u) for u in (inbox.get("origins") or {})}
+        inbox_active |= {canon(u) for u in (inbox.get("watched_issues") or {})}
+        inbox_closed = {canon(u) for u in (inbox.get("closed_origins") or {})}
+        active_urls = set(inbox_active)
+        closed_urls = set(inbox_closed)
         for thread in (self.bridge.state.get("threads") or {}).values():
             if not isinstance(thread, Mapping) or not thread.get("project") or not thread.get("iid"):
                 continue
             url = canon(self.bridge.issue_url(str(thread["project"]), int(thread["iid"])))
             if thread.get("closed"):
                 closed_urls.add(url)
-            else:
+            elif url not in inbox_closed:
+                # 收件箱已确认关单时，不再被飞书桥尚未刷新的旧话题标记误判为活跃。
                 active_urls.add(url)
         return closed_urls, active_urls
 
@@ -1645,12 +1651,11 @@ class Secretary:
         state = str(item.get("state") or "").strip().lower()
         if state == "closed":
             return True
-        if state == "opened":
-            return False
         proj = str(item.get("project") or getattr(self.bridge, "project", "") or "")
         iid = item.get("iid")
         if proj and type(iid) is int and iid > 0 and hasattr(self.bridge, "issue_url"):
             url = canon(self.bridge.issue_url(proj, iid))
+            # 收件箱 closed_origins 比飞书桥 30s 轮询缓存更新得更早，不能被旧缓存 state=opened 盖住。
             if url in closed_urls and url not in active_urls:
                 return True
         return False

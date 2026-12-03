@@ -585,5 +585,120 @@ class NaturalEntryTest(unittest.TestCase):
         self.assertNotIn("/go", body)
         self.assertEqual(self.state["pending_intents"], {})
 
+    def test_stale_closed_origin_excluded_from_classify_candidates_and_recent_notes(self):
+        url566 = self.b.issue_url(self.b.project, 566)
+        self.w.issues[566] = {"iid": 566, "title": "支持编辑文本功能", "state": "closed", "notes": []}
+        self.state["secretary"]["issues"][url566] = {
+            "iid": 566, "project": self.b.project, "title": "支持编辑文本功能", "state": "opened",
+            "recent_notes": ["文本编辑已完成并关闭"],
+        }
+        (Path(self.tmp.name) / "state").mkdir(parents=True, exist_ok=True)
+        (Path(self.tmp.name) / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {},
+            "closed_origins": {url566: {"project": self.b.project, "iid": 566}},
+        }), encoding="utf-8")
+        self.b.remember_target(msg("om_prev", "prev"), {"iid": 566, "project": self.b.project, "title": "支持编辑文本功能"})
+        self.unified_decision("create", reference="new", evidence="预览视频不生效", reply="编辑文本后预览视频不生效")
+
+        self.b.handle(msg("om_new_bug", "用户编辑文本后，预览视频不生效，但是导出的视频又是生效的"))
+
+        self.assertEqual(len(self.decisions), 1)
+        payload = json.loads(self.decisions[0])
+        self.assertNotIn(566, [c["iid"] for c in payload["candidates"]])
+        self.assertNotIn(566, [r["iid"] for r in payload["recent"]])
+        self.assertNotIn("文本编辑已完成并关闭", payload["context"])
+        creates = [w for w in self.w.writes if w[1].endswith("/issues")]
+        self.assertEqual(len(creates), 1)
+
+    def test_fuzzy_name_hit_on_live_closed_issue_drops_stale_cache_and_reclassifies_to_create(self):
+        url566 = self.b.issue_url(self.b.project, 566)
+        self.w.issues[566] = {"iid": 566, "title": "支持编辑文本功能", "state": "closed", "notes": []}
+        self.state["secretary"]["issues"][url566] = {
+            "iid": 566, "project": self.b.project, "title": "支持编辑文本功能", "state": "opened",
+        }
+        self.b.remember_target(msg("om_prev", "prev"), {"iid": 566, "project": self.b.project, "title": "支持编辑文本功能"})
+
+        prompts = []
+        responses = iter([
+            {"action": "relay", "issue": 566, "mode": "debug", "reply": "", "reference": "name", "evidence": "编辑文本"},
+            {"action": "create", "issue": None, "mode": "debug", "reply": "编辑文本后预览不生效",
+             "reference": "new", "evidence": "预览视频不生效"},
+        ])
+
+        def answer(prompt, **kwargs):
+            prompts.append(json.loads(prompt))
+            return json.dumps(next(responses), ensure_ascii=False)
+
+        self.b.secretary.ask_model = answer
+        self.b.handle(msg("om_bug_live", "修复这个 bug：编辑文本后预览视频不生效"))
+
+        self.assertEqual(len(prompts), 2)
+        self.assertIn(566, [c["iid"] for c in prompts[0]["candidates"]])
+        self.assertNotIn(566, [c["iid"] for c in prompts[1]["candidates"]])
+        self.assertNotIn(566, [r["iid"] for r in prompts[1]["recent"]])
+        self.assertNotIn(url566, self.state["secretary"]["issues"])
+        self.assertFalse(any("已关闭" in r["text"] for r in self.w.replies))
+        creates = [w for w in self.w.writes if w[1].endswith("/issues")]
+        self.assertEqual(len(creates), 1)
+        notes = [w[2]["body"] for w in self.w.writes if w[1].endswith("/notes")]
+        self.assertTrue(any(body.startswith("/go debug") for body in notes), notes)
+
+    def test_closed_target_rejection_preserves_context_for_direct_and_quoted_independent_new_request(self):
+        for reply_mode in ("direct", "quote_bot_error", "quote_original"):
+            with self.subTest(reply_mode=reply_mode):
+                self.setUp()
+                url566 = self.b.issue_url(self.b.project, 566)
+                self.w.issues[566] = {"iid": 566, "title": "旧编辑文本任务", "state": "closed", "notes": []}
+                self.state["secretary"]["msgs"]["om_bot_566"] = url566
+                self.w.messages["om_colleague"] = "同事反馈：点击导出前预览画面没有更新 [Image: img_colleague]"
+
+                # 1. 回复已关闭 #566 的消息提交新 bug：应拦截转交并保留原话进 pending_intents
+                self.unified_decision("relay", issue=566, reference="linked", evidence="编辑文本后预览不生效", mode="debug")
+                bug_text = "编辑文本后预览不生效，但是导出视频正常 [Image: img_bug]"
+                self.w.messages["om_bug_1"] = bug_text
+                self.b.handle(msg("om_bug_1", bug_text, reply_to="om_colleague", root="om_bot_566"))
+                self.assertEqual(self.w.writes, [])
+                closed_reply = self.w.replies[-1]
+                self.assertIn("已关闭，未转交", closed_reply["text"])
+                self.assertIn("独立新需求", closed_reply["text"])
+                self.assertEqual(len(self.state["pending_intents"]), 1)
+                pending_item = next(iter(self.state["pending_intents"].values()))
+                bot_err_mid = pending_item["reply_ids"][-1]
+                self.quoted_message(bot_err_mid, closed_reply["text"], sender=BOT, sender_type="app")
+
+                # 2. 用户回复「独立新需求」（直接回复、引用机器人报错或引用原消息，即使 Feishu root_id 仍指回 om_bot_566）
+                self.unified_decision(
+                    "create", reference="new", evidence="独立新需求",
+                    reply="编辑文本后预览视频不生效", mode="debug",
+                )
+                if reply_mode == "quote_bot_error":
+                    followup = msg("om_confirm", "独立新需求", reply_to=bot_err_mid, root="om_bot_566")
+                elif reply_mode == "quote_original":
+                    followup = msg("om_confirm", "独立新需求", reply_to="om_bug_1", root="om_bot_566")
+                else:
+                    followup = msg("om_confirm", "独立新需求")
+                self.b.handle(followup)
+
+                # 核对模型未再被绑回已关闭 #566，也未被误标 unresolved_task_reference
+                self.assertEqual(len(self.decisions), 1)
+                payload = json.loads(self.decisions[0])
+                self.assertIsNone(payload["linked_issue"])
+                self.assertIn("编辑文本后预览不生效", payload["current_message"])
+                self.assertNotIn("引用的任务无法核实", payload["context"])
+
+                # 核对新 issue 正文包含原 bug、原图、同事引用各一次，且未抄入机器人已关闭报错
+                creates = [w for w in self.w.writes if w[1].endswith("/issues")]
+                self.assertEqual(len(creates), 1)
+                desc = creates[0][2]["description"]
+                self.assertEqual(desc.count("编辑文本后预览不生效，但是导出视频正常"), 1)
+                self.assertEqual(desc.count("同事反馈：点击导出前预览画面没有更新"), 1)
+                self.assertEqual(desc.count("/uploads/x/img_bug.jpg"), 1)
+                self.assertEqual(desc.count("/uploads/x/img_colleague.jpg"), 1)
+                self.assertNotIn("已关闭，未转交", desc)
+                self.assertEqual(self.state["pending_intents"], {})
+                # recent_targets 记住的是建单标题而不是「独立新需求」
+                recent = self.b.recent_targets(followup)
+                self.assertEqual(recent[-1]["title"], "编辑文本后预览视频不生效")
+
 if __name__ == "__main__":
     unittest.main()

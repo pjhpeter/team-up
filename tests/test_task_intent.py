@@ -555,6 +555,34 @@ class TaskIntentTest(unittest.TestCase):
         )
         self.assertEqual(jev_calls, [])
 
+    def test_independent_new_request_confirmation_rule_and_validation(self) -> None:
+        chained_text = (
+            "同一次待澄清请求的用户原话：\n修复一下：编辑文本后预览视频不生效\n\n"
+            "本次用户补充（若改变或撤销原意，以本次为准）：\n独立新需求"
+        )
+        expected_chained = {
+            "action": "create", "issue": None, "mode": "debug",
+            "reply": "编辑文本后预览视频不生效", "reference": "new", "evidence": "独立新需求",
+        }
+        self.model.respond(expected_chained)
+        self.assertEqual(
+            self.sec.classify_intent(chained_text, "机器人上次追问（仅作背景）：\n这张任务（#566）已关闭，未转交。"),
+            expected_chained,
+        )
+        prompt = self.model.calls[-1][0][self.model.calls[-1][0].index("--system-prompt") + 1]
+        self.assertIn("独立新需求", prompt)
+        self.assertIn("缺少前文/引用对象的‘独立新需求’", prompt)
+
+        expected_quoted = {
+            "action": "create", "issue": None, "mode": "analyze",
+            "reply": "编辑文本后预览视频不生效", "reference": "new", "evidence": "独立新需求",
+        }
+        self.model.respond(expected_quoted)
+        self.assertEqual(
+            self.sec.classify_intent("独立新需求", "**引用的消息**：\n> 编辑文本后预览视频不生效"),
+            expected_quoted,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

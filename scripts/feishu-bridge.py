@@ -406,12 +406,31 @@ class Bridge:
             log(f"read reply metadata {mid} failed: {e}")
             msg["context_warning"] = "_（未能读取飞书引用关系，可能缺少上下文。）_"
 
+    def _is_pending_reply(self, msg: dict[str, Any], quoted: str) -> bool:
+        """判断引用目标是否是当前待澄清/已关闭拦截链路里的机器人提示或被拒原消息。"""
+        chat = msg.get("chat_id", "")
+        sender = msg.get("sender_id")
+        for item in self.state["pending_intents"].values():
+            if item.get("chat") != chat or item.get("sender") != sender:
+                continue
+            original_ids = {
+                m["message_id"] for m in item.get("messages", [])
+                if isinstance(m, dict) and m.get("message_id")
+            }
+            if quoted in (item.get("reply_ids") or ()) and quoted not in original_ids:
+                return True
+            if item.get("rejected_closed_url") and quoted in original_ids:
+                return True
+        return False
+
     def recover_task_reply(self, msg: dict[str, Any]) -> Optional[str]:
         """恢复可信引用的目标，不替用户决定回答、转交还是另起需求。"""
         if self.secretary.patrol_targets(msg):
             return None
         quoted = msg.get("reply_to") or ""
         if (not quoted or quoted == msg["message_id"]) and not msg.get("context_warning"):
+            return None
+        if quoted and self._is_pending_reply(msg, quoted):
             return None
         try:
             if not quoted:
@@ -468,32 +487,40 @@ class Bridge:
                         extra: Optional[list[tuple[str, list[dict[str, str]]]]] = None,
                         *, include_thread: bool = False, exclude_related: tuple[str, ...] = (),
                         upload: bool = True, full: bool = False, done: Optional[set[str]] = None,
-                        covered: Optional[set[str]] = None, history_text: bool = True) -> str:
+                        covered: Optional[set[str]] = None, history_text: bool = True,
+                        seen_related: Optional[set[str]] = None) -> str:
         """收集背景；分类阶段只读文字和附件标记，确定任务后才搬附件。
 
         full 时话题前文不截断（建单用）；covered 收集已写进前文的消息 ID；
-        history_text=False 时调用方自己写追问原话，这里只补它们各自的背景。"""
+        history_text=False 时调用方自己写追问原话，这里只补它们各自的背景；
+        seen_related 跨多轮待澄清历史共享已收录的引用/原话 ID，避免同一条引用消息被重复搬运。"""
         context, context_files, seen = self.thread_context(msg, full=full) if include_thread else ("", [], set())
         done = set() if done is None else done
+        seen_related = set() if seen_related is None else seen_related
         if covered is not None:
             covered.update(seen)
+        seen_related.update(seen)
+        seen_related.update((msg["message_id"], *exclude_related))
+        history = msg.get("intent_history", [])
+        seen_related.update(p["message_id"] for p in history if p.get("message_id"))
+        seen_related.update(rid for rid in msg.get("intent_reply_ids", ()) if rid)
         sources = [(msg["message_id"], find_attachments(msg.get("content") or ""))] + (extra or []) + context_files
         parts = [p for p in (context, msg.get("context_warning")) if p]
-        for previous in msg.get("intent_history", []):
+        for previous in history:
             if previous["message_id"] in seen:
                 # 已在话题前文里；再展开会让前文重复、同一张图重复上传
                 continue
             if history_text:
                 parts.append("**此前的用户原话**：\n\n" + self.clean_text(previous))
             previous_context = self.message_context(previous, project, include_thread=True, upload=upload,
-                                                    full=full, done=done, covered=covered)
+                                                    full=full, done=done, covered=covered,
+                                                    exclude_related=exclude_related, seen_related=seen_related)
             if previous_context:
                 parts.append(previous_context)
-        seen.update((msg["message_id"], *exclude_related))
         for related in dict.fromkeys((msg.get("reply_to") or "", msg.get("root_id") or "")):
-            if not related or related in seen:
+            if not related or related in seen_related:
                 continue
-            seen.add(related)
+            seen_related.add(related)
             try:
                 items = (self.lark(["im", "+messages-mget", "--message-ids", related, "--no-reactions"]).get("data") or {}).get("messages", [])
                 item = next((m for m in items if m.get("message_id") == related), None)
@@ -720,8 +747,7 @@ class Bridge:
                 t_proj, t_iid = GP.parse_issue_url(self.host, target)
                 issue = self.api(f"projects/{quote(t_proj, safe='')}/issues/{t_iid}")
                 if issue.get("state") == "closed":
-                    self.reply(mid, "这张任务已关闭，未转交。请明确要继续处理的未关闭任务，或提出独立新需求。",
-                               f"closed-{mid}", in_thread=bool(msg.get("thread_id")))
+                    self.reject_closed_target(msg, t_proj, t_iid, in_thread=bool(msg.get("thread_id")))
                 else:
                     self.secretary.relay(target, msg, text)
                 return
@@ -1151,9 +1177,55 @@ class Bridge:
             return None
         return linked_project if linked_issue == iid and linked_project else self.project
 
+    def forget_closed_target(self, msg: dict[str, Any], project: str, iid: int) -> None:
+        """实时查到任务已关闭时立即清理本地过期缓存，避免后续消息继续误匹配。"""
+        url = self.issue_url(project, iid)
+        if hasattr(self.secretary, "_drop_issue"):
+            self.secretary._drop_issue(url)
+        key = self.intent_scope(msg)
+        recent_list = self.state["recent_targets"].get(key)
+        if recent_list:
+            kept = [item for item in recent_list if (item.get("project") or self.project, item["iid"]) != (project, iid)]
+            if kept:
+                self.state["recent_targets"][key] = kept
+            else:
+                self.state["recent_targets"].pop(key, None)
+
+    def reject_closed_target(
+        self,
+        msg: dict[str, Any],
+        project: str,
+        iid: int,
+        *,
+        key: Optional[str] = None,
+        previous: Optional[dict] = None,
+        in_thread: bool = False,
+    ) -> None:
+        """拦截发往已关闭任务的消息，同时保留原话进待澄清状态，方便用户直接回复「独立新需求」或改指其他任务。"""
+        self.forget_closed_target(msg, project, iid)
+        mid = msg["message_id"]
+        if key is None:
+            matches = self.pending_keys(msg)
+            key = matches[0] if len(matches) == 1 else self.intent_scope(msg)
+            if previous is None and len(matches) == 1:
+                previous = self.state["pending_intents"].get(key)
+        ref = self.issue_ref(project, iid)
+        q = f"这张任务（{ref}）已关闭，未转交。请明确要继续处理的未关闭任务，或回复「独立新需求」按原内容新建任务。"
+        item = self.save_pending_intent(
+            key, msg, previous, linked_issue=None, linked_project=None, status="clarify", question=q,
+            rejected_closed_url=secretary_module().canon(self.issue_url(project, iid)),
+        )
+        self.persist()
+        reply_id = self.reply(mid, q, f"closed-{mid}", in_thread=in_thread)
+        if reply_id:
+            item["reply_ids"].append(reply_id)
+
     def classify_message(self, msg: dict[str, Any], text: str, *, candidates: list[dict],
                          linked_issue: Optional[int] = None, recent: list[dict],
                          linked_issues: Optional[set[int]] = None) -> Optional[dict]:
+        # 在拼装候选最近评论前先剔除收件箱已关闭旧单，避免旧单评论与标题继续污染本次意图分类。
+        if hasattr(self.secretary, "_prepare_routing_candidates"):
+            candidates, recent, _ = self.secretary._prepare_routing_candidates(text, candidates, linked_issue, recent)
         context = self.message_context(msg, self.project, include_thread=True, upload=False)
         if msg.get("intent_question"):
             context += "\n\n机器人上次追问（仅作背景）：\n" + msg["intent_question"]
@@ -1188,13 +1260,18 @@ class Bridge:
 
     def save_pending_intent(self, key: str, msg: dict, previous: Optional[dict], *,
                             linked_issue: Optional[int], status: str, question: str = "",
-                            linked_project: Optional[str] = None) -> dict:
+                            linked_project: Optional[str] = None,
+                            rejected_closed_url: Optional[str] = None) -> dict:
         item = {**(previous or {}), "chat": msg.get("chat_id", ""), "sender": msg.get("sender_id"),
                 "thread": msg.get("thread_id") or "", "linked_issue": linked_issue,
-                "linked_project": linked_project or (previous.get("linked_project") if previous else None),
+                "linked_project": linked_project or (previous.get("linked_project") if previous and linked_issue is not None else None),
                 "status": status, "question": question,
                 "messages": (previous["messages"] if previous else []) + [dict(msg)],
                 "reply_ids": list(previous["reply_ids"] if previous else [])}
+        if rejected_closed_url:
+            item["rejected_closed_url"] = rejected_closed_url
+        elif linked_issue is not None:
+            item.pop("rejected_closed_url", None)
         self.state["pending_intents"][key] = item
         return item
 
@@ -1211,7 +1288,31 @@ class Bridge:
         if matches:
             key = matches[0]
         previous = pending.get(key)
+        if previous and previous.get("rejected_closed_url"):
+            reply_to = msg.get("reply_to") or ""
+            pending_mids = set(previous.get("reply_ids") or ()) | {
+                m.get("message_id") for m in (previous.get("messages") or ()) if isinstance(m, dict)
+            }
+            rejected_url = previous["rejected_closed_url"]
+            if target and secretary_module().canon(target) == rejected_url and reply_to in pending_mids:
+                # 回复「任务已关闭」提示或被拒原消息时，Feishu 的 root_id 仍会指向已关闭旧单，不能再自动绑回旧单。
+                target = None
+            if linked and linked in self.state["threads"]:
+                t = self.state["threads"][linked]
+                linked_url = secretary_module().canon(self.issue_url(str(t.get("project") or self.project), int(t["iid"])))
+                if linked_url == rejected_url and (
+                    reply_to in pending_mids
+                    or (msg.get("thread_id") or "") == (previous.get("thread") or "")
+                ):
+                    linked = None
+        earlier = tuple(previous["messages"]) if previous else ()
+        earlier_ids = {m.get("message_id") for m in earlier if isinstance(m, dict)}
+        bot_replies = tuple(
+            rid for rid in (previous.get("reply_ids") or ())
+            if rid and rid not in earlier_ids
+        ) if previous else ()
         source = {**msg, "intent_history": previous["messages"], "intent_question": previous["question"],
+                  "intent_reply_ids": bot_replies,
                   "relay_plan": previous.get("relay_plan", [])} if previous else dict(msg)
         request = text
         if previous:
@@ -1259,108 +1360,110 @@ class Bridge:
 
         candidates = self.intent_candidates(msg, request, linked_issue, linked_project, extra_urls=patrol_urls)
         recent = self.recent_targets(msg)
-        intent = self.classify_message(source, request, candidates=candidates, linked_issue=linked_issue,
-                                       recent=recent, linked_issues=linked_issues or None)
-        if intent is None:
-            # 内部故障不等于用户没说清，也不能擅自转给引用里的另一张任务。
-            reason = self.secretary.intent_error or "invalid_decision"
-            log(f"intent failed mid={mid} reason={reason}")
-            item = self.save_pending_intent(key, msg, previous, linked_issue=linked_issue,
-                                            linked_project=linked_project, status="failed")
-            self.persist()
-            reply_id = self.reply(mid, "这次消息处理失败，尚未新建或启动任务，也未新增转告。原请求已保留，请回复“重试”。",
-                                  f"intent-failed-{mid}", in_thread=in_thread)
-            if reply_id:
-                item["reply_ids"].append(reply_id)
-            return
-        if intent["action"] == "create" and source.get("unresolved_task_reference"):
-            intent = {"action": "clarify", "issue": None, "mode": "analyze",
-                      "reply": "没能确认引用对应哪张任务，尚未新建或转交。请写明任务编号或链接。"}
-        if intent["action"] == "batch" or intent["action"] == "relay" and previous and previous.get("relay_plan"):
-            if intent["action"] == "batch":
-                patrol_batch: list[dict[str, Any]] = []
-                relay_batch: list[dict[str, Any]] = []
-                for act in intent["actions"]:
-                    resolved_proj = self.resolve_relay_project(
-                        act["issue"], act, candidates, linked_project, linked_issue,
-                        linked_projects_by_iid=linked_projects_by_iid,
-                    )
-                    if resolved_proj is None:
-                        act_iid = act["issue"]
-                        projs = "、".join(sorted({str(c.get("project") or self.project) for c in candidates if c.get("iid") == act_iid}))
-                        q = f"多个项目都有 #{act_iid}（{projs}），请写明 `项目路径#{act_iid}` 或贴出完整链接。"
-                        item = self.save_pending_intent(key, msg, previous, linked_issue=linked_issue,
-                                                        linked_project=linked_project, status="clarify", question=q)
-                        self.persist()
-                        reply_id = self.reply(mid, q, f"intent-ambig-{mid}", in_thread=in_thread)
-                        if reply_id:
-                            item["reply_ids"].append(reply_id)
-                        return
-                    if act["action"] in ("pause_patrol", "resume_patrol"):
-                        patrol_batch.append({
-                            "op": "pause" if act["action"] == "pause_patrol" else "resume",
-                            "project": resolved_proj,
-                            "iid": act["issue"],
-                        })
-                    else:
-                        relay_batch.append({**act, "project": resolved_proj})
-                if patrol_batch and not relay_batch:
-                    self.apply_patrol_actions(msg, patrol_batch, send_reply=True)
-                    pending.pop(key, None)
-                    self.persist()
-                    return
-                prefix_lines = self.apply_patrol_actions(msg, patrol_batch, send_reply=False) if patrol_batch else []
-                actions = relay_batch
-            else:
-                prefix_lines = []
-                old = next((item for item in previous["relay_plan"] if item["issue"] == intent["issue"]), None)
-                directive = (old["text"] + "\n\n用户补充（以本次为准）：\n" + text) if old else text
-                proj = (old.get("project") if old else None) or self.resolve_relay_project(
-                    intent["issue"], intent, candidates, linked_project, linked_issue,
-                    linked_projects_by_iid=linked_projects_by_iid) or self.project
-                actions = [{**intent, "text": directive, "project": proj}]
-            item = self.save_pending_intent(key, msg, previous, linked_issue=linked_issue,
-                                            linked_project=linked_project, status="partial")
-            self.deliver_relay_plan(key, source, actions, item, prefix_lines=prefix_lines)
-            return
-        if intent["action"] == "answer" and (intent["issue"] or linked_issue):
-            # 已确定任务的提问由该任务调度者回答：秘书只原文转交，不凭材料代答。
-            intent = {**intent, "action": "relay", "issue": intent["issue"] or linked_issue, "mode": "analyze"}
-        action, mode, iid = intent["action"], intent["mode"], intent["issue"]
-        if action in ("pause_patrol", "resume_patrol"):
-            target_project = self.resolve_relay_project(
-                iid, intent, candidates, linked_project, linked_issue,
-                linked_projects_by_iid=linked_projects_by_iid,
-            )
-            if not target_project:
-                projs = "、".join(sorted({str(c.get("project") or self.project) for c in candidates if c.get("iid") == iid}))
-                q = f"多个项目都有 #{iid}（{projs}），请写明 `项目路径#{iid}` 或贴出完整链接。"
+        excluded_closed: set[tuple[str, int]] = set()
+        target_project: Optional[str] = None
+        while True:
+            intent = self.classify_message(source, request, candidates=candidates, linked_issue=linked_issue,
+                                           recent=recent, linked_issues=linked_issues or None)
+            if intent is None:
+                # 内部故障不等于用户没说清，也不能擅自转给引用里的另一张任务。
+                reason = self.secretary.intent_error or "invalid_decision"
+                log(f"intent failed mid={mid} reason={reason}")
                 item = self.save_pending_intent(key, msg, previous, linked_issue=linked_issue,
-                                                linked_project=linked_project, status="clarify", question=q)
+                                                linked_project=linked_project, status="failed")
                 self.persist()
-                reply_id = self.reply(mid, q, f"intent-ambig-{mid}", in_thread=in_thread)
+                reply_id = self.reply(mid, "这次消息处理失败，尚未新建或启动任务，也未新增转告。原请求已保留，请回复“重试”。",
+                                      f"intent-failed-{mid}", in_thread=in_thread)
                 if reply_id:
                     item["reply_ids"].append(reply_id)
                 return
-            op = "pause" if action == "pause_patrol" else "resume"
-            self.apply_patrol_actions(msg, [{"op": op, "project": target_project, "iid": iid}], send_reply=True)
-            pending.pop(key, None)
-            self.persist()
-            return
-        if action in ("answer", "clarify"):
-            if action == "clarify":
+            if intent["action"] == "create" and source.get("unresolved_task_reference"):
+                intent = {"action": "clarify", "issue": None, "mode": "analyze",
+                          "reply": "没能确认引用对应哪张任务，尚未新建或转交。请写明任务编号或链接。"}
+            if intent["action"] == "batch" or intent["action"] == "relay" and previous and previous.get("relay_plan"):
+                if intent["action"] == "batch":
+                    patrol_batch: list[dict[str, Any]] = []
+                    relay_batch: list[dict[str, Any]] = []
+                    for act in intent["actions"]:
+                        resolved_proj = self.resolve_relay_project(
+                            act["issue"], act, candidates, linked_project, linked_issue,
+                            linked_projects_by_iid=linked_projects_by_iid,
+                        )
+                        if resolved_proj is None:
+                            act_iid = act["issue"]
+                            projs = "、".join(sorted({str(c.get("project") or self.project) for c in candidates if c.get("iid") == act_iid}))
+                            q = f"多个项目都有 #{act_iid}（{projs}），请写明 `项目路径#{act_iid}` 或贴出完整链接。"
+                            item = self.save_pending_intent(key, msg, previous, linked_issue=linked_issue,
+                                                            linked_project=linked_project, status="clarify", question=q)
+                            self.persist()
+                            reply_id = self.reply(mid, q, f"intent-ambig-{mid}", in_thread=in_thread)
+                            if reply_id:
+                                item["reply_ids"].append(reply_id)
+                            return
+                        if act["action"] in ("pause_patrol", "resume_patrol"):
+                            patrol_batch.append({
+                                "op": "pause" if act["action"] == "pause_patrol" else "resume",
+                                "project": resolved_proj,
+                                "iid": act["issue"],
+                            })
+                        else:
+                            relay_batch.append({**act, "project": resolved_proj})
+                    if patrol_batch and not relay_batch:
+                        self.apply_patrol_actions(msg, patrol_batch, send_reply=True)
+                        pending.pop(key, None)
+                        self.persist()
+                        return
+                    prefix_lines = self.apply_patrol_actions(msg, patrol_batch, send_reply=False) if patrol_batch else []
+                    actions = relay_batch
+                else:
+                    prefix_lines = []
+                    old = next((item for item in previous["relay_plan"] if item["issue"] == intent["issue"]), None)
+                    directive = (old["text"] + "\n\n用户补充（以本次为准）：\n" + text) if old else text
+                    proj = (old.get("project") if old else None) or self.resolve_relay_project(
+                        intent["issue"], intent, candidates, linked_project, linked_issue,
+                        linked_projects_by_iid=linked_projects_by_iid) or self.project
+                    actions = [{**intent, "text": directive, "project": proj}]
                 item = self.save_pending_intent(key, msg, previous, linked_issue=linked_issue,
-                                                linked_project=linked_project, status="clarify", question=intent["reply"])
-                self.persist()
-            reply_text = self.secretary.linkify(intent["reply"])
-            reply_id = self.reply(mid, reply_text, f"intent-{mid}", in_thread=in_thread)
-            if action == "clarify":
-                if reply_id:
-                    item["reply_ids"].append(reply_id)
-            else:
+                                                linked_project=linked_project, status="partial")
+                self.deliver_relay_plan(key, source, actions, item, prefix_lines=prefix_lines)
+                return
+            if intent["action"] == "answer" and (intent["issue"] or linked_issue):
+                # 已确定任务的提问由该任务调度者回答：秘书只原文转交，不凭材料代答。
+                intent = {**intent, "action": "relay", "issue": intent["issue"] or linked_issue, "mode": "analyze"}
+            action, mode, iid = intent["action"], intent["mode"], intent["issue"]
+            if action in ("pause_patrol", "resume_patrol"):
+                target_project = self.resolve_relay_project(
+                    iid, intent, candidates, linked_project, linked_issue,
+                    linked_projects_by_iid=linked_projects_by_iid,
+                )
+                if not target_project:
+                    projs = "、".join(sorted({str(c.get("project") or self.project) for c in candidates if c.get("iid") == iid}))
+                    q = f"多个项目都有 #{iid}（{projs}），请写明 `项目路径#{iid}` 或贴出完整链接。"
+                    item = self.save_pending_intent(key, msg, previous, linked_issue=linked_issue,
+                                                    linked_project=linked_project, status="clarify", question=q)
+                    self.persist()
+                    reply_id = self.reply(mid, q, f"intent-ambig-{mid}", in_thread=in_thread)
+                    if reply_id:
+                        item["reply_ids"].append(reply_id)
+                    return
+                op = "pause" if action == "pause_patrol" else "resume"
+                self.apply_patrol_actions(msg, [{"op": op, "project": target_project, "iid": iid}], send_reply=True)
                 pending.pop(key, None)
-            return
-        try:
+                self.persist()
+                return
+            if action in ("answer", "clarify"):
+                if action == "clarify":
+                    item = self.save_pending_intent(key, msg, previous, linked_issue=linked_issue,
+                                                    linked_project=linked_project, status="clarify", question=intent["reply"])
+                    self.persist()
+                reply_text = self.secretary.linkify(intent["reply"])
+                reply_id = self.reply(mid, reply_text, f"intent-{mid}", in_thread=in_thread)
+                if action == "clarify":
+                    if reply_id:
+                        item["reply_ids"].append(reply_id)
+                else:
+                    pending.pop(key, None)
+                return
             if action == "relay":
                 target_project = self.resolve_relay_project(
                     iid, intent, candidates, linked_project, linked_issue,
@@ -1378,17 +1481,37 @@ class Bridge:
                     return
                 issue = self.api(f"projects/{quote(target_project, safe='')}/issues/{iid}")
                 if issue.get("state") == "closed":
-                    self.reply(mid, "这张任务已关闭，未转交。请明确要继续处理的未关闭任务，或提出独立新需求。",
-                               f"closed-{mid}", in_thread=in_thread)
+                    is_fuzzy_name = (
+                        intent.get("reference") == "name"
+                        and not (linked_issue == iid and (linked_project or self.project) == target_project)
+                    )
+                    if is_fuzzy_name and len(excluded_closed) < 2 and (target_project, iid) not in excluded_closed:
+                        # 用户未显式点名或引用该旧单，仅因本地缓存尚未同步关单导致名称撞单：剔除后立即重判一次。
+                        self.forget_closed_target(msg, target_project, iid)
+                        excluded_closed.add((target_project, iid))
+                        candidates = [
+                            c for c in candidates
+                            if (str(c.get("project") or self.project), c.get("iid")) != (target_project, iid)
+                        ]
+                        recent = [
+                            r for r in recent
+                            if (str(r.get("project") or self.project), r.get("iid")) != (target_project, iid)
+                        ]
+                        continue
+                    self.reject_closed_target(msg, target_project, iid, key=key, previous=previous, in_thread=in_thread)
                     return
+            break
+        try:
+            if action == "relay":
+                assert target_project is not None
                 if linked and (target_project, iid) == (self.state["threads"][linked]["project"], self.state["threads"][linked]["iid"]):
                     self.follow_up(linked, source, request, mode=mode)
                 else:
                     self.secretary.relay(self.issue_url(target_project, iid), source, request, mode=mode)
             else:
-                # request 是给模型看的拼接稿；正文只放用户原话
+                # request 是给模型看的拼接稿；正文只放用户原话，source 已附带 intent_reply_ids 过滤机器人追问/报错回执。
                 self.create(mid, chat, text, user, msg.get("sender_name") or user, source, mode=mode,
-                            title=intent["reply"], earlier=tuple((previous or {}).get("messages", [])))
+                            title=intent["reply"], earlier=earlier)
         finally:
             # 写入成功即收束追问；回执失败不能让下一句重复建单或转交。
             delivered = self.state["threads"].get(mid) or self.delivered
@@ -1397,7 +1520,7 @@ class Bridge:
                 d_proj = str(delivered.get("project") or self.project)
                 issue = next(
                     (item for item in candidates if item["iid"] == delivered["iid"] and str(item.get("project") or self.project) == d_proj),
-                    {"iid": delivered["iid"], "project": d_proj, "title": self.strip_images(text)[:60]},
+                    {"iid": delivered["iid"], "project": d_proj, "title": delivered.get("title") or self.strip_images(text)[:60]},
                 )
                 self.remember_target(msg, issue)
 
@@ -1529,7 +1652,14 @@ class Bridge:
         note = self.api(f"projects/{quote(project, safe='')}/issues/{iid}/notes", "POST",
                         {"body": body}, as_user=True)
         self.state["posted_notes"] = cap_list(self.state["posted_notes"] + [note["id"]])
-        self.delivered = {"project": project, "iid": iid}
+        prev_title = (
+            self.delivered.get("title")
+            if isinstance(self.delivered, dict)
+            and self.delivered.get("project") == project
+            and self.delivered.get("iid") == iid
+            else None
+        )
+        self.delivered = {"project": project, "iid": iid, **({"title": prev_title} if prev_title else {})}
         return note["id"]
 
     def issue_url(self, project: str, iid: int) -> str:

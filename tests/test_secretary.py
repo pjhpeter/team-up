@@ -1641,6 +1641,217 @@ class SecretaryTest(unittest.TestCase):
         self.assertEqual(self.sec.task_line(URL7, self.state["secretary"]["issues"][URL7]), "")
         self.assertFalse(self.sec.is_patrol_paused(URL7))
 
+    def test_parent_waiting_on_subtasks_is_not_flagged_stalled_or_idle(self) -> None:
+        import os
+
+        task_dir = self.home / "repo/.hwf/tmp/frontend-web-v1-7"
+        task_dir.mkdir(parents=True, exist_ok=True)
+        state_file = task_dir / "STATE.md"
+        state_file.write_text(
+            "# #7\n\n<!-- hwf:top 本段只由 task-record.py 改 -->\n"
+            "- 通知模式：免打扰\n"
+            "- 当前阶段：交付模式（已落盘 4 子单 independent 拆解计划）\n"
+            "- 下一动作：等待收件箱按序拉起子单\n"
+            "- 待用户事项：无\n"
+            "<!-- /hwf:top -->\n",
+            encoding="utf-8",
+        )
+        os.utime(state_file, (self.now, self.now))
+
+        progress_file = task_dir / "progress.json"
+        plan = {
+            "release_mode": "independent",
+            "approved_by": f"{URL7}#note_1",
+            "max_concurrency": 1,
+            "main_branch": "main",
+            "issue": URL7,
+            "steps": [
+                {"title": "BE-1", "state": "running", "child": 565, "blocked_by": []},
+                {"title": "FE-1", "state": "pending", "blocked_by": [1]},
+                {"title": "FE-2", "state": "pending", "blocked_by": [2]},
+                {"title": "FE-3", "state": "pending", "blocked_by": [3]},
+            ],
+        }
+        progress_file.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+
+        self.w.agent_status = "idle"
+        self.w.agents = [{"pane_id": "w1:p1", "name": "delivery-scheduler-w1-p1", "agent_status": "idle"}]
+        self.state["secretary"]["issues"][URL7]["stall_alerted_activity"] = self.now - 1000
+
+        # 1. 子单 #565 进行中：超过 15 分钟与超过 3 小时均不报空转/无动静，并明确标出等待子单进度
+        self.now += 20 * 60
+        self.assertEqual(self.sec.check_idle_stalls(force=True), [])
+        self.assertNotIn("stall_alerted_activity", self.state["secretary"]["issues"][URL7])
+
+        self.now += 4 * 3600
+        self.assertEqual(self.sec.check_idle_stalls(force=True), [])
+        patrol_text = self.sec.patrol(force=True)
+        self.assertIsNotNone(patrol_text)
+        self.assertIn("等待子单（0/4 已完成，进行中：#565）", patrol_text)
+        self.assertNotIn("进行中但调度者空闲且无活跃成员", patrol_text)
+        self.assertNotIn("超过 3 小时没有动静", patrol_text)
+
+        # 2. 全部步骤尚在 pending 排队等待并发槽：同样不报空转，并展示待拉起数量
+        plan_pending = {
+            **plan,
+            "steps": [
+                {"title": "BE-1", "state": "pending", "blocked_by": []},
+                {"title": "FE-1", "state": "pending", "blocked_by": [1]},
+            ],
+        }
+        progress_file.write_text(json.dumps(plan_pending, ensure_ascii=False), encoding="utf-8")
+        self.now += 20 * 60
+        self.assertEqual(self.sec.check_idle_stalls(force=True), [])
+        patrol_pending = self.sec.patrol(force=True)
+        self.assertIn("等待子单（0/2 已完成，待拉起 2 个）", patrol_pending)
+        self.assertNotIn("进行中但调度者空闲且无活跃成员", patrol_pending)
+
+        # 3. 全部子单已完成并唤醒父单：以 parent_notified_at 为新起点，5 分钟内不误报，满 15 分钟才报空转且不立刻报 3 小时无动静
+        notified_at = self.now
+        plan_done = {
+            **plan,
+            "steps": [
+                {"title": "BE-1", "state": "done", "child": 565, "blocked_by": []},
+                {"title": "FE-1", "state": "done", "child": 566, "blocked_by": [1]},
+            ],
+            "parent_notified_at": datetime.fromtimestamp(notified_at, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        progress_file.write_text(json.dumps(plan_done, ensure_ascii=False), encoding="utf-8")
+        self.now = notified_at + 5 * 60
+        self.assertEqual(self.sec.check_idle_stalls(force=True), [])
+        patrol_just_woken = self.sec.patrol(force=True)
+        self.assertNotIn("等待子单", patrol_just_woken)
+        self.assertNotIn("进行中但调度者空闲且无活跃成员", patrol_just_woken)
+        self.assertNotIn("超过 3 小时没有动静", patrol_just_woken)
+
+        self.now = notified_at + 16 * 60
+        alerts = self.sec.check_idle_stalls(force=True)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("调度者疑似空转", alerts[0])
+        patrol_stalled = self.sec.patrol(force=True)
+        self.assertIn("进行中但调度者空闲且无活跃成员", patrol_stalled)
+
+    def test_parent_subtask_wait_escalation_fallback_and_non_split_guard(self) -> None:
+        import os
+
+        task_dir = self.home / "repo/.hwf/tmp/frontend-web-v1-7"
+        task_dir.mkdir(parents=True, exist_ok=True)
+        state_file = task_dir / "STATE.md"
+        state_file.write_text(
+            "# #7\n\n<!-- hwf:top 本段只由 task-record.py 改 -->\n"
+            "- 当前阶段：开发中\n- 待用户事项：无\n<!-- /hwf:top -->\n",
+            encoding="utf-8",
+        )
+        os.utime(state_file, (self.now, self.now))
+        progress_file = task_dir / "progress.json"
+        self.w.agent_status = "idle"
+        self.w.agents = [{"pane_id": "w1:p1", "name": "delivery-scheduler-w1-p1", "agent_status": "idle"}]
+
+        # 1. 子单编排失败已升级到父调度者（split_step_failures.escalated_at）：不再豁免，15 分钟后恢复空转告警
+        progress_file.write_text(json.dumps({
+            "release_mode": "shared",
+            "approved_by": f"{URL7}#note_2",
+            "issue": URL7,
+            "steps": [
+                {"title": "子1", "state": "running", "child": 101, "blocked_by": []},
+                {"title": "子2", "state": "pending", "blocked_by": []},
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+        esc_at = self.now + 60
+        inbox_path = self.home / "state/gitlab-inbox.json"
+        inbox_path.write_text(json.dumps({
+            "origins": {URL7: {"project": "frontend/web-v1", "iid": 7, "repo": str(self.home / "repo")}},
+            "split_step_failures": {
+                f"{URL7}#2": {
+                    "parent_url": URL7,
+                    "parent_iid": 7,
+                    "step_index": 2,
+                    "stage": "create",
+                    "count": 3,
+                    "escalated_at": esc_at,
+                }
+            },
+        }), encoding="utf-8")
+        self.now = esc_at + 5 * 60
+        self.assertEqual(self.sec.check_idle_stalls(force=True), [])
+        self.now = esc_at + 16 * 60
+        self.assertEqual(len(self.sec.check_idle_stalls(force=True)), 1)
+
+        # 2. 无 progress.json 时，回退识别 gitlab-inbox.json 中仍在运行的 subtasks；子单转 done 后恢复告警
+        progress_file.unlink()
+        self.state["secretary"]["issues"][URL7].pop("stall_alerted_activity", None)
+        inbox_path.write_text(json.dumps({
+            "origins": {URL7: {"project": "frontend/web-v1", "iid": 7, "repo": str(self.home / "repo")}},
+            "subtasks": {
+                "https://git.example.com/frontend/web-v1/-/issues/101": {
+                    "parent_url": URL7,
+                    "parent_iid": 7,
+                    "child_iid": 101,
+                    "status": "running",
+                }
+            },
+        }), encoding="utf-8")
+        self.now += 30 * 60
+        self.assertEqual(self.sec.check_idle_stalls(force=True), [])
+        patrol_fallback = self.sec.patrol(force=True)
+        self.assertIn("等待子单（进行中：#101）", patrol_fallback)
+        self.assertNotIn("进行中但调度者空闲且无活跃成员", patrol_fallback)
+
+        # 子单标记 done 后，再静默 16 分钟恢复空转告警
+        inbox_path.write_text(json.dumps({
+            "origins": {URL7: {"project": "frontend/web-v1", "iid": 7, "repo": str(self.home / "repo")}},
+            "subtasks": {
+                "https://git.example.com/frontend/web-v1/-/issues/101": {
+                    "parent_url": URL7,
+                    "parent_iid": 7,
+                    "child_iid": 101,
+                    "status": "done",
+                }
+            },
+        }), encoding="utf-8")
+        self.now += 16 * 60
+        self.assertEqual(len(self.sec.check_idle_stalls(force=True)), 1)
+
+        # 2b. issue 缺少 repo 字段时，可通过 state/split-plans.json 索引定位 progress.json
+        ext_progress = self.home / "ext-progress.json"
+        ext_progress.write_text(json.dumps({
+            "release_mode": "independent",
+            "approved_by": f"{URL7}#note_3",
+            "issue": URL7,
+            "steps": [
+                {"title": "子1", "state": "done", "child": 101},
+                {"title": "子2", "state": "running", "child": 102},
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+        (self.home / "state/split-plans.json").write_text(json.dumps({
+            URL7: {"progress_file": str(ext_progress)},
+        }), encoding="utf-8")
+        wait_via_reg = self.sec._parent_subtask_wait(
+            URL7,
+            {"project": "frontend/web-v1", "iid": 7, "repo": ""},
+            {"task": "frontend-web-v1-7", "status": "in-progress"},
+        )
+        self.assertTrue(wait_via_reg["waiting"])
+        self.assertEqual(wait_via_reg["summary"], "等待子单（1/2 已完成，进行中：#102）")
+        (self.home / "state/split-plans.json").unlink()
+
+        # 3. 普通单单的 progress.json（无 release_mode/approved_by）绝不误判为等待子单
+        self.state["secretary"]["issues"][URL7].pop("stall_alerted_activity", None)
+        inbox_path.write_text(json.dumps({
+            "origins": {URL7: {"project": "frontend/web-v1", "iid": 7, "repo": str(self.home / "repo")}},
+        }), encoding="utf-8")
+        progress_file.write_text(json.dumps({
+            "issue": URL7,
+            "steps": [
+                {"title": "步骤1", "status": "进行中"},
+                {"title": "步骤2", "status": "未开始"},
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+        self.now += 20 * 60
+        alerts = self.sec.check_idle_stalls(force=True)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("调度者疑似空转", alerts[0])
+
 
 if __name__ == "__main__":
     unittest.main()

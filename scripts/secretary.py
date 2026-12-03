@@ -1052,7 +1052,7 @@ class Secretary:
                 continue
             status = self.agent_status(pane)
             busy_opt = self._query_busy_members(pane)
-            stalled, last_activity = self._eval_idle_stall(issue, owner, status, busy_opt, now)
+            stalled, last_activity = self._eval_idle_stall(issue, owner, status, busy_opt, now, url=url)
             if not stalled or issue.get("stall_alerted_activity") == last_activity:
                 continue
             pid = quote(issue["project"], safe="")
@@ -1156,6 +1156,149 @@ class Secretary:
             return True
         return bool(WAITING_STAGE_RE.search(fields.get("当前阶段", "")))
 
+    def _split_plans_registry(self) -> dict[str, Any]:
+        try:
+            data = json.loads((self.home / "state" / "split-plans.json").read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _parent_subtask_wait(
+        self,
+        url: str,
+        issue: Mapping[str, Any],
+        owner: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """判断父单是否正处于等待收件箱编排/子单推进阶段，避免把正常的父单空闲误报为空转。
+
+        以已批准的拆解计划（progress.json）为首要依据，未找到时兜底查 gitlab-inbox.json 的未完结 subtasks；
+        全部子单完成后或出现已升级到父调度者的编排阻塞时立即退出豁免，并把唤醒/升级时间作为新的静默计时起点。
+        """
+        cu = canon(url) if url else ""
+        if not cu and issue.get("project") and isinstance(issue.get("iid"), int) and hasattr(self.bridge, "issue_url"):
+            cu = canon(self.bridge.issue_url(str(issue["project"]), int(issue["iid"])))
+
+        inbox = self._inbox_state()
+        escalated_at = 0.0
+        for raw_key, fail in (inbox.get("split_step_failures") or {}).items():
+            if not isinstance(fail, Mapping):
+                continue
+            fail_parent = canon(str(fail.get("parent_url") or str(raw_key).split("#", 1)[0]))
+            if cu and fail_parent == cu:
+                try:
+                    esc = float(fail.get("escalated_at") or 0)
+                except (TypeError, ValueError):
+                    esc = 0.0
+                if esc > escalated_at:
+                    escalated_at = esc
+
+        plan_candidates: list[Path] = []
+        repo = str(issue.get("repo") or "")
+        task = str(owner.get("task") or "")
+        if repo and task:
+            plan_candidates.append(Path(repo) / ".hwf" / "tmp" / task / "progress.json")
+        if cu:
+            for reg_url, item in self._split_plans_registry().items():
+                if not isinstance(item, Mapping) or canon(str(reg_url)) != cu:
+                    continue
+                raw_pf = str(item.get("progress_file") or item.get("progress_path") or "").strip()
+                if raw_pf:
+                    pf = Path(raw_pf)
+                    if pf not in plan_candidates:
+                        plan_candidates.append(pf)
+
+        plan: Optional[Mapping[str, Any]] = None
+        for pf in plan_candidates:
+            try:
+                loaded = json.loads(pf.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(loaded, Mapping):
+                continue
+            release_mode = str(loaded.get("release_mode") or "").strip().lower()
+            steps = loaded.get("steps")
+            approved_by = str(loaded.get("approved_by") or "").strip()
+            # 仅认可经用户批准的父子拆单计划，不把普通单单 progress.json 误判为等子单
+            if release_mode not in ("shared", "independent") or not approved_by or not isinstance(steps, list) or len(steps) < 2:
+                continue
+            plan_issue = str(loaded.get("issue") or "").strip()
+            if plan_issue and cu and canon(plan_issue) != cu:
+                continue
+            plan = loaded
+            break
+
+        if plan is not None:
+            steps = plan["steps"]
+            total = len(steps)
+            done = 0
+            running_count = 0
+            pending_count = 0
+            running_iids: list[int] = []
+            for step in steps:
+                if not isinstance(step, Mapping):
+                    pending_count += 1
+                    continue
+                st = str(step.get("state") or "pending").strip().lower()
+                if st == "done":
+                    done += 1
+                elif st == "running":
+                    running_count += 1
+                    raw_child = step.get("child")
+                    cid: Optional[int] = None
+                    if isinstance(raw_child, int) and not isinstance(raw_child, bool) and raw_child > 0:
+                        cid = raw_child
+                    elif isinstance(raw_child, str) and raw_child.strip().isdigit():
+                        cid = int(raw_child.strip())
+                    if cid is not None and cid not in running_iids:
+                        running_iids.append(cid)
+                else:
+                    pending_count += 1
+            anchor_at = max(_ts(plan.get("parent_notified_at")), escalated_at)
+            waiting = done < total and escalated_at == 0.0
+            summary = ""
+            if waiting:
+                if running_iids:
+                    summary = f"等待子单（{done}/{total} 已完成，进行中：{'、'.join(f'#{cid}' for cid in running_iids)}）"
+                elif running_count > 0:
+                    summary = f"等待子单（{done}/{total} 已完成，进行中 {running_count} 个）"
+                else:
+                    summary = f"等待子单（{done}/{total} 已完成，待拉起 {pending_count} 个）"
+            return {"waiting": waiting, "summary": summary, "anchor_at": anchor_at}
+
+        # 未读到 progress.json 时，回退检查收件箱仍在运行的子单索引
+        active_count = 0
+        active_iids: list[int] = []
+        project = str(issue.get("project") or "")
+        iid = issue.get("iid")
+        for raw_child_url, meta in (inbox.get("subtasks") or {}).items():
+            if not isinstance(meta, Mapping):
+                continue
+            if str(meta.get("status") or "").strip().lower() == "done":
+                continue
+            meta_parent = canon(str(meta.get("parent_url") or ""))
+            matches = bool(cu and meta_parent and meta_parent == cu)
+            if not matches and project and isinstance(iid, int) and meta.get("parent_iid") == iid:
+                try:
+                    cproj, _ = _GP.parse_issue_url(self.bridge.host, canon(str(raw_child_url)))
+                    matches = cproj == project
+                except Exception:
+                    matches = False
+            if not matches:
+                continue
+            active_count += 1
+            cid = meta.get("child_iid")
+            if isinstance(cid, int) and not isinstance(cid, bool) and cid > 0 and cid not in active_iids:
+                active_iids.append(cid)
+
+        if active_count > 0 and escalated_at == 0.0:
+            summary = (
+                f"等待子单（进行中：{'、'.join(f'#{cid}' for cid in sorted(active_iids))}）"
+                if active_iids
+                else f"等待子单（进行中 {active_count} 个）"
+            )
+            return {"waiting": True, "summary": summary, "anchor_at": 0.0}
+        return {"waiting": False, "summary": "", "anchor_at": escalated_at}
+
     def _eval_idle_stall(
         self,
         issue: Mapping[str, Any],
@@ -1163,6 +1306,9 @@ class Secretary:
         status: str,
         busy: Optional[list[str]],
         now: float,
+        *,
+        url: str = "",
+        subtask_wait: Optional[Mapping[str, Any]] = None,
     ) -> tuple[bool, float]:
         """判断进行中交付的调度者是否进入「空闲 + 0 活跃成员」静默空转，同时顺手刷新活跃时间戳。"""
         if status == "working" or (busy is not None and len(busy) > 0):
@@ -1176,9 +1322,16 @@ class Secretary:
             if isinstance(issue, dict):
                 issue.pop("stall_alerted_activity", None)
             return False, 0.0
+        wait_info = subtask_wait if subtask_wait is not None else self._parent_subtask_wait(url, issue, owner)
+        if wait_info.get("waiting"):
+            if isinstance(issue, dict):
+                issue["last_active_at"] = now
+                issue.pop("stall_alerted_activity", None)
+            return False, 0.0
         last_activity = max(
             float(issue.get("last_agent_at") or 0),
             float(issue.get("last_active_at") or 0),
+            float(wait_info.get("anchor_at") or 0),
             self.state_mtime(issue.get("repo") or "", str(owner["task"])),
         )
         return (now - last_activity >= STALL_ALERT_S), last_activity
@@ -1214,6 +1367,11 @@ class Secretary:
         if owner is None:
             owner = self.owner(issue.get("repo") or "", url)
         if owner.get("task"):
+            subtask_wait = (
+                self._parent_subtask_wait(url, issue, owner)
+                if self._is_active_delivery_owner(owner)
+                else {"waiting": False, "summary": "", "anchor_at": 0.0}
+            )
             pane = owner.get("live_pane")
             if pane:
                 status = self.agent_status(pane)
@@ -1222,22 +1380,40 @@ class Secretary:
                 busy = busy_opt or []
                 if busy:
                     parts.append(f"{'、'.join(busy)}正在干活")
+                if subtask_wait["waiting"] and subtask_wait["summary"]:
+                    parts.append(subtask_wait["summary"])
                 if status == "blocked":
                     alerts.append("调度者卡在确认界面，要到电脑上处理")
                 if info.get("state") == "opened" and WAITING_LABEL not in labels and SHIP_LABEL not in labels:
-                    stalled, last_activity = self._eval_idle_stall(issue, owner, status, busy_opt, self.bridge.now())
+                    stalled, last_activity = self._eval_idle_stall(
+                        issue,
+                        owner,
+                        status,
+                        busy_opt,
+                        self.bridge.now(),
+                        url=url,
+                        subtask_wait=subtask_wait,
+                    )
                     if stalled:
                         alerts.append(f"进行中但调度者空闲且无活跃成员，已超过 {STALL_ALERT_S // 60} 分钟没有动静")
                         if isinstance(issue, dict):
                             issue["stall_alerted_activity"] = last_activity
             elif not str(owner.get("status") or "").lower().startswith(find_scheduler().TERMINAL_STATUS):
+                if subtask_wait["waiting"] and subtask_wait["summary"]:
+                    parts.append(subtask_wait["summary"])
                 alerts.append("调度者已退出，任务还没做完")
             last = max(
                 float(issue.get("last_agent_at") or 0),
                 float(issue.get("patrol_resumed_at") or 0),
+                float(subtask_wait.get("anchor_at") or 0),
                 self.state_mtime(issue.get("repo") or "", owner["task"]),
             )
-            if info.get("state") == "opened" and WAITING_LABEL not in labels and self.bridge.now() - last > IDLE_ALERT_S:
+            if (
+                info.get("state") == "opened"
+                and WAITING_LABEL not in labels
+                and not subtask_wait["waiting"]
+                and self.bridge.now() - last > IDLE_ALERT_S
+            ):
                 alerts.append(f"超过 {IDLE_ALERT_S // 3600} 小时没有动静")
         line = f"- [{ref}]({url}) {issue.get('title', '')}：{'；'.join(parts)}"
         return line + ("\n  ⚠️ " + "；".join(alerts) if alerts else "")

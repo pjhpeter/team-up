@@ -185,12 +185,14 @@ class SecretaryTest(unittest.TestCase):
 
     def test_private_retry_survives_restart_without_a_second_thread_copy(self) -> None:
         self.b.handle(msg("om_bind", "#7"))
+        self.assertEqual(self.state["threads"], {})
+        self.assertFalse(self.w.replies[-1]["in_thread"])
         before, replies = len(self.w.sent), len(self.w.replies)
         self.w.agent_note(7, "第一条实质答复")
         self.w.agent_note(7, "第二条实质答复")
         self.w.send_failures = 1
         with self.assertRaises(FB.BridgeError):
-            self.b.poll_gitlab()
+            self.sec.poll()
         self.assertEqual(len(self.w.sent), before)
         restored = json.loads(json.dumps(self.state))
         bridge = FB.Bridge(self.b.cfg, restored, run=self.w, user_token="tok", now=lambda: self.now)
@@ -1268,6 +1270,30 @@ class SecretaryTest(unittest.TestCase):
         line7 = self.sec.task_line(URL7, self.state["secretary"]["issues"][URL7])
         self.assertNotIn("超过 3 小时没有动静", line7)
         self.assertNotIn("超过 15 分钟没有动静", line7)
+
+    def test_followed_private_issue_auto_prunes_on_close_stale_and_404(self) -> None:
+        # 1) 关闭后自动清理 followed
+        self.b.handle(msg("om_c1", "需求：私聊自动清理测试"))
+        url8 = "https://git.example.com/frontend/web-v1/-/issues/8"
+        self.assertIn(url8, self.state["secretary"]["followed"])
+        self.w.issues[8]["state"] = "closed"
+        self.sec.poll()
+        self.assertNotIn(url8, self.state["secretary"]["followed"])
+
+        # 2) 超过 14 天无活动自动归档清理 followed
+        self.b.handle(msg("om_c2", "需求：私聊 14 天静默测试"))
+        url9 = "https://git.example.com/frontend/web-v1/-/issues/9"
+        self.assertIn(url9, self.state["secretary"]["followed"])
+        self.now += (SEC.STALE_FOLLOW_DAYS + 1) * 86400
+        self.sec.poll()
+        self.assertNotIn(url9, self.state["secretary"]["followed"])
+
+        # 3) 404 不存在的 issue 自动摘除 followed 且不拖垮其他单
+        url404 = "https://git.example.com/frontend/web-v1/-/issues/999"
+        self.sec.follow(url404, {"project": "frontend/web-v1", "iid": 999, "title": "已删单"}, last_note=0)
+        self.sec.poll()
+        self.assertNotIn(url404, self.state["secretary"]["followed"])
+        self.assertNotIn(url404, self.state["secretary"]["issues"])
 
     def test_patrol_slash_commands_support_reply_batch_list_all_and_legacy_message(self) -> None:
         url8 = "https://git.example.com/frontend/web-v1/-/issues/8"

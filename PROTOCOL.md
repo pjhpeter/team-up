@@ -5,7 +5,7 @@
 项目专属配置统一读仓库 `docs/agents/herdr-project.yaml`（GitLab 项目、`branches.test` 简称 `develop`、`branches.main` 简称 `main`、默认 `smoke` 站点）。缺配置或看板时不猜，请用户运行 `python3 ~/.hwf/scripts/init-project.py <仓库路径> --apply`。
 
 两份底座参考手册按需查阅，无需全量背诵：
-- 通知模式、发评论规则、飞书话题拆分与收件箱行为：[protocol/communication.md](protocol/communication.md)
+- 通知模式、发评论规则、独立需求边界与收件箱行为：[protocol/communication.md](protocol/communication.md)
 - worktree 生命周期、清理边界与资料保全：[protocol/worktrees.md](protocol/worktrees.md)
 
 ---

@@ -1,9 +1,9 @@
 """秘书：和机器人的私聊窗口就是秘书，统一转达各交付的消息、白天每半小时巡检（23:00-次日 09:00 停止巡检播报）、回答提问、转发用户的快速回复。
 
-问题：每个交付各有一张 issue 和一个飞书话题，同时跑的交付一多，过程存档全刷到私聊会把真正要拍板的消息淹没。
-办法：私聊窗口同时当秘书：免打扰模式下只把需要用户决定、实质答复和整项交卷马上发到私聊主窗口（过程存档与步骤汇总留 GitLab，发 /详尽 则每条都转），巡检有变化或异常才汇报。
+问题：同时跑多个交付时，按单建话题不仅没人点进去看，过程存档还会把真正要拍板的消息淹没。
+办法：私聊窗口统一由秘书承接，建单和关联只做普通回复（不新建飞书话题），免打扰模式下只把需要用户决定、实质答复和整项交卷马上发到私聊主窗口（过程存档与步骤汇总留 GitLab，发 /详尽 则每条都转），巡检有变化或异常才汇报。
 自然消息由一次模型决策识别新需求、已有任务转达、问答或追问，代码核验目标来源后由桥执行，避免背景被误作授权。
-私聊绑定的 issue 只在秘书主窗口通知，原话题仍可回复；群聊绑定保留群内回复，秘书同时私聊转达。
+私聊建单/关联的 issue 直接登记进秘书跟进清单（历史遗留话题仍兼容回复）；群聊建单/关联保留群话题同步，秘书同时私聊转达。
 
 只由 feishu-bridge.py 调用（同一进程、同一份飞书连接与状态文件），不单独运行：
   开启：白名单用户第一次在私聊里说话，桥就记下这个私聊窗口，之后的转达和巡检都发到这里，不需要命令。
@@ -12,8 +12,8 @@
     mode 只表达本次授权；引用、附件和历史不能让普通查询升级成开工指令。
     结构或目标校验失败返回 None，由桥告知用户尚未执行，不回退旧语义入口。
   明确的斜杠指令和帮助入口由桥处理；模型 runner 与消息转达继续共用秘书现有实现。
-看哪些 issue：收件箱登记的发起 issue（state/gitlab-inbox.json 的 origins）加上飞书桥里还没关闭的话题。
-免打扰下 Agent 评论按 hwf-kind 标记与已知过程回执过滤，只推待办/风险/实质答复/整项交付完成；私聊绑定的 issue 也保留其他人评论。详尽模式除固定转交回执外全转。
+看哪些 issue：收件箱登记的发起/关注 issue（state/gitlab-inbox.json 的 origins 与 watched_issues）、私聊直接关注的 issue（followed），加上飞书桥里还没关闭的群聊/历史话题。
+免打扰下 Agent 评论按 hwf-kind 标记与已知过程回执过滤，只推待办/风险/实质答复/整项交付完成；私聊关注的 issue 也保留其他人评论。详尽模式除固定转交回执外全转。
 巡检只读：GitLab GET、find-scheduler --owner-of、herdr agent get、本机 INDEX/STATE 修改时间。
 """
 from __future__ import annotations
@@ -42,6 +42,8 @@ REVIEW_WIP_LIMIT = 3  # 同时等待用户拍板或确认上线的任务达到�
 MSG_MAP_CAP = 500
 PATROL_MSG_CAP = 50
 RECENT_CAP = 20
+STALE_FOLLOW_DAYS = 14  # 私聊主动关注但长时间无活动的工单自动停止后台轮询，与群话题保持一致
+STALE_FOLLOW_S = STALE_FOLLOW_DAYS * 86400
 PATROL_PAUSE_COMMANDS = frozenset({"/暂停巡检", "/移出巡检", "/暂停跟踪", "/mute-patrol", "/patrol-pause"})
 PATROL_RESUME_COMMANDS = frozenset({"/恢复巡检", "/加入巡检", "/恢复跟踪", "/unmute-patrol", "/patrol-resume"})
 PATROL_ALL_WORDS = frozenset({"全部", "所有", "all", "*"})
@@ -160,7 +162,8 @@ class Secretary:
         self.bridge, self.home = bridge, home
         self.state: dict[str, Any] = bridge.state.setdefault("secretary", {})
         self.state.setdefault("issues", {})   # issue URL → {project, iid, repo, title, last_note, last_agent_at}
-        self.state.setdefault("msgs", {})     # 私聊里的转达消息 id → issue URL（快速回复用）
+        self.state.setdefault("followed", {})  # 私聊建单/关联直接关注的 issue：canon URL → {project, iid, title, last_active_at}
+        self.state.setdefault("msgs", {})     # 私聊里的消息 id → issue URL（引用回复直达该任务）
         self.state.setdefault("held", {})     # issue URL → 飞书没发出去、下一轮重发的 Agent 发言
         self.state.setdefault("recent", [])   # 最近转达的摘要，回答提问时当材料
         self.state.setdefault("announced", {})  # 已推送到飞书的新登记提醒：canon URL → event_key
@@ -227,6 +230,10 @@ class Secretary:
             held[canon(url)] = [e for e in sorted(merged, key=lambda e: e["id"]) if not (e["id"] in seen or seen.add(e["id"]))]
         for mid, url in list(msgs.items()):
             msgs[mid] = canon(url)
+        followed = self.state.setdefault("followed", {})
+        for url in [u for u in followed if canon(u) != u]:
+            old = followed.pop(url)
+            followed.setdefault(canon(url), old)
         paused = self.state.setdefault("patrol_paused", {})
         for url in [u for u in paused if canon(u) != u]:
             old = paused.pop(url)
@@ -299,13 +306,20 @@ class Secretary:
             return None
         return url
 
+    def remember_message(self, message_id: Optional[str], url: str) -> None:
+        """登记私聊消息 ID 到目标任务的映射，供后续引用回复直接路由。"""
+        if not message_id or not url:
+            return
+        msgs = self.state["msgs"]
+        msgs[message_id] = canon(url)
+        for old in list(msgs)[:-MSG_MAP_CAP]:
+            del msgs[old]
+
     def remember_reply(self, message_id: Optional[str], text: str) -> None:
         url = self.single_task_url(text)
-        if not message_id or url not in self.known_tasks():
+        if not message_id or not url or url not in self.known_tasks():
             return
-        self.state["msgs"][message_id] = url
-        for old in list(self.state["msgs"])[:-MSG_MAP_CAP]:
-            del self.state["msgs"][old]
+        self.remember_message(message_id, url)
 
     def repos(self) -> dict[str, str]:
         local = self.home / "gitlab-inbox.local.json"
@@ -354,6 +368,21 @@ class Secretary:
                 "standby": item.get("status") == "standby" and cu not in followed_urls,
                 "watch_kind": str(item.get("kind") or ""),
                 "watch_actor": str(item.get("actor") or ""),
+            }
+        for url, item in self.state.get("followed", {}).items():
+            if not isinstance(item, Mapping):
+                continue
+            cu = canon(url)
+            if cu in found:
+                continue
+            project = str(item.get("project") or "")
+            iid = item.get("iid")
+            if not project or not isinstance(iid, int):
+                continue
+            found[cu] = {
+                "project": project, "iid": iid, "repo": repos.get(project, ""),
+                "title": str(item.get("title") or ""),
+                "standby": False,
             }
         for t in self.bridge.state.get("threads", {}).values():
             if t.get("closed"):
@@ -444,6 +473,7 @@ class Secretary:
             return
         self.announce_watched_issues()
         issues, held = self.state["issues"], self.state["held"]
+        followed = self.state["followed"]
         watched = self.watched()
         first_err: Optional[Exception] = None
         for url in [u for u in issues if u not in watched]:
@@ -457,6 +487,7 @@ class Secretary:
                 if _GP.is_gitlab_not_found_error(err):
                     self._log(f"secretary dropped missing issue (404): {url}")
                     del issues[url]
+                    followed.pop(url, None)
                     held.pop(url, None)
                     self.state["patrol_paused"].pop(url, None)
                     continue
@@ -480,6 +511,7 @@ class Secretary:
                 if _GP.is_gitlab_not_found_error(err):
                     self._log(f"secretary dropped missing issue (404): {url}")
                     issues.pop(url, None)
+                    followed.pop(url, None)
                     held.pop(url, None)
                     self.state["patrol_paused"].pop(url, None)
                     continue
@@ -492,6 +524,7 @@ class Secretary:
             if known is None:
                 assert issue is not None
                 if issue.get("state") == "closed":
+                    followed.pop(url, None)
                     self.state["patrol_paused"].pop(url, None)
                     continue  # 已关闭的单子不再纳入活跃跟踪
                 issue_labels = list(issue.get("labels") or [])
@@ -503,12 +536,16 @@ class Secretary:
                          "waiting_user": WAITING_LABEL in issue_labels,
                          "last_note": max(posted_ids) if posted_ids else max([n["id"] for n in notes] or [0]),
                          "last_agent_at": self.bridge.now()}
+                if url in followed:
+                    known["private_thread"] = True
                 issues[url] = known
                 if not posted_ids:
                     continue  # 第一次看到且无桥转达历史，只记水位、不回放旧评论
             else:
                 known.update(w)
+            prev_last_note = int(known.get("last_note", 0))
             pending = held.get(url, []) + self.fresh_entries(url, known, notes, forward)
+            has_new_notes = int(known.get("last_note", 0)) > prev_last_note
             if pending:
                 try:
                     self.flush(url, known, pending)
@@ -518,6 +555,51 @@ class Secretary:
                     self._log(f"secretary flush failed for {url}: {err}")
                     if first_err is None:
                         first_err = err
+            # 私聊直接关注的工单在评论发完后检查是否已关闭或长期静默，避免脱离收件箱的单子永久占轮询。
+            if url in followed and not held.get(url):
+                try:
+                    if issue is None:
+                        issue = self.bridge.api(f"projects/{pid}/issues/{w['iid']}")
+                except Exception as err:
+                    if _GP.is_gitlab_not_found_error(err):
+                        self._log(f"secretary dropped missing issue (404): {url}")
+                        followed.pop(url, None)
+                        issues.pop(url, None)
+                        held.pop(url, None)
+                        self.state["patrol_paused"].pop(url, None)
+                        continue
+                    if _PB.is_transient_network_error(err):
+                        raise
+                    self._log(f"secretary follow state check failed for {url}: {err}")
+                    if first_err is None:
+                        first_err = err
+                    continue
+                if issue.get("state") == "closed":
+                    followed.pop(url, None)
+                    if url not in self.watched():
+                        issues.pop(url, None)
+                        held.pop(url, None)
+                        self.state["patrol_paused"].pop(url, None)
+                else:
+                    f_item = followed[url]
+                    now = self.bridge.now()
+                    if has_new_notes:
+                        f_item["last_active_at"] = int(now)
+                    updated_ts = _ts(issue.get("updated_at") or "")
+                    last_active = float(f_item.get("last_active_at") or updated_ts or 0)
+                    if last_active <= 0:
+                        f_item["last_active_at"] = int(now)
+                    else:
+                        if updated_ts > last_active:
+                            last_active = updated_ts
+                            f_item["last_active_at"] = int(updated_ts)
+                        if not has_new_notes and (now - last_active) >= STALE_FOLLOW_S:
+                            followed.pop(url, None)
+                            self._log(f"secretary archived stale followed issue {url} after {STALE_FOLLOW_DAYS}d inactivity")
+                            if url not in self.watched():
+                                issues.pop(url, None)
+                                held.pop(url, None)
+                                self.state["patrol_paused"].pop(url, None)
         if first_err is not None:
             raise first_err
 
@@ -553,13 +635,46 @@ class Secretary:
 
     def track(self, url: str, issue: Mapping[str, Any], last_note: int | None = None) -> dict[str, Any]:
         """登记要跟进的任务；已有记录保留水位，不能被整张 GitLab issue 覆盖。"""
-        known = self.state["issues"].get(url)
+        canon_url = canon(url)
+        known = self.state["issues"].get(canon_url)
         if known is None:
             known = {"project": issue["project"], "iid": int(issue["iid"]), "title": issue.get("title", ""),
                      "last_agent_at": self.bridge.now()}
             if last_note is not None:
                 known["last_note"] = last_note
-            self.state["issues"][url] = known
+            self.state["issues"][canon_url] = known
+        elif last_note is not None and "last_note" not in known:
+            known["last_note"] = last_note
+        return known
+
+    def follow(
+        self,
+        url: str,
+        issue: Mapping[str, Any],
+        *,
+        last_note: int | None = None,
+        origin_mid: str = "",
+    ) -> dict[str, Any]:
+        """私聊建单或关联后直接纳入秘书跟进，不再创建飞书话题；保留非 Agent 评论转发能力。"""
+        canon_url = canon(url)
+        project = str(issue["project"])
+        iid = int(issue["iid"])
+        title = str(issue.get("title") or "")
+        if issue.get("state") == "closed":
+            return {"project": project, "iid": iid, "title": title, "closed": True}
+        followed = self.state["followed"]
+        entry = dict(followed.get(canon_url) or {})
+        entry.update(project=project, iid=iid, last_active_at=int(self.bridge.now()))
+        if title:
+            entry["title"] = title
+        if origin_mid:
+            entry["origin_mid"] = origin_mid
+        followed[canon_url] = entry
+        known = self.track(canon_url, {"project": project, "iid": iid, "title": title}, last_note=last_note)
+        if title and not known.get("title"):
+            known["title"] = title
+        # 与此前私聊话题一致：在秘书单出口中同时转发同事在 GitLab 的评论（用户经桥发出的已由 posted_notes 去重）。
+        known["private_thread"] = True
         return known
 
     def notes_of(self, w: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -707,10 +822,7 @@ class Secretary:
         key = f"sec-{issue['iid']}-{entry['id']}" if issue.get("project") == getattr(self.bridge, "project", "") else f"sec-{proj_tag}-{issue['iid']}-{entry['id']}"
         mid = self.say(f"{head}\n{body}", key)
         if mid:
-            msgs = self.state["msgs"]
-            msgs[mid] = url
-            for old in list(msgs)[:-MSG_MAP_CAP]:
-                del msgs[old]
+            self.remember_message(mid, url)
 
     # ---------- 巡检暂停与恢复 ----------
     def is_patrol_paused(self, url: str) -> bool:
@@ -1269,12 +1381,14 @@ class Secretary:
     # ---------- 用户在私聊里对秘书说话 ----------
 
     def relay_body(self, msg: Mapping[str, Any], text: str, *, mode: str = "analyze",
-                   context: str | None = None, project: str | None = None) -> str:
+                   context: str | None = None, project: str | None = None,
+                   exclude_related: tuple[str, ...] = ()) -> str:
         if context is None:
             # 纯命令不继承引用指令；附件仍归目标项目。
             source = {**msg, "reply_to": "", "root_id": "", "context_warning": ""} if text.startswith("/") else dict(msg)
             context = self.bridge.message_context(source, project or self.bridge.project,
-                                                  self.bridge.take_pending_images(msg.get("chat_id", "")))
+                                                  self.bridge.take_pending_images(msg.get("chat_id", "")),
+                                                  exclude_related=exclude_related)
         text = self.bridge.strip_images(text)
         if not text and not context:
             return ""
@@ -1294,11 +1408,19 @@ class Secretary:
                 project, iid = _GP.parse_issue_url(self.bridge.host, canon_url)
             except ValueError:
                 project, iid = self.bridge.project, int(canon_url.rsplit("/", 1)[-1])
-        body = self.relay_body(msg, text, mode=mode, project=project)
+        followed_entry = self.state.get("followed", {}).get(canon_url)
+        origin_mid = str(followed_entry.get("origin_mid") or "") if isinstance(followed_entry, Mapping) else ""
+        # 回复建单原消息时，其正文与附件已写入 issue 描述，排除该消息避免重复搬运。
+        body = self.relay_body(
+            msg, text, mode=mode, project=project,
+            exclude_related=(origin_mid,) if origin_mid else (),
+        )
         if not body:
             self.bridge.reply(mid, "这条没有内容，没转。", f"sec-empty-{mid}", in_thread=thread)
             return
         note_id = self.bridge.note_as_user(project, iid, f"@{self.bridge.agent} {body}")
+        if isinstance(followed_entry, dict):
+            followed_entry["last_active_at"] = int(self.bridge.now())
         if issue is None:
             watched_entry = self.watched().get(canon_url)
             meta = dict(watched_entry) if watched_entry else {"project": project, "iid": iid}
@@ -1309,7 +1431,8 @@ class Secretary:
             ack = f"{ack}已自动恢复巡检。"
         ref = self.ref(project, iid)
         title = f" {issue['title']}" if issue and issue.get("title") else ""
-        self.bridge.reply(mid, f"已转给 [{ref}]({url}){title}。{ack}", f"sec-relayed-{mid}", in_thread=thread)
+        reply_id = self.bridge.reply(mid, f"已转给 [{ref}]({url}){title}。{ack}", f"sec-relayed-{mid}", in_thread=thread)
+        self.remember_message(reply_id, canon_url)
 
     def linkify(self, text: str) -> str:
         """把唯一匹配正在跟进需求的「#编号」换成 issue 链接；跨项目同号时不强行替换。"""

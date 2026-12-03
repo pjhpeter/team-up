@@ -1368,7 +1368,7 @@ class Inbox:
             f"[GitLab 收件箱] {kind}（{mode}）：@{note['author']['username']} 在 {url}#note_{note['id']} 评论：\n"
             f"{note['body']}{auth_note}\n"
             "[归属] 本条只属于上方 issue，授权不用于其他 issue；按 ~/.hwf/protocol/communication.md「GitLab 收件箱」"
-            "处理，独立新需求按其「独立需求与飞书话题」另建。"
+            "处理，独立新需求按其「独立需求与拆单边界」另建。"
         )
 
     def remember(self, note_id: int) -> None:

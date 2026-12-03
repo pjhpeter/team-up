@@ -5,19 +5,18 @@
     python3 ~/.hwf/scripts/feishu-bridge.py --check    # 只检查配置、令牌与飞书连接后退出
 
 分工（2026-11-02 用户指示，方案 A：每人一个飞书应用，桥跑在自己电脑上）：
-  飞书 → GitLab：本脚本（收消息、建 issue、把话题回复写成 issue 评论）
+  飞书 → GitLab：本脚本（收消息、建 issue、转发私聊与群聊回复为 issue 评论）
   GitLab → Agent：原有的 gitlab-inbox.py（不改）
-  GitLab → 飞书：轮询新评论；私聊统一由秘书通知，群聊保留原话题回复
+  GitLab → 飞书：轮询新评论；私聊统一由秘书主窗口通知（不新建话题），群聊保留原话题回复
 桥负责识别入口与搬运；实际分析、交付仍由 GitLab 收件箱处理。
 
 飞书里怎么用（只认 users 白名单里的人）：
   直接说「希望增加…」「帮我修这个 bug」→ 新功能默认先分析，明确修复请求走 /go debug；缺信息时先追问
-  「需求：<内容>」或「/需求 <内容>」  → 在 default_project 建 issue（打开关标签、指派给 Agent 账号），回帖 issue 链接
-  「#123 <可选内容>」或贴 issue 链接   → 把这条消息的话题关联到已有 issue，内容写成评论（带 @Agent 以便转交）
-  在上面两种消息的话题里回复         → 写成该 issue 的评论；/go、/status、/new、/免打扰、/详尽 等指令原样生效
-  私聊里对秘书转达的消息点「回复」   → 写成那个需求 issue 的评论（私聊窗口就是秘书，见 secretary.py）
+  「需求：<内容>」或「/需求 <内容>」  → 在 default_project 建 issue（打开关标签、指派给 Agent 账号）；私聊普通回复并纳入秘书跟进，群聊保留话题同步
+  「#123 <可选内容>」或贴 issue 链接   → 关联已有 issue 并把补充写成评论（带 @Agent 以便转交）；私聊普通回复由秘书跟进，群聊保留话题同步
+  私聊里对秘书消息点「回复」或带编号  → 写成那个需求 issue 的评论；/go、/status、/new、/免打扰、/详尽 等指令原样生效（历史老话题仍兼容回复）
   私聊里的其他话                     → 「进度」回总览，「帮助」回用法；讨论只回答，不建单或开工
-  群里自然说需求或回复话题           → 同样识别意图，但每条都必须 @机器人；引用前文只是背景，不算执行授权
+  群里自然说需求或回复话题           → 同样识别意图，但每条都必须 @机器人；引用与已有话题前文只是背景，不算执行授权
 发到 GitLab 的内容用用户自己的 GitLab 令牌（钥匙串里取），这样收件箱才认得是用户本人在说话。
 
 依赖：lark-cli（首次使用按引导建好机器人应用，只用机器人身份）、glab。
@@ -38,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timedelta
+import fcntl
 import html
 import json
 import os
@@ -83,6 +83,8 @@ FEISHU_TEXT_CAP = 2500  # 超过就截断并附 GitLab 原文链接
 CONTEXT_TEXT_CAP = 6000  # 建单时带上的话题前文总字数上限，超出只留最近的
 # 秘书或话题同步搬到飞书的 GitLab 评论，首行带该评论链接。
 RELAYED_NOTE_HEAD = re.compile(r"^[^\n]*?\((https?://[^\s()]+/-/(?:issues|work_items)/\d+#note_\d+)\)")
+# 机器人在私聊发出的「已建 / 已关联 / 已转给」回执只作路由把手，用户引用它续聊时不重复抄进 GitLab 评论。
+BRIDGE_RECEIPT_HEAD = re.compile(r"^(?:已建|已关联|已转给)\s+\[")
 FOLDED = re.compile(r"<details>.*?</details>", re.S)  # 评论里折叠的全文
 KIND_TAG = re.compile(r"\s*<!--\s*hwf-kind:([a-z-]+)\s*-->\s*")  # task-record 附的类别注释，飞书会原样显示故渲染前剥离
 CREATE_RE = re.compile(r"^\s*(?:/需求|/issue|需求\s*[:：])\s*", re.I)
@@ -120,10 +122,10 @@ DENY_TEXTS = (
 HELP_TEXT = (
     "用法：\n"
     "1. 直接说要做什么（也支持「需求：<要做的事>」）→ 新需求默认先分析；明确说「帮我修这个 bug」会进入修复流程\n"
-    "2. 发「#123 <补充>」→ 关联已有 issue，之后在话题里回复就会同步过去\n"
-    "3. 在话题里说「开始修复」或「开工」即可交付，也支持 /go、/status 看进度、/new 重开会话\n"
-    "4. 嫌消息多就回复 /免打扰（只在步骤完成、交付完成和要你处理时发），想看每一步就回复 /详尽\n"
-    "5. 私聊窗口就是秘书：各需求的进度都会转到这里，对转达点「回复」就能回给那个需求，发「进度」看总览；"
+    "2. 发「#123 <补充>」→ 关联已有 issue 并同步评论；私聊直接在秘书窗口跟进，群聊保留话题同步\n"
+    "3. 引用任务消息或带编号说「开始修复」/「开工」即可交付，也支持 /go、/status 看进度、/new 重开会话\n"
+    "4. 嫌消息多就回复 /免打扰（只在需要你处理、答复提问和交付完成时发），想看每一步就回复 /详尽\n"
+    "5. 私聊窗口就是秘书：各需求的进度都会转到这里，对消息点「回复」就能回给那个需求，发「进度」看总览；"
     "已暂停的需求可发「/暂停巡检 #编号」或直接说「把 #编号 移出巡检」，发「/恢复巡检」查看或恢复，其他话直接问\n"
     "在群里每句话（包括话题里的回复）都要 @我，我才收得到"
 )
@@ -198,6 +200,18 @@ def save_json(path: Path, data: Any) -> None:
         os.close(fd)
 
 
+def lock_bridge(state_path: Path) -> Any:
+    """文件句柄须保持到进程退出，防止两个桥同时消费或覆盖运行状态。"""
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    lock = state_path.with_suffix(".lock").open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        raise BridgeError("已有飞书桥运行，不能启动第二个消费者") from None
+    return lock
+
+
 def cap_list(items: list, cap: int = SEEN_CAP) -> list:
     return items[-cap:]
 
@@ -270,10 +284,16 @@ class Bridge:
 
     @property
     def secretary(self) -> Any:
-        """秘书（私聊窗口，见 secretary.py）；按需创建，只读命令（--split-topic 等）不会碰到它。"""
+        """秘书（私聊窗口，见 secretary.py）；按需创建。"""
         if self._secretary is None:
             self._secretary = secretary_module().Secretary(self)
         return self._secretary
+
+    def is_private_chat(self, chat: str, msg: Optional[dict[str, Any]] = None) -> bool:
+        """判断消息是否属于私聊窗口（私聊不主动创建飞书话题，群聊保留话题）。"""
+        if msg and msg.get("chat_type") == "group":
+            return False
+        return bool(chat) and chat not in self.state["group_chats"]
 
     def is_project_allowed(self, project: str) -> bool:
         """校验 GitLab 项目是否机器人有权限且未归档；默认项目免查。"""
@@ -429,13 +449,13 @@ class Bridge:
                     msg["patrol_target_urls"] = patrol_urls
                     return None
             if target:
-                project, iid = topics_module().parse_issue_url(self.cfg, target)
+                project, iid = GP.parse_issue_url(self.host, target)
                 if not self.is_project_allowed(project):
                     raise BridgeError("quoted project archived or inaccessible")
                 issue = self.api(f"projects/{quote(project, safe='')}/issues/{iid}")
                 if not issue or issue.get("iid") != iid:
                     raise BridgeError("quoted task unavailable")
-        except (BridgeError, topics_module().TopicError) as e:
+        except (BridgeError, ValueError) as e:
             log(f"recover quoted task {quoted} failed: {e}")
             target = None
         if target:
@@ -481,10 +501,14 @@ class Bridge:
                 raw = self.clean_text(normalize_history(item))
                 sources.append((related, find_attachments(raw)))
                 body = strip_attachments(raw).strip()
-                relayed = RELAYED_NOTE_HEAD.match(body) if (item.get("sender") or {}).get("sender_type") in ("app", "bot") else None
+                is_bot = (item.get("sender") or {}).get("sender_type") in ("app", "bot")
+                relayed = RELAYED_NOTE_HEAD.match(body) if is_bot else None
                 if relayed:
                     # 机器人搬来的 GitLab 评论，接收方能直接打开原评论，附全文只会重复。
                     parts.append(f"**引用的消息**：{relayed.group(1)}")
+                elif is_bot and BRIDGE_RECEIPT_HEAD.match(body):
+                    # 机器人自己的建单/关联/转交回执仅作引用路由锚点，不必抄回 GitLab 评论。
+                    pass
                 elif body:
                     if len(body) > CONTEXT_TEXT_CAP:
                         body = body[:CONTEXT_TEXT_CAP] + "\n（引用内容较长，后文省略。）"
@@ -554,17 +578,20 @@ class Bridge:
                 self.state["pending_images"].pop(chat, None)
         if msg.get("sender_type") != "user" or msg.get("sender_id") not in self.users:
             return
+        private = self.is_private_chat(chat, msg)
         text = f"[#{t['iid']}]({self.issue_url(t['project'], t['iid'])}) 已收到这条消息，只是回执没发出去，不用重发。" if t else FAILED_TEXT
         if t and t.get("execution_pending"):
-            text = (f"[#{t['iid']}]({self.issue_url(t['project'], t['iid'])}) 已建单，但开工指令未发送成功。"
-                    "不要重发需求；请在这条消息下回复「开始修复」或「开工」。")
+            hint = "请回复这条消息或带编号说「开始修复」/「开工」。" if private else "请在这条消息下回复「开始修复」或「开工」。"
+            text = f"[#{t['iid']}]({self.issue_url(t['project'], t['iid'])}) 已建单，但开工指令未发送成功。不要重发需求；{hint}"
         if self.relay_summary:
             text = self.relay_summary
         # 主聊天区的引用回复也带 root_id（被引用那条），但不是话题；只有真在话题里才用话题回，否则会凭空开出一个话题
         in_thread = bool(mid in self.state["threads"] or msg.get("thread_id")
                          or msg.get("root_id") in self.state["threads"])
         try:
-            self.reply(mid, text, f"failed-{mid}", in_thread=in_thread)
+            reply_id = self.reply(mid, text, f"failed-{mid}", in_thread=in_thread)
+            if private and t and reply_id:
+                self.secretary.remember_message(reply_id, self.issue_url(t["project"], t["iid"]))
         except (BridgeError, ValueError) as e:
             log(f"tell failure of {mid} failed: {e}")
 
@@ -585,12 +612,13 @@ class Bridge:
             # 应用开了「获取群组中所有消息」权限后，群里每句话都会推过来；没 @ 机器人的不是对它说的，
             # 一律不回（否则会给同事回「没有使用权限」或用法说明，在群里刷屏）。2026-11-08
             return
+        private = self.is_private_chat(chat, msg)
         if not user:
-            self.reply(mid, random.choice(DENY_TEXTS), f"deny-{mid}")
+            self.reply(mid, random.choice(DENY_TEXTS), f"deny-{mid}",
+                       in_thread=(not private) or bool(msg.get("thread_id")))
             return
         self.recover_reply(msg)
         text = self.clean_text(msg)
-        private = msg.get("chat_type") != "group" and chat not in self.state["group_chats"]
         if private:
             self.secretary.learn(chat)
         root, tid = msg.get("root_id") or "", msg.get("thread_id") or ""
@@ -602,10 +630,10 @@ class Bridge:
         target = self.secretary.target(msg) if private else None
         if target:
             try:
-                t_proj, _ = topics_module().parse_issue_url(self.cfg, target)
+                t_proj, _ = GP.parse_issue_url(self.host, target)
                 if not self.is_project_allowed(t_proj):
                     target = None
-            except topics_module().TopicError:
+            except ValueError:
                 target = None
         command_text = self.strip_images(text)
         patrol_cmd = self._parse_patrol_command(command_text)
@@ -639,21 +667,25 @@ class Bridge:
             return
         bind_project: Optional[str] = None
         bind_iid: Optional[int] = None
+        err_in_thread = bool(linked or msg.get("thread_id") or not private)
         if m:
             if m.group(4):
                 url = re.match(r"https?://[^\s,，。;；]+", candidate.strip()).group(0)
                 try:
-                    bind_project, bind_iid = topics_module().parse_issue_url(self.cfg, url)
-                except topics_module().TopicError:
-                    self.reply(mid, "该链接不是当前 GitLab 实例的合法 issue 链接；本话题绑定不变，这条消息未转发。", f"wrong-project-{mid}")
+                    bind_project, bind_iid = GP.parse_issue_url(self.host, url)
+                except ValueError:
+                    self.reply(mid, "该链接不是当前 GitLab 实例的合法 issue 链接；这条消息未转发。",
+                               f"wrong-project-{mid}", in_thread=err_in_thread)
                     return
                 if not self.is_project_allowed(bind_project):
-                    self.reply(mid, f"项目 {bind_project} 已归档或机器人没有权限；本话题绑定不变，这条消息未转发。", f"wrong-project-{mid}")
+                    self.reply(mid, f"项目 {bind_project} 已归档或机器人没有权限；这条消息未转发。",
+                               f"wrong-project-{mid}", in_thread=err_in_thread)
                     return
             elif m.group(2) and m.group(3):
                 bind_project, bind_iid = m.group(2), int(m.group(3))
                 if not self.is_project_allowed(bind_project):
-                    self.reply(mid, f"项目 {bind_project} 已归档或机器人没有权限；本话题绑定不变，这条消息未转发。", f"wrong-project-{mid}")
+                    self.reply(mid, f"项目 {bind_project} 已归档或机器人没有权限；这条消息未转发。",
+                               f"wrong-project-{mid}", in_thread=err_in_thread)
                     return
             else:
                 bind_iid = int(m.group(1))
@@ -661,7 +693,7 @@ class Bridge:
                 cur_t = self.state["threads"][linked]
                 eff_proj = bind_project or cur_t["project"]
                 if (eff_proj, bind_iid) != (cur_t["project"], cur_t["iid"]):
-                    topics_module().redirect(self, linked, msg, bind_iid, project=bind_project or self.project)
+                    self.redirect_other_issue(linked, msg, bind_iid, project=bind_project or self.project)
                     return
         # 引用回复（主对话里的「回复 xxx」）不算话题，按普通消息处理；真在话题里但还没关联的，发「需求：」也认
         # 「需求：」后面紧跟已有 issue 的链接或 #编号，是让 Agent 处理那张单，关联它而不是新建
@@ -678,7 +710,20 @@ class Bridge:
             return
         # 未关联话题也能直接说需求，不再要求命令前缀。
         attachments = find_attachments(text)
-        if attachments and not self.strip_images(text) and not (linked or target):
+        if attachments and not self.strip_images(text):
+            if linked:
+                self.follow_up(linked, msg, text)
+                return
+            target = target or self.recover_task_reply(msg)
+            if target:
+                t_proj, t_iid = GP.parse_issue_url(self.host, target)
+                issue = self.api(f"projects/{quote(t_proj, safe='')}/issues/{t_iid}")
+                if issue.get("state") == "closed":
+                    self.reply(mid, "这张任务已关闭，未转交。请明确要继续处理的未关闭任务，或提出独立新需求。",
+                               f"closed-{mid}", in_thread=bool(msg.get("thread_id")))
+                else:
+                    self.secretary.relay(target, msg, text)
+                return
             # 单独发图片/文件：记下来等下一条需求带上；提示用引用回复，不开话题，免得多出一个空话题
             self.state["pending_images"].setdefault(chat, []).extend(
                 {"mid": mid, "ts": self.now(), **a} for a in attachments)
@@ -814,8 +859,8 @@ class Bridge:
                 if "/-/issues/" not in url and "/-/work_items/" not in url:
                     continue
                 try:
-                    proj, iid = topics_module().parse_issue_url(self.cfg, url)
-                except topics_module().TopicError:
+                    proj, iid = GP.parse_issue_url(self.host, url)
+                except ValueError:
                     self.reply(mid, "该链接不是当前 GitLab 实例的合法 issue 链接，巡检状态未变更。",
                                f"patrol-bad-url-{mid}", in_thread=in_thread)
                     return True
@@ -902,13 +947,13 @@ class Bridge:
                 if not target and not self.secretary.patrol_targets(msg):
                     target = self.recover_task_reply(msg)
                 if target:
-                    proj, iid = topics_module().parse_issue_url(self.cfg, target)
+                    proj, iid = GP.parse_issue_url(self.host, target)
                     add_item(proj, iid)
                 else:
                     for u in self.secretary.patrol_targets(msg):
                         try:
-                            proj, iid = topics_module().parse_issue_url(self.cfg, u)
-                        except topics_module().TopicError:
+                            proj, iid = GP.parse_issue_url(self.host, u)
+                        except ValueError:
                             continue
                         add_item(proj, iid)
             if not items:
@@ -1033,16 +1078,16 @@ class Bridge:
         explicit_refs: set[tuple[str, int]] = set()
         for url in (extra_urls or []):
             try:
-                proj, iid = topics_module().parse_issue_url(self.cfg, url)
-            except topics_module().TopicError:
+                proj, iid = GP.parse_issue_url(self.host, url)
+            except ValueError:
                 continue
             if self.is_project_allowed(proj):
                 explicit_refs.add((proj, iid))
         for url in re.findall(r"https?://[^\s<>，。；]+", text):
             if "/-/issues/" in url or "/-/work_items/" in url:
                 try:
-                    proj, iid = topics_module().parse_issue_url(self.cfg, url)
-                except topics_module().TopicError:
+                    proj, iid = GP.parse_issue_url(self.host, url)
+                except ValueError:
                     continue
                 if self.is_project_allowed(proj):
                     explicit_refs.add((proj, iid))
@@ -1090,10 +1135,10 @@ class Bridge:
         for url in re.findall(r"https?://[^\s<>()\[\]\"，。；！？]+", ev):
             if "/-/issues/" in url or "/-/work_items/" in url:
                 try:
-                    proj, url_iid = topics_module().parse_issue_url(self.cfg, url)
+                    proj, url_iid = GP.parse_issue_url(self.host, url)
                     if url_iid == iid:
                         return proj
-                except topics_module().TopicError:
+                except ValueError:
                     pass
         for m in QUALIFIED_ISSUE_RE.finditer(ev):
             if int(m.group(2)) == iid:
@@ -1178,7 +1223,7 @@ class Bridge:
             linked_project = str(self.state["threads"][linked].get("project") or self.project)
             linked_issue = int(self.state["threads"][linked]["iid"])
         elif target:
-            linked_project, linked_issue = topics_module().parse_issue_url(self.cfg, target)
+            linked_project, linked_issue = GP.parse_issue_url(self.host, target)
         if linked_issue is None and previous:
             linked_issue = previous.get("linked_issue")
             linked_project = previous.get("linked_project")
@@ -1186,8 +1231,8 @@ class Bridge:
         for url in re.findall(r"https?://[^\s<>，。；]+", text):
             if "/-/issues/" in url or "/-/work_items/" in url:
                 try:
-                    u_proj, _ = topics_module().parse_issue_url(self.cfg, url)
-                except topics_module().TopicError:
+                    u_proj, _ = GP.parse_issue_url(self.host, url)
+                except ValueError:
                     self.reply(mid, "该链接不是当前 GitLab 实例的合法 issue 链接，这条消息未转发。", f"wrong-project-{mid}", in_thread=in_thread)
                     return
                 if not self.is_project_allowed(u_proj):
@@ -1197,8 +1242,8 @@ class Bridge:
         parsed_patrol: list[tuple[str, int]] = []
         for u in patrol_urls:
             try:
-                parsed_patrol.append(topics_module().parse_issue_url(self.cfg, u))
-            except topics_module().TopicError:
+                parsed_patrol.append(GP.parse_issue_url(self.host, u))
+            except ValueError:
                 continue
         linked_issues: set[int] = set()
         linked_projects_by_iid: dict[int, str] = {}
@@ -1546,9 +1591,32 @@ class Bridge:
             seen.add(mid)
         return "**话题里的前文**（从飞书原样搬来）：\n\n" + "\n>\n".join(reversed(kept)), attachments, seen
 
+    def redirect_other_issue(self, linked: str, msg: dict[str, Any], iid: int, project: Optional[str] = None) -> None:
+        """在已绑定话题里点名另一张 issue 时不悄悄改绑，也不把消息和附件写进错误 issue。"""
+        target_project = project or self.project
+        matches = [(root, t) for root, t in self.state["threads"].items()
+                   if t["project"] == target_project and t["iid"] == iid and t["chat_id"] == msg["chat_id"]]
+        link = ""
+        if len(matches) == 1:
+            root, target = matches[0]
+            link = target.get("message_app_link", "")
+            if not link:
+                data = self.lark(["im", "+messages-mget", "--message-ids", root, "--no-reactions"])
+                link = next((m.get("message_app_link", "") for m in (data.get("data") or {}).get("messages", [])
+                             if m.get("message_id") == root), "")
+        target_ref = self.issue_ref(target_project, iid)
+        cur_thread = self.state["threads"][linked]
+        cur_ref = self.issue_ref(cur_thread["project"], cur_thread["iid"])
+        destination = (f"请到 [{target_ref} 的话题]({link})继续。" if link
+                       else f"请回主聊天或私聊秘书发「{target_ref}」继续。")
+        self.reply(msg["message_id"], f"本话题仍关联 {cur_ref}。{destination}"
+                   "这条消息和附件未转发，请到目标处重新发送。", f"redirect-{msg['message_id']}")
+
     def create(self, mid: str, chat: str, text: str, user: str, name: str,
                msg: Optional[dict[str, Any]] = None, *, mode: str = "analyze", title: str = "",
                earlier: tuple[dict[str, Any], ...] = ()) -> None:
+        private = self.is_private_chat(chat, msg)
+        in_thread = (not private) or bool(msg and msg.get("thread_id"))
         # issue 正文要带上触发句之前的全部对话，不能沿用分类时的字数截断
         covered: set[str] = set()
         context = self.message_context(msg, self.project, self.take_pending_images(chat), include_thread=True,
@@ -1559,40 +1627,72 @@ class Bridge:
         title = (title.strip() or text.splitlines()[0]).strip()
         title = title[:60] + ("…" if len(title) > 60 else "")
         agent_id = self.api(f"users?username={quote(self.agent)}")[0]["id"]
+        footer = (
+            "这里的评论会同步回飞书秘书，在私聊里引用回复或带 #编号 即可继续沟通。"
+            if private else
+            "在飞书话题里回复会同步成这里的评论，这里的评论也会同步回飞书。"
+        )
         desc = (f"{text}\n\n{context + chr(10) + chr(10) if context else ''}"
-                f"---\n来自飞书（{name}，{datetime.fromtimestamp(self.now()):%Y-%m-%d %H:%M}）。"
-                "在飞书话题里回复会同步成这里的评论，这里的评论也会同步回飞书。")
+                f"---\n来自飞书（{name}，{datetime.fromtimestamp(self.now()):%Y-%m-%d %H:%M}）。{footer}")
         issue = self.api(f"projects/{quote(self.project, safe='')}/issues", "POST", {
             "title": title, "description": desc, "labels": self.label, "assignee_id": str(agent_id)},
             as_user=True)
         iid = issue["iid"]
-        self.state["threads"][mid] = {"project": self.project, "iid": iid, "chat_id": chat,
-                                      "title": title, "last_note": 0, "closed": False,
-                                      "last_active_at": int(self.now())}
+        url = self.issue_url(self.project, iid)
+        self.delivered = {"project": self.project, "iid": iid, "title": title}
+        known: Optional[dict[str, Any]] = None
+        if private:
+            # 私聊不再主动创建飞书话题：直接登记进秘书跟进清单，并用原消息/回执 ID 做引用路由。
+            self.secretary.learn(chat)
+            known = self.secretary.follow(
+                url, {"project": self.project, "iid": iid, "title": title},
+                last_note=0, origin_mid=mid,
+            )
+            self.secretary.remember_message(mid, url)
+        else:
+            self.state["threads"][mid] = {"project": self.project, "iid": iid, "chat_id": chat,
+                                          "title": title, "last_note": 0, "closed": False,
+                                          "last_active_at": int(self.now())}
         if msg:
             self.remember_target(msg, {"iid": iid, "title": title})
         if mode in ("deliver", "debug"):
             # 先记录建单，再发已有开工协议；开工失败与回执失败必须分开，避免重复建单。
-            self.state["threads"][mid]["execution_pending"] = mode
-            self.note_as_user(self.project, iid, self.execution_body(text, mode))
-            self.state["threads"][mid].pop("execution_pending")
-        status = ("已发送修复开工指令（debug），后续进展会回到这里。" if mode == "debug" else
-                  "已发送交付开工指令，后续进展会回到这里。" if mode == "deliver" else
-                  "Agent 会先只读分析；在这里说「开始修复」或「开工」即可正式交付。")
-        self.reply(mid, f"已建 [#{iid}]({self.issue_url(self.project, iid)})：{title}\n"
-                        f"{status}",
-                   f"created-{mid}")
-        self.link_thread(mid, mid)
+            self.delivered["execution_pending"] = mode
+            if not private:
+                self.state["threads"][mid]["execution_pending"] = mode
+            note_id = self.note_as_user(self.project, iid, self.execution_body(text, mode))
+            self.delivered.pop("execution_pending", None)
+            if not private:
+                self.state["threads"][mid].pop("execution_pending", None)
+            elif known is not None:
+                known["last_note"] = max(int(known.get("last_note", 0)), note_id)
+        if private:
+            status = ("已发送修复开工指令（debug），后续进展会由秘书发到这里。" if mode == "debug" else
+                      "已发送交付开工指令，后续进展会由秘书发到这里。" if mode == "deliver" else
+                      "Agent 会先只读分析；回复这条消息或带编号说「开始修复」/「开工」即可正式交付。")
+            reply_id = self.reply(mid, f"已建 [#{iid}]({url})：{title}\n{status}",
+                                  f"created-{mid}", in_thread=in_thread)
+            self.secretary.remember_message(reply_id, url)
+        else:
+            status = ("已发送修复开工指令（debug），后续进展会回到这里。" if mode == "debug" else
+                      "已发送交付开工指令，后续进展会回到这里。" if mode == "deliver" else
+                      "Agent 会先只读分析；在这里说「开始修复」或「开工」即可正式交付。")
+            self.reply(mid, f"已建 [#{iid}]({url})：{title}\n{status}",
+                       f"created-{mid}", in_thread=True)
+            self.link_thread(mid, mid)
         log(f"created {self.project}#{iid} from {mid} by {user}")
 
     def bind(self, mid: str, chat: str, iid: int, rest: str, user: str,
              msg: Optional[dict[str, Any]] = None, *, mode: str = "analyze",
              project: Optional[str] = None) -> None:
+        private = self.is_private_chat(chat, msg)
+        in_thread = (not private) or bool(msg and msg.get("thread_id"))
         target_project = project or self.project
         issue: Optional[dict[str, Any]] = None
         if project is not None:
             if not self.is_project_allowed(target_project):
-                self.reply(mid, f"项目 {target_project} 已归档或机器人没有权限，无法关联。", f"bind-miss-{mid}")
+                self.reply(mid, f"项目 {target_project} 已归档或机器人没有权限，无法关联。",
+                           f"bind-miss-{mid}", in_thread=in_thread)
                 return
             try:
                 issue = self.api(f"projects/{quote(target_project, safe='')}/issues/{iid}")
@@ -1617,35 +1717,55 @@ class Bridge:
                         issue = None
                 elif len(unique_projects) > 1:
                     projs = "、".join(unique_projects)
-                    self.reply(mid, f"多个项目都有 #{iid}（{projs}），请用「项目路径#{iid}」或贴完整链接关联。", f"bind-ambig-{mid}")
+                    self.reply(mid, f"多个项目都有 #{iid}（{projs}），请用「项目路径#{iid}」或贴完整链接关联。",
+                               f"bind-ambig-{mid}", in_thread=in_thread)
                     return
         if not issue:
             ref = self.issue_ref(target_project, iid)
-            self.reply(mid, f"没找到 {ref}（如需关联其他项目，请发「项目路径#{iid}」或贴完整 issue 链接）。", f"bind-miss-{mid}")
+            self.reply(mid, f"没找到 {ref}（如需关联其他项目，请发「项目路径#{iid}」或贴完整 issue 链接）。",
+                       f"bind-miss-{mid}", in_thread=in_thread)
             return
         pid = quote(target_project, safe="")
         notes = self.api(f"projects/{pid}/issues/{iid}/notes?sort=desc&per_page=1")
         context = self.message_context(msg, target_project, self.take_pending_images(chat), include_thread=True) if msg else ""
         rest = self.strip_images(rest)
         auto_resumed = False
+        posted_id: Optional[int] = None
+        url = self.issue_url(target_project, iid)
         if rest or context:
             # 已有 issue 未必在收件箱跟踪范围内，@Agent 保证转交。
             body = "\n\n".join(x for x in (rest, context) if x)
             body = self.execution_body(body, mode)
-            self.note_as_user(target_project, iid, f"@{self.agent} {body}\n\n_（来自飞书）_")
-            auto_resumed = self.secretary.auto_resume_patrol(self.issue_url(target_project, iid), rest or body)
-        # 评论发出去才算关联成功：失败时要用户重发，不能留一个半截的话题
-        self.state["threads"][mid] = {"project": target_project, "iid": iid, "chat_id": chat,
-                                      "last_note": notes[0]["id"] if notes else 0,
-                                      "title": issue["title"], "closed": issue["state"] == "closed", "bound": True,
-                                      "last_active_at": int(self.now())}
+            posted_id = self.note_as_user(target_project, iid, f"@{self.agent} {body}\n\n_（来自飞书）_")
+            auto_resumed = self.secretary.auto_resume_patrol(url, rest or body)
+        self.delivered = {"project": target_project, "iid": iid, "title": issue["title"]}
         if msg:
             self.remember_target(msg, {**issue, "project": target_project})
         ref = self.issue_ref(target_project, iid)
         resume_note = "\n已自动恢复巡检。" if auto_resumed else ""
-        self.reply(mid, f"已关联 [{ref}]({self.issue_url(target_project, iid)})：{issue['title']}\n"
-                        f"之后在这个话题里回复会同步成评论，issue 里的新评论也会发到这里。{resume_note}", f"bound-{mid}")
-        self.link_thread(mid, mid)
+        if private:
+            # 私聊直接由秘书跟进，不新建飞书话题；跳过关联前的历史旧评论。
+            self.secretary.learn(chat)
+            last_note = posted_id if posted_id is not None else (notes[0]["id"] if notes else 0)
+            self.secretary.follow(url, {**issue, "project": target_project}, last_note=last_note)
+            self.secretary.remember_message(mid, url)
+            if issue.get("state") == "closed":
+                reply_text = f"已关联 [{ref}]({url})：{issue['title']}（该 issue 已关闭）。{resume_note}"
+            else:
+                reply_text = (f"已关联 [{ref}]({url})：{issue['title']}\n"
+                              f"后续进展会由秘书发到这里，回复这条消息或带编号即可继续。{resume_note}")
+            reply_id = self.reply(mid, reply_text, f"bound-{mid}", in_thread=in_thread)
+            self.secretary.remember_message(reply_id, url)
+        else:
+            # 评论发出去才算关联成功：失败时要用户重发，不能留一个半截的话题
+            self.state["threads"][mid] = {"project": target_project, "iid": iid, "chat_id": chat,
+                                          "last_note": notes[0]["id"] if notes else 0,
+                                          "title": issue["title"], "closed": issue["state"] == "closed", "bound": True,
+                                          "last_active_at": int(self.now())}
+            self.reply(mid, f"已关联 [{ref}]({url})：{issue['title']}\n"
+                            f"之后在这个话题里回复会同步成评论，issue 里的新评论也会发到这里。{resume_note}",
+                       f"bound-{mid}", in_thread=True)
+            self.link_thread(mid, mid)
         log(f"bound {mid} → {target_project}#{iid} by {user}")
 
     @staticmethod
@@ -1667,7 +1787,7 @@ class Bridge:
                     t["closed"] = False
                     t.pop("archived_stale", None)
             if t.get("closed"):
-                self.reply(mid, "这张 issue 已关闭，这里只保留归档。要继续请回主聊天说新的需求，或发「#编号」进入别的独立话题。", f"closed-{mid}")
+                self.reply(mid, "这张 issue 已关闭，这里只保留归档。要继续请回主聊天说新的需求，或发「#编号」继续其他任务。", f"closed-{mid}")
                 return
         # /go、/status、/new 这类指令要整条只有指令，收件箱才认得，所以不加尾注。
         if text.startswith("/"):
@@ -1700,7 +1820,7 @@ class Bridge:
     def poll_gitlab(self) -> None:
         now = self.now()
         for root, t in list(self.state["threads"].items()):
-            if t.get("closed") or t.get("topic_pending"):
+            if t.get("closed"):
                 continue
             pid = quote(t["project"], safe="")
             # 请求登记后可能停机很久，逐页追到水位，不能只保留最新 50 条。
@@ -1944,22 +2064,6 @@ def secretary_module() -> Any:
     return _SECRETARY
 
 
-_TOPICS: Any = None
-
-
-def topics_module() -> Any:
-    """测试用 importlib 按路径加载桥时，也从脚本同目录加载话题队列。"""
-    global _TOPICS
-    if _TOPICS is None:
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("feishu_topics", Path(__file__).resolve().parent / "feishu_topics.py")
-        assert spec is not None and spec.loader is not None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        _TOPICS = module
-    return _TOPICS
-
-
 def normalize_event(e: dict[str, Any]) -> dict[str, Any]:
     return {"message_id": e.get("message_id") or e.get("id"), "chat_id": e.get("chat_id"),
             "chat_type": e.get("chat_type"), "sender_id": e.get("sender_id"),
@@ -2032,7 +2136,7 @@ def stop_children(*_: Any) -> None:
 def watched_scripts(base_dir: Optional[Path] = None) -> tuple[Path, ...]:
     root = base_dir or Path(__file__).resolve().parent
     return tuple(root / name for name in (
-        "feishu-bridge.py", "gitlab_projects.py", "secretary.py", "task_intent.py", "feishu_topics.py",
+        "feishu-bridge.py", "gitlab_projects.py", "secretary.py", "task_intent.py",
         "jev_client.py", "jev_gates.py", "poll_backoff.py", "role_config.py",
     ))
 
@@ -2092,37 +2196,19 @@ def consume_events(out: "queue.Queue[dict]", history_requested: threading.Event)
 def main(argv: Optional[list[str]] = None) -> int:
     global _EVENT_LOG_PATH
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    mode = ap.add_mutually_exclusive_group()
-    mode.add_argument("--check", action="store_true", help="检查配置、令牌与飞书机器人后退出")
-    mode.add_argument("--split-topic", nargs=2, metavar=("SOURCE_ISSUE_URL", "TARGET_ISSUE_URL"), help="登记独立话题请求，不直接发送")
-    mode.add_argument("--topic-status", metavar="TARGET_ISSUE_URL", help="只读查询话题请求与结果")
+    ap.add_argument("--check", action="store_true", help="检查配置、令牌与飞书机器人后退出")
     args = ap.parse_args(argv)
     try:
         cfg = load_config()
-        topics = topics_module()
-        directory = STATE_PATH.parent / "feishu-topics"
-        if args.topic_status or args.split_topic:
-            try:
-                if args.topic_status:
-                    result = topics.status(cfg, directory, args.topic_status)
-                else:
-                    # 只读 GitLab 获取登记水位，不读写运行中的 feishu-bridge.json。
-                    client = Bridge(cfg, {})
-                    result = topics.register(cfg, directory, *args.split_topic, client.api)
-                print(json.dumps(result, ensure_ascii=False))
-                return 0 if result["status"] in ("queued", "sending", "ready", "archived") else 1
-            except (topics.TopicError, BridgeError, OSError, ValueError) as error:
-                print(json.dumps({"status": "error", "error": str(error)}, ensure_ascii=False))
-                return 1
-        # --check 不消费队列；常驻桥必须先拿锁，再读取运行状态。
-        consumer_lock = topics.lock_bridge(STATE_PATH) if not args.check else None
+        # --check 不抢占锁；常驻桥必须先拿锁，再读取运行状态。
+        consumer_lock = lock_bridge(STATE_PATH) if not args.check else None
         token = keychain_token(cfg.get("gitlab_token_keychain"))
         state = load_json(STATE_PATH, {})
         bridge = Bridge(cfg, state, user_token=token, persist=lambda: save_json(STATE_PATH, state))
         bot = bridge.lark(["api", "GET", "/open-apis/bot/v3/info"])
         cfg.setdefault("bot_open_id", (bot.get("data") or {}).get("open_id"))
         who = bridge.api("user", as_user=True)["username"] if token else None
-    except (BridgeError, topics_module().TopicError) as e:
+    except BridgeError as e:
         print(f"失败：{e}", file=sys.stderr)
         return 1
     print(f"GitLab {cfg['gitlab_host']}，新 issue 建在 {cfg['default_project']}，指派给 {bridge.agent}；"
@@ -2136,8 +2222,6 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 1
     _EVENT_LOG_PATH = STATE_PATH.parent / "feishu-bridge-events.log"
     signal.signal(signal.SIGTERM, stop_children)
-    topic_queue = topics.Topics(bridge, directory, lambda: save_json(STATE_PATH, state))
-    topic_queue.consume()
     signal.signal(signal.SIGINT, stop_children)
     events: "queue.Queue[dict]" = queue.Queue()
     threading.Thread(target=consume_events, args=(events, bridge.history_requested), daemon=True).start()
@@ -2170,7 +2254,6 @@ def main(argv: Optional[list[str]] = None) -> int:
         if time.time() >= next_poll:
             poll_err: Optional[BaseException] = None
             try:
-                topic_queue.consume()
                 bridge.poll_gitlab()
             except (BridgeError, KeyError, ValueError) as err:
                 poll_err = err

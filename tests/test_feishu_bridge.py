@@ -218,8 +218,12 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(fields["labels"], "herdr-auto")
         self.assertEqual(fields["assignee_id"], "42")
         self.assertIn("来自飞书", fields["description"])
-        self.assertEqual(self.state["threads"]["om_1"]["iid"], 8)
+        url8 = "https://git.example.com/frontend/web-v1/-/issues/8"
+        self.assertEqual(self.state["threads"], {})
+        self.assertEqual(self.b.secretary.state["followed"][url8]["iid"], 8)
+        self.assertEqual(self.b.secretary.state["msgs"]["om_1"], url8)
         self.assertEqual(self.w.replies[0]["to"], "om_1")
+        self.assertFalse(self.w.replies[0]["in_thread"])
         self.assertIn("#8", self.w.replies[0]["text"])
 
     def test_image_before_requirement_creates_issue_with_attachment(self) -> None:
@@ -264,27 +268,37 @@ class BridgeTest(unittest.TestCase):
                 self.assertIn(expected, self.w.replies[-1]["text"])
 
     def test_thread_reply_becomes_user_comment_and_command_stays_bare(self) -> None:
-        self.b.handle(msg("om_1", "/需求 修个按钮"))
-        self.b.handle(msg("om_2", "按钮在右上角", root="om_1"))
-        self.b.handle(msg("om_3", "/go", root="om_1"))
+        bot = [{"id": BOT, "key": "@_user_1", "name": "交付助手"}]
+        self.b.handle(msg("om_1", "/需求 修个按钮", chat="oc_group", chat_type="group", mentions=bot))
+        self.assertTrue(self.w.replies[-1]["in_thread"])
+        self.b.handle(msg("om_2", "按钮在右上角", root="om_1", chat="oc_group", chat_type="group", mentions=bot))
+        self.b.handle(msg("om_3", "/go", root="om_1", chat="oc_group", chat_type="group", mentions=bot))
         notes = [w for w in self.w.writes if w[1].endswith("/notes")]
         self.assertEqual([n[2]["body"] for n in notes], ["按钮在右上角\n\n_（来自飞书）_", "/go"])
         self.assertTrue(all(n[3] for n in notes))
 
     def test_bind_existing_issue_mentions_agent_and_skips_old_notes(self) -> None:
+        url7 = "https://git.example.com/frontend/web-v1/-/issues/7"
         self.b.handle(msg("om_1", "#7 帮忙看下进度"))
-        t = self.state["threads"]["om_1"]
-        self.assertEqual((t["iid"], t["last_note"], t["bound"]), (7, 70, True))
+        self.assertEqual(self.state["threads"], {})
+        self.assertFalse(self.w.replies[-1]["in_thread"])
+        self.assertEqual(self.b.secretary.state["followed"][url7]["iid"], 7)
+        self.assertGreaterEqual(self.b.secretary.state["issues"][url7]["last_note"], 70)
         self.assertEqual(self.w.writes[-1][2]["body"], "@pjhagent 帮忙看下进度\n\n_（来自飞书）_")
         self.b.handle(msg("om_2", "/status", root="om_1"))
         self.assertEqual(self.w.writes[-1][2]["body"], "@pjhagent /status")
+        self.b.secretary.poll()
         self.b.poll_gitlab()
         self.assertFalse(any("很早的评论" in r["text"] for r in self.w.replies))
+        self.assertFalse(any("很早的评论" in m["text"] for m in self.w.sent))
 
     def test_demand_prefix_with_existing_link_binds_instead_of_creating(self) -> None:
+        url7 = "https://git.example.com/frontend/web-v1/-/issues/7"
         self.b.handle(msg("om_1", "需求：https://git.example.com/frontend/web-v1/-/work_items/7，处理这个 issue，只做前端"))
         self.assertFalse(any(w[1] == "projects/frontend/web-v1/issues" for w in self.w.writes))
-        self.assertEqual(self.state["threads"]["om_1"]["iid"], 7)
+        self.assertEqual(self.state["threads"], {})
+        self.assertFalse(self.w.replies[-1]["in_thread"])
+        self.assertEqual(self.b.secretary.state["followed"][url7]["iid"], 7)
         self.assertEqual(self.w.writes[-1][2]["body"], "@pjhagent 处理这个 issue，只做前端\n\n_（来自飞书）_")
 
     def test_gitlab_comments_flow_back_once_without_echo(self) -> None:
@@ -319,9 +333,14 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("第二条", texts[1])
 
     def test_stuck_or_missing_command_is_a_bridge_error_and_next_round_recovers(self) -> None:
-        self.b.handle(msg("om_1", "需求：做个东西"))
-        self.w.gitlab_comment(8, "卡住时写的评论")
-        before = len(self.w.sent)
+        # 群聊话题走 poll_gitlab，私聊走 secretary.poll；两者遇超时/命令缺失都只抛 BridgeError 并在下轮恢复
+        bot = [{"id": BOT, "key": "@_user_1", "name": "交付助手"}]
+        self.b.handle(msg("om_1", "需求：私聊做个东西"))
+        self.b.handle(msg("om_g", "需求：群里做个东西", chat="oc_group", chat_type="group", mentions=bot))
+        self.w.gitlab_comment(8, "私聊卡住时写的评论")
+        self.w.gitlab_comment(9, "群聊卡住时写的评论")
+        sent_before = len(self.w.sent)
+        reply_before = len(self.w.replies)
         real_run = self.b.run
         for failure in (subprocess.TimeoutExpired(["glab"], FB.CMD_TIMEOUT_S), FileNotFoundError("glab")):
             def broken(*_a, _e=failure, **_k):
@@ -329,9 +348,13 @@ class BridgeTest(unittest.TestCase):
             self.b.run = broken
             with self.assertRaises(FB.BridgeError):  # 主循环只接 BridgeError 这类错误，不能让桥退出
                 self.b.poll_gitlab()
+            with self.assertRaises(FB.BridgeError):
+                self.b.secretary.poll()
         self.b.run = real_run
         self.b.poll_gitlab()
-        self.assertIn("卡住时写的评论", self.w.sent[before]["text"])
+        self.b.secretary.poll()
+        self.assertTrue(any("群聊卡住时写的评论" in r["text"] for r in self.w.replies[reply_before:]))
+        self.assertTrue(any("私聊卡住时写的评论" in m["text"] for m in self.w.sent[sent_before:]))
 
     def break_gitlab_writes(self):
         """GitLab 写请求一律卡住；返回恢复函数。"""
@@ -351,10 +374,11 @@ class BridgeTest(unittest.TestCase):
         self.b.handle(msg("om_req", "需求：做个东西"))
         self.assertEqual(self.w.replies[before:], [{"to": "om_req", "text": FB.FAILED_TEXT, "in_thread": False,
                                                     "key": "failed-om_req"}])
-        self.assertNotIn("om_req", self.state["threads"])
+        self.assertEqual(self.b.secretary.state["followed"], {})
         restore()
         self.b.handle(msg("om_req2", "需求：做个东西"))  # 重发是新消息；之前单独发的图还在
-        self.assertEqual(self.state["threads"]["om_req2"]["iid"], 8)
+        url8 = "https://git.example.com/frontend/web-v1/-/issues/8"
+        self.assertEqual(self.b.secretary.state["followed"][url8]["iid"], 8)
         self.assertEqual(self.uploads[-1][1], "img_v3_abc-1.jpg")
 
     def test_failed_reply_after_issue_created_says_no_need_to_resend(self) -> None:
@@ -362,24 +386,27 @@ class BridgeTest(unittest.TestCase):
         self.b.handle(msg("om_1", "需求：做个东西"))
         self.assertEqual(sum(1 for w in self.w.writes if w[1].endswith("/issues")), 1)
         self.assertEqual(len(self.w.replies), 1)
+        self.assertFalse(self.w.replies[0]["in_thread"])
         self.assertIn("#8", self.w.replies[0]["text"])
         self.assertIn("不用重发", self.w.replies[0]["text"])
         self.assertNotIn(FB.FAILED_TEXT, self.w.replies[0]["text"])
 
     def test_failed_bind_note_does_not_link_and_asks_to_resend(self) -> None:
+        url7 = "https://git.example.com/frontend/web-v1/-/issues/7"
         restore = self.break_gitlab_writes()
         self.b.handle(msg("om_1", "#7 帮忙看下"))
-        self.assertNotIn("om_1", self.state["threads"])
+        self.assertNotIn(url7, self.b.secretary.state["followed"])
         self.assertEqual(self.w.replies[-1]["text"], FB.FAILED_TEXT)
         restore()
         self.b.handle(msg("om_2", "#7 帮忙看下"))
-        self.assertEqual(self.state["threads"]["om_2"]["iid"], 7)
+        self.assertEqual(self.b.secretary.state["followed"][url7]["iid"], 7)
         self.assertEqual(self.w.writes[-1][0:2], ("POST", "projects/frontend/web-v1/issues/7/notes"))
 
     def test_failed_thread_reply_asks_to_resend_inside_the_thread(self) -> None:
-        self.b.handle(msg("om_1", "需求：做个东西"))
+        bot = [{"id": BOT, "key": "@_user_1", "name": "交付助手"}]
+        self.b.handle(msg("om_1", "需求：做个东西", chat="oc_group", chat_type="group", mentions=bot))
         restore = self.break_gitlab_writes()
-        self.b.handle(msg("om_2", "补充一句", root="om_1"))
+        self.b.handle(msg("om_2", "补充一句", root="om_1", chat="oc_group", chat_type="group", mentions=bot))
         restore()
         self.assertEqual(self.w.replies[-1], {"to": "om_2", "text": FB.FAILED_TEXT, "in_thread": True,
                                               "key": "failed-om_2"})
@@ -388,7 +415,8 @@ class BridgeTest(unittest.TestCase):
         self.w.reply_failures = 2  # 飞书也发不出去
         self.b.handle(msg("om_1", "需求：做个东西"))
         self.assertEqual(self.w.replies, [])
-        self.assertEqual(self.state["threads"]["om_1"]["iid"], 8)
+        url8 = "https://git.example.com/frontend/web-v1/-/issues/8"
+        self.assertEqual(self.b.secretary.state["followed"][url8]["iid"], 8)
 
     def test_stranger_gets_no_resend_prompt(self) -> None:
         self.w.reply_failures = 1
@@ -411,8 +439,9 @@ class BridgeTest(unittest.TestCase):
             return real_run(cmd, **kwargs)
         self.b.run = first_post_stuck
         self.b.catch_up()
-        self.assertNotIn("om_a", self.state["threads"])
-        self.assertIn("om_b", self.state["threads"])
+        url8 = "https://git.example.com/frontend/web-v1/-/issues/8"
+        self.assertEqual(self.b.secretary.state["followed"][url8]["origin_mid"], "om_b")
+        self.assertEqual(sum(1 for w in self.w.writes if w[1].endswith("/issues")), 1)
 
     def test_note_that_keeps_failing_becomes_link_and_does_not_block(self) -> None:
         self.b.handle(msg("om_1", "需求：做个东西", chat="oc_group", chat_type="group", mentions=[{"id": BOT}]))
@@ -501,15 +530,21 @@ class BridgeTest(unittest.TestCase):
         self.w.extra_issues[("backend/api", 99)] = {"iid": 99, "title": "跨项目接口", "state": "opened", "notes": []}
         self.w.extra_issues[("backend/api", 100)] = {"iid": 100, "title": "跨项目链接", "state": "opened", "notes": []}
         self.w.extra_issues[("legacy/old", 5)] = {"iid": 5, "title": "归档单", "state": "opened", "notes": []}
+        url99 = "https://git.example.com/backend/api/-/issues/99"
+        url100 = "https://git.example.com/backend/api/-/issues/100"
+        url5 = "https://git.example.com/legacy/old/-/issues/5"
         self.b.handle(msg("om_q1", "backend/api#99 帮忙看下"))
-        self.assertEqual(self.state["threads"]["om_q1"]["project"], "backend/api")
-        self.assertEqual(self.state["threads"]["om_q1"]["iid"], 99)
+        self.assertEqual(self.b.secretary.state["followed"][url99]["project"], "backend/api")
+        self.assertEqual(self.b.secretary.state["followed"][url99]["iid"], 99)
+        self.assertFalse(self.w.replies[-1]["in_thread"])
         self.assertIn("backend/api#99", self.w.replies[-1]["text"])
         self.b.handle(msg("om_q2", "https://git.example.com/backend/api/-/issues/100 也看看"))
-        self.assertEqual(self.state["threads"]["om_q2"]["project"], "backend/api")
-        self.assertEqual(self.state["threads"]["om_q2"]["iid"], 100)
+        self.assertEqual(self.b.secretary.state["followed"][url100]["project"], "backend/api")
+        self.assertEqual(self.b.secretary.state["followed"][url100]["iid"], 100)
+        self.assertFalse(self.w.replies[-1]["in_thread"])
         self.b.handle(msg("om_q3", "legacy/old#5 看看"))
-        self.assertNotIn("om_q3", self.state["threads"])
+        self.assertNotIn(url5, self.b.secretary.state["followed"])
+        self.assertFalse(self.w.replies[-1]["in_thread"])
         self.assertIn("已归档或机器人没有权限", self.w.replies[-1]["text"])
         self.assertEqual(self.b.handle(msg("om_g", "群里闲聊", sender="ou_other", chat="oc_g", chat_type="group")), None)
         self.assertFalse((Path(self.tmp.name) / "proactive-feishu-queue.jsonl").exists())
@@ -558,7 +593,7 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual([r["to"] for r in self.w.replies], ["om_2"])
 
     def test_quote_reply_to_image_makes_one_thread_with_image(self) -> None:
-        # 2026-11-02 实测：先单独发图，再对图「回复」（主对话里的引用回复）写「需求：…」
+        # 私聊先单独发图，再对图引用回复写「需求：…」：普通回复不建话题，引用回执即可继续，评论经秘书推回私聊
         self.w.messages["om_img"] = "[Image: img_v3_abc-1]"
         self.b.handle(msg("om_img", "[Image: img_v3_abc-1]"))
         hint = self.w.replies[-1]
@@ -568,14 +603,26 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(create[2]["title"], "测试环境报这个错，帮忙排查")
         self.assertIn("![img_v3_abc-1.jpg](/uploads/x/img_v3_abc-1.jpg)", create[2]["description"])
         self.assertEqual(len(self.w.downloads), 1)  # 待用图和被回复的图是同一张，只搬一次
-        self.assertEqual(self.state["thread_ids"], {"omt_om_req": "om_req"})
-        # 话题里的后续消息（root 可能指向图片）按 thread_id 找回 #8
-        self.b.handle(msg("om_more", "补充：只在测试环境", root="om_img", thread="omt_om_req"))
-        self.assertEqual(self.w.writes[-1][2]["body"], "补充：只在测试环境\n\n_（来自飞书）_")
+        self.assertEqual(self.state["threads"], {})
+        self.assertFalse(self.w.replies[-1]["in_thread"])
+        receipt_mid = f"om_r{len(self.w.replies)}"
+        # 在私聊引用机器人回执补充说明，不重复搬运图片，直接转交 #8
+        self.b.handle(msg("om_more", "补充：只在测试环境", reply_to=receipt_mid))
+        self.assertEqual(self.w.writes[-1][2]["body"], "@pjhagent 补充：只在测试环境\n\n_（来自飞书秘书）_")
         self.w.gitlab_comment(8, "看了，是权限问题")
-        self.b.poll_gitlab()
+        self.b.secretary.poll()
         self.assertEqual(self.w.sent[-1]["chat"], "oc_1")
         self.assertIn("看了，是权限问题", self.w.sent[-1]["text"])
+
+        # 群聊中先引用图再建单，仍然创建群内话题并按 thread_id 找回
+        bot = [{"id": BOT, "key": "@_user_1", "name": "交付助手"}]
+        self.w.messages["om_g_img"] = "[Image: img_v3_g1]"
+        self.b.handle(msg("om_g_req", "需求：群里看这个报错", root="om_g_img", reply_to="om_g_img",
+                          chat="oc_g", chat_type="group", mentions=bot))
+        self.assertEqual(self.state["thread_ids"], {"omt_om_g_req": "om_g_req"})
+        self.b.handle(msg("om_g_more", "补充：群里也有", root="om_g_img", thread="omt_om_g_req",
+                          chat="oc_g", chat_type="group", mentions=bot))
+        self.assertEqual(self.w.writes[-1][2]["body"], "补充：群里也有\n\n_（来自飞书）_")
 
     def test_lone_image_is_attached_to_next_requirement_within_ten_minutes(self) -> None:
         clock = [1_000_000.0]
@@ -591,11 +638,21 @@ class BridgeTest(unittest.TestCase):
         self.assertNotIn("img_v3_b", desc)
 
     def test_image_reply_in_linked_thread_becomes_comment_with_image(self) -> None:
-        self.b.handle(msg("om_1", "需求：做个东西"))
-        self.b.handle(msg("om_2", "[Image: img_v3_zz]", root="om_1"))
+        # 群聊话题内纯图片回复直接写成评论
+        bot = [{"id": BOT, "key": "@_user_1", "name": "交付助手"}]
+        self.b.handle(msg("om_1", "需求：做个东西", chat="oc_group", chat_type="group", mentions=bot))
+        self.b.handle(msg("om_2", "[Image: img_v3_zz]", root="om_1", chat="oc_group", chat_type="group", mentions=bot))
         body = self.w.writes[-1][2]["body"]
         self.assertTrue(body.startswith("![img_v3_zz.jpg]"))
         self.assertNotIn("[Image:", body)
+
+        # 私聊引用已建单消息回复纯图片也直接转交对应 issue
+        self.b.handle(msg("om_p1", "需求：私聊做个东西"))
+        self.b.handle(msg("om_p2", "[Image: img_v3_p2]", reply_to="om_p1"))
+        pbody = self.w.writes[-1][2]["body"]
+        self.assertIn("![img_v3_p2.jpg]", pbody)
+        self.assertNotIn("[Image:", pbody)
+        self.assertFalse(self.w.replies[-1]["in_thread"])
 
     def test_image_download_failure_still_creates_issue(self) -> None:
         self.w.broken_images.add("img_v3_bad")
@@ -665,10 +722,18 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("未能读取", fields["description"])
 
     def test_follow_up_slash_command_is_not_polluted_by_quote(self) -> None:
+        # 私聊引用发 /go 不被其他引用正文污染
         self.b.handle(msg("om_root", "需求：图片问题"))
         self.w.messages["om_detail"] = "这条不是指令参数"
         self.b.handle(msg("om_go", "/go", root="om_root", reply_to="om_detail"))
-        self.assertEqual(self.w.issues[8]["notes"][-1]["body"], "/go")
+        self.assertEqual(self.w.issues[8]["notes"][-1]["body"], "@pjhagent /go")
+
+        # 群聊话题内发 /go 保持裸指令不被引用正文污染
+        bot = [{"id": BOT, "key": "@_user_1", "name": "交付助手"}]
+        self.b.handle(msg("om_g_root", "需求：群里图片问题", chat="oc_g", chat_type="group", mentions=bot))
+        self.b.handle(msg("om_g_go", "/go", root="om_g_root", reply_to="om_detail",
+                          chat="oc_g", chat_type="group", mentions=bot))
+        self.assertEqual(self.w.issues[9]["notes"][-1]["body"], "/go")
 
     def test_raw_parent_id_in_event_keeps_quoted_content(self) -> None:
         self.w.messages["om_report"] = "按钮点不动"
@@ -749,10 +814,11 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("#8", self.w.replies[-1]["text"])
 
     def test_any_file_kind_in_thread_reply_becomes_comment(self) -> None:
-        self.b.handle(msg("om_1", "需求：做个东西"))
+        bot = [{"id": BOT, "key": "@_user_1", "name": "交付助手"}]
+        self.b.handle(msg("om_1", "需求：做个东西", chat="oc_group", chat_type="group", mentions=bot))
         text = ('设计稿 <file key="file_a" name="a&amp;b.fig"/> 录屏 <video key="file_v" name="demo.mp4"/> '
                 '<audio key="file_s" duration="3s"/>')
-        self.b.handle(msg("om_2", text, root="om_1"))
+        self.b.handle(msg("om_2", text, root="om_1", chat="oc_group", chat_type="group", mentions=bot))
         body = self.w.writes[-1][2]["body"]
         self.assertTrue(body.startswith("设计稿  录屏"))
         self.assertNotIn("<file", body)
@@ -898,6 +964,78 @@ class BridgeTest(unittest.TestCase):
         self.assertTrue(self.state["threads"]["om_del"]["closed"])
         self.assertNotIn("thread:om_del", self.state["history_cursors"])
         self.assertTrue(any("后续正常回复" in r["text"] for r in self.w.replies))
+
+    def test_private_create_execution_pending_failure_reports_and_routes_retry(self) -> None:
+        # 私聊直接 debug 开工建单成功、但紧接着写 /go debug 失败时：发普通提示（不建话题），并记住提示 ID 供直接回复补发
+        real_run = self.b.run
+        post_count = {"n": 0}
+
+        def fail_second_post(cmd, **kwargs):
+            if cmd[0] == "glab" and "POST" in cmd:
+                post_count["n"] += 1
+                if post_count["n"] == 2:
+                    raise subprocess.TimeoutExpired(cmd, FB.CMD_TIMEOUT_S)
+            return real_run(cmd, **kwargs)
+
+        self.b.run = fail_second_post
+        self.b.secretary.classify_intent = lambda *_a, **_k: {
+            "action": "create", "mode": "debug", "title": "修导出报错",
+            "issue": None, "project": None, "reply": "", "evidence": "修导出报错",
+        }
+        self.b.handle(msg("om_dbg", "帮我修导出报错"))
+        self.b.run = real_run
+
+        self.assertEqual(self.state["threads"], {})
+        self.assertEqual(len(self.w.replies), 1)
+        self.assertFalse(self.w.replies[0]["in_thread"])
+        self.assertIn("开始修复", self.w.replies[0]["text"])
+        self.assertIn("不要重发需求", self.w.replies[0]["text"])
+        hint_mid = "om_r1"
+        url8 = "https://git.example.com/frontend/web-v1/-/issues/8"
+        self.assertEqual(self.b.secretary.state["msgs"].get(hint_mid), url8)
+
+        # 直接引用提示消息回复 /go debug，补发开工指令到 #8
+        self.b.handle(msg("om_retry_go", "/go debug", reply_to=hint_mid))
+        self.assertEqual(self.w.issues[8]["notes"][-1]["body"], "@pjhagent /go debug")
+
+    def test_legacy_private_thread_stays_compatible(self) -> None:
+        # 历史遗留的私聊话题（升级前已存在 state["threads"] 中）仍兼容回复同步且不发双份
+        self.b.secretary.learn("oc_1")
+        self.state["threads"]["om_old"] = {
+            "project": "frontend/web-v1", "iid": 7, "chat_id": "oc_1",
+            "title": "旧单", "last_note": 70, "closed": False, "last_active_at": 1_000_000,
+        }
+        self.b.handle(msg("om_old_reply", "老话题里继续补充", root="om_old"))
+        self.assertEqual(self.w.issues[7]["notes"][-1]["body"], "老话题里继续补充\n\n_（来自飞书）_")
+
+        before_sent = len(self.w.sent)
+        before_replies = len(self.w.replies)
+        self.w.gitlab_comment(7, "老话题里的 Agent 答复")
+        self.b.poll_gitlab()
+        self.b.secretary.poll()
+        self.assertEqual(len(self.w.sent) - before_sent, 1)
+        self.assertIn("老话题里的 Agent 答复", self.w.sent[-1]["text"])
+        self.assertEqual(len(self.w.replies), before_replies)
+
+    def test_group_topic_redirects_other_issue_without_rebind_or_upload(self) -> None:
+        bot = [{"id": BOT, "key": "@_user_1", "name": "交付助手"}]
+        self.b.handle(msg("om_g7", "#7", chat="oc_group", chat_type="group", mentions=bot))
+        writes_before = len(self.w.writes)
+        downloads_before = len(self.w.downloads)
+        self.b.handle(msg("om_other", "#8 顺便看看 [Image: img_no_upload]",
+                          root="om_g7", chat="oc_group", chat_type="group", mentions=bot))
+        self.assertEqual(len(self.w.writes), writes_before)
+        self.assertEqual(len(self.w.downloads), downloads_before)
+        self.assertEqual(self.state["threads"]["om_g7"]["iid"], 7)
+        self.assertIn("仍关联 #7", self.w.replies[-1]["text"])
+        self.assertIn("未转发", self.w.replies[-1]["text"])
+
+    def test_lock_bridge_rejects_second_consumer(self) -> None:
+        lock_state = Path(self.tmp.name) / "bridge-lock-test.json"
+        lock = FB.lock_bridge(lock_state)
+        self.addCleanup(lock.close)
+        with self.assertRaises(FB.BridgeError):
+            FB.lock_bridge(lock_state)
 
 
 if __name__ == "__main__":

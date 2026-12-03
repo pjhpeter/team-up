@@ -333,12 +333,24 @@ class NaturalEntryTest(unittest.TestCase):
         self.assertEqual(self.w.writes, [])
 
     def test_linked_natural_start_enters_debug_without_new_issue(self):
+        # 私聊不建话题，引用原消息说「开始修复」由秘书加 @agent 转交 /go debug
         self.b.handle(msg("om_task", "需求：保存图片失败"))
+        self.assertEqual(self.state["threads"], {})
         self.model(action="relay", mode="debug", issue=8)
         self.b.handle(msg("om_start", "开始修复", root="om_task"))
         self.assertEqual(sum(w[1].endswith("/issues") for w in self.w.writes), 1)
-        self.assertTrue(self.w.issues[8]["notes"][-1]["body"].startswith("/go debug"))
+        self.assertTrue(self.w.issues[8]["notes"][-1]["body"].startswith("@pjhagent /go debug"))
         self.assertIn("开始修复", self.w.issues[8]["notes"][-1]["body"])
+        self.assertFalse(self.w.replies[-1]["in_thread"])
+
+        # 群聊保留独立话题，话题内说「开始修复」直接写裸 /go debug
+        bot = [{"id": TFB.BOT, "key": "@_user_1", "name": "交付助手"}]
+        self.b.handle(msg("om_g_task", "需求：群里保存失败", chat="oc_g", chat_type="group", mentions=bot))
+        self.assertIn("om_g_task", self.state["threads"])
+        self.model(action="relay", mode="debug", issue=9)
+        self.b.handle(msg("om_g_start", "开始修复", root="om_g_task", chat="oc_g", chat_type="group", mentions=bot))
+        self.assertTrue(self.w.issues[9]["notes"][-1]["body"].startswith("/go debug"))
+        self.assertIn("开始修复", self.w.issues[9]["notes"][-1]["body"])
 
     def test_linked_negation_and_model_failure_keep_original_without_go(self):
         self.b.handle(msg("om_task", "需求：保存图片失败"))

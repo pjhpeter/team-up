@@ -818,12 +818,13 @@ def _collect_workflow_health(
         elif "rotated oversized idle scheduler" in line:
             rotate_total += 1
 
-    # 4) Jev 非保护软规则自然代谢进度
+    # 4) Jev 非保护软规则自然代谢与误伤摩擦统计
     rules_30d = jev_summary.get("rules_30d") if isinstance(jev_summary, Mapping) else {}
     advisory_total = 0
     advisory_hits = 0
+    high_friction_rules: list[dict[str, Any]] = []
     if isinstance(rules_30d, Mapping):
-        for rows in rules_30d.values():
+        for table_name, rows in rules_30d.items():
             if not isinstance(rows, list):
                 continue
             for st in rows:
@@ -831,7 +832,22 @@ def _collect_workflow_health(
                     continue
                 if not st.get("protected"):
                     advisory_total += 1
-                    advisory_hits += int(st.get("hits_30d") or 0)
+                    hits_30d = int(st.get("hits_30d") or 0)
+                    exempts_30d = int(st.get("exempts_30d") or 0)
+                    evals_30d = int(st.get("evals_30d") or 0)
+                    advisory_hits += hits_30d
+                    exempt_share = exempts_30d / max(1, hits_30d + exempts_30d)
+                    eval_exempt_rate = exempts_30d / max(1, evals_30d)
+                    if evals_30d >= 5 and exempts_30d >= 2 and (exempt_share >= 0.35 or eval_exempt_rate >= 0.30):
+                        high_friction_rules.append({
+                            "table": str(table_name),
+                            "rule_id": str(st.get("rule_id") or ""),
+                            "title_zh": str(st.get("title_zh") or ""),
+                            "evals_30d": evals_30d,
+                            "hits_30d": hits_30d,
+                            "exempts_30d": exempts_30d,
+                            "exempt_rate": round(exempt_share, 2),
+                        })
     retire_candidates = len(jev_summary.get("retirement_candidates") or []) if isinstance(jev_summary, Mapping) else 0
     retired_count = int(jev_summary.get("retired_rules_count") or 0) if isinstance(jev_summary, Mapping) else 0
 
@@ -841,6 +857,11 @@ def _collect_workflow_health(
     for item in low_usage_scripts:
         if item["warn"]:
             warnings.append(f"{item['script']} 累计调用 0 次，可按 30 天观察期评估是否下线")
+    if high_friction_rules:
+        ids = "、".join(r["rule_id"] for r in high_friction_rules[:3])
+        warnings.append(f"软规则高豁免/疑似误伤（{ids}），优先评估调松阈值或淘汰，不要继续叠规则")
+    if unclear_rounds >= 2:
+        warnings.append(f"本周期评审闭环出现 {unclear_rounds} 次结论不明(unclear)，优先排查收取/解析脚本缺陷")
     if ac_by_reason["age"] > 0:
         warnings.append(f"本周期仍有 {ac_by_reason['age']} 次按墙钟 age 触发自动清脑，请核对收件箱是否已重载新代码")
 
@@ -871,6 +892,7 @@ def _collect_workflow_health(
             "hits_30d": advisory_hits,
             "retirement_candidates": retire_candidates,
             "retired_total": retired_count,
+            "high_friction_rules": high_friction_rules,
         },
         "warnings": warnings,
     }
@@ -1058,46 +1080,62 @@ def collect_digest(
 
 # ---------- Droid (gemini-4-carbon, high) 深度分析 ----------
 
-ANALYSIS_PROMPT_TEMPLATE = """你是研发交付体系的周期复盘架构师。请阅读当前目录下的 `digest-input.json`（周期：{since_label} 至 {until_label}），对「交付流程」「飞书桥（含秘书）」「收件箱（含主动接活）」「Jev关卡（`jev_gates`）」四块过程历史数据做深度体检，找出真正值得改的优化点，并在数据达标时给出可自动生效的 `gate_updates` 关卡演进指令。
+ANALYSIS_PROMPT_TEMPLATE = """你是研发交付体系的周期复盘架构师。请阅读当前目录下的 `digest-input.json`（周期：{since_label} 至 {until_label}），对「交付流程」「飞书桥（含秘书）」「收件箱（含主动接活）」「Jev关卡（`jev_gates`）」与「流程健康度（`workflow_health`）」做深度体检，输出结构化复盘报告，并在数据达标时给出可自动生效的 `gate_updates` 关卡演进指令。
+
+核心治理原则：**松绑但不放纵，反对只针对问题叠补丁**（本周期每一条结论都必须对照这三条标尺）：
+1. **主动做减法（松绑去摩擦）**：不能只盯着报错找补丁。必须同时检查本周期是否存在**过紧/误伤的硬锁或软规则**（例如 `workflow_health.soft_rules.high_friction_rules`、零命中待淘汰规则）、**长期 0 使用的脚本或条款**（如 `workflow_health.low_usage_scripts`）、**超 20 KB 的协议膨胀/重复长文**、**被塞进全局流程的单个业务仓规则**，以及**高频误触发的自动化机制**。凡是制造无谓摩擦或已过时的约束，优先提出「松绑 / 降级 / 删减 / 迁回业务仓」建议。
+2. **死守硬底线（绝不放纵）**：松绑绝不等于放松真正保命的硬门槛。必须核查四道核心底线有无松动、绕过或漏检：① 需求验收清单本人确认；② 角色独立（写代码 ≠ 审代码 ≠ 真机验收）；③ 真实单测与 `develop` 真机录屏证据；④ 安全与不可逆红线（以及用户已拍板保留的三道人工把关：默认对话模式等 `/go`、编码前需求理解卡确认、手动关单与手动合 `main`）。核心底线若出现漏检或脚本漏洞，直接修复漏洞本身。
+3. **反打补丁审查（禁止叠床架屋）**：每次想建议「新增规则/新增校验/加硬锁」前，先自问能不能通过**修脚本 Bug、删提示词歧义、合并既有规则、或写回单个业务仓 `AGENTS.md`** 根治。能用修 Bug 或做减法解决的，绝不往上再叠一层全局规则；确需新增全局规则或硬锁（`category: "新增规则"`），必须在 `action` 中写清为何不能靠修 Bug/归业务仓解决、正常路径如何自动清零/放行、以及退场条件。
 
 硬性工具预算（必须严格遵守，防止超时）：
 - 整个会话**最多只允许调用 3 次 `Script`**（总文件读取不超过 10 个片段），必须在 3 分钟内收口输出最终 JSON！
 - 第 1 次 `Script`：只读当前目录 `digest-input.json` 与 `~/.agents/memory/team-up/quiet-feishu-and-self-service-boundaries.md`（了解不可触碰的人工把关红线）。禁止读取 `retrospect.py` 自身，禁止通读整个记忆库或状态大文件！
-- 第 2～3 次 `Script`（按需）：只针对 `digest-input.json` 暴露的 Top 异常，用 `Grep` 定点定位行号，再用带 `offset`/`limit`（每次 ≤120 行）的 `Read` 抽查 `{hwf_home}/scripts/`、`{hwf_home}/protocol/` 或对应任务 `STATE.md` 关键段落，核实最新代码/规则是否仍有缺口。禁止从头到尾整本通读千行脚本！
+- 第 2～3 次 `Script`（按需）：只针对 `digest-input.json` 暴露的 Top 异常或疑似过紧/冗余条款，用 `Grep` 定点定位行号，再用带 `offset`/`limit`（每次 ≤120 行）的 `Read` 抽查 `{hwf_home}/scripts/`、`{hwf_home}/PROTOCOL.md`、`{hwf_home}/protocol/` 或对应任务 `STATE.md` 关键段落，核实最新代码/规则是否仍有缺口或冗余。禁止从头到尾整本通读千行脚本！
 - 第 3 次 `Script` 结束后，**严禁再调用任何工具**，立即输出最终 JSON。
 
 核查与去重铁律：
-1. 对照 `dedup_context.recent_hwf_commits_in_window` 与 `previous_review_item_titles`：本周期已提交修复且未再复发的旧问题，不要重复列入；用户已拍板保留的三道人工把关（默认对话模式等 `/go`、编码前复杂度与需求理解卡确认、手动关单与手动合 `main`）不要建议取消。
-2. 每条优化点必须有本周期真实数字、issue 编号、日志样本或具体代码行号/条款位置支撑；没有把握的猜测不写。若 `workflow_health.warnings`（协议体积超 20 KB、低使用脚本、评审熔断/清脑异常等）非空，请结合实际成本评估是否列入优化项。若本周期整体平稳无实质问题，`items` 允许为空数组 `[]`。
-3. 精选最有价值的 0～7 条，按优先级 `P1`（高频报错/漏报/明显拖慢交付）→ `P2`（中等摩擦/资源残留）→ `P3`（顺手改进）排序。
-4. 所有文字必须说通俗大白话（普通人一眼能懂，不堆砌黑话）：说清发生了什么、为什么卡或报错、具体改哪个文件/哪条规则怎么改、改完有什么好处。
+1. 对照 `dedup_context.recent_hwf_commits_in_window` 与 `previous_review_item_titles`：本周期已提交修复且未再复发的旧问题，不要重复列入；用户已拍板保留的三道人工把关不要建议取消。
+2. 每条优化点必须有本周期真实数字、issue 编号、日志样本或具体代码行号/条款位置支撑；没有把握的猜测不写。必须逐项审视 `workflow_health`（协议体积、0 使用脚本、高豁免软规则、评审熔断/unclear、自动清脑分布），有实质冗余或误伤即列入 `"松绑减负"` 项；若本周期整体平稳且无冗余，`items` 允许为空数组 `[]`。
+3. 精选最有价值的 0～7 条，按优先级 `P1`（硬底线漏洞 / 高频报错 / 明显卡死或误伤正常交付）→ `P2`（中等摩擦 / 过紧规则松绑 / 资源残留）→ `P3`（顺手减负或改进）排序，并为每条准确标注 `category`：
+   - `"松绑减负"`：删冗余条款、下线 0 使用脚本/僵尸规则、调松误伤硬锁、把业务仓特例迁回业务仓 `AGENTS.md`；
+   - `"修缺陷提效"`：直接修脚本 Bug、解析缺陷、超时、假告警（不靠堆新规矩盖 Bug）；
+   - `"守底线加固"`：修补四道核心硬底线或安全红线的漏检/绕过缺口；
+   - `"新增规则"`：仅在通过反打补丁审查后确需新增跨仓通用规则时使用。
+4. 所有文字必须说通俗大白话（普通人一眼能懂，不堆砌黑话）：说清发生了什么、为什么卡/误伤或有风险、具体改哪个文件/哪条规则怎么改、改完有什么好处。
 5. Jev 关卡受保护自动演进规则（写入顶层 `gate_updates`，由外层引擎核验单测后自动落盘 `jev-gates.json`；数据不足时填 `[]`）：
    - **安全铁锁**：严禁淘汰任何 `protected: true` 的规则，严禁调松 `protected: true` 的授权/安全门槛！
-   - `tune_threshold`：仅当 `jev_gates.window_by_gate` 擦边 `near_miss_counts` 或 `proactive_marks_in_window`（`wrong` 误报 / `should` 漏报）有明确量化证据时微调（单步 0.02～0.08）：`{{"op": "tune_threshold", "target": "thresholds"|"gate4_semantic_lint"|"gate5_media_guard"|"gate5_note_guard", "rule_id": "<阈值名或rule_id>", "new_threshold": 0.84, "reason": "大白话数据理由"}}`。
-   - `add_rule`：仅当 `delivery.review_test_bounce_samples` 或本周期任务记录中**同类低级违规重复出现 ≥2 次（`evidence_count >= 2`）**、且 `jev_gates.rules_30d` 尚未覆盖、且不在 `recent_retired_rule_ids` 内时新增（每轮最多 2 条，阈值 0.78～0.88，英文判定词必须精准区分正反例）：`{{"op": "add_rule", "target": "gate4_semantic_lint"|"gate5_media_guard"|"gate5_note_guard", "rule_id": "snake_case_id", "threshold": 0.82, "evidence_count": 2, "title_zh": "...", "fix_hint_zh": "gate4必填", "error_zh": "gate5必填(可用{{prob:.0%}}/{{file_name}})", "instructions_en": "...", "true_en": "...", "false_en": "...", "reason": "具体哪2次评审/验收踩坑"}}`。
+   - **做减法与调松优先**：每次复盘必须先核查 `jev_gates.retirement_candidates` 与 `workflow_health.soft_rules.high_friction_rules`，能用 `retire_rule` 清理僵尸/高误伤软规则、或用 `tune_threshold` 调松误伤阈值时优先处理，不要只想着加规则。
+   - `tune_threshold`：当 `jev_gates.window_by_gate` 擦边 `near_miss_counts`、`high_friction_rules` 高豁免误伤或 `proactive_marks_in_window`（`wrong` 误报 / `should` 漏报）有明确量化证据时微调（单步 0.02～0.08）：`{{"op": "tune_threshold", "target": "thresholds"|"gate4_semantic_lint"|"gate5_media_guard"|"gate5_note_guard", "rule_id": "<阈值名或rule_id>", "new_threshold": 0.84, "reason": "大白话数据理由"}}`。
+   - `add_rule`：仅当**跨全部仓库通用的低级工程缺陷**在 `delivery.review_test_bounce_samples` 或本周期任务记录中重复出现 ≥2 次（`evidence_count >= 2`）、且 `jev_gates.rules_30d` 尚未覆盖、且不在 `recent_retired_rule_ids` 内时新增（每轮最多 2 条，阈值 0.78～0.88，英文判定词必须精准区分正反例）。**严禁把单个业务仓特有的框架/文案/业务规则塞进全局 `jev-gates.json`**（这类应作为 `items` 建议写回对应业务仓 `AGENTS.md`）：`{{"op": "add_rule", "target": "gate4_semantic_lint"|"gate5_media_guard"|"gate5_note_guard", "rule_id": "snake_case_id", "threshold": 0.82, "evidence_count": 2, "title_zh": "...", "fix_hint_zh": "gate4必填", "error_zh": "gate5必填(可用{{prob:.0%}}/{{file_name}})", "instructions_en": "...", "true_en": "...", "false_en": "...", "reason": "具体哪2次跨仓通用的评审/验收踩坑"}}`。
    - `retire_rule`：仅对 `protected: false` 规则，且满足以下任一客观标准时淘汰：(a) `jev_gates.retirement_candidates` 已列出（满 30 天、评估 ≥30 次且 0 命中）；(b) 30 天评估 ≥10 次且豁免占比 ≥50%；(c) 上线满 14 天且已被确定性脚本完全替代（填 `"superseded_by_script": "scripts/xxx.py"`）：`{{"op": "retire_rule", "target": "gate4_semantic_lint"|..., "rule_id": "...", "superseded_by_script": "", "reason": "大白话淘汰依据"}}`。
 6. 严禁修改任何文件、严禁调用 TodoWrite；最终回复只输出一个合法 JSON 对象，不要包含任何额外解释文字。
 
 JSON 结构要求：
 {{
-  "headline": "一两句话大白话总结本周期整体健康度与最值得处理的重点",
-  "problem_plain": "遇到了什么问题（用日常大白话描述本周期暴露的主要痛点，供 HTML 报告开篇）",
-  "solution_plain": "打算怎么解决（一句话说清改进思路，供 HTML 报告开篇）",
-  "why_plain": "为什么这样做（不改会继续造成什么浪费或风险，供 HTML 报告开篇）",
+  "headline": "一两句话大白话总结本周期整体健康度、该守住的底线与该松绑的重点",
+  "problem_plain": "遇到了什么问题（兼顾真实痛点与过紧/冗余摩擦，用日常大白话描述，供 HTML 报告开篇）",
+  "solution_plain": "打算怎么解决（一句话说清「松绑什么、修什么、守什么」，供 HTML 报告开篇）",
+  "why_plain": "为什么这样做（不松绑会继续造成什么卡顿/误伤，不守底线会有什么风险，供 HTML 报告开篇）",
+  "balance_check": {{
+    "keep_strict": "不放纵核查：本周期四道核心硬底线与人工把关有无松动、漏检或绕过（附具体数据或说明未见异常）",
+    "loosen_or_prune": "可松绑/减法核查：本周期哪些规则、硬锁、脚本或全局条款过紧/误伤/零使用/越权污染，建议如何减负（若确无冗余，说明核查了哪些指标且保持清爽）",
+    "patch_guard": "反打补丁自检：本轮建议是否优先采用修 Bug、删歧义、归口业务仓而非堆叠新规；如有新增规则，简述不可替代原因"
+  }},
   "items": [
     {{
       "priority": "P1",
       "area": "交付流程",
+      "category": "松绑减负",
       "title": "15字以内的直白标题",
       "symptom_and_evidence": "具体现象 + 本周期数据/issue/日志证据",
       "root_cause": "一句话根因（指明脚本/规则具体位置）",
-      "action": "具体可执行改法（改哪里、怎么改、预期效果）",
+      "action": "具体可执行改法（改哪里、怎么改、预期效果；若为新增规则须附不可替代理由与放行/退场条件）",
       "effort": "小"
     }}
   ],
   "gate_updates": []
 }}
-其中 `priority` 只能是 `"P1"` / `"P2"` / `"P3"`，`area` 只能是 `"交付流程"` / `"飞书桥"` / `"收件箱"` / `"Jev关卡"`，`effort` 只能是 `"小"` / `"中"` / `"大"`。
+其中 `priority` 只能是 `"P1"` / `"P2"` / `"P3"`，`area` 只能是 `"交付流程"` / `"飞书桥"` / `"收件箱"` / `"Jev关卡"`，`category` 只能是 `"松绑减负"` / `"修缺陷提效"` / `"守底线加固"` / `"新增规则"`，`effort` 只能是 `"小"` / `"中"` / `"大"`。
 """
 
 
@@ -1125,6 +1163,7 @@ def parse_analysis_json(raw_output: str) -> dict[str, Any]:
         raise RetrospectError("模型结果 items 必须是数组")
 
     valid_areas = {"交付流程", "飞书桥", "收件箱", "Jev关卡"}
+    valid_categories = {"松绑减负", "修缺陷提效", "守底线加固", "新增规则"}
     valid_prios = {"P1", "P2", "P3"}
     valid_efforts = {"小", "中", "大"}
     cleaned: list[dict[str, str]] = []
@@ -1137,6 +1176,9 @@ def parse_analysis_json(raw_output: str) -> dict[str, Any]:
         area = str(item.get("area") or "交付流程").strip()
         if area not in valid_areas:
             area = "交付流程"
+        category = str(item.get("category") or "修缺陷提效").strip()
+        if category not in valid_categories:
+            category = "修缺陷提效"
         effort = str(item.get("effort") or "小").strip()
         if effort not in valid_efforts:
             effort = "小"
@@ -1149,6 +1191,7 @@ def parse_analysis_json(raw_output: str) -> dict[str, Any]:
         cleaned.append({
             "priority": prio,
             "area": area,
+            "category": category,
             "title": title,
             "symptom_and_evidence": symptom,
             "root_cause": cause or "见现象证据",
@@ -1160,11 +1203,18 @@ def parse_analysis_json(raw_output: str) -> dict[str, Any]:
     cleaned.sort(key=lambda x: prio_rank.get(x["priority"], 9))
     raw_gate_updates = data.get("gate_updates")
     gate_updates = [dict(u) for u in raw_gate_updates[:8] if isinstance(u, Mapping)] if isinstance(raw_gate_updates, list) else []
+    raw_balance = data.get("balance_check")
+    balance_check = {
+        "keep_strict": str(raw_balance.get("keep_strict") or "").strip() if isinstance(raw_balance, Mapping) else "",
+        "loosen_or_prune": str(raw_balance.get("loosen_or_prune") or "").strip() if isinstance(raw_balance, Mapping) else "",
+        "patch_guard": str(raw_balance.get("patch_guard") or "").strip() if isinstance(raw_balance, Mapping) else "",
+    }
     return {
         "headline": str(data["headline"]).strip(),
         "problem_plain": str(data["problem_plain"]).strip(),
         "solution_plain": str(data["solution_plain"]).strip(),
         "why_plain": str(data["why_plain"]).strip(),
+        "balance_check": balance_check,
         "items": cleaned,
         "gate_updates": gate_updates,
     }
@@ -1196,8 +1246,19 @@ def render_html_report(
     rejected_list = list(evo.get("rejected") or [])
 
     area_counts = {"飞书桥": 0, "收件箱": 0, "交付流程": 0, "Jev关卡": 0}
+    cat_counts = {"松绑减负": 0, "修缺陷提效": 0, "守底线加固": 0, "新增规则": 0}
+    cat_css = {
+        "松绑减负": "cat-loosen",
+        "修缺陷提效": "cat-fix",
+        "守底线加固": "cat-guard",
+        "新增规则": "cat-rule",
+    }
     for it in items:
         area_counts[it["area"]] = area_counts.get(it["area"], 0) + 1
+        cat = str(it.get("category") or "修缺陷提效")
+        if cat not in cat_counts:
+            cat = "修缺陷提效"
+        cat_counts[cat] += 1
 
     def node_status(area: str) -> str:
         cnt = area_counts.get(area, 0)
@@ -1216,7 +1277,8 @@ def render_html_report(
         item_rows = "".join(
             f"<tr data-item-idx='{idx}'>"
             f"<td><b>#{idx}</b> <span class='tag p-{e(it['priority'].lower())}'>{e(it['priority'])}</span></td>"
-            f"<td><span class='tag'>{e(it['area'])}</span></td>"
+            f"<td><span class='tag'>{e(it['area'])}</span>"
+            f"<div style='margin-top:4px'><span class='tag {cat_css.get(str(it.get('category') or '修缺陷提效'), 'cat-fix')}'>{e(str(it.get('category') or '修缺陷提效'))}</span></div></td>"
             f"<td><b>{e(it['title'])}</b><div class='muted'>{e(it['symptom_and_evidence'])}</div></td>"
             f"<td>{e(it['root_cause'])}</td>"
             f"<td>{e(it['action'])}</td>"
@@ -1234,6 +1296,16 @@ def render_html_report(
         )
     else:
         item_rows = "<tr><td colspan='7' class='empty'>本周期各项运行平稳，未发现需要折腾的新优化点。</td></tr>"
+
+    category_summary = (
+        f"松绑减负 {cat_counts['松绑减负']} · 修缺陷提效 {cat_counts['修缺陷提效']} · "
+        f"守底线加固 {cat_counts['守底线加固']} · 新增规则 {cat_counts['新增规则']}"
+    )
+    patch_only_banner = (
+        "<div class='warn-banner'>提醒：本轮只提出了「新增规则」而没有「松绑减负」项；拍板前请顺手确认能否直接修脚本 Bug、写回单个业务仓或顺手合并旧条款，避免流程越叠越厚。</div>"
+        if cat_counts["新增规则"] > 0 and cat_counts["松绑减负"] == 0
+        else ""
+    )
 
     evo_rows_parts: list[str] = []
     git_meta = evo.get("git") or {}
@@ -1339,8 +1411,8 @@ def render_html_report(
         f"<td>{e(jev_win_brief)}</td></tr>",
         f"<tr><td>流程健康度体检</td>"
         f"<td>协议 {wf_proto.get('kb', 0)} KB（{wf_proto.get('lines', 0)} 行）· 低用脚本：{e(wf_low_text)}</td>"
-        f"<td>评审通过 {wf_rb.get('pass_rounds', 0)} / 打回 {wf_rb.get('needs_fix_rounds', 0)} / 裁定解锁 {wf_rb.get('unlock_count', 0)} · 自动清脑 {wf_ac.get('cleared', 0)}（延迟 {wf_ac.get('deferred', 0)}）</td>"
-        f"<td>软规则 {wf_sr.get('non_protected_total', 0)} 条（30天命中 {wf_sr.get('hits_30d', 0)}，待淘汰 {wf_sr.get('retirement_candidates', 0)}）{wf_warn_html}</td></tr>",
+        f"<td>评审通过 {wf_rb.get('pass_rounds', 0)} / 打回 {wf_rb.get('needs_fix_rounds', 0)} / 不明 {wf_rb.get('unclear_rounds', 0)} / 裁定解锁 {wf_rb.get('unlock_count', 0)} · 自动清脑 {wf_ac.get('cleared', 0)}（延迟 {wf_ac.get('deferred', 0)}）</td>"
+        f"<td>软规则 {wf_sr.get('non_protected_total', 0)} 条（30天命中 {wf_sr.get('hits_30d', 0)}，高豁免误伤 {len(wf_sr.get('high_friction_rules') or [])}，待淘汰 {wf_sr.get('retirement_candidates', 0)}）{wf_warn_html}</td></tr>",
     ])
 
     period_text = f"{win['since_label']} ~ {win['until_label']}"
@@ -1351,6 +1423,7 @@ def render_html_report(
                 "idx": idx,
                 "priority": str(it["priority"]),
                 "area": str(it["area"]),
+                "category": str(it.get("category") or "修缺陷提效"),
                 "title": str(it["title"]),
                 "action": str(it["action"]),
             }
@@ -1359,14 +1432,26 @@ def render_html_report(
     }
     pick_json = json.dumps(pick_payload, ensure_ascii=False).replace("</", "<\\/")
 
+    bc = analysis.get("balance_check") if isinstance(analysis.get("balance_check"), Mapping) else {}
+    balance_keep = str(bc.get("keep_strict") or "").strip() or (
+        "安全与授权红线已硬锁死不可自动放宽；四道核心交付底线（验收清单本人确认、角色独立、真机录屏、安全底线）未见自动绕过。"
+    )
+    wf_warns_text = "；".join(wf.get("warnings") or [])
+    balance_loosen = str(bc.get("loosen_or_prune") or "").strip() or (
+        f"本周期健康体检提醒：{wf_warns_text}" if wf_warns_text else "本周期协议体积、低使用脚本与软规则豁免率未触发明显松绑告警。"
+    )
+    balance_guard = str(bc.get("patch_guard") or "").strip() or (
+        f"本轮动作分布：{category_summary}（坚持能修脚本 Bug、删歧义或写回业务仓就不往全局叠新规）。"
+    )
+
     fq_what = (
         f"本周期复盘 {digest['delivery']['active_tasks_count']} 个活跃任务与 {total_jev_calls} 次 Jev 关卡调用，"
-        f"自动生效 {len(applied_list)} 项规则变更，提炼 {len(items)} 项待拍板优化点。"
+        f"自动生效 {len(applied_list)} 项规则变更，提炼 {len(items)} 项待拍板建议（{category_summary}）。"
     )
     fq_why = f"{analysis['solution_plain']}（原因：{analysis['why_plain']}）"
     fq_break = (
-        f"安全与授权红线已硬锁死不可自动放宽；本轮护栏拦截 {len(rejected_list)} 项不合规自动提议。"
-        "若强行放开红线、跳过单测回滚或在样本不足时自动淘汰规则，会造成误放行或漏拦。"
+        f"坚持「松绑但不放纵」：安全与授权红线不可放宽（本轮护栏拦截 {len(rejected_list)} 项不合规自动提议）；"
+        "同时避免只靠堆叠全局新规盖住脚本 Bug 或把单个业务仓特例塞进全局流程，否则会再次引发上下文膨胀与误伤。"
     )
     fq_learn = (
         f"本周期最核心信号：{analysis['headline']}"
@@ -1381,11 +1466,16 @@ def render_html_report(
         problem=e(analysis["problem_plain"]),
         solution=e(analysis["solution_plain"]),
         why=e(analysis["why_plain"]),
+        balance_keep=e(balance_keep),
+        balance_loosen=e(balance_loosen),
+        balance_guard=e(balance_guard),
         fb_status=e(node_status("飞书桥")),
         inbox_status=e(node_status("收件箱")),
         delivery_status=e(node_status("交付流程")),
         jev_status=e(jev_status_text.replace("#", "")),
         item_count=len(items),
+        category_summary=e(category_summary),
+        patch_only_banner=patch_only_banner,
         item_rows=item_rows,
         gate_evo_rows=gate_evo_rows,
         gate_rule_rows=gate_rule_rows,
@@ -1421,7 +1511,8 @@ function buildInstruction() {
   for (const { it, cur } of chosen) {
     const label = cur.act === "do" ? "直接做" : "按备注调整后做";
     const note = (cur.note || "").trim();
-    lines.push(`- #${it.idx} [${it.priority}/${it.area}] ${it.title}（${label}）｜原建议：${it.action}${note ? "｜补充：" + note : ""}`);
+    const cat = it.category || "修缺陷提效";
+    lines.push(`- #${it.idx} [${it.priority}/${it.area}/${cat}] ${it.title}（${label}）｜原建议：${it.action}${note ? "｜补充：" + note : ""}`);
   }
   return lines.join("\\n");
 }
@@ -1517,22 +1608,11 @@ HTML_TEMPLATE = """<!doctype html>
   --muted: #59636e;
   --line: #d0d7de;
   --accent: #0969da;
+  --ok: #1a7f37;
   --warn: #9a6700;
   --danger: #cf222e;
   --tag-bg: #eef1f4;
-}}
-@media (prefers-color-scheme: dark) {{
-  :root {{
-    --bg: #0d1117;
-    --card: #161b22;
-    --ink: #e6edf3;
-    --muted: #8b949e;
-    --line: #30363d;
-    --accent: #58a6ff;
-    --warn: #d29922;
-    --danger: #f85149;
-    --tag-bg: #21262d;
-  }}
+  --warn-bg: #fff8c5;
 }}
 body {{ margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.6 -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; }}
 main {{ max-width: 1120px; margin: 0 auto; padding: 28px 18px 130px; }}
@@ -1554,6 +1634,14 @@ tr:last-child td {{ border-bottom: none; }}
 .p-p1 {{ color: var(--danger); border: 1px solid var(--danger); background: transparent; }}
 .p-p2 {{ color: var(--warn); border: 1px solid var(--warn); background: transparent; }}
 .p-p3 {{ color: var(--accent); border: 1px solid var(--accent); background: transparent; }}
+.cat-loosen {{ color: var(--ok); border: 1px solid var(--ok); background: transparent; }}
+.cat-fix {{ color: var(--accent); border: 1px solid var(--accent); background: transparent; }}
+.cat-guard {{ color: var(--danger); border: 1px solid var(--danger); background: transparent; }}
+.cat-rule {{ color: var(--warn); border: 1px solid var(--warn); background: transparent; }}
+.box-ok {{ border-top: 3px solid var(--ok); }}
+.box-guard {{ border-top: 3px solid var(--danger); }}
+.box-neutral {{ border-top: 3px solid var(--accent); }}
+.warn-banner {{ background: var(--warn-bg); border: 1px solid var(--warn); color: var(--ink); border-radius: 8px; padding: 10px 14px; margin: 0 0 12px; font-size: 13px; }}
 .muted {{ color: var(--muted); font-size: 13px; margin-top: 3px; }}
 .empty {{ color: var(--muted); text-align: center; padding: 18px; }}
 code {{ font: 12px ui-monospace, Menlo, monospace; background: var(--tag-bg); padding: 1px 5px; border-radius: 4px; }}
@@ -1584,6 +1672,13 @@ code {{ font: 12px ui-monospace, Menlo, monospace; background: var(--tag-bg); pa
     <div class="box"><b>遇到了什么问题</b>{problem}</div>
     <div class="box"><b>打算怎么解决</b>{solution}</div>
     <div class="box"><b>为什么这样做</b>{why}</div>
+  </div>
+
+  <h2>松绑但不放纵 · 双向体检</h2>
+  <div class="plain-grid">
+    <div class="box box-guard"><b>不放纵 · 硬底线核查</b>{balance_keep}</div>
+    <div class="box box-ok"><b>该松绑 · 减法与去摩擦</b>{balance_loosen}</div>
+    <div class="box box-neutral"><b>反打补丁自检</b>{balance_guard}</div>
   </div>
 
   <h2>链路环节健康分布</h2>
@@ -1622,13 +1717,14 @@ code {{ font: 12px ui-monospace, Menlo, monospace; background: var(--tag-bg); pa
     </svg>
   </div>
 
-  <h2>可优化点列表（{item_count} 项，勾选后底部一键复制给 Agent）</h2>
+  <h2>可优化点列表（{item_count} 项｜{category_summary}｜勾选后底部一键复制给 Agent）</h2>
+  {patch_only_banner}
   <table>
     <thead>
       <tr>
         <th style="width:86px">优先级</th>
-        <th style="width:88px">环节</th>
-        <th style="width:28%">问题与本周期证据</th>
+        <th style="width:106px">环节与类型</th>
+        <th style="width:27%">问题与本周期证据</th>
         <th style="width:18%">根因</th>
         <th>具体建议改法</th>
         <th style="width:58px">改动量</th>
@@ -1745,11 +1841,19 @@ def format_feishu_markdown(
     else:
         lines.append(f"共找出 **{len(items)}** 个可优化点（按优先级排序）：")
         for idx, it in enumerate(items, 1):
+            cat = str(it.get("category") or "修缺陷提效")
             lines.append(
-                f"{idx}. **[{it['priority']} · {it['area']}] {it['title']}**（改动：{it['effort']}）\n"
+                f"{idx}. **[{it['priority']} · {it['area']} · {cat}] {it['title']}**（改动：{it['effort']}）\n"
                 f"   - 现象：{it['symptom_and_evidence']}\n"
                 f"   - 建议：{it['action']}"
             )
+    bc = analysis.get("balance_check") if isinstance(analysis.get("balance_check"), Mapping) else {}
+    if bc and (bc.get("keep_strict") or bc.get("loosen_or_prune")):
+        lines.append("\n**松绑但不放纵体检：**")
+        if bc.get("keep_strict"):
+            lines.append(f"- 守底线：{bc['keep_strict']}")
+        if bc.get("loosen_or_prune"):
+            lines.append(f"- 可松绑：{bc['loosen_or_prune']}")
     if applied:
         git_meta = evo.get("git") or {}
         git_note = f"（已提交 `{git_meta.get('sha')}`）" if git_meta.get("committed") else ""
@@ -1971,6 +2075,7 @@ class Retrospect:
             "since": digest["window"]["since"],
             "until": digest["window"]["until"],
             "headline": analysis["headline"],
+            "balance_check": analysis.get("balance_check") or {},
             "item_count": len(analysis["items"]),
             "items": analysis["items"],
             "gate_applied_count": len(gate_evolution.get("applied") or []),

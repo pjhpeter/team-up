@@ -569,6 +569,147 @@ class RetrospectTests(unittest.TestCase):
         md = retro_mod.format_feishu_markdown(digest, analysis, self.root / "r.html")
         self.assertIn("流程健康度提醒", md)
 
+    def test_balance_check_anti_patch_prompt_high_friction_and_light_html(self) -> None:
+        """周期复盘体现「松绑但不放纵、反纯打补丁」：识别高豁免软规则、解析 balance_check/category、渲染双向体检与仅加法提醒。"""
+        # 1) Prompt 明确包含松绑但不放纵、反打补丁审查、禁把单仓业务规则塞进全局 jev-gates.json
+        prompt = retro_mod.ANALYSIS_PROMPT_TEMPLATE
+        self.assertIn("松绑但不放纵", prompt)
+        self.assertIn("反打补丁审查", prompt)
+        self.assertIn("严禁把单个业务仓特有的框架/文案/业务规则塞进全局", prompt)
+        self.assertIn("balance_check", prompt)
+        self.assertIn('"松绑减负"', prompt)
+
+        # 2) _collect_workflow_health 识别高豁免软规则与高频 unclear
+        fake_hwf = self.root / "hwf_friction"
+        (fake_hwf / "scripts").mkdir(parents=True, exist_ok=True)
+        (fake_hwf / "PROTOCOL.md").write_text("# ok\n", encoding="utf-8")
+        tdir = self.repo_dir / ".hwf" / "tmp" / "frontend-web-v1-709"
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "review-budget.json").write_text(json.dumps({
+            "task": "frontend-web-v1-709",
+            "worktrees": {
+                "/wt/709": {
+                    "history": [
+                        {"at": "2026-11-24 10:00:00", "verdict": "unclear"},
+                        {"at": "2026-11-24 10:05:00", "verdict": "unclear"},
+                    ],
+                }
+            },
+        }), encoding="utf-8")
+        since_ts = datetime(2026, 11, 24, 0, 0).timestamp()
+        jev_summary = {
+            "window_by_gate": {},
+            "rules_30d": {
+                "gate4_semantic_lint": [
+                    {
+                        "rule_id": "overstrict_hint",
+                        "title_zh": "过紧提示项",
+                        "protected": False,
+                        "evals_30d": 10,
+                        "hits_30d": 2,
+                        "exempts_30d": 4,
+                    },
+                    {
+                        "rule_id": "remote_exec",
+                        "title_zh": "禁远程执行",
+                        "protected": True,
+                        "evals_30d": 10,
+                        "hits_30d": 1,
+                        "exempts_30d": 5,
+                    },
+                ]
+            },
+            "retirement_candidates": [],
+            "retired_rules_count": 0,
+        }
+        health = retro_mod._collect_workflow_health(
+            fake_hwf, {"frontend/web-v1": str(self.repo_dir)}, [], since_ts, jev_summary
+        )
+        hf = health["soft_rules"]["high_friction_rules"]
+        self.assertEqual(len(hf), 1)
+        self.assertEqual(hf[0]["rule_id"], "overstrict_hint")
+        self.assertTrue(any("overstrict_hint" in w for w in health["warnings"]))
+        self.assertTrue(any("unclear" in w for w in health["warnings"]))
+
+        # 3) parse_analysis_json 解析新字段并向后兼容旧格式
+        legacy = retro_mod.parse_analysis_json(SAMPLE_MODEL_JSON)
+        self.assertEqual(legacy["items"][0]["category"], "修缺陷提效")
+        self.assertEqual(legacy["balance_check"]["keep_strict"], "")
+
+        rich_raw = json.dumps({
+            "headline": "本周期底线稳固，需清理高豁免软规则避免误伤。",
+            "problem_plain": "overstrict_hint 频繁误伤正常提交，开发被迫反复申请豁免。",
+            "solution_plain": "优先调松或淘汰该软规则，不新叠全局条款。",
+            "why_plain": "减少无谓摩擦，同时保住四道硬底线不松动。",
+            "balance_check": {
+                "keep_strict": "四道核心硬底线零绕过，角色独立校验正常拦截。",
+                "loosen_or_prune": "overstrict_hint 近 30 天豁免 4 次，建议调松阈值或直接淘汰。",
+                "patch_guard": "本轮仅新增 1 项确无脚本替代的跨仓规则，其余走减法。",
+            },
+            "items": [
+                {
+                    "priority": "P1",
+                    "area": "Jev关卡",
+                    "category": "新增规则",
+                    "title": "补一条跨仓硬约束测试",
+                    "symptom_and_evidence": "重复出现 2 次跨仓问题",
+                    "root_cause": "暂无脚本检测",
+                    "action": "新增跨仓规则并设置 30 天零命中退场条件",
+                    "effort": "小",
+                }
+            ],
+            "gate_updates": [],
+        }, ensure_ascii=False)
+        parsed = retro_mod.parse_analysis_json(rich_raw)
+        self.assertEqual(parsed["items"][0]["category"], "新增规则")
+        self.assertIn("零绕过", parsed["balance_check"]["keep_strict"])
+
+        # 4) HTML 报告：双向体检、仅加法提示、浅色主题（无 prefers-color-scheme: dark）及飞书摘要
+        digest = {
+            "window": {"since_label": "11-24 00:00", "until_label": "11-24 12:00"},
+            "delivery": {
+                "active_tasks_count": 1,
+                "active_tasks": [],
+                "scheduler_omp_sessions": [],
+                "watch_guard_events_count": 0,
+                "hygiene": {"live_member_panes": 0, "idle_member_panes": 0, "duplicate_idle_same_role": {}, "worktree_count": 0},
+            },
+            "feishu_bridge": {
+                "active_threads_count": 0,
+                "held_unsent_notes_count": 0,
+                "pending_intents_count": 0,
+                "log_summary": {
+                    "created_issues": 0, "bound_issues": 0, "intent_failed": 0,
+                    "api_or_catchup_errors": 0, "poll_failed": 0, "unreachable_chats_repeated": {},
+                },
+            },
+            "gitlab_inbox": {
+                "open_origins_count": 0,
+                "proactive_verdicts_in_window": {},
+                "proactive_marks_in_window": {},
+                "log_summary": {
+                    "launched_team_up": 0, "protocol_update_broadcasts": 0, "poll_failed": 0,
+                    "poll_timeouts": 0, "prompt_rejected": 0, "status_query_failed": 0, "resume_stage_failed": 0,
+                },
+            },
+            "jev_gates": jev_summary,
+            "workflow_health": health,
+        }
+        html_doc = retro_mod.render_html_report(digest, parsed, generated_at=since_ts + 3600)
+        self.assertIn("松绑但不放纵 · 双向体检", html_doc)
+        self.assertIn("不放纵 · 硬底线核查", html_doc)
+        self.assertIn("该松绑 · 减法与去摩擦", html_doc)
+        self.assertIn("反打补丁自检", html_doc)
+        self.assertIn("本轮只提出了「新增规则」而没有「松绑减负」项", html_doc)
+        self.assertIn("高豁免误伤 1", html_doc)
+        self.assertNotIn("prefers-color-scheme: dark", html_doc)
+
+        md = retro_mod.format_feishu_markdown(digest, parsed, self.root / "r.html")
+        self.assertIn("Jev关卡 · 新增规则", md)
+        self.assertIn("松绑但不放纵体检", md)
+        self.assertIn("守底线：", md)
+        self.assertIn("可松绑：", md)
+
 
 if __name__ == "__main__":
     unittest.main()

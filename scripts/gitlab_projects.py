@@ -113,6 +113,7 @@ NOTE_PAGE_SIZE = 20
 def batch_issues(
     api: Callable[[str], Any], refs: Iterable[IssueRef], *,
     project_errors: dict[str, Exception] | None = None,
+    batch_size: int = ISSUE_BATCH_SIZE,
 ) -> dict[IssueRef, dict[str, Any]]:
     """按项目分批读工单，省去每单一次查询并限制 URL 长度。"""
     by_project: dict[str, set[int]] = {}
@@ -122,8 +123,8 @@ def batch_issues(
     for project, requested in by_project.items():
         iids = sorted(requested)
         base = f"projects/{quote(project, safe='')}/issues?state=all&per_page=100"
-        for start in range(0, len(iids), ISSUE_BATCH_SIZE):
-            chunk = iids[start:start + ISSUE_BATCH_SIZE]
+        for start in range(0, len(iids), batch_size):
+            chunk = iids[start:start + batch_size]
             query = "".join(f"&iids[]={iid}" for iid in chunk)
             try:
                 rows = api(base + query) or []

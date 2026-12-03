@@ -213,6 +213,8 @@ FOLLOWED_CAP = 100  # 用户 @ 过本账号的非发起 issue，一次 iids[] �
 FOLLOWED_CLOSED_RETENTION_S = 7 * 86400  # 已关闭满 7 天的跟进 issue 自动移出 followed，再次 @ 时会自动接回
 FOLLOWED_PRUNE_INTERVAL_S = 3600  # 低频批量巡检久未更新的已关跟进单
 WATCHED_PRUNE_INTERVAL_S = 600  # 秘书自己批量检测关单，收件箱只需低频清理。
+USER_ASSIGNED_POLL_INTERVAL_S = 300  # 本人待办观测新事件，指派列表只做漏报兜底。
+TRACKED_ISSUE_BATCH_SIZE = 60  # 跟踪和重开查询按项目合批，仍限制请求地址长度。
 CLEAN_TMP_INTERVAL_S = 86400  # 每天低频触发一次 clean-tmp.py，回收过期 tmp 目录与干净/纯缓存卡死的旧 worktree
 CLEAN_TMP_TIMEOUT_S = 120
 MAX_IDLE_SCHEDULER_SESSION_BYTES = 30 * 1024 * 1024  # 完全空闲且无在途任务的调度者会话超过 30MB 时自动轮换
@@ -1641,7 +1643,7 @@ class Inbox:
         for stale in list(followed)[:-FOLLOWED_CAP]:
             del followed[stale]
 
-    def poll_followed(self) -> None:
+    def poll_followed(self, shared: Mapping[str, list[dict[str, Any]]] | None = None) -> None:
         """本账号参与的非发起 issue：白名单用户的新评论不要求 @ 也转交（事件 4）。
 
         每个项目查询上一轮以来有更新的参与 issue（本账号建的 + 用户 @ 过的），再取其中的新评论。
@@ -1680,12 +1682,16 @@ class Inbox:
         else:
             seen: set[str] = set()
             issues = list(self.poll_api(f"issues?scope=all&updated_after={after}&author_username={self.me}&per_page=100") or [])
+            shared = shared or {}
+            for rows in shared.values():
+                issues.extend(issue for issue in rows
+                              if issue.get("updated_at") and parse_time(issue["updated_at"]) >= floor)
             by_proj: dict[str, list[int]] = {}
             for meta in self.state["followed"].values():
                 if isinstance(meta, dict) and meta.get("project") and meta.get("iid") is not None:
                     by_proj.setdefault(str(meta["project"]), []).append(int(meta["iid"]))
             for project, iids in by_proj.items():
-                if not self.is_project_allowed(project):
+                if project in shared or not self.is_project_allowed(project):
                     continue
                 base = f"projects/{quote(project, safe='')}/issues?scope=all&updated_after={after}&per_page=100"
                 issues += self.poll_api(base + "".join(f"&iids[]={iid}" for iid in sorted(set(iids)))) or []
@@ -2043,8 +2049,8 @@ class Inbox:
             if not self.is_project_allowed(project):
                 continue
             unique_iids = sorted(set(iids))
-            for idx in range(0, len(unique_iids), CLOSED_ORIGIN_QUERY_BATCH):
-                chunk = unique_iids[idx : idx + CLOSED_ORIGIN_QUERY_BATCH]
+            for idx in range(0, len(unique_iids), TRACKED_ISSUE_BATCH_SIZE):
+                chunk = unique_iids[idx : idx + TRACKED_ISSUE_BATCH_SIZE]
                 issues = self.poll_api(
                     f"projects/{quote(project, safe='')}/issues?state=opened&per_page=100{after_param}"
                     + "".join(f"&iids[]={iid}" for iid in chunk)
@@ -2066,13 +2072,33 @@ class Inbox:
         save_state(self.state)
         log(f"origin reopened by user: {url}")
 
-    def poll_origins(self) -> None:
+    def poll_origins(self) -> dict[str, list[dict[str, Any]]]:
         origins = list(self.state["origins"].items())
+        refs = [(str(origin["project_id"]), origin["iid"]) for _, origin in origins]
+        shared_refs: dict[str, set[GP.IssueRef]] = {}
+        if self.dynamic_projects and self.state.get("follow_since") is not None:
+            project_ids = {
+                origin.get("project") or GP.extract_project_from_web_url(url): str(origin["project_id"])
+                for url, origin in origins
+            }
+            for meta in self.state["followed"].values():
+                if not isinstance(meta, dict) or meta.get("iid") is None:
+                    continue
+                project = str(meta.get("project") or "")
+                if project in project_ids:
+                    shared_refs.setdefault(project, set()).add((project_ids[project], int(meta["iid"])))
+        shared_refs = {project: items for project, items in shared_refs.items() if self.is_project_allowed(project)}
+        for items in shared_refs.values():
+            refs.extend(items)
+        # 发起单每轮需要读状态，跟进单复用结果，仍按更新时间筛评论。
         issues = GP.batch_issues(
-            self.poll_api, ((str(origin["project_id"]), origin["iid"]) for _, origin in origins),
+            self.poll_api, refs,
+            batch_size=TRACKED_ISSUE_BATCH_SIZE if shared_refs else GP.ISSUE_BATCH_SIZE,
         )
         for url, origin in origins:
             self.poll_origin(url, origin, issues.get((str(origin["project_id"]), origin["iid"])))
+        return {project: [issues[ref] for ref in sorted(refs) if ref in issues]
+                for project, refs in shared_refs.items()}
 
     def poll_origin(self, url: str, origin: dict[str, Any], issue: dict[str, Any] | None = None) -> None:
         base = f"projects/{origin['project_id']}/issues/{origin['iid']}"
@@ -2382,12 +2408,18 @@ class Inbox:
                 self.state["user_todo_watermark"] = max_seen
                 changed = True
 
-        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        now = self.now()
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
         assigned_since = str(self.state.get("user_assigned_since") or "")
+        last_check = self.state.get("user_assigned_checked_at")
         if not assigned_since:
             self.state["user_assigned_since"] = now_iso
+            self.state["user_assigned_checked_at"] = now
             changed = True
-        else:
+        elif last_check is None or now - last_check >= USER_ASSIGNED_POLL_INTERVAL_S:
+            # 失败只记尝试时间，保留查询水位，下一次补查仍覆盖该时段。
+            self.state["user_assigned_checked_at"] = now
+            changed = True
             ok_all = True
             for user in sorted(self.allowed):
                 try:
@@ -2428,7 +2460,6 @@ class Inbox:
                     changed = True
             if ok_all:
                 self.state["user_assigned_since"] = now_iso
-                changed = True
         if changed:
             save_state(self.state)
 
@@ -3316,9 +3347,9 @@ class Inbox:
                 self.handle_assignment(todo)
             elif action in ("mentioned", "directly_addressed"):
                 self.handle_mention(todo)
-        self.poll_origins()
+        shared = self.poll_origins()
         self.orchestrate_split_plans()
-        self.poll_followed()
+        self.poll_followed(shared)
         self.poll_user_items()
         self.prune_closed_watched(time.time())
         self.reap_idle_schedulers()

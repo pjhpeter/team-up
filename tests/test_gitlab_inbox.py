@@ -259,6 +259,139 @@ class InboxTests(unittest.TestCase):
         self.assertEqual(len(world.note_queries), 2)
         self.assertIn("body 6", world.prompts[-1])
 
+    def test_dynamic_idle_poll_uses_five_gets_and_checks_comments_next_minute(self) -> None:
+        project = "frontend/web-v1"
+        other = "ops/deploy"
+        other_url = f"https://git.example/{other}/-/issues/7"
+        now = INBOX.parse_time("2026-12-03T01:00:00Z")
+        state = {
+            "follow_since": now - 60,
+            "last_reopen_poll": now,
+            "followed_pruned_at": now,
+            "user_assigned_since": "2026-12-03T01:00:00Z",
+            "user_assigned_checked_at": now,
+            "closed_origins": {
+                f"https://git.example/{project}/-/issues/{iid}": {
+                    "project": project, "project_id": 10, "iid": iid, "closed_at": now - 3600,
+                }
+                for iid in range(100, 149)
+            },
+            "origins": {
+                url: {"project": name, "project_id": pid, "iid": 7, "repo": REPO,
+                      "last_note_id": 5, "note_stamp": ["2026-12-03T00:55:00Z", 1]}
+                for url, name, pid in ((URL, project, 10), (other_url, other, 20))
+            },
+            "followed": {
+                **{f"https://git.example/{project}/-/issues/{iid}": {"project": project, "iid": iid}
+                   for iid in range(7, 57)},
+                other_url: {"project": other, "iid": 7},
+            },
+        }
+        change_url = URL.replace("/7", "/56")
+        world = FakeWorld([], notes=[note(5, created_at="2026-12-03T00:55:00Z")],
+                          owners={change_url: ("frontend-web-v1-56", "w1:p1")})
+        get_paths: list[str] = []
+        followed_issues = {
+            str(iid): {"iid": iid, "project_id": 10, "web_url": f"https://git.example/{project}/-/issues/{iid}",
+                       "state": "opened", "updated_at": "2026-12-03T00:55:00Z", "user_notes_count": 1}
+            for iid in range(7, 57)
+        }
+
+        def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if argv[:2] == ["glab", "api"] and argv[5] == "GET":
+                path = unquote(argv[6])
+                get_paths.append(path)
+                if path.startswith("issues?") or "/issues?state=opened" in path:
+                    return subprocess.CompletedProcess(argv, 0, "[]", "")
+                if path.startswith(("projects/10/issues?", f"projects/{project}/issues?")):
+                    params = parse_qs(path.partition("?")[2])
+                    after = params.get("updated_after", [""])[0]
+                    rows = [followed_issues[iid] for iid in params.get("iids[]", [])
+                            if followed_issues[iid]["updated_at"] >= after]
+                    return subprocess.CompletedProcess(argv, 0, json.dumps(rows), "")
+            return world(argv, **kwargs)
+
+        for pid in (10, 20):
+            world.issue_details[f"projects/{pid}/issues/7"] = {
+                "state": "opened", "updated_at": "2026-12-03T00:55:00Z", "user_notes_count": 1,
+            }
+        inbox = INBOX.Inbox({**CONFIG, "dynamic_projects": True, "user_token": "user-tok"}, state, run=run)
+        inbox.me = "pjhagent"
+        inbox.now = lambda: now
+        inbox.projects[other] = REPO
+        for name in (project, other):
+            inbox.project_cache.seed(name, True)
+
+        with patch.object(INBOX.time, "time", side_effect=lambda: now):
+            inbox.poll()
+            self.assertEqual(len(get_paths), 5, get_paths)
+            self.assertEqual(sum(path.startswith("todos?") for path in get_paths), 2)
+            self.assertEqual(sum("author_username=pjhagent" in path for path in get_paths), 1)
+            self.assertEqual(sum("/issues?state=all" in path for path in get_paths), 2)
+            self.assertEqual(world.note_queries, [])
+            now += 60
+            followed_issues["56"]["updated_at"] = "2026-12-03T01:00:30Z"
+            world.notes.append(note(6, created_at=followed_issues["56"]["updated_at"]))
+            inbox.poll()
+            self.assertEqual(world.note_queries, ["projects/10/issues/56/notes?sort=desc&per_page=100"])
+            self.assertIn("body 6", world.prompts[-1])
+            self.assertEqual(state["forwarded"], [6])
+            now += 60
+            inbox.poll()
+            self.assertEqual(len(world.note_queries), 1)
+            now += 180
+            get_paths.clear()
+            inbox.poll()
+            reopen_queries = [path for path in get_paths if "/issues?state=opened" in path]
+            self.assertEqual(len(reopen_queries), 1)
+            self.assertEqual(len(parse_qs(reopen_queries[0].partition("?")[2])["iids[]"]), 49)
+            self.assertEqual(len(get_paths), 7)
+
+    def test_user_assignment_fallback_is_throttled_without_advancing_failed_watermark(self) -> None:
+        start = INBOX.parse_time("2026-12-03T01:00:00Z")
+        now = start
+        assigned_queries: list[str] = []
+        todo_queries: list[str] = []
+        state = {"user_assigned_since": "2026-12-03T00:59:00Z", "user_todo_watermark": 0}
+        issue = {"iid": 7, "project_id": 10, "web_url": URL, "state": "opened",
+                 "author": {"username": "colleague"}}
+        mentioned_url = URL.replace("/7", "/8")
+        pending: list[dict[str, Any]] = []
+
+        def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(argv[5], "GET")
+            path = argv[6]
+            if path.startswith("todos?"):
+                todo_queries.append(path)
+                return subprocess.CompletedProcess(argv, 0, json.dumps(pending), "")
+            assigned_queries.append(path)
+            if len(assigned_queries) == 1:
+                return subprocess.CompletedProcess(argv, 1, "", "403 Forbidden")
+            return subprocess.CompletedProcess(argv, 0, json.dumps([issue]), "")
+
+        inbox = INBOX.Inbox({**CONFIG, "user_token": "user-tok"}, state, run=run)
+        inbox.me = "pjhagent"
+        inbox.now = lambda: now
+        inbox.poll_user_items()
+        self.assertEqual(state["user_assigned_since"], "2026-12-03T00:59:00Z")
+        pending.append({
+            **todo(action="mentioned", author="colleague", url=mentioned_url),
+            "target": {**issue, "iid": 8, "web_url": mentioned_url},
+        })
+        now = start + 60
+        inbox.poll_user_items()
+        self.assertIn(mentioned_url, state["watched_issues"])
+        now = start + 299
+        inbox.poll_user_items()
+        self.assertEqual(len(assigned_queries), 1)
+        now = start + 300
+        inbox.poll_user_items()
+        self.assertEqual(len(todo_queries), 4)
+        self.assertEqual(len(assigned_queries), 2)
+        self.assertEqual(assigned_queries[0], assigned_queries[1])
+        self.assertEqual(state["user_assigned_since"], "2026-12-03T01:05:00Z")
+        self.assertIn(URL, state["watched_issues"])
+
     def test_follow_overlap_does_not_reread_processed_issue_at_same_updated_at(self) -> None:
         state: dict[str, Any] = {}
         world = FakeWorld([], notes=[note(6)])
@@ -2213,7 +2346,7 @@ class DynamicAllProjectAndAuthBoundaryTests(unittest.TestCase):
         queries: list[str] = []
 
         # 构造：1 条超过 14 天的已关闭单 + 1 条未带 closed_at 的历史旧单（应自动补查并淘汰）
-        # + 45 条 14 天内关闭的新单（超过单批 40 条，应自动拆成 2 批并携带 updated_after）。
+        # + 65 条 14 天内关闭的新单（超过单批上限，应自动拆成 2 批并携带 updated_after）。
         closed_origins: dict[str, Any] = {
             "https://git.example/frontend/web-v1/-/issues/10": {
                 "project": "frontend/web-v1", "project_id": 10, "iid": 10, "repo": "/r",
@@ -2224,7 +2357,7 @@ class DynamicAllProjectAndAuthBoundaryTests(unittest.TestCase):
                 "initiator": "pengjh", "last_note_id": 1,  # 存量历史条目无 closed_at
             },
         }
-        for iid in range(100, 145):
+        for iid in range(100, 165):
             closed_origins[f"https://git.example/frontend/web-v1/-/issues/{iid}"] = {
                 "project": "frontend/web-v1", "project_id": 10, "iid": iid, "repo": "/r",
                 "initiator": "pengjh", "last_note_id": 5, "closed_at": now - 2 * 86400,
@@ -2263,11 +2396,11 @@ class DynamicAllProjectAndAuthBoundaryTests(unittest.TestCase):
         # 重开的 #105 接回 origins 且清除了 closed_at
         self.assertIn("https://git.example/frontend/web-v1/-/issues/105", state["origins"])
         self.assertNotIn("closed_at", state["origins"]["https://git.example/frontend/web-v1/-/issues/105"])
-        # 45 条按 40 条/批拆为 2 次查询，且全部携带 updated_after 增量窗口
+        # 两次查询都携带 updated_after 增量窗口。
         open_queries = [q for q in queries if "/issues?state=opened" in q]
         self.assertEqual(len(open_queries), 2)
         self.assertTrue(all("updated_after=" in q for q in open_queries))
-        self.assertTrue(all(q.count("iids[]=") <= INBOX.CLOSED_ORIGIN_QUERY_BATCH for q in open_queries))
+        self.assertTrue(all(q.count("iids[]=") <= INBOX.TRACKED_ISSUE_BATCH_SIZE for q in open_queries))
 
     def test_maybe_clean_tmp_runs_once_daily_without_crashing_inbox(self) -> None:
         with tempfile.TemporaryDirectory(prefix="hwf-daily-clean-") as tmp:

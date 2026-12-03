@@ -742,6 +742,55 @@ def _file_patch_preserved_in_develop(
 RELEASE_IID_RE = re.compile(r"(?:^|/)release-(\d+)$")
 REVIEW_PASS_LINE_RE = re.compile(r"^\s*(?:[#>*`\-]\s*|\*\*\s*)*(?:常规评审通过|评审通过|通过)\s*(?:\*\*|`)*\s*[。！!]?\s*$")
 REVIEW_FAIL_LINE_RE = re.compile(r"^\s*(?:[#>*`\-]\s*|\*\*\s*)*(?:常规评审需修改|评审需修改|需修改)\s*(?:\*\*|`)*\s*[。！!]?\s*$")
+_HEX_SHA_TOKEN_RE = re.compile(r"\b([0-9a-f]{7,40})\b", re.IGNORECASE)
+_TINY_MODE_RE = re.compile(r"(?:极简(?:模式|路径|短路径)|简单单免审|免(?:独立)?(?:代码)?评审)", re.IGNORECASE)
+_EXEMPT_NEG_PREFIX_RE = re.compile(
+    r"(?:不|禁|严禁|绝不|非|无需|未|不可|不得|取消|拒绝|并非|不是|切回|升级为?常规|改走常规|补(?:做|齐)?独立)[^，,。；;：\n]{0,8}$"
+)
+_EXEMPT_NEG_SUFFIX_RE = re.compile(r"^\s*[」』\"'`）)]?\s*(?:不适用|无效|禁|被拒|改走常规|改为常规)")
+_UPGRADED_TO_STANDARD_RE = re.compile(r"(?:已?升级为?常规(?:交付|路径|流程)|已?改走常规(?:交付|路径)|已?切换?为?常规(?:交付|路径))")
+
+
+def _line_has_positive_match(line: str, pattern: re.Pattern[str]) -> bool:
+    for m in pattern.finditer(line):
+        prefix = line[max(0, m.start() - 20):m.start()]
+        suffix = line[m.end():m.end() + 12]
+        if _EXEMPT_NEG_PREFIX_RE.search(prefix):
+            continue
+        if _EXEMPT_NEG_SUFFIX_RE.search(suffix):
+            continue
+        return True
+    return False
+
+
+def _is_debug_or_tiny_exempt(
+    state_text: str,
+    outer_text: str = "",
+    *,
+    allow_tiny: bool = True,
+) -> bool:
+    """精准判定任务是否合法处于 debug 或极简免评审模式，防止否定句（如「不允许免评审」）误放行。"""
+    combined = "\n".join(part for part in (state_text or "", outer_text or "") if part)
+    if not combined.strip():
+        return False
+    for raw in combined.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if _line_has_positive_match(line, DEBUG_ONLY_MODE_RE):
+            return True
+    if not allow_tiny:
+        return False
+    # 若 STATE 中明确记录已从极简升级回常规交付，则不再允许免评审豁免
+    if _UPGRADED_TO_STANDARD_RE.search(state_text or ""):
+        return False
+    for raw in combined.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if _line_has_positive_match(line, _TINY_MODE_RE):
+            return True
+    return False
 
 
 def _scan_loop_summaries(task_dir: Path) -> list[dict[str, Any]]:
@@ -819,6 +868,116 @@ def _git_is_ancestor_any(repo: str, sha: str, targets: Sequence[str], extra_repo
     return False
 
 
+def _extract_verified_commit_shas(repo: str, text: str) -> list[str]:
+    """从评审稿正文中提取真实存在于当前仓库的 commit 完整 SHA（去重保序）。"""
+    if not repo or not Path(repo).exists() or not text:
+        return []
+    seen_tokens: set[str] = set()
+    resolved: list[str] = []
+    seen_full: set[str] = set()
+    for m in _HEX_SHA_TOKEN_RE.finditer(text):
+        tok = m.group(1).lower()
+        if tok in seen_tokens:
+            continue
+        seen_tokens.add(tok)
+        # 避免把纯数字日期/长编号当成 commit，要求同时含数字与字母或长度 >= 8 且被 git rev-parse 证实
+        if tok.isdigit() and len(tok) < 12:
+            continue
+        full = _git_try_rev_parse(repo, tok, "commit")
+        if full and full not in seen_full:
+            seen_full.add(full)
+            resolved.append(full)
+    return resolved
+
+
+def _has_trusted_manual_reviewer(
+    repo: Optional[str],
+    task: Optional[str],
+    issue_url: str = "",
+    release: str = "",
+) -> bool:
+    """核验手工评审稿是否有独立评审流水兜底（防止调度者自写假评审稿过关）。
+
+    - 若 role-ledger.jsonl 不存在或无本单任何记录（如纯单测或本地无流水环境），返回 True；
+    - 若已有本单流水，必须存在至少一条独立 code-review/arch 记录（不与本单 dev 重合窗格/会话）。
+    """
+    inferred_url = issue_url
+    if not inferred_url and release:
+        m = RELEASE_IID_RE.search((release or "").strip())
+        if m:
+            inferred_url = f"https://local/issues/{m.group(1)}"
+    ledger = _load_task_role_ledger(repo, task, inferred_url)
+    if not ledger:
+        return True
+    dev_rows = [r for r in ledger if str(r.get("profile") or "") in DEV_ROLES]
+    rev_rows = [r for r in ledger if str(r.get("profile") or "") in REVIEW_ROLES]
+    if not rev_rows:
+        return False
+    if dev_rows and _overlap_desc(_identity_tokens(dev_rows), _identity_tokens(rev_rows)):
+        return False
+    return True
+
+
+def _scan_manual_review_records(
+    repo: Optional[str],
+    task: Optional[str],
+    task_dir: Path,
+    *,
+    issue_url: str = "",
+    release: str = "",
+) -> list[dict[str, Any]]:
+    """扫描任务目录下独立手工代码评审稿（reviews/*.md 与根目录 code-review*/review-*.md），按 mtime 升序返回。"""
+    if not task_dir.is_dir():
+        return []
+    candidates: list[Path] = []
+    rev_dir = task_dir / "reviews"
+    if rev_dir.is_dir():
+        for p in sorted(rev_dir.iterdir()):
+            if not p.is_file() or not p.name.endswith(".md") or p.name.endswith(".comment.md"):
+                continue
+            low = p.name.lower()
+            if any(k in low for k in ("review", "cr-", "code-review")):
+                candidates.append(p)
+    for p in sorted(task_dir.iterdir()):
+        if not p.is_file() or not p.name.endswith(".md") or p.name.endswith(".comment.md"):
+            continue
+        low = p.name.lower()
+        if any(bad in low for bad in ("dispatch", "prompt", "ruling", "state", "acceptance", "test")):
+            continue
+        if low.startswith(("code-review", "review-", "cr-")):
+            candidates.append(p)
+    if not candidates:
+        return []
+
+    trusted = _has_trusted_manual_reviewer(repo, task, issue_url=issue_url, release=release)
+    records: list[dict[str, Any]] = []
+    for p in candidates:
+        try:
+            text = p.read_text(encoding="utf-8")
+            mtime = p.stat().st_mtime
+        except OSError:
+            continue
+        verdict: Optional[str] = None
+        for raw in text.splitlines():
+            line = raw.strip()
+            if REVIEW_PASS_LINE_RE.match(line):
+                verdict = "pass"
+            elif REVIEW_FAIL_LINE_RE.match(line):
+                verdict = "needs_fix"
+        if verdict is None:
+            continue
+        shas = _extract_verified_commit_shas(repo or "", text) if repo else []
+        records.append({
+            "path": str(p),
+            "verdict": verdict,
+            "shas": shas,
+            "ts": mtime,
+            "trusted": trusted,
+        })
+    records.sort(key=lambda r: (r["ts"], r["path"]))
+    return records
+
+
 def _infer_task_dir_for_release(repo: str, release: str, task: Optional[str] = None, task_dir: Optional[str] = None) -> Optional[Path]:
     if task_dir:
         p = Path(task_dir).expanduser().resolve()
@@ -835,7 +994,12 @@ def _infer_task_dir_for_release(repo: str, release: str, task: Optional[str] = N
         return None
     matches = [
         d for d in sorted(tmp_root.iterdir())
-        if d.is_dir() and d.name.endswith(f"-{iid}") and any(d.glob("loop-*/run-*/summary.json"))
+        if d.is_dir() and d.name.endswith(f"-{iid}") and (
+            any(d.glob("loop-*/run-*/summary.json"))
+            or (d / "reviews").is_dir()
+            or any(d.glob("code-review*.md"))
+            or any(d.glob("review-*.md"))
+        )
     ]
     return matches[0] if len(matches) == 1 else None
 
@@ -848,22 +1012,38 @@ def release_review_approval_problems(
     task: Optional[str] = None,
     task_dir: Optional[str] = None,
 ) -> list[str]:
-    """核验待上线提交在闭环评审记录中确实获得 approved，防止未过审提交被合入 release / main。"""
+    """核验待上线提交在闭环或可信独立手工评审记录中确实获得通过，防止未过审提交被合入 release / main。"""
     tdir = _infer_task_dir_for_release(repo, release, task=task, task_dir=task_dir)
     if tdir is None:
         return []
+    resolved_task = task or tdir.name
     state_file = tdir / "STATE.md"
     if state_file.is_file():
         st = state_file.read_text(encoding="utf-8")
-        if DEBUG_OR_TINY_MODE_RE.search(st):
+        child_tags = _load_related_child_issue_tags(repo, resolved_task)
+        if _is_debug_or_tiny_exempt(st, allow_tiny=not child_tags):
             return []
     summaries = _scan_loop_summaries(tdir)
-    if not summaries:
+    manual_records = _scan_manual_review_records(repo, resolved_task, tdir, release=release)
+    if not summaries and not manual_records:
         return []
 
     approved_records = [r for r in summaries if r["outcome"] == "approved" and r["review_rounds"] >= 1 and r["final_sha"]]
-    approved_shas = [r["final_sha"] for r in approved_records]
+    approved_shas: list[str] = [r["final_sha"] for r in approved_records]
+    for mr in manual_records:
+        if mr["verdict"] == "pass" and mr["trusted"]:
+            approved_shas.extend(mr["shas"])
     approved_trees = {t for sha in approved_shas if (t := _git_try_rev_parse(repo, sha, "tree"))}
+
+    # 若仅有无 SHA 的旧手工评审稿且无闭环记录：通过时不阻断，最新判 needs_fix 时拦截
+    if not summaries and not approved_shas:
+        latest_m = manual_records[-1]
+        if latest_m["verdict"] == "needs_fix":
+            return [f"最新代码评审稿（{latest_m['path']}）结论为「需修改」，禁止合入 release 或提 main MR"]
+        if latest_m["verdict"] == "pass" and not latest_m["trusted"]:
+            return [f"手工代码评审稿（{latest_m['path']}）缺少独立评审角色流水记录，禁止绕过独立评审合入 release"]
+        if latest_m["verdict"] == "pass" and not latest_m["shas"]:
+            return []
 
     problems: list[str] = []
     for sha in commits:
@@ -874,7 +1054,15 @@ def release_review_approval_problems(
             continue
         # 找出针对该 SHA 的最近一次未过审记录，给出精确诊断
         matching = [r for r in summaries if _sha_matches_any(sha, [r["final_sha"]])]
-        if matching:
+        untrusted_manual = [
+            mr for mr in manual_records
+            if mr["verdict"] == "pass" and not mr["trusted"] and _sha_matches_any(sha, mr["shas"])
+        ]
+        if untrusted_manual:
+            problems.append(
+                f"待上线提交 {sha[:12]} 虽有手工评审稿（{untrusted_manual[-1]['path']}），但 role-ledger.jsonl 缺少独立评审角色记录，禁止合入 release"
+            )
+        elif matching:
             last = matching[-1]
             problems.append(
                 f"待上线提交 {sha[:12]} 未通过独立代码评审（最近闭环结果：{last['outcome']}/{last['reason']}，"
@@ -883,7 +1071,7 @@ def release_review_approval_problems(
         else:
             ap_hint = ", ".join(s[:12] for s in dict.fromkeys(approved_shas)) if approved_shas else "无"
             problems.append(
-                f"待上线提交 {sha[:12]} 没有任何通过独立代码评审（approved）的闭环记录"
+                f"待上线提交 {sha[:12]} 没有任何通过独立代码评审（approved）的闭环或手工评审记录"
                 f"（当前已过审 SHA：{ap_hint}），禁止跳过评审直接合入 release"
             )
     return problems
@@ -1823,8 +2011,8 @@ def independence_problems(
         sp = state_path(repo, task)
         if sp.is_file():
             state_text = sp.read_text(encoding="utf-8")
-    is_debug_only = bool(DEBUG_ONLY_MODE_RE.search(state_text) or DEBUG_ONLY_MODE_RE.search(outer))
-    is_debug_or_tiny = bool(DEBUG_OR_TINY_MODE_RE.search(state_text) or DEBUG_OR_TINY_MODE_RE.search(outer))
+    is_debug_only = _is_debug_or_tiny_exempt(state_text, outer, allow_tiny=False)
+    is_debug_or_tiny = _is_debug_or_tiny_exempt(state_text, outer, allow_tiny=True)
 
     # 若父单关联了多个子单，逐个子单核验“每张子单代码作者 ≠ 审者且常规单不缺独立评审”
     # 跨模块父子拆单的大任务不适用局部极简免评审（仅显式 debug 模式才豁免子单评审）
@@ -1980,27 +2168,40 @@ def delivery_review_approval_problems(
     sp = state_path(repo, task)
     state_text = sp.read_text(encoding="utf-8") if sp.is_file() else ""
     child_tags = _load_related_child_issue_tags(repo, task)
-    is_debug_only = bool(DEBUG_ONLY_MODE_RE.search(state_text) or DEBUG_ONLY_MODE_RE.search(outer))
-    is_debug_or_tiny = bool(DEBUG_OR_TINY_MODE_RE.search(state_text) or DEBUG_OR_TINY_MODE_RE.search(outer))
-    if is_debug_only if child_tags else is_debug_or_tiny:
+    if _is_debug_or_tiny_exempt(state_text, outer, allow_tiny=not child_tags):
         return []
 
     summaries = _scan_loop_summaries(task_dir)
+    manual_records = _scan_manual_review_records(repo, task, task_dir, issue_url=issue_url)
     problems: list[str] = []
     if not summaries:
-        verdict, rev_file = _latest_manual_review_verdict(task_dir)
-        if verdict == "needs_fix" and rev_file is not None:
-            problems.append(
-                f"最新代码评审稿（{rev_file}）结论为「需修改」，尚无通过评审记录，禁止直接交卷"
-            )
+        if manual_records:
+            latest_m = manual_records[-1]
+            if latest_m["verdict"] == "needs_fix":
+                problems.append(
+                    f"最新代码评审稿（{latest_m['path']}）结论为「需修改」，尚无通过评审记录，禁止直接交卷"
+                )
+            elif latest_m["verdict"] == "pass" and not latest_m["trusted"]:
+                problems.append(
+                    f"手工代码评审稿（{latest_m['path']}）缺少独立评审角色流水记录，禁止直接交卷"
+                )
         return problems
 
     approved_records = [r for r in summaries if r["outcome"] == "approved" and r["review_rounds"] >= 1 and r["final_sha"]]
-    approved_shas = [r["final_sha"] for r in approved_records]
+    approved_shas: list[str] = [r["final_sha"] for r in approved_records]
+    trusted_manual_passes = [mr for mr in manual_records if mr["verdict"] == "pass" and mr["trusted"]]
+    for mr in trusted_manual_passes:
+        approved_shas.extend(mr["shas"])
+
     if not approved_shas:
         last = summaries[-1]
+        if any(mr["verdict"] == "pass" and not mr["trusted"] for mr in manual_records):
+            problems.append(
+                f"手工评审稿缺少 role-ledger.jsonl 独立评审记录，且闭环记录中没有任何 approved 提交（最近一次：{last['outcome']}/{last['reason']}），禁止交卷"
+            )
+            return problems
         problems.append(
-            f"本任务闭环记录中没有任何通过独立代码评审（approved）的提交（最近一次：{last['outcome']}/{last['reason']}，"
+            f"本任务闭环与手工评审记录中均没有任何通过独立代码评审（approved）的提交（最近一次：{last['outcome']}/{last['reason']}，"
             f"见 {last['path']}），禁止交卷"
         )
         return problems
@@ -2034,23 +2235,35 @@ def delivery_review_approval_problems(
         extra_repos = [latest["worktree"]] if latest.get("worktree") else []
         if _git_is_ancestor_any(repo, rej_sha, approved_shas, extra_repos=extra_repos):
             continue
-        # 若该组更晚没有 approved，检查是否存在其他同仓分组更晚的 approved（兼容同一仓库换 stage_tag 后真正过审）
-        # 但如果 rej_sha 本身存在于当前仓库且是 release 分支的祖先、或根本不是任何 approved 的祖先，绝不放行
+        # 若该组更晚没有 approved，检查是否存在其他同仓分组或可信手工评审更晚过审且未带入悬空提交
         sha_in_repo = _git_try_rev_parse(repo, rej_sha, "commit") is not None
         if sha_in_repo and rel_sha and rel_head_approved and not _git_is_ancestor_any(repo, rej_sha, [rel_sha]):
-            # 该未过审提交已被丢弃且未进入已过审的 release 分支
             continue
         problems.append(
             f"最新一轮代码评审未通过（{latest['stage_tag']} 提交 {rej_sha[:12]}，结果={latest['outcome']}/{latest['reason']}，"
             f"见 {latest['path']}），且该提交未被后续过审版本覆盖，禁止交卷"
         )
 
+    # 1.5) 若最新一份手工评审稿晚于全部闭环通过记录且结论为「需修改」，同样拦截
+    if manual_records:
+        latest_m = manual_records[-1]
+        latest_loop_pass_ts = max((r["ts"] for r in approved_records), default=0.0)
+        if latest_m["verdict"] == "needs_fix" and latest_m["ts"] >= latest_loop_pass_ts:
+            covered = any(
+                _sha_matches_any(s, approved_shas) or _git_is_ancestor_any(repo, s, approved_shas)
+                for s in latest_m["shas"]
+            )
+            if not covered:
+                problems.append(
+                    f"最新手工代码评审稿（{latest_m['path']}）结论为「需修改」且未被后续过审版本覆盖，禁止交卷"
+                )
+
     # 2) 若当前仓库存在 release-<iid> 分支且相对 main 有改动，核对终版 HEAD 已过审
     if rel_sha and rel_tip_shas and not rel_head_approved:
         tip = rel_tip_shas[0]
         ap_hint = ", ".join(s[:12] for s in dict.fromkeys(approved_shas))
         problems.append(
-            f"待上线分支 {rel_ref} 的终版提交 {tip[:12]} 未在代码评审闭环中获得 approved"
+            f"待上线分支 {rel_ref} 的终版提交 {tip[:12]} 未在代码评审闭环或独立手工评审稿中获得通过"
             f"（已过审 SHA：{ap_hint}），禁止跳过评审直接交卷"
         )
 

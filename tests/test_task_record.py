@@ -1358,6 +1358,117 @@ class ContentGuardTests(Case):
                 code_ok2, _ = TR.note(str(repo), task, issue, "delivery-done", body2, [], jev=None)
                 self.assertEqual(code_ok2, TR.EXIT_OK)
 
+    def test_manual_review_accepted_in_both_release_check_and_delivery_done_with_ledger_guard(self) -> None:
+        """M1 双向认可手工评审：切回单步独立评审时 release-check 与 delivery-done 同步认可带 SHA 的可信手工稿，拦截无独立评审流水的伪造稿。"""
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            origin = root / "origin.git"
+            repo = root / "repo"
+            subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+            subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Tester"], check=True)
+            subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(origin)], check=True)
+
+            def git(*args: str) -> str:
+                return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+            (repo / "app.ts").write_text("export const v = 1;\n", encoding="utf-8")
+            git("add", "app.ts")
+            git("commit", "-m", "init")
+            git("push", "-u", "origin", "main")
+            git("branch", "release-702", "origin/main")
+
+            git("checkout", "-b", "feat-702", "release-702")
+            (repo / "app.ts").write_text("export const v = 2;\n", encoding="utf-8")
+            git("add", "app.ts")
+            git("commit", "-m", "feat: loop failed commit")
+            c1 = git("rev-parse", "HEAD")
+
+            (repo / "app.ts").write_text("export const v = 3;\n", encoding="utf-8")
+            git("add", "app.ts")
+            git("commit", "-m", "fix: manual reviewed commit")
+            c2 = git("rev-parse", "HEAD")
+            git("branch", "-f", "release-702", c2)
+            git("push", "origin", f"{c2}:refs/heads/release-702")
+
+            task = "frontend-web-v1-702"
+            issue = "https://git.example.com/frontend/web-v1/-/issues/702"
+            tdir = repo / ".hwf/tmp" / task
+            (tdir / "loop-dev/run-001").mkdir(parents=True)
+            (tdir / "loop-dev/run-001/summary.json").write_text(json.dumps({
+                "outcome": "escalate",
+                "reason": "max_review_rounds_reached",
+                "final_sha": c1,
+                "review_rounds": 2,
+                "stage_tag": "dev",
+                "finished_at": 1000.0,
+            }), encoding="utf-8")
+
+            # 调度者改走单步独立评审，将过审稿落盘到 reviews/code-review-r3.md（含 c2 SHA）
+            rev_dir = tdir / "reviews"
+            rev_dir.mkdir(parents=True)
+            (rev_dir / "code-review-r3.md").write_text(
+                f"评审版本 release-702...{c2[:12]} 已修齐全部问题。\n\n常规评审通过\n",
+                encoding="utf-8",
+            )
+
+            body = "\n".join([
+                "整项交付完成，MR：https://git.example.com/frontend/web-v1/-/merge_requests/2501",
+                "",
+                "| 验收项 | 结果 | 录屏与时间段（或免录说明） |",
+                "| --- | --- | --- |",
+                "| 1. 逻辑修复 | 通过 | 纯单测：`pnpm test:vitest` 通过 |",
+            ])
+            state_dir = root / "hwf-state"
+            state_dir.mkdir()
+            ledger = state_dir / "role-ledger.jsonl"
+
+            # 1) role-ledger 仅有 dev 没有独立评审角色 -> 两处硬拦截（防调度者自写假评审稿）
+            ledger.write_text(
+                json.dumps({"issue": "#702", "profile": "dev", "name": "i702-dev", "pane_id": "p1", "session": "s1"}) + "\n",
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir)}):
+                TR.state_set(str(repo), task, "当前阶段", "待上线")
+                rel_untrusted = TR.release_check(str(repo), "release-702", "origin/main", [c2], fetch=False)
+                self.assertTrue(any("缺少独立评审角色记录" in p for p in rel_untrusted["problems"]), rel_untrusted["problems"])
+                code_untrusted, msg_untrusted = TR.note(str(repo), task, issue, "delivery-done", body, [], jev=None)
+                self.assertEqual(code_untrusted, TR.EXIT_HELD)
+                self.assertIn("缺少独立代码评审记录", msg_untrusted)
+
+                # 2) 补齐独立 code-review 流水记录 -> release-check 与 delivery-done 两处同步放行
+                ledger.write_text(
+                    json.dumps({"issue": "#702", "profile": "dev", "name": "i702-dev", "pane_id": "p1", "session": "s1"}) + "\n"
+                    + json.dumps({"issue": "#702", "profile": "code-review", "name": "i702-cr", "pane_id": "p2", "session": "s2"}) + "\n",
+                    encoding="utf-8",
+                )
+                rel_ok = TR.release_check(str(repo), "release-702", "origin/main", [c2], fetch=False)
+                self.assertEqual(rel_ok["problems"], [])
+                code_ok, msg_ok = TR.note(str(repo), task, issue, "delivery-done", body, [], jev=None)
+                self.assertEqual(code_ok, TR.EXIT_OK, msg_ok)
+
+    def test_tiny_mode_exemption_supports_natural_phrases_without_negative_false_positive(self) -> None:
+        """M3 精准免审匹配：肯定表述放行，否定句（如不允许免评审/子单不因极简免审）与已升级回常规的声明绝不误豁免。"""
+        self.assertTrue(TR._is_debug_or_tiny_exempt("- 交付路径：极简短路径（用户确认）"))
+        self.assertTrue(TR._is_debug_or_tiny_exempt("- 交付模式：简单单免审（已确认）"))
+        self.assertTrue(TR._is_debug_or_tiny_exempt("- 验收卡口径：免代码评审，保留独立真机验收"))
+        self.assertTrue(TR._is_debug_or_tiny_exempt("- 当前模式：debug 模式", allow_tiny=False))
+
+        # 否定句绝不误放行
+        self.assertFalse(TR._is_debug_or_tiny_exempt("- 拆单约束：子单绝不因「极简」免审"))
+        self.assertFalse(TR._is_debug_or_tiny_exempt("- 本项目不允许免评审，所有改动必须经独立 code-review"))
+        self.assertFalse(TR._is_debug_or_tiny_exempt("- 风险高，非极简短路径，严禁免代码评审"))
+        # 中途从极简升级回常规后，旧的极简记录不再豁免
+        self.assertFalse(
+            TR._is_debug_or_tiny_exempt(
+                "- 初始路径：极简短路径\n- 变更记录：dev 动手后发现触及公共状态，已升级为常规交付，补做独立评审\n"
+            )
+        )
+        # 拆单父单（allow_tiny=False）禁止因极简/免评审豁免
+        self.assertFalse(TR._is_debug_or_tiny_exempt("- 交付路径：极简短路径（简单单免审）", allow_tiny=False))
+
 
 if __name__ == "__main__":
     unittest.main()

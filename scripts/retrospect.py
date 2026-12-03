@@ -684,6 +684,198 @@ def _collect_pane_and_worktree_hygiene(files: Files, run: Runner, worktrees_root
     }
 
 
+PROTOCOL_SIZE_WARN_BYTES = 20 * 1024
+
+
+def _collect_workflow_health(
+    hwf_home: Path,
+    projects: Mapping[str, str],
+    inbox_lines: Sequence[str],
+    since_ts: float,
+    jev_summary: Mapping[str, Any],
+) -> dict[str, Any]:
+    """采集 4 项轻量流程健康度客观指标（防协议返祖与低效基建堆积，只观测标黄不硬阻断）。"""
+    # 1) PROTOCOL.md 体积
+    proto_path = hwf_home / "PROTOCOL.md"
+    proto_bytes = 0
+    proto_lines = 0
+    if proto_path.is_file():
+        try:
+            raw = proto_path.read_bytes()
+            proto_bytes = len(raw)
+            proto_lines = raw.decode("utf-8", errors="replace").count("\n") + (1 if raw and not raw.endswith(b"\n") else 0)
+        except OSError:
+            pass
+    proto_warn = proto_bytes > PROTOCOL_SIZE_WARN_BYTES
+
+    # 2) 低使用脚本观测（当前重点跟踪静默留存的 member-ask.py）
+    peer_chat_total = 0
+    peer_chat_window = 0
+    budget_tasks = 0
+    pass_rounds = 0
+    reject_rounds = 0
+    unclear_rounds = 0
+    unlock_count = 0
+
+    seen_repos: set[str] = set()
+    for repo_str in projects.values():
+        if not repo_str:
+            continue
+        rp = str(Path(repo_str).expanduser().resolve())
+        if rp in seen_repos:
+            continue
+        seen_repos.add(rp)
+        tmp_root = Path(rp) / ".hwf" / "tmp"
+        if not tmp_root.is_dir():
+            continue
+        for child in tmp_root.iterdir():
+            if not child.is_dir():
+                continue
+            pc_path = child / "peer-chat.jsonl"
+            if pc_path.is_file():
+                try:
+                    for ln in pc_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                        ln = ln.strip()
+                        if not ln:
+                            continue
+                        peer_chat_total += 1
+                        try:
+                            row = json.loads(ln)
+                            ts = parse_any_ts(str(row.get("at") or ""))
+                            if ts is not None and ts >= since_ts:
+                                peer_chat_window += 1
+                        except ValueError:
+                            pass
+                except OSError:
+                    pass
+            rb_path = child / "review-budget.json"
+            if rb_path.is_file():
+                try:
+                    rb = json.loads(rb_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    rb = {}
+                wts = rb.get("worktrees") if isinstance(rb, Mapping) else None
+                if isinstance(wts, Mapping):
+                    touched_task = False
+                    for info in wts.values():
+                        if not isinstance(info, Mapping):
+                            continue
+                        for h in info.get("history") or []:
+                            if not isinstance(h, Mapping):
+                                continue
+                            ts = parse_any_ts(str(h.get("at") or ""))
+                            if ts is not None and ts < since_ts:
+                                continue
+                            touched_task = True
+                            v = str(h.get("verdict") or "")
+                            if v == "pass":
+                                pass_rounds += 1
+                            elif v == "needs_fix":
+                                reject_rounds += 1
+                            elif v == "unclear":
+                                unclear_rounds += 1
+                        for u in info.get("arch_ruling_unlocks") or []:
+                            if not isinstance(u, Mapping) or not u.get("consumed"):
+                                continue
+                            ts = parse_any_ts(str(u.get("consumed_at") or ""))
+                            if ts is not None and ts < since_ts:
+                                continue
+                            touched_task = True
+                            unlock_count += 1
+                    if touched_task:
+                        budget_tasks += 1
+
+    member_ask_exists = (hwf_home / "scripts" / "member-ask.py").is_file()
+    low_usage_scripts: list[dict[str, Any]] = []
+    if member_ask_exists:
+        low_usage_scripts.append({
+            "script": "scripts/member-ask.py",
+            "total_uses": peer_chat_total,
+            "window_uses": peer_chat_window,
+            "warn": peer_chat_total == 0,
+        })
+
+    # 3) 自动清脑与空闲轮转统计（本周期 inbox 日志）
+    ac_total = 0
+    ac_by_reason: dict[str, int] = {"turns": 0, "dispatches": 0, "session_size": 0, "age": 0, "other": 0}
+    defer_total = 0
+    rotate_total = 0
+    for line in inbox_lines:
+        if "auto-cleared long scheduler" in line:
+            ac_total += 1
+            if "turns=" in line:
+                ac_by_reason["turns"] += 1
+            elif "dispatches=" in line:
+                ac_by_reason["dispatches"] += 1
+            elif "session_size=" in line:
+                ac_by_reason["session_size"] += 1
+            elif "age=" in line:
+                ac_by_reason["age"] += 1
+            else:
+                ac_by_reason["other"] += 1
+        elif "defer auto-clear" in line:
+            defer_total += 1
+        elif "rotated oversized idle scheduler" in line:
+            rotate_total += 1
+
+    # 4) Jev 非保护软规则自然代谢进度
+    rules_30d = jev_summary.get("rules_30d") if isinstance(jev_summary, Mapping) else {}
+    advisory_total = 0
+    advisory_hits = 0
+    if isinstance(rules_30d, Mapping):
+        for rows in rules_30d.values():
+            if not isinstance(rows, list):
+                continue
+            for st in rows:
+                if not isinstance(st, Mapping):
+                    continue
+                if not st.get("protected"):
+                    advisory_total += 1
+                    advisory_hits += int(st.get("hits_30d") or 0)
+    retire_candidates = len(jev_summary.get("retirement_candidates") or []) if isinstance(jev_summary, Mapping) else 0
+    retired_count = int(jev_summary.get("retired_rules_count") or 0) if isinstance(jev_summary, Mapping) else 0
+
+    warnings: list[str] = []
+    if proto_warn:
+        warnings.append(f"PROTOCOL.md 当前 {proto_bytes / 1024:.1f} KB（超过 20 KB 提醒线），建议检查冗余条款")
+    for item in low_usage_scripts:
+        if item["warn"]:
+            warnings.append(f"{item['script']} 累计调用 0 次，可按 30 天观察期评估是否下线")
+    if ac_by_reason["age"] > 0:
+        warnings.append(f"本周期仍有 {ac_by_reason['age']} 次按墙钟 age 触发自动清脑，请核对收件箱是否已重载新代码")
+
+    return {
+        "protocol": {
+            "bytes": proto_bytes,
+            "kb": round(proto_bytes / 1024.0, 1),
+            "lines": proto_lines,
+            "warn_threshold_kb": round(PROTOCOL_SIZE_WARN_BYTES / 1024.0, 1),
+            "warn": proto_warn,
+        },
+        "low_usage_scripts": low_usage_scripts,
+        "review_budget": {
+            "tasks": budget_tasks,
+            "pass_rounds": pass_rounds,
+            "needs_fix_rounds": reject_rounds,
+            "unclear_rounds": unclear_rounds,
+            "unlock_count": unlock_count,
+        },
+        "auto_clear": {
+            "cleared": ac_total,
+            "by_reason": {k: v for k, v in ac_by_reason.items() if v > 0},
+            "deferred": defer_total,
+            "idle_rotated": rotate_total,
+        },
+        "soft_rules": {
+            "non_protected_total": advisory_total,
+            "hits_30d": advisory_hits,
+            "retirement_candidates": retire_candidates,
+            "retired_total": retired_count,
+        },
+        "warnings": warnings,
+    }
+
+
 def collect_digest(
     config: Mapping[str, Any],
     files: Files,
@@ -810,6 +1002,7 @@ def collect_digest(
     omp_sessions = _collect_omp_sessions(omp_dir, since_ts)
     hygiene = _collect_pane_and_worktree_hygiene(files, run, wt_dir, omp_dir)
     jev_summary = JG.summarize_gate_telemetry(files.dir, hwf_home, since_ts, now_ts)
+    workflow_health = _collect_workflow_health(hwf_home, projects, inbox_lines, since_ts, jev_summary)
     review_bounce_samples = [
         line
         for t in active_tasks
@@ -836,6 +1029,7 @@ def collect_digest(
             "hygiene": hygiene,
         },
         "jev_gates": jev_summary,
+        "workflow_health": workflow_health,
         "feishu_bridge": {
             "log_summary": _summarize_feishu_logs(feishu_lines),
             "secretary_chat_ready": bool(sec_state.get("chat_id")),
@@ -874,7 +1068,7 @@ ANALYSIS_PROMPT_TEMPLATE = """你是研发交付体系的周期复盘架构师�
 
 核查与去重铁律：
 1. 对照 `dedup_context.recent_hwf_commits_in_window` 与 `previous_review_item_titles`：本周期已提交修复且未再复发的旧问题，不要重复列入；用户已拍板保留的三道人工把关（默认对话模式等 `/go`、编码前复杂度与需求理解卡确认、手动关单与手动合 `main`）不要建议取消。
-2. 每条优化点必须有本周期真实数字、issue 编号、日志样本或具体代码行号/条款位置支撑；没有把握的猜测不写。若本周期整体平稳无实质问题，`items` 允许为空数组 `[]`。
+2. 每条优化点必须有本周期真实数字、issue 编号、日志样本或具体代码行号/条款位置支撑；没有把握的猜测不写。若 `workflow_health.warnings`（协议体积超 20 KB、低使用脚本、评审熔断/清脑异常等）非空，请结合实际成本评估是否列入优化项。若本周期整体平稳无实质问题，`items` 允许为空数组 `[]`。
 3. 精选最有价值的 0～7 条，按优先级 `P1`（高频报错/漏报/明显拖慢交付）→ `P2`（中等摩擦/资源残留）→ `P3`（顺手改进）排序。
 4. 所有文字必须说通俗大白话（普通人一眼能懂，不堆砌黑话）：说清发生了什么、为什么卡或报错、具体改哪个文件/哪条规则怎么改、改完有什么好处。
 5. Jev 关卡受保护自动演进规则（写入顶层 `gate_updates`，由外层引擎核验单测后自动落盘 `jev-gates.json`；数据不足时填 `[]`）：
@@ -1113,6 +1307,19 @@ def render_html_report(
         for g, info in sorted(win_gates.items())
     ) or "本周期尚无新触发记录"
 
+    wf = digest.get("workflow_health") or {}
+    wf_proto = wf.get("protocol") or {}
+    wf_rb = wf.get("review_budget") or {}
+    wf_ac = wf.get("auto_clear") or {}
+    wf_sr = wf.get("soft_rules") or {}
+    wf_low = wf.get("low_usage_scripts") or []
+    wf_low_text = " · ".join(f"{x['script'].split('/')[-1]}={x['total_uses']}次" for x in wf_low) or "无"
+    wf_warn_html = (
+        f"<div class='muted' style='color:var(--warn)'>⚠ {e('；'.join(wf.get('warnings') or []))}</div>"
+        if wf.get("warnings")
+        else ""
+    )
+
     sys_rows = "".join([
         f"<tr><td>飞书桥与秘书</td>"
         f"<td>建单 {fblog['created_issues']} · 关联 {fblog['bound_issues']} · 绑定话题 {fb['active_threads_count']}</td>"
@@ -1130,6 +1337,10 @@ def render_html_report(
         f"<td>本周期调用共 {total_jev_calls} 次</td>"
         f"<td>待淘汰零命中规则 {len(jev_data.get('retirement_candidates') or [])} 条 · 历史已淘汰 {jev_data.get('retired_rules_count', 0)} 条</td>"
         f"<td>{e(jev_win_brief)}</td></tr>",
+        f"<tr><td>流程健康度体检</td>"
+        f"<td>协议 {wf_proto.get('kb', 0)} KB（{wf_proto.get('lines', 0)} 行）· 低用脚本：{e(wf_low_text)}</td>"
+        f"<td>评审通过 {wf_rb.get('pass_rounds', 0)} / 打回 {wf_rb.get('needs_fix_rounds', 0)} / 裁定解锁 {wf_rb.get('unlock_count', 0)} · 自动清脑 {wf_ac.get('cleared', 0)}（延迟 {wf_ac.get('deferred', 0)}）</td>"
+        f"<td>软规则 {wf_sr.get('non_protected_total', 0)} 条（30天命中 {wf_sr.get('hits_30d', 0)}，待淘汰 {wf_sr.get('retirement_candidates', 0)}）{wf_warn_html}</td></tr>",
     ])
 
     period_text = f"{win['since_label']} ~ {win['until_label']}"
@@ -1547,6 +1758,9 @@ def format_feishu_markdown(
             lines.append(f"- {a.get('summary')}：{a.get('reason')}")
     if rejected:
         lines.append(f"- 另有 {len(rejected)} 项关卡提议因触碰红线护栏或未达客观门槛已自动拦截（详见 HTML 报告）。")
+    wf_warnings = list((digest.get("workflow_health") or {}).get("warnings") or [])
+    if wf_warnings:
+        lines.append(f"\n**流程健康度提醒：** {'；'.join(wf_warnings)}")
     if report_url:
         lines.append(f"\n详细图文报告（点开即看）：{report_url}")
     lines.append(f"\n本机备份：{report_path}" if report_url else f"\n详细图文报告（本机双击打开）：{report_path}")

@@ -463,6 +463,112 @@ class RetrospectTests(unittest.TestCase):
         self.assertTrue(any("sort=desc&per_page=100" in q for q in note_queries))
         self.assertTrue(any("page=2" in q for q in note_queries))
 
+    def test_workflow_health_telemetry_and_html_render(self) -> None:
+        """M6：周期复盘客观采集协议体积（>20KB 标黄）、0 使用脚本、评审/清脑分布与软规则代谢，并写入 HTML 与飞书摘要。"""
+        fake_hwf = self.root / "hwf"
+        (fake_hwf / "scripts").mkdir(parents=True, exist_ok=True)
+        (fake_hwf / "PROTOCOL.md").write_bytes(b"a" * (21 * 1024))
+        (fake_hwf / "scripts" / "member-ask.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+
+        tdir = self.repo_dir / ".hwf" / "tmp" / "frontend-web-v1-705"
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "review-budget.json").write_text(json.dumps({
+            "task": "frontend-web-v1-705",
+            "worktrees": {
+                "/wt/705": {
+                    "history": [
+                        {"at": "2026-11-24 10:00:00", "verdict": "needs_fix"},
+                        {"at": "2026-11-24 10:15:00", "verdict": "pass"},
+                    ],
+                    "arch_ruling_unlocks": [
+                        {"consumed": True, "consumed_at": "2026-11-24 10:15:00"}
+                    ],
+                }
+            },
+        }), encoding="utf-8")
+
+        since_ts = datetime(2026, 11, 24, 0, 0).timestamp()
+        inbox_lines = [
+            "2026-11-24T10:20:00 auto-cleared long scheduler s1 (w1:p1, dispatches=8>=8) -> cleared",
+            "2026-11-24T10:21:00 defer auto-clear for s1 (w1:p1, turns=12>=12): active member still running",
+            "2026-11-24T10:30:00 rotated oversized idle scheduler s2 (w1:p2, turns=2, dispatches=1) -> cleared",
+        ]
+        jev_summary = {
+            "window_by_gate": {},
+            "rules_30d": {
+                "gate4_semantic_lint": [
+                    {"rule_id": "remote_exec", "protected": True, "hits_30d": 3},
+                    {"rule_id": "filler_comments", "protected": False, "hits_30d": 2},
+                ]
+            },
+            "retirement_candidates": [{"rule_id": "legacy_upload_url"}],
+            "retired_rules_count": 1,
+        }
+        health = retro_mod._collect_workflow_health(
+            fake_hwf,
+            {"frontend/web-v1": str(self.repo_dir)},
+            inbox_lines,
+            since_ts,
+            jev_summary,
+        )
+        self.assertTrue(health["protocol"]["warn"])
+        self.assertEqual(health["low_usage_scripts"][0]["total_uses"], 0)
+        self.assertTrue(health["low_usage_scripts"][0]["warn"])
+        self.assertEqual(health["review_budget"]["pass_rounds"], 1)
+        self.assertEqual(health["review_budget"]["needs_fix_rounds"], 1)
+        self.assertEqual(health["review_budget"]["unlock_count"], 1)
+        self.assertEqual(health["auto_clear"]["cleared"], 1)
+        self.assertEqual(health["auto_clear"]["by_reason"].get("dispatches"), 1)
+        self.assertEqual(health["auto_clear"]["deferred"], 1)
+        self.assertEqual(health["auto_clear"]["idle_rotated"], 1)
+        self.assertEqual(health["soft_rules"]["non_protected_total"], 1)
+        self.assertEqual(health["soft_rules"]["retirement_candidates"], 1)
+        self.assertTrue(any("20 KB" in w for w in health["warnings"]))
+        self.assertTrue(any("member-ask.py" in w for w in health["warnings"]))
+
+        digest = {
+            "window": {"since_label": "11-24 00:00", "until_label": "11-24 12:00"},
+            "delivery": {
+                "active_tasks_count": 0,
+                "active_tasks": [],
+                "scheduler_omp_sessions": [],
+                "watch_guard_events_count": 0,
+                "hygiene": {"live_member_panes": 0, "idle_member_panes": 0, "duplicate_idle_same_role": {}, "worktree_count": 0},
+            },
+            "feishu_bridge": {
+                "active_threads_count": 0,
+                "held_unsent_notes_count": 0,
+                "pending_intents_count": 0,
+                "log_summary": {
+                    "created_issues": 0, "bound_issues": 0, "intent_failed": 0,
+                    "api_or_catchup_errors": 0, "poll_failed": 0, "unreachable_chats_repeated": {},
+                },
+            },
+            "gitlab_inbox": {
+                "open_origins_count": 0,
+                "proactive_verdicts_in_window": {},
+                "proactive_marks_in_window": {},
+                "log_summary": {
+                    "launched_team_up": 0, "protocol_update_broadcasts": 0, "poll_failed": 0,
+                    "poll_timeouts": 0, "prompt_rejected": 0, "status_query_failed": 0, "resume_stage_failed": 0,
+                },
+            },
+            "jev_gates": jev_summary,
+            "workflow_health": health,
+        }
+        analysis = {
+            "headline": "健康度体检测试",
+            "problem_plain": "协议略超标",
+            "solution_plain": "精简冗余条款",
+            "why_plain": "避免上下文膨胀",
+            "items": [],
+        }
+        html = retro_mod.render_html_report(digest, analysis, generated_at=since_ts + 3600)
+        self.assertIn("流程健康度体检", html)
+        self.assertIn("member-ask.py=0次", html)
+        md = retro_mod.format_feishu_markdown(digest, analysis, self.root / "r.html")
+        self.assertIn("流程健康度提醒", md)
+
 
 if __name__ == "__main__":
     unittest.main()

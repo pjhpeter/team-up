@@ -2678,17 +2678,45 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         self.assertIn("自动清脑续跑", prompts[0])
         self.assertIn("STATE.md", prompts[0])
 
-        # 4. 未满 12 轮但会话超过 4 小时（turns=2, age=4h+10s）同样在安全断点触发清脑
+        # 4. M5：清脑后刚发完接力提示词导致的短暂 working 不得把 turns 写回 1（根治 4h 自激循环），且过夜 4h 墙钟不再误清
         executed.clear()
-        state["scheduler_sessions"]["w1:p1"]["turns"] = 2
-        state["scheduler_sessions"]["w1:p1"]["started_at"] = now_box[0] - (4 * 3600 + 10)
-        cleared_age = inbox.auto_clear_long_schedulers()
-        self.assertEqual(cleared_age, ["delivery-scheduler-w1-p1"])
+        self.assertTrue(state["scheduler_sessions"]["w1:p1"].get("needs_real_activity"))
+        agents_payload[0]["agent_status"] = "working"
+        inbox.rotate_oversized_idle_schedulers()
         self.assertEqual(state["scheduler_sessions"]["w1:p1"]["turns"], 0)
+        agents_payload[0]["agent_status"] = "idle"
+        # 即使过夜 6 小时，只要未满轮次/未达成员派发上限/会话未超体积，不误清
+        state["scheduler_sessions"]["w1:p1"]["turns"] = 2
+        state["scheduler_sessions"]["w1:p1"]["needs_real_activity"] = False
+        state["scheduler_sessions"]["w1:p1"]["started_at"] = now_box[0] - (6 * 3600)
+        self.assertEqual(inbox.auto_clear_long_schedulers(), [])
+
+        # 4b. M5：自治长任务外部留言很少（turns=2），但自会话启动起真实派发成员达 8 次 -> 在安全断点触发清脑防爆
+        executed.clear()
+        session_start = now_box[0] - 3600
+        state["scheduler_sessions"]["w1:p1"]["started_at"] = session_start
+        ledger_rows = [
+            json.dumps({
+                "at": INBOX.datetime.fromtimestamp(session_start + 60 * (i + 1)).isoformat(timespec="seconds"),
+                "issue": "#7",
+                "profile": "dev" if i % 2 == 0 else "code-review",
+                "scheduler": "delivery-scheduler-w1-p1",
+                "task": task,
+            })
+            for i in range(INBOX.SCHEDULER_MAX_DISPATCHES)
+        ]
+        (self.state_dir / "role-ledger.jsonl").write_text("\n".join(ledger_rows) + "\n", encoding="utf-8")
+        cleared_dispatches = inbox.auto_clear_long_schedulers()
+        self.assertEqual(cleared_dispatches, ["delivery-scheduler-w1-p1"])
+        self.assertEqual(state["scheduler_sessions"]["w1:p1"]["turns"], 0)
+        self.assertTrue(state["scheduler_sessions"]["w1:p1"].get("needs_real_activity"))
+        # 刚清完脑后没有新活动，再次轮询绝不重复触发
+        self.assertEqual(inbox.auto_clear_long_schedulers(), [])
 
         # 5. 所有成员短暂 idle 但存在存活的 dev-review-loop.py 闭环锁 -> 跳过不打断；锁 PID 已死则清理并正常清脑
         executed.clear()
         state["scheduler_sessions"]["w1:p1"]["turns"] = 12
+        state["scheduler_sessions"]["w1:p1"]["needs_real_activity"] = False
         loop_dir = self.state_dir / "active-loops"
         loop_dir.mkdir(parents=True, exist_ok=True)
         live_lock = loop_dir / "delivery-scheduler-w1-p1-live.json"
@@ -2709,6 +2737,7 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         # 6. #520 复现：成员刚变成 idle，但 member-wait.py 存活或刚退出处于 20s 唤醒冷却期 -> 均延后清脑，防双调度脑裂
         executed.clear()
         state["scheduler_sessions"]["w1:p1"]["turns"] = 12
+        state["scheduler_sessions"]["w1:p1"]["needs_real_activity"] = False
         with patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p1"}):
             with INBOX.AL.ActiveWorkGuard(kind="member-wait", target="i7-dev-fe", task=task):
                 self.assertEqual(inbox.auto_clear_long_schedulers(), [])

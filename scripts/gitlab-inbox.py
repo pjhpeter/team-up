@@ -13,8 +13,7 @@
 状态 ~/.hwf/state/gitlab-inbox.json：已发起的 issue、每个发起 issue 已转交到的评论 id、已转交的评论 id。
 
 三类事件（只认 allowed_users 的操作；其他人的待办原样留着，不碰）：
-  1. 指派：白名单用户把带开关标签的 issue 指派给本账号 → hwf run team-up 开一个对话模式的调度者（用户点名角色优先派对应角色；
-     未点名先做有上限轻读摸底≤3个局部文件，简单问题直接基于源码答复，超限或复杂升级 arch），用户发 `/go` 或明确说开工才进入交付流程；`/go debug` 或单独的 debug、改bug、修bug、极简、minimal 模式指令进入 debug 流程：普通开发角色保留单测，develop 部署后自动化验收，再提交 release MR。
+  1. 指派：白名单用户把带开关标签的 issue 指派给本账号 → hwf run team-up 开一个对话模式的调度者（按 ~/.hwf/PROTOCOL.md 第 0 节先只读轻读摸底、按需升级 arch），用户发 `/go` 或明确说开工才进入交付流程；`/go debug` 或单独的 debug、改bug、修bug、极简、minimal 模式指令进入 debug 流程：普通开发角色保留单测，develop 部署后自动化验收，再提交 release MR。
      issue 描述里可写 `/model <模型>`、`/thinking <强度>` 两行指定调度者参数。
      入口复用空闲调度者或新建一个，允许多个调度者并行，不必等在途交付结束。
      本账号自己指派（调度者拆出的子 issue）作者不在白名单，天然被忽略，不会重复发起。
@@ -82,7 +81,8 @@ SUBTASK_FAIL_ESCALATE_THRESHOLD = 2
 DEFAULT_MAX_IDLE_SCHEDULERS_PER_REPO = 1
 REAP_LAUNCH_GRACE_S = 120
 SCHEDULER_MAX_TURNS = 12
-SCHEDULER_MAX_AGE_S = 4 * 3600
+SCHEDULER_MAX_DISPATCHES = 8
+SCHEDULER_MAX_AGE_S = 4 * 3600  # 保留配置字段兼容；自动清脑改按真实轮次/派活量/会话体积，不再用过夜墙钟误清
 READY_TO_SHIP_LABEL = "状态:待上线"
 SUBTASK_LABEL = "子任务"
 
@@ -303,6 +303,7 @@ class Inbox:
             0, int(config.get("max_idle_schedulers_per_repo", DEFAULT_MAX_IDLE_SCHEDULERS_PER_REPO))
         )
         self.scheduler_max_turns: int = max(1, int(config.get("scheduler_max_turns", SCHEDULER_MAX_TURNS)))
+        self.scheduler_max_dispatches: int = max(1, int(config.get("scheduler_max_dispatches", SCHEDULER_MAX_DISPATCHES)))
         self.scheduler_max_age_s: int = max(60, int(config.get("scheduler_max_age_s", SCHEDULER_MAX_AGE_S)))
         self.labels_seen: dict[str, list[str]] = {}  # 本轮查到的发起 issue 标签，省一次查询
         self.project_cache = GP.ProjectActivityCache()
@@ -527,6 +528,7 @@ class Inbox:
         if increment_turns:
             entry["turns"] = int(entry.get("turns") or 0) + 1
             entry["last_activity_at"] = now
+            entry["needs_real_activity"] = False
         if task:
             entry["task"] = task
         if repo:
@@ -539,7 +541,7 @@ class Inbox:
             entry["kind"] = kind
         return entry
 
-    def _reset_scheduler_session_counter(self, pane: str) -> None:
+    def _reset_scheduler_session_counter(self, pane: str, *, needs_real_activity: bool = False) -> None:
         sessions: dict[str, Any] = self.state.setdefault("scheduler_sessions", {})
         now = float(self.now())
         entry = sessions.get(pane) if isinstance(sessions.get(pane), dict) else {}
@@ -548,7 +550,55 @@ class Inbox:
             "started_at": now,
             "turns": 0,
             "last_activity_at": now,
+            "needs_real_activity": bool(needs_real_activity),
         }
+
+    def _count_scheduler_dispatches_since(
+        self,
+        scheduler_name: str,
+        since_ts: float,
+        *,
+        task: str = "",
+    ) -> int:
+        """统计自 since_ts 以来归属该调度者在 role-ledger.jsonl 中的真实成员派发次数，衡量自治长任务真实上下文膨胀。"""
+        ledger_path = _state_root_dir() / "role-ledger.jsonl"
+        if not ledger_path.is_file() or not scheduler_name:
+            return 0
+        count = 0
+        try:
+            lines = ledger_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return 0
+        for raw in lines:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                item = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(item, Mapping):
+                continue
+            sched = str(item.get("scheduler") or "").strip()
+            if sched != scheduler_name:
+                continue
+            if task:
+                entry_task = str(item.get("task") or "")
+                entry_issue = str(item.get("issue") or "")
+                iid_match = re.search(r"-(\d+)$", task)
+                issue_tag = f"#{iid_match.group(1)}" if iid_match else ""
+                if entry_task and task not in entry_task and not (issue_tag and entry_issue == issue_tag):
+                    continue
+            at_raw = str(item.get("at") or "").strip()
+            if not at_raw:
+                continue
+            try:
+                at_ts = datetime.fromisoformat(at_raw.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                continue
+            if at_ts >= since_ts:
+                count += 1
+        return count
 
     def _scheduler_has_active_members(
         self,
@@ -821,7 +871,8 @@ class Inbox:
                 continue
             if status == "working":
                 entry = self._touch_scheduler_session(pane, name=name)
-                if int(entry.get("turns") or 0) == 0:
+                # 刚由系统自动清脑投递接力提示词导致的短暂 working，不得伪造 turns=1 引发重复自激清脑
+                if not entry.get("needs_real_activity") and int(entry.get("turns") or 0) == 0:
                     entry["turns"] = 1
                 continue
             if status not in ("idle", "done"):
@@ -834,13 +885,13 @@ class Inbox:
                 if size > MAX_IDLE_SCHEDULER_SESSION_BYTES:
                     candidates.append((agent, f"{size / (1024 * 1024):.1f}MB"))
             else:
-                # agy 等无 agent_session 文件路径的调度者：只要跑过轮次或超时即纳入空闲轮转
+                # agy 等无 agent_session 文件路径的空闲调度者：仅当确实产生过业务轮次或成员派发时才纳入空闲轮转
                 meta = sessions.get(pane) if isinstance(sessions.get(pane), Mapping) else {}
                 turns = int(meta.get("turns") or 0)
                 started_at = float(meta.get("started_at") or now)
-                age_s = max(0.0, now - started_at)
-                if turns > 0 or (meta and age_s >= self.scheduler_max_age_s):
-                    candidates.append((agent, f"turns={turns}, age={int(age_s)}s"))
+                dispatches = self._count_scheduler_dispatches_since(name, started_at)
+                if not meta.get("needs_real_activity") and (turns > 0 or dispatches > 0):
+                    candidates.append((agent, f"turns={turns}, dispatches={dispatches}"))
         if not candidates:
             return []
         fs = find_scheduler_module()
@@ -865,25 +916,13 @@ class Inbox:
         return rotated
 
     def auto_clear_long_schedulers(self) -> list[str]:
-        """长任务中途防爆兜底：达到轮数或时长阈值，且处于空闲+零活跃成员安全断点时自动瘦身 STATE 并 /clear 续跑。"""
+        """长任务中途防爆兜底：按真实工作负载（外部轮次、成员派发量或会话体积）在安全断点瘦身 STATE 并 /clear 续跑。
+
+        注意：不再使用过夜墙钟时长（4h）触发，防止等待用户回复的干净会话被反复误清或自激循环。
+        """
         sessions: dict[str, Any] = self.state.get("scheduler_sessions") or {}
         if not sessions:
             return []
-        now = float(self.now())
-        over_limit: dict[str, tuple[dict[str, Any], str]] = {}
-        for pane, meta in list(sessions.items()):
-            if not isinstance(meta, dict):
-                continue
-            turns = int(meta.get("turns") or 0)
-            started_at = float(meta.get("started_at") or now)
-            age_s = max(0.0, now - started_at)
-            if turns >= self.scheduler_max_turns:
-                over_limit[pane] = (meta, f"turns={turns}>={self.scheduler_max_turns}")
-            elif turns > 0 and age_s >= self.scheduler_max_age_s:
-                over_limit[pane] = (meta, f"age={int(age_s)}s>={self.scheduler_max_age_s}s")
-        if not over_limit:
-            return []
-
         result = self._exec(["herdr", "agent", "list"])
         if result.returncode != 0 or not result.stdout.strip():
             return []
@@ -892,6 +931,7 @@ class Inbox:
         except (ValueError, KeyError, TypeError):
             return []
 
+        now = float(self.now())
         agent_by_pane = {str(a.get("pane_id") or ""): a for a in agents if a.get("pane_id")}
         fs = find_scheduler_module()
         repo_paths = set(self.projects.values()) | {
@@ -900,11 +940,16 @@ class Inbox:
         active_by_sched: dict[str, tuple[str, str]] = {}
         for repo_path in repo_paths:
             for row in fs.active_rows(repo_path):
-                if row.scheduler:
-                    active_by_sched[row.scheduler] = (repo_path, row.task)
+                row_sched = str(getattr(row, "scheduler", "") or "")
+                row_task = str(getattr(row, "task", "") or "")
+                if row_sched and row_task:
+                    active_by_sched[row_sched] = (repo_path, row_task)
 
-        cleared: list[str] = []
-        for pane, (meta, reason) in over_limit.items():
+        over_limit: dict[str, tuple[dict[str, Any], dict[str, Any], str, str, str]] = {}
+        state_dirty = False
+        for pane, meta in list(sessions.items()):
+            if not isinstance(meta, dict):
+                continue
             agent = agent_by_pane.get(pane)
             if not agent:
                 continue
@@ -912,10 +957,54 @@ class Inbox:
             status = str(agent.get("agent_status") or "")
             if not name.startswith("delivery-scheduler-") or status not in ("idle", "done"):
                 continue
+
             repo = str(meta.get("repo") or "")
             task = str(meta.get("task") or "")
             if (not repo or not task) and name in active_by_sched:
                 repo, task = active_by_sched[name]
+
+            turns = int(meta.get("turns") or 0)
+            started_at = float(meta.get("started_at") or now)
+            dispatches = self._count_scheduler_dispatches_since(name, started_at, task=task)
+            if dispatches > 0 and meta.get("needs_real_activity"):
+                meta["needs_real_activity"] = False
+                state_dirty = True
+            if meta.get("needs_real_activity"):
+                continue
+
+            session_obj = agent.get("agent_session") if isinstance(agent.get("agent_session"), Mapping) else {}
+            session_kind = str(session_obj.get("kind") or "")
+            session_val = str(session_obj.get("value") or "")
+            session_file = (
+                session_val
+                if session_val and (session_kind == "path" or (not session_kind and Path(session_val).is_absolute()))
+                else ""
+            )
+            session_size = 0
+            if session_file:
+                try:
+                    session_size = Path(session_file).stat().st_size
+                except OSError:
+                    session_size = 0
+
+            reason = ""
+            if turns >= self.scheduler_max_turns:
+                reason = f"turns={turns}>={self.scheduler_max_turns}"
+            elif dispatches >= self.scheduler_max_dispatches:
+                reason = f"dispatches={dispatches}>={self.scheduler_max_dispatches}"
+            elif session_size > MAX_IDLE_SCHEDULER_SESSION_BYTES:
+                reason = f"session_size={session_size / (1024 * 1024):.1f}MB"
+            if reason:
+                over_limit[pane] = (meta, agent, repo, task, reason)
+
+        if state_dirty and not over_limit:
+            save_state(self.state)
+        if not over_limit:
+            return []
+
+        cleared: list[str] = []
+        for pane, (meta, _agent, repo, task, reason) in over_limit.items():
+            name = str(_agent.get("name") or "")
             # 安全断点守卫：名下仍有活跃/阻塞成员、后台等待或刚退出冷却期时绝不打断
             if self._scheduler_has_active_members(name, pane, agents, task=task):
                 log(f"defer auto-clear for {name} ({pane}, {reason}): active member or background wait still running")
@@ -932,7 +1021,8 @@ class Inbox:
             if reset_res.returncode != 0:
                 log(f"auto-clear reset failed for {name} ({pane}): {reset_res.stderr.strip()}")
                 continue
-            self._reset_scheduler_session_counter(pane)
+            # 标记 needs_real_activity=True：在出现新外部消息或新成员派发前，禁止被接力唤醒再次触发清脑
+            self._reset_scheduler_session_counter(pane, needs_real_activity=True)
             self._touch_scheduler_session(pane, task=task, repo=repo, url=str(meta.get("url") or ""), name=name)
             resume_text = (
                 f"[GitLab 收件箱] 长任务上下文自动清脑续跑（{reason}），你已在新会话中。你是任务 {task} 的调度者："
@@ -1153,8 +1243,7 @@ class Inbox:
                 "保留本地单元测试先红后绿留证；develop 部署后由独立 test 做真实自动化验收，通过后提交 MR 到 release-<根编号>。"
                 "免整项代码评审与 main 合并，按此流程"
                 if debug else
-                "按 ~/.hwf/PROTOCOL.md 进入自由交付：先有上限轻读摸底（≤3个局部业务文件），"
-                "局部简单单直接发 3 行极简验收卡默认走极简短路径，超限或复杂升级 arch 起草验收卡，经用户本人确认后推进")
+                "按 ~/.hwf/PROTOCOL.md 进入自由交付（按门槛 1 轻读摸底分流、确认验收卡后推进）")
         go = (f"[GitLab 收件箱] 用户在 {url}#note_{note['id']} 发出 {trigger_label}：从对话模式切换到交付流程，"
               f"{flow}交付这个 issue（发起人 @{user}）。"
               + (f"\n用户补充：{extra}" if extra else ""))
@@ -1361,7 +1450,7 @@ class Inbox:
         mode = (
             "交付模式"
             if self.mode_of(url) == DELIVER
-            else "对话模式（只读）：用户点名角色则派对应角色原样转贴；未点名先有上限轻读摸底（最多读 3 个局部业务文件），简单直接基于源码答复，超限/跨模块/复杂根因升级 arch 并原样转贴；/go 或明确开工才交付，STATE 已是交付模式时以 STATE 为准"
+            else "对话模式（只读，按 ~/.hwf/PROTOCOL.md 第 0 节先轻读摸底、按需升级 arch；/go 或明确开工才交付，STATE 已是交付模式时以 STATE 为准）"
         )
         auth_note = "" if authorized else "\n[权限] 发言人不是本人，仅限只读分析或补充背景，禁止视作 /go 改代码或合并授权。"
         return (
@@ -1410,7 +1499,7 @@ class Inbox:
         # 指派只开只读对话分析，本人发 /go 或明确开工才跑交付。
         reason = f"@{actor} 指派给机器人" if self.dynamic_projects else f"@{actor} 指派并打开 {self.label}"
         task = (f"{url}（GitLab 收件箱：{reason}，发起 issue，发起人 @{initiator}；"
-                "开工前严格只读；点名角色优先派对应角色，未点名先有上限轻读摸底（最多读 3 个局部业务文件），简单直接基于源码答复、复杂或超限再升级 arch）")
+                "开工前严格只读，按 ~/.hwf/PROTOCOL.md 第 0 节轻读摸底与按需升级 arch）")
         try:
             launched = self.launch(repo, self.entry_task(task, CHAT), url, url)
         except InboxError:
@@ -1460,7 +1549,7 @@ class Inbox:
             "last_note_id": notes[0]["id"] if notes else 0,
         }
         task = (f"{url}（GitLab 收件箱：@{actor} 在正文 @机器人，发起 issue，发起人 @{initiator}；"
-                "开工前严格只读；点名角色优先派对应角色，未点名先有上限轻读摸底（最多读 3 个局部业务文件），简单直接基于源码答复、复杂或超限再升级 arch）")
+                "开工前严格只读，按 ~/.hwf/PROTOCOL.md 第 0 节轻读摸底与按需升级 arch）")
         try:
             launched = self.launch(repo, self.entry_task(task, CHAT), url, url)
         except InboxError:

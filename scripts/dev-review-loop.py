@@ -63,11 +63,14 @@ DEFAULT_REVIEW_ROLE = "code-review"
 DEFAULT_MAX_LINT_RETRIES = 2
 DEFAULT_MAX_REVIEW_ROUNDS = 2
 HARD_BASE_REVIEW_BUDGET = DEFAULT_MAX_REVIEW_ROUNDS
-MAX_ARCH_RULING_UNLOCKS = 1
 MIN_ARCH_RULING_NONSPACE_CHARS = 20
 DEFAULT_MAX_WAIT_CHUNKS = 6
 MAX_SETTLE_RETRIES = 2
+MAX_UNCLEAR_RECHECK_RETRIES = 1
 MAX_STUCK_RECOVERIES = 1
+_USER_RULING_URL_RE = re.compile(r"^https?://\S+/(?:issues|work_items|merge_requests)/\d+(?:#note_\d+)?/?$", re.IGNORECASE)
+_TASK_IID_TAIL_RE = re.compile(r"-(\d+)$")
+_ARCH_LEDGER_PROFILES = frozenset({"arch", "arch-lite"})
 
 # 独立的评审结论行：允许可选 Markdown 标题/加粗/反引号包裹，取全文最后一条防历史引用干扰。
 _PASS_VERDICT_RE = re.compile(
@@ -326,6 +329,7 @@ def _get_worktree_budget_entry(data: dict[str, Any], wt_key: str) -> dict[str, A
         entry = {
             "base_budget": HARD_BASE_REVIEW_BUDGET,
             "used_rounds": 0,
+            "consecutive_rejects": 0,
             "pending_arch_escalation": False,
             "pending_arch_reason": "",
             "pending_arch_report": "",
@@ -340,11 +344,78 @@ def _get_worktree_budget_entry(data: dict[str, Any], wt_key: str) -> dict[str, A
     entry.setdefault("pending_arch_report", "")
     entry.setdefault("arch_ruling_unlocks", [])
     entry.setdefault("history", [])
+    if "consecutive_rejects" not in entry or not isinstance(entry.get("consecutive_rejects"), int):
+        entry["consecutive_rejects"] = _infer_consecutive_rejects(entry.get("history") or [])
     return entry
 
 
-def _validate_arch_ruling_file(raw_path: str) -> tuple[Optional[Path], str, str]:
-    """校验 --arch-ruling 裁定文件存在且包含实质内容，返回 (规范路径, sha256, 错误说明)。"""
+def _infer_consecutive_rejects(history: Sequence[Any]) -> int:
+    """兼容旧版 review-budget.json：从历史末尾倒推连续被打回（needs_fix）次数。"""
+    count = 0
+    for item in reversed(history):
+        if not isinstance(item, Mapping):
+            continue
+        verdict = str(item.get("verdict") or "")
+        if verdict == "unclear":
+            continue
+        if verdict == "pass":
+            break
+        if verdict == "needs_fix":
+            count += 1
+            # 经外部裁定解锁后的轮次只从该轮起重新起算连续打回
+            if item.get("arch_ruling_file") or item.get("user_ruling_url"):
+                break
+        else:
+            break
+    return count
+
+
+def _role_ledger_has_arch_for_task(task: str) -> Optional[bool]:
+    """核验 role-ledger.jsonl 是否存在本单 arch/arch-lite 记录。
+
+    若流水文件不存在或尚无本单任何记录（如隔离单测或纯本地无流水环境），返回 None 表示不阻断；
+    若已存在本单流水却没有任何 arch/arch-lite 记录，返回 False，防止调度者自写 20 字假裁定绕过熔断。
+    """
+    ledger_path = state_dir() / "role-ledger.jsonl"
+    if not ledger_path.is_file():
+        return None
+    m = _TASK_IID_TAIL_RE.search((task or "").strip())
+    issue_tag = f"#{m.group(1)}" if m else ""
+    saw_task_row = False
+    saw_arch_row = False
+    try:
+        raw_lines = ledger_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for raw in raw_lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            item = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(item, Mapping):
+            continue
+        entry_issue = str(item.get("issue") or "").strip()
+        entry_task = str(item.get("task") or "")
+        matched = bool(
+            (issue_tag and entry_issue == issue_tag)
+            or (task and task in entry_task)
+        )
+        if not matched:
+            continue
+        saw_task_row = True
+        if str(item.get("profile") or "").strip() in _ARCH_LEDGER_PROFILES:
+            saw_arch_row = True
+            break
+    if not saw_task_row:
+        return None
+    return saw_arch_row
+
+
+def _validate_arch_ruling_file(raw_path: str, *, task: str = "") -> tuple[Optional[Path], str, str]:
+    """校验 --arch-ruling 裁定文件存在、有实质内容，且本单确实调用过 arch。"""
     p = Path(raw_path).expanduser().resolve()
     if not p.is_file():
         return None, "", f"--arch-ruling 裁定文件不存在：{p}"
@@ -355,8 +426,28 @@ def _validate_arch_ruling_file(raw_path: str) -> tuple[Optional[Path], str, str]
     nonspace = len(re.sub(r"\s+", "", content))
     if nonspace < MIN_ARCH_RULING_NONSPACE_CHARS:
         return None, "", f"--arch-ruling 裁定文件内容过短（仅 {nonspace} 字），请提供 arch 实际裁定文件：{p}"
+    if task:
+        has_arch = _role_ledger_has_arch_for_task(task)
+        if has_arch is False:
+            return (
+                None,
+                "",
+                "本单 role-ledger.jsonl 未见 arch / arch-lite 领取记录，禁止调度者自写裁定书解锁熔断；"
+                "请先经 member-start.py 派 arch 裁定，或若为用户拍板请改传 --user-ruling <GitLab评论链接>",
+            )
     digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
     return p, digest, ""
+
+
+def _validate_user_ruling_url(raw_url: str) -> tuple[str, str]:
+    """校验 --user-ruling 为有效的 GitLab issue/MR 评论或议题链接。"""
+    url = (raw_url or "").strip()
+    if not url or not _USER_RULING_URL_RE.match(url):
+        return (
+            "",
+            f"--user-ruling 必须为有效的 GitLab 议题或评论链接（形如 https://.../issues/123#note_456），收到：{raw_url!r}",
+        )
+    return url, ""
 
 
 def evaluate_review_budget(
@@ -365,12 +456,25 @@ def evaluate_review_budget(
     worktree: str,
     requested_max_rounds: int,
     arch_ruling_file: Optional[str] = None,
+    user_ruling_url: Optional[str] = None,
 ) -> dict[str, Any]:
-    """按 (task, realpath(worktree)) 核验累计评审预算，彻底封堵换 --stage-tag 刷轮次。"""
+    """按 (task, realpath(worktree)) 核验「连续打回熔断」状态，防死循环且不误伤过审后返修。"""
+    if arch_ruling_file and user_ruling_url:
+        return {
+            "allowed": False,
+            "exit_code": EXIT_USAGE,
+            "outcome": "error",
+            "reason": "conflicting_ruling_options",
+            "next_action": "--arch-ruling 与 --user-ruling 不能同时传入，请按实际裁定来源二选一",
+            "used_rounds": 0,
+            "consecutive_rejects": 0,
+        }
+
     data = _load_review_budget(repo, task)
     wt_key = _worktree_budget_key(worktree)
     entry = _get_worktree_budget_entry(data, wt_key)
     used_rounds = int(entry.get("used_rounds") or 0)
+    consecutive_rejects = max(0, int(entry.get("consecutive_rejects") or 0))
     base_budget = int(entry.get("base_budget") or HARD_BASE_REVIEW_BUDGET)
     pending_esc = bool(entry.get("pending_arch_escalation"))
     pending_reason = str(entry.get("pending_arch_reason") or "")
@@ -379,7 +483,7 @@ def evaluate_review_budget(
     consumed_unlocks = [u for u in unlocks if u.get("consumed")]
 
     if arch_ruling_file:
-        ruling_path, ruling_sha, err = _validate_arch_ruling_file(arch_ruling_file)
+        ruling_path, ruling_sha, err = _validate_arch_ruling_file(arch_ruling_file, task=task)
         if ruling_path is None:
             return {
                 "allowed": False,
@@ -388,27 +492,69 @@ def evaluate_review_budget(
                 "reason": "invalid_arch_ruling_file",
                 "next_action": err,
                 "used_rounds": used_rounds,
+                "consecutive_rejects": consecutive_rejects,
             }
-        if any(str(u.get("sha256") or "") == ruling_sha for u in consumed_unlocks) or len(consumed_unlocks) >= MAX_ARCH_RULING_UNLOCKS:
+        # 取消终身仅 1 次限制，但禁止拿同一份旧裁定文件重复解锁新一轮僵局
+        if any(str(u.get("sha256") or "") == ruling_sha for u in consumed_unlocks):
             return {
                 "allowed": False,
                 "exit_code": EXIT_ESCALATE,
                 "outcome": "escalate",
-                "reason": "arch_ruling_budget_exhausted",
+                "reason": "arch_ruling_already_consumed",
                 "next_action": (
-                    f"该任务在此工作树（{wt_key}）已消耗完唯一的 --arch-ruling 最终封闭核验轮次"
-                    f"（累计已审 {used_rounds} 轮），禁止继续自动循环；请调度者人工核查或打包取舍请用户拍板"
+                    f"该裁定文件（{ruling_path}）已在历史核验中消费过，不能重复用于解锁新僵局；"
+                    "请由 arch 出具新的裁定文件，或请用户拍板并改传 --user-ruling <评论链接>"
                 ),
                 "used_rounds": used_rounds,
+                "consecutive_rejects": consecutive_rejects,
             }
         return {
             "allowed": True,
             "effective_max_rounds": 1,
             "used_rounds": used_rounds,
+            "consecutive_rejects": 0,
             "base_budget": base_budget,
             "is_arch_ruling_run": True,
             "arch_ruling_path": ruling_path,
             "arch_ruling_sha256": ruling_sha,
+            "user_ruling_url": "",
+        }
+
+    if user_ruling_url:
+        clean_url, err = _validate_user_ruling_url(user_ruling_url)
+        if not clean_url:
+            return {
+                "allowed": False,
+                "exit_code": EXIT_ERROR,
+                "outcome": "error",
+                "reason": "invalid_user_ruling_url",
+                "next_action": err,
+                "used_rounds": used_rounds,
+                "consecutive_rejects": consecutive_rejects,
+            }
+        if any(str(u.get("url") or "") == clean_url for u in consumed_unlocks):
+            return {
+                "allowed": False,
+                "exit_code": EXIT_ESCALATE,
+                "outcome": "escalate",
+                "reason": "user_ruling_already_consumed",
+                "next_action": (
+                    f"用户拍板链接（{clean_url}）已用于历史解锁，不能重复复用；"
+                    "若仍有分歧请向用户获取新的确认评论或请 arch 裁定"
+                ),
+                "used_rounds": used_rounds,
+                "consecutive_rejects": consecutive_rejects,
+            }
+        return {
+            "allowed": True,
+            "effective_max_rounds": max(1, min(int(requested_max_rounds), base_budget)),
+            "used_rounds": used_rounds,
+            "consecutive_rejects": 0,
+            "base_budget": base_budget,
+            "is_arch_ruling_run": False,
+            "arch_ruling_path": None,
+            "arch_ruling_sha256": "",
+            "user_ruling_url": clean_url,
         }
 
     if pending_esc:
@@ -420,13 +566,14 @@ def evaluate_review_budget(
             "reason": "arch_escalation_ruling_required",
             "next_action": (
                 f"该工作树（{wt_key}）上一轮评审已触发架构师升级{detail}，"
-                "禁止跳过 arch 或换 --stage-tag 继续重跑；请先由 arch 落盘最终裁定文件，"
-                "再传 --arch-ruling <裁定文件路径> 解锁唯一 1 轮按裁定封闭核验"
+                "禁止跳过外部裁定或换 --stage-tag 继续重跑；请先由 arch 落盘裁定文件并传 --arch-ruling，"
+                "或由用户拍板后传 --user-ruling <GitLab评论链接> 解锁"
             ),
             "used_rounds": used_rounds,
+            "consecutive_rejects": consecutive_rejects,
         }
 
-    remaining = base_budget - used_rounds
+    remaining = base_budget - consecutive_rejects
     if remaining <= 0:
         return {
             "allowed": False,
@@ -434,11 +581,12 @@ def evaluate_review_budget(
             "outcome": "escalate",
             "reason": "review_budget_exhausted",
             "next_action": (
-                f"该任务在此工作树（{wt_key}）已累计评审 {used_rounds} 轮（达硬上限 {base_budget} 轮），"
-                "更换 --stage-tag 不能重置预算；请升级 arch 出具最终裁定落盘文件，"
-                "再传 --arch-ruling <裁定文件路径> 解锁唯一 1 轮按裁定封闭核验"
+                f"该任务在此工作树（{wt_key}）已连续打回 {consecutive_rejects} 轮（达熔断上限 {base_budget} 轮），"
+                "更换 --stage-tag 不能重置熔断；请由 arch 出具裁定文件并传 --arch-ruling，"
+                "或由用户拍板后传 --user-ruling <GitLab评论链接> 解锁"
             ),
             "used_rounds": used_rounds,
+            "consecutive_rejects": consecutive_rejects,
         }
 
     effective = max(1, min(int(requested_max_rounds), remaining))
@@ -446,10 +594,12 @@ def evaluate_review_budget(
         "allowed": True,
         "effective_max_rounds": effective,
         "used_rounds": used_rounds,
+        "consecutive_rejects": consecutive_rejects,
         "base_budget": base_budget,
         "is_arch_ruling_run": False,
         "arch_ruling_path": None,
         "arch_ruling_sha256": "",
+        "user_ruling_url": "",
     }
 
 
@@ -467,31 +617,63 @@ def record_review_budget_round(
     review_report: Path,
     arch_ruling_path: Optional[Path] = None,
     arch_ruling_sha256: str = "",
-) -> int:
-    """每完成一轮有效独立评审立即落盘累计轮次，并返回最新累计已审轮数。"""
+    user_ruling_url: str = "",
+) -> tuple[int, int]:
+    """落盘一轮评审结果并更新连续打回计数，返回 (累计评审次数, 当前连续打回次数)。
+
+    - pass（且未触发升级）：连续打回立刻清零，后续测试返修不再背旧账；
+    - unclear（且未触发升级）：解析异常或过渡文本截断，不扣连续打回也不消费裁定解锁；
+    - needs_fix：连续打回 +1（若本轮携带外部裁定解锁，则从 0 起算为 1）。
+    """
     data = _load_review_budget(repo, task)
     wt_key = _worktree_budget_key(worktree)
     entry = _get_worktree_budget_entry(data, wt_key)
-    entry["used_rounds"] = int(entry.get("used_rounds") or 0) + 1
-    if escalate:
-        entry["pending_arch_escalation"] = True
-        entry["pending_arch_reason"] = escalation_reason
-        entry["pending_arch_report"] = str(review_report)
-    elif arch_ruling_path is not None or verdict == "pass":
-        entry["pending_arch_escalation"] = False
-        entry["pending_arch_reason"] = ""
-        entry["pending_arch_report"] = ""
 
-    if arch_ruling_path is not None:
-        entry["arch_ruling_unlocks"].append({
-            "file": str(arch_ruling_path),
-            "sha256": arch_ruling_sha256,
-            "consumed": True,
-            "consumed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "run_dir": str(run_dir),
-            "head_sha": head_sha,
-            "verdict": verdict,
-        })
+    is_unclear_only = verdict == "unclear" and not escalate
+    has_unlock = arch_ruling_path is not None or bool(user_ruling_url)
+
+    if not is_unclear_only:
+        entry["used_rounds"] = int(entry.get("used_rounds") or 0) + 1
+        if has_unlock:
+            entry["consecutive_rejects"] = 0
+            entry["pending_arch_escalation"] = False
+            entry["pending_arch_reason"] = ""
+            entry["pending_arch_report"] = ""
+
+        if verdict == "pass" and not escalate:
+            entry["consecutive_rejects"] = 0
+            entry["pending_arch_escalation"] = False
+            entry["pending_arch_reason"] = ""
+            entry["pending_arch_report"] = ""
+        elif verdict == "needs_fix":
+            entry["consecutive_rejects"] = int(entry.get("consecutive_rejects") or 0) + 1
+
+        if escalate:
+            entry["pending_arch_escalation"] = True
+            entry["pending_arch_reason"] = escalation_reason
+            entry["pending_arch_report"] = str(review_report)
+
+        if arch_ruling_path is not None:
+            entry["arch_ruling_unlocks"].append({
+                "kind": "arch_ruling",
+                "file": str(arch_ruling_path),
+                "sha256": arch_ruling_sha256,
+                "consumed": True,
+                "consumed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "run_dir": str(run_dir),
+                "head_sha": head_sha,
+                "verdict": verdict,
+            })
+        elif user_ruling_url:
+            entry["arch_ruling_unlocks"].append({
+                "kind": "user_ruling",
+                "url": user_ruling_url,
+                "consumed": True,
+                "consumed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "run_dir": str(run_dir),
+                "head_sha": head_sha,
+                "verdict": verdict,
+            })
 
     entry["history"].append({
         "at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -501,9 +683,10 @@ def record_review_budget_round(
         "verdict": verdict,
         "escalate": escalate,
         "arch_ruling_file": str(arch_ruling_path) if arch_ruling_path else "",
+        "user_ruling_url": user_ruling_url,
     })
     _save_review_budget(repo, task, data)
-    return int(entry["used_rounds"])
+    return int(entry["used_rounds"]), int(entry.get("consecutive_rejects") or 0)
 
 
 # ---------- 运行时适配器（默认调用真实脚本，单测可注入替身） ----------
@@ -690,17 +873,18 @@ def _build_initial_dev_prompt_file(
     base: str,
     require_test_evidence: bool,
     arch_ruling_path: Optional[Path] = None,
+    user_ruling_url: str = "",
 ) -> Path:
     evidence_note = (
         "- 本切片要求测试先行红/绿留证，请按 skill `test-first-evidence` 用 `test-evidence.py` 留存红/绿证据。\n"
         if require_test_evidence
         else "- 请交付可运行代码与真实有效的单元测试（禁止 mock 核心业务逻辑或永真断言凑绿灯），并跑通定向单测/lint/type-check。\n"
     )
-    ruling_line = (
-        f"- 架构师最终裁定文件（请严格按裁定一次修齐，不得擅自偏离）：`{arch_ruling_path}`\n"
-        if arch_ruling_path is not None
-        else ""
-    )
+    ruling_line = ""
+    if arch_ruling_path is not None:
+        ruling_line = f"- 架构师最终裁定文件（请严格按裁定一次修齐，不得擅自偏离）：`{arch_ruling_path}`\n"
+    elif user_ruling_url:
+        ruling_line = f"- 用户拍板依据（请按用户最新决定落实）：{user_ruling_url}\n"
     body = (
         f"# 开发任务（自动闭环入口）\n\n"
         f"- 原始需求与验收派活文件（请完整阅读）：`{dispatch_file}`\n"
@@ -709,8 +893,6 @@ def _build_initial_dev_prompt_file(
         f"## 交付与边界要求\n"
         f"{evidence_note}"
         f"- 完成后将全部有效改动提交到当前分支，确保 `git status` 干净（不要遗留未提交改动）。\n"
-        f"- 若需向同单已登记的其他成员（如 `dev-fe` / `dev-be` / `arch`）做只读细节核对，可使用：\n"
-        f"  `python3 ~/.hwf/scripts/member-ask.py <目标角色> --question \"<具体问题>\"`\n"
         f"- 若实际动手发现超范围越界、需改验收口径/对外接口契约、命中不可逆高危风险或存在有代价业务取舍，"
         f"请停止猜测并单独一行输出 `需要升级调度者：<一句原因>`。\n"
     )
@@ -753,6 +935,7 @@ def _build_review_prompt_file(
     prev_review_path: Optional[Path] = None,
     require_test_evidence: bool = False,
     arch_ruling_path: Optional[Path] = None,
+    user_ruling_url: str = "",
 ) -> Path:
     if arch_ruling_path is not None:
         mode_title = "架构师裁定最终封闭核验（唯一 1 轮）"
@@ -779,9 +962,11 @@ def _build_review_prompt_file(
     if arch_ruling_path is not None:
         extra += (
             f"- **架构师最终裁定文件**：`{arch_ruling_path}`\n"
-            "- **封闭核验硬约束**：本轮已达常规评审轮数上限，仅核对架构师裁定点名项是否已落实且未引入新的必现严重回归，"
+            "- **封闭核验硬约束**：本轮按架构师裁定执行封闭核验，仅核对裁定点名项是否已落实且未引入新的必现严重回归，"
             "严禁推翻裁定或追加任何新阻断项。\n"
         )
+    elif user_ruling_url:
+        extra += f"- **用户拍板依据**：{user_ruling_url}（请按用户最新拍板口径核验，不再沿用已被推翻的旧争议）\n"
 
     decision_line = (
         "- 另附一行：`是否碰到关键决定 / 方案取舍 / 验收口径：是/否 + 依据`\n"
@@ -860,6 +1045,7 @@ class LoopConfig:
     require_test_evidence: bool = False
     release_mode: str = "auto"
     arch_ruling_file: Optional[str] = None
+    user_ruling_url: Optional[str] = None
 
 
 def _resolve_release_context(cfg: LoopConfig) -> tuple[str, str]:
@@ -974,7 +1160,9 @@ class LoopResult:
     worktree: str = ""
     stage_tag: str = ""
     arch_ruling_file: Optional[str] = None
+    user_ruling_url: Optional[str] = None
     cumulative_review_rounds: int = 0
+    consecutive_rejects: int = 0
     finished_at: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
@@ -995,7 +1183,9 @@ class LoopResult:
             "lint_status": self.lint_status,
             "review_rounds": self.review_rounds,
             "cumulative_review_rounds": self.cumulative_review_rounds,
+            "consecutive_rejects": self.consecutive_rejects,
             "arch_ruling_file": self.arch_ruling_file,
+            "user_ruling_url": self.user_ruling_url,
             "finished_at": self.finished_at,
             "artifacts": self.artifacts,
             "peer_chat_count": self.peer_chat_count,
@@ -1175,8 +1365,10 @@ def run_loop(cfg: LoopConfig, runner: Optional[LoopRunner] = None) -> LoopResult
     lint_status = ""
     review_rounds = 0
     cumulative_review_rounds = 0
+    consecutive_rejects = 0
     arch_ruling_path: Optional[Path] = None
     arch_ruling_sha256 = ""
+    user_ruling_url = ""
 
     def finalize(exit_code: int, outcome: str, reason: str, next_action: str) -> LoopResult:
         peer_total, peer_esc, peer_file = count_peer_chat_entries(cfg.repo, cfg.task)
@@ -1197,7 +1389,9 @@ def run_loop(cfg: LoopConfig, runner: Optional[LoopRunner] = None) -> LoopResult
             lint_status=lint_status,
             review_rounds=review_rounds,
             cumulative_review_rounds=cumulative_review_rounds,
+            consecutive_rejects=consecutive_rejects,
             arch_ruling_file=str(arch_ruling_path) if arch_ruling_path else None,
+            user_ruling_url=user_ruling_url or None,
             finished_at=time.time(),
             artifacts=artifacts,
             peer_chat_count=peer_total,
@@ -1246,8 +1440,10 @@ def run_loop(cfg: LoopConfig, runner: Optional[LoopRunner] = None) -> LoopResult
         cfg.worktree,
         cfg.max_review_rounds,
         cfg.arch_ruling_file,
+        cfg.user_ruling_url,
     )
     cumulative_review_rounds = int(budget_check.get("used_rounds") or 0)
+    consecutive_rejects = int(budget_check.get("consecutive_rejects") or 0)
     if not budget_check["allowed"]:
         return finalize(
             int(budget_check["exit_code"]),
@@ -1258,6 +1454,7 @@ def run_loop(cfg: LoopConfig, runner: Optional[LoopRunner] = None) -> LoopResult
     effective_max_review_rounds = int(budget_check["effective_max_rounds"])
     arch_ruling_path = budget_check.get("arch_ruling_path")
     arch_ruling_sha256 = str(budget_check.get("arch_ruling_sha256") or "")
+    user_ruling_url = str(budget_check.get("user_ruling_url") or "")
 
     scheduler_name = active_runner.current_scheduler_name()
 
@@ -1442,6 +1639,7 @@ def run_loop(cfg: LoopConfig, runner: Optional[LoopRunner] = None) -> LoopResult
                     base=cfg.base,
                     require_test_evidence=cfg.require_test_evidence,
                     arch_ruling_path=arch_ruling_path,
+                    user_ruling_url=user_ruling_url,
                 )
                 out_p = run_dir / "dev-r1.md"
                 code, reason, updated, reply = _execute_member_turn(
@@ -1501,6 +1699,7 @@ def run_loop(cfg: LoopConfig, runner: Optional[LoopRunner] = None) -> LoopResult
                     prev_review_path=prev_review_path,
                     require_test_evidence=cfg.require_test_evidence,
                     arch_ruling_path=arch_ruling_path,
+                    user_ruling_url=user_ruling_url,
                 )
                 rev_out = run_dir / f"review-r{round_no}.md"
                 directive = (
@@ -1533,8 +1732,38 @@ def run_loop(cfg: LoopConfig, runner: Optional[LoopRunner] = None) -> LoopResult
                     return finalize(code, outcome, "review_turn_failed", reason)
 
                 parsed_rev = parse_review_result(rev_text)
+                # 防 #552 过渡文本提前收稿：若评审未输出结论行且未标升级，先原地再等并重收一次
+                if parsed_rev["verdict"] == "unclear" and not parsed_rev["escalate"]:
+                    for _ in range(MAX_UNCLEAR_RECHECK_RETRIES):
+                        recheck_wait_code, _ = active_runner.member_wait(
+                            str(review_member["name"]),
+                            repo=cfg.repo,
+                            task=cfg.task,
+                        )
+                        if recheck_wait_code != 0:
+                            break
+                        recheck_code, recheck_out = _call_member_settle(
+                            active_runner,
+                            str(review_member["name"]),
+                            rev_out,
+                            None,
+                        )
+                        if recheck_code != 0:
+                            break
+                        recheck_parsed = parse_settle_stdout(recheck_out)
+                        if recheck_parsed["finished"] and recheck_parsed["format"] != "screen":
+                            new_text = rev_out.read_text(encoding="utf-8") if rev_out.is_file() else ""
+                            if new_text and new_text != rev_text:
+                                rev_text = new_text
+                                parsed_rev = parse_review_result(rev_text)
+                                break
+
                 reasons_text = "；".join(parsed_rev["escalation_reasons"]) or "评审要求升级架构师/澄清"
-                cumulative_review_rounds = record_review_budget_round(
+                # 仅首轮消费本次裁定解锁，避免同一轮次内重复落账解锁记录
+                round_arch_ruling = arch_ruling_path if round_no == 1 else None
+                round_arch_sha = arch_ruling_sha256 if round_no == 1 else ""
+                round_user_ruling = user_ruling_url if round_no == 1 else ""
+                cumulative_review_rounds, consecutive_rejects = record_review_budget_round(
                     cfg.repo,
                     cfg.task,
                     cfg.worktree,
@@ -1545,15 +1774,16 @@ def run_loop(cfg: LoopConfig, runner: Optional[LoopRunner] = None) -> LoopResult
                     escalate=bool(parsed_rev["escalate"]),
                     escalation_reason=reasons_text if parsed_rev["escalate"] else "",
                     review_report=rev_out,
-                    arch_ruling_path=arch_ruling_path,
-                    arch_ruling_sha256=arch_ruling_sha256,
+                    arch_ruling_path=round_arch_ruling,
+                    arch_ruling_sha256=round_arch_sha,
+                    user_ruling_url=round_user_ruling,
                 )
                 if parsed_rev["escalate"]:
                     return finalize(
                         EXIT_ESCALATE,
                         "escalate",
                         "review_requested_arch_escalation",
-                        f"第 {round_no} 轮评审触发升级（{reasons_text}），请调度者请 arch 裁决并以 --arch-ruling <裁定文件> 解锁唯一 1 轮封闭核验；详见 {rev_out}",
+                        f"第 {round_no} 轮评审触发升级（{reasons_text}），请调度者请 arch 裁决并传 --arch-ruling <裁定文件>（或用户拍板传 --user-ruling <评论链接>）解锁；详见 {rev_out}",
                     )
 
                 if parsed_rev["verdict"] == "pass":
@@ -1580,7 +1810,7 @@ def run_loop(cfg: LoopConfig, runner: Optional[LoopRunner] = None) -> LoopResult
                         EXIT_ESCALATE,
                         "escalate",
                         "review_verdict_unclear",
-                        f"第 {round_no} 轮评审未输出明确结论行（常规评审通过 / 常规评审需修改），请调度者人工查看 {rev_out}",
+                        f"第 {round_no} 轮评审未输出明确结论行（已复检，本次未扣连续打回次数），请调度者核对 {rev_out}",
                     )
 
                 if round_no >= effective_max_review_rounds:
@@ -1589,15 +1819,15 @@ def run_loop(cfg: LoopConfig, runner: Optional[LoopRunner] = None) -> LoopResult
                             EXIT_ESCALATE,
                             "escalate",
                             "max_review_rounds_reached",
-                            f"按架构师裁定（{arch_ruling_path}）执行的最终封闭核验仍未通过（累计已审 {cumulative_review_rounds} 轮），"
-                            f"禁止继续自动重跑，请调度者人工核查或打包取舍问用户；末轮评审见 {rev_out}",
+                            f"按架构师裁定（{arch_ruling_path}）执行的封闭核验仍未通过（连续打回 {consecutive_rejects} 轮），"
+                            f"请调度者人工核查、请 arch 出新裁定或打包取舍问用户；末轮评审见 {rev_out}",
                         )
                     return finalize(
                         EXIT_ESCALATE,
                         "escalate",
                         "max_review_rounds_reached",
-                        f"dev 与 code-review 累计经 {cumulative_review_rounds} 轮仍未收敛（已达硬上限），"
-                        f"请调度者升级 arch 落盘唯一最终裁定文件并以 --arch-ruling <裁定文件> 解锁唯一 1 轮封闭核验；末轮评审见 {rev_out}",
+                        f"dev 与 code-review 连续打回 {consecutive_rejects} 轮仍未收敛（已触发熔断），"
+                        f"请调度者请 arch 落盘裁定并传 --arch-ruling，或请用户拍板传 --user-ruling <评论链接> 解锁；末轮评审见 {rev_out}",
                     )
 
                 # 打回同一个 dev 单趟闭环修改
@@ -1714,8 +1944,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-lint-retries", type=int, default=DEFAULT_MAX_LINT_RETRIES, help="semantic-lint 严重项自动返修次数上限，默认 2")
     parser.add_argument("--max-review-rounds", type=int, default=DEFAULT_MAX_REVIEW_ROUNDS, help="代码评审最大轮次（含首审与复审），默认 2")
     parser.add_argument("--max-wait-chunks", type=int, default=DEFAULT_MAX_WAIT_CHUNKS, help="单回合最多连续等待几个 10 分钟窗口，默认 6（60 分钟）")
-    parser.add_argument("--stage-tag", help="可选产物子目录标签（默认按工作树目录与开发角色自动隔离；更换标签不会重置累计评审轮数）")
-    parser.add_argument("--arch-ruling", help="arch 最终裁定落盘文件路径（满 2 轮或触发架构师升级后，用于解锁唯一 1 轮按裁定封闭核验）")
+    parser.add_argument("--stage-tag", help="可选产物子目录标签（默认按工作树目录与开发角色自动隔离；更换标签不会重置连续打回熔断）")
+    parser.add_argument("--arch-ruling", help="arch 裁定落盘文件路径（连续打回满 2 轮或触发架构师升级后，用于解锁按裁定封闭核验）")
+    parser.add_argument("--user-ruling", help="用户拍板 GitLab 评论/议题链接（产品取舍由用户拍板后解锁连续打回熔断）")
     parser.add_argument("--require-test-evidence", action="store_true", help="要求 dev 与评审按 test-first-evidence 核对先红后绿留证")
     parser.add_argument("--release-mode", default="auto", choices=("auto", "standard", "shared", "independent"), help="发布模式提示（默认 auto 自动识别一起上线子单）")
     parser.add_argument("--json", action="store_true", help="输出结构化 JSON 摘要")
@@ -1756,6 +1987,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         require_test_evidence=bool(opts.require_test_evidence),
         release_mode=str(opts.release_mode),
         arch_ruling_file=str(Path(opts.arch_ruling).expanduser().resolve()) if opts.arch_ruling else None,
+        user_ruling_url=(opts.user_ruling or "").strip() or None,
     )
     res = run_loop(cfg)
     if opts.json:

@@ -133,10 +133,19 @@ def open_origin_tasks(repo: str) -> frozenset[str]:
     )
 
 
+def latest_rows(repo: str) -> list[IndexRow]:
+    """每个任务标识只保留 INDEX 中最后一行（最新负责人与当前状态），避免被接手的历史旧行残留为僵尸活跃行。"""
+    latest: dict[str, IndexRow] = {}
+    for row in read_index(repo):
+        latest.pop(row.task, None)
+        latest[row.task] = row
+    return list(latest.values())
+
+
 def active_rows(repo: str) -> list[IndexRow]:
-    """仍占用调度者的任务：INDEX 未收尾，或发起 issue 还没被用户关闭（即使调度者已写 done）。"""
+    """仍占用调度者的任务：按各任务最新一行判断，INDEX 未收尾，或发起 issue 还没被用户关闭（即使调度者已写 done）。"""
     bound = open_origin_tasks(repo)
-    return [row for row in read_index(repo) if row.open or row.task in bound]
+    return [row for row in latest_rows(repo) if row.open or row.task in bound]
 
 
 @dataclass
@@ -308,8 +317,9 @@ def reused_elsewhere(repo: str, url: str, owner: IndexRow, index: Sequence[Index
     others = [row for row in rows if row.scheduler == owner.scheduler and row.task != owner.task]
     if not others:
         return False
-    position = index.index(owner)
-    if any(index.index(row) < position for row in others):
+    last_pos = {row.task: i for i, row in enumerate(index)}
+    position = last_pos[owner.task]
+    if any(last_pos[row.task] < position for row in others):
         return False
     return not any(state_mentions(repo, row, url) for row in others)
 
@@ -320,7 +330,8 @@ def owner_of(url: str, repo: str, agents: Sequence[Mapping[str, Any]]) -> dict[s
     1. 该 issue 本身就是 INDEX 里的任务（发起 issue）：只认这一行，不管是否收尾，评论总是回到原任务。
        已收尾就不去别的任务 STATE 里找；别的任务可能顺带提到这个号（2026-10-22 #380 重开后的评论
        就因此误投给了 #381 的调度者）。
-    2. 否则在未收尾任务的 STATE.md 里找该 issue（协议要求 STATE 记录交付中创建的每个 issue）。
+    2. 否则在未收尾任务的 STATE.md 里找该 issue（协议要求 STATE 记录交付中创建的每个 issue），
+       按最新活跃任务优先倒序查找。
     原调度者已退出，或收尾后被复用去做无关任务时，pane 为 null：调用方走入口，由空闲调度者按 STATE 接续，
     不把消息塞进别的任务的会话。原调度者手上的未收尾任务若是同一批交付的兄弟任务，仍投给它（见 reused_elsewhere）。
     """
@@ -330,7 +341,7 @@ def owner_of(url: str, repo: str, agents: Sequence[Mapping[str, Any]]) -> dict[s
     # 同一任务被接手时会追加新行（新调度者），取最后一行才是现在的负责人。
     owner = next((row for row in reversed(index) if row.task == task), None)
     if owner is None:
-        owner = next((row for row in rows if state_mentions(repo, row, url)), None)
+        owner = next((row for row in reversed(rows) if state_mentions(repo, row, url)), None)
     if owner is None:
         return {"task": None, "pane": None, "live_pane": None, "scheduler": None, "status": None}
     busy_elsewhere = owner not in rows and reused_elsewhere(repo, url, owner, index, rows)

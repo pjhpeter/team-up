@@ -694,6 +694,18 @@ class WrapupTest(Case):
         self.assertEqual(code2, 0, out2)
         self.assertIn("w1:pS", json.loads(claims_file.read_text(encoding="utf-8")))
 
+        # 若该兄弟任务已被其他调度者接手并收尾，历史旧行不再阻塞占座释放
+        index_path.write_text(
+            INDEX
+            + f"| `proj-49` | 兄弟任务 | `{SCHED}` / `w1:pS` | in-progress |\n"
+            + "| `proj-49` | 兄弟任务 | `delivery-scheduler-w1-pother` / `w1:pOTHER` | closed |\n",
+            encoding="utf-8",
+        )
+        claims_file.write_text(json.dumps({"w1:pS": WR.time.time() - 5}), encoding="utf-8")
+        code3, out3 = self.run_wrapup(FakeHerdr([agent(SCHED, "w1:pS")]))
+        self.assertEqual(code3, 0, out3)
+        self.assertNotIn("w1:pS", json.loads(claims_file.read_text(encoding="utf-8")))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -780,9 +780,10 @@ class Inbox:
             for agent in agents
             if str(agent.get("name") or "").startswith("delivery-scheduler-") and agent.get("cwd")
         }
+        latest_fn = getattr(fs, "latest_rows", None) or fs.read_index
         for repo_path in repo_paths:
             real_repo = os.path.realpath(repo_path)
-            for row in fs.read_index(repo_path):
+            for row in latest_fn(repo_path):
                 if row.scheduler:
                     latest_by_repo_sched[(real_repo, row.scheduler)] = row
 
@@ -1135,13 +1136,31 @@ class Inbox:
 
     # ---- 投递 ----
 
+    def _expected_task_id(self, url: str) -> str | None:
+        task_id_for = getattr(find_scheduler_module(), "task_id_for", None)
+        if callable(task_id_for):
+            tid = task_id_for(url)
+            if tid:
+                return str(tid)
+        origin = self.state["origins"].get(url)
+        return default_task_id(origin) if isinstance(origin, Mapping) else None
+
     def deliver(self, repo: str, url: str, text: str, mode: str = CHAT) -> str | None:
         """发给负责该 issue 的调度者；没有在线负责人时把消息作为需求走入口（按 mode 决定对话还是交付）。
+
+        已是独立发起 issue（在 `origins` 中，含刚收到 `/go` 登记的新单和拆单子单）时，只认本 issue 自身任务行，
+        忽略其他任务 STATE.md 顺带提及返回的归属，避免被误塞进来源任务会话或卡进对方冷却锁；
+        非发起 issue 命中离线借用归属走入口时，同样改用本 issue URL 作冷却键，避免同源多单互锁。
 
         返回给用户的回执（None 表示没送出，下一轮重试）。调度者在一个回合里时消息要排队到回合结束，
         可能几分钟才回复；回执只确认消息转交，不代表已执行或完成。
         """
         task, pane = self.owner(repo, url)
+        expected_task = self._expected_task_id(url)
+        borrowed_owner = bool(task and expected_task and task != expected_task)
+        if borrowed_owner and url in self.state["origins"]:
+            task, pane = None, None
+            borrowed_owner = False
         if pane:
             if not self.prompt(pane, text):
                 return None
@@ -1149,7 +1168,8 @@ class Inbox:
             self.promote_watched_active(url)
             save_state(self.state)
             return f"已收到，已转交目标 issue {url} 的消息，等待调度者回复。"
-        if not self.launch(repo, self.entry_task(text, mode), task or url, url):
+        launch_key = url if borrowed_owner else (task or url)
+        if not self.launch(repo, self.entry_task(text, mode), launch_key, url):
             return None
         if self.promote_watched_active(url):
             save_state(self.state)

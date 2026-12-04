@@ -925,6 +925,78 @@ class InboxTests(unittest.TestCase):
         self.assertEqual(inbox.state["origins"][other]["initiator"], "pengjh")
         self.assertFalse(world.launched[0].startswith(INBOX.CHAT_TAG))
 
+    def test_concurrent_go_on_sibling_issues_mentioned_in_source_state_launch_independently(self) -> None:
+        # 2026-12-04 #573/#574 回归：来源任务 #309 的 STATE.md 同时提及拆出的 #573 和 #574，
+        # 不管 #309 调度者在线还是离线，两张新单同时发 /go 都必须各自独立拉起，
+        # 绝不塞进 #309 会话，也不共享 frontend-web-v1-309 的 600s 启动冷却锁。
+        u573 = "https://git.example/frontend/web-v1/-/issues/573"
+        u574 = "https://git.example/frontend/web-v1/-/issues/574"
+        for borrowed_pane in (None, "w18:pVX"):
+            with self.subTest(borrowed_pane=borrowed_pane):
+                t573 = todo("mentioned", url=f"{u573}#note_6", todo_id=1)
+                t573["target"]["iid"] = 573
+                t574 = todo("mentioned", url=f"{u574}#note_7", todo_id=2)
+                t574["target"]["iid"] = 574
+                world = FakeWorld(
+                    [t573, t574],
+                    notes=[note(6, body="@pjhagent /go"), note(7, body="@pjhagent /go")],
+                    owners={
+                        u573: ("frontend-web-v1-309", borrowed_pane),
+                        u574: ("frontend-web-v1-309", borrowed_pane),
+                    },
+                )
+                inbox = make(world)
+                inbox.poll()
+                self.assertEqual(world.prompts, [])
+                self.assertEqual(len(world.launched), 2)
+                self.assertIn(u573, inbox.state["origins"])
+                self.assertIn(u574, inbox.state["origins"])
+                self.assertEqual(inbox.state["origins"][u573]["mode"], INBOX.DELIVER)
+                self.assertEqual(inbox.state["origins"][u574]["mode"], INBOX.DELIVER)
+                self.assertIn(u573, inbox.state["launched_at"])
+                self.assertIn(u574, inbox.state["launched_at"])
+                self.assertNotIn("frontend-web-v1-309", inbox.state["launched_at"])
+
+    def test_borrowed_offline_owner_chat_mentions_do_not_share_cooldown(self) -> None:
+        # 非发起 issue 的普通 @ 提及若通过 STATE.md 命中同一个离线任务，走入口冷却键应按各自 URL 隔离。
+        u573 = "https://git.example/frontend/web-v1/-/issues/573"
+        u574 = "https://git.example/frontend/web-v1/-/issues/574"
+        t573 = todo("mentioned", url=f"{u573}#note_6", todo_id=1)
+        t573["target"]["iid"] = 573
+        t574 = todo("mentioned", url=f"{u574}#note_7", todo_id=2)
+        t574["target"]["iid"] = 574
+        world = FakeWorld(
+            [t573, t574],
+            notes=[note(6, body="@pjhagent 看下"), note(7, body="@pjhagent 看下")],
+            owners={
+                u573: ("frontend-web-v1-309", None),
+                u574: ("frontend-web-v1-309", None),
+            },
+        )
+        inbox = make(world)
+        inbox.poll()
+        self.assertEqual(len(world.launched), 2)
+        self.assertIn(u573, inbox.state["launched_at"])
+        self.assertIn(u574, inbox.state["launched_at"])
+        self.assertNotIn("frontend-web-v1-309", inbox.state["launched_at"])
+
+    def test_go_on_issue_with_own_live_chat_scheduler_still_prompts_it(self) -> None:
+        # 同一 issue 先对话模式分析、已有自身任务行且调度者在线时，/go 仍直接转交该在线调度者。
+        other = "https://git.example/frontend/web-v1/-/issues/99"
+        t99 = todo("mentioned", url=f"{other}#note_6")
+        t99["target"]["iid"] = 99
+        world = FakeWorld(
+            [t99],
+            notes=[note(6, body="@pjhagent /go")],
+            owners={other: ("frontend-web-v1-99", "w18:p99")},
+        )
+        inbox = make(world)
+        inbox.poll()
+        self.assertEqual(len(world.prompts), 1)
+        self.assertEqual(world.prompt_panes, ["w18:p99"])
+        self.assertEqual(world.launched, [])
+        self.assertEqual(inbox.state["origins"][other]["mode"], INBOX.DELIVER)
+
     def test_go_while_already_delivering_only_forwards_extra(self) -> None:
         world = FakeWorld([], notes=[note(6) | {"body": "/go"}])
         state = self.origin_state()  # 旧记录没有 mode：按交付处理
@@ -3303,6 +3375,43 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         )
         self.assertEqual(set(closed_panes), {"w18:p1", "w18:p3", "w18:p4"})
         self.assertIn("w18:p5", state_keep["scheduler_sessions"])
+
+    def test_reap_idle_schedulers_ignores_superseded_open_row(self) -> None:
+        """被其他调度者接手并收尾的任务，其历史旧行仍写 in-progress 时，不再阻碍原调度者自动回收。"""
+        index_dir = self.repo / ".hwf" / "tmp"
+        index_dir.mkdir(parents=True, exist_ok=True)
+        (index_dir / "INDEX.md").write_text(
+            "# 调度登记\n\n"
+            "| 任务标识 | 需求摘要 | 调度者 | 状态 |\n"
+            "| --- | --- | --- | --- |\n"
+            "| `frontend-web-v1-309` | #309 旧 | `delivery-scheduler-w18-pa` / `w18:pA` | in-progress |\n"
+            "| `frontend-web-v1-309` | #309 新 | `delivery-scheduler-w18-pb` / `w18:pB` | done |\n",
+            encoding="utf-8",
+        )
+        agents = [
+            {"name": "delivery-scheduler-w18-pa", "pane_id": "w18:pA", "workspace_id": "w18",
+             "tab_id": "w18:tA", "cwd": str(self.repo), "agent_status": "idle"},
+        ]
+        panes = [
+            {"pane_id": "w18:pA", "workspace_id": "w18", "tab_id": "w18:tA"},
+            {"pane_id": "w18:p0", "workspace_id": "w18", "tab_id": "w18:t0"},
+        ]
+        closed_panes: list[str] = []
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["herdr", "agent", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"agents": agents}}), "")
+            if cmd[:3] == ["herdr", "pane", "list"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"panes": panes}}), "")
+            if cmd[:3] == ["herdr", "pane", "close"]:
+                closed_panes.append(cmd[3])
+                return subprocess.CompletedProcess(cmd, 0, "{}", "")
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+        inbox = INBOX.Inbox(CONFIG, {}, run=fake_run, jev=None)
+        inbox.now = lambda: 1000.0
+        self.assertEqual(inbox.reap_idle_schedulers(), ["delivery-scheduler-w18-pa"])
+        self.assertEqual(closed_panes, ["w18:pA"])
 
     def test_reap_idle_schedulers_respects_claims_and_last_workspace_pane(self) -> None:
         """占座期内的 pane 与 workspace 最后一个 pane 即使对应已完工子单也绝不关闭。"""

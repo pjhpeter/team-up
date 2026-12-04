@@ -398,6 +398,33 @@ class OwnerTests(CleanRepo):
         write_index([("frontend-web-v1-8", "delivery-scheduler-w9-p9", "held")])
         self.assertEqual(self.owner(8), {"task": "frontend-web-v1-8", "pane": None})
 
+    def test_active_rows_ignores_superseded_stale_open_row(self) -> None:
+        # 2026-12-04 #573/#574 回归：同一任务接手后追加了新行且已收尾，历史旧行仍写 in-progress 时，
+        # active_rows 不应把它当成僵尸活跃行，也不应误判旧调度者仍在忙或命中旧任务的 STATE.md。
+        write_index([
+            ("frontend-web-v1-309", "delivery-scheduler-w16-pd", "in-progress（历史旧行）"),
+            ("frontend-web-v1-309", "delivery-scheduler-w18-pvx", "done（已盘点拆单 #573/#574）"),
+        ], states={"frontend-web-v1-309": "新建需求单：#573、#574"})
+        self.assertEqual(DISCOVERY.active_rows(ROOT), [])
+        self.assertEqual(self.owner(574, [candidate(name="delivery-scheduler-w16-pd", pane_id="w16:pD")]),
+                         {"task": None, "pane": None})
+        rc, out, _, _ = run_cli(fake_herdr([candidate(name="delivery-scheduler-w16-pd", pane_id="w16:pD")]))
+        self.assertEqual((rc, out), (0, "w16:pD"))
+
+    def test_state_mentions_prefers_latest_active_row(self) -> None:
+        write_index([
+            ("frontend-web-v1-309", "delivery-scheduler-w18-p1", "in-progress"),
+            ("frontend-web-v1-500", "delivery-scheduler-w18-p2", "in-progress"),
+        ], states={
+            "frontend-web-v1-309": "早期提及 #574",
+            "frontend-web-v1-500": "最新拆分 #574",
+        })
+        agents = [
+            candidate(name="delivery-scheduler-w18-p1", pane_id="w18:p1"),
+            candidate(name="delivery-scheduler-w18-p2", pane_id="w18:p2"),
+        ]
+        self.assertEqual(self.owner(574, agents), {"task": "frontend-web-v1-500", "pane": "w18:p2"})
+
 class FailClosedTests(CleanRepo):
     def assert_failed(self, rc: int, out: str) -> None:
         self.assertEqual(rc, 1)

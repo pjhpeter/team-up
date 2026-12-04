@@ -909,7 +909,7 @@ def wrapup(opts: argparse.Namespace) -> int:
         problems.append(f"测试服务：{services.summary}")
 
     agents = herdr("agent", "list")["result"]["agents"]
-    siblings = [r for r in _FS.read_index(repo) if r.scheduler == scheduler and r.task != opts.task and r.open]
+    siblings = [r for r in _FS.latest_rows(repo) if r.scheduler == scheduler and r.task != opts.task and r.open]
     skip = {p for p in (os.environ.get("HERDR_PANE_ID"),) if p}
     skip |= {str(a.get("pane_id")) for a in agents if a.get("name") == scheduler}
     registry = _MS.read_registry()

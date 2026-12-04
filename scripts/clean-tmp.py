@@ -222,16 +222,13 @@ def _active_sets_for_repo(repo_path: str) -> tuple[set[str], set[str]]:
 def _closed_sets_for_repo(repo_path: str) -> tuple[set[str], set[str]]:
     """收集仓库 INDEX 中已明确关闭/收尾的任务标识与 issue 编号（排除同名在途任务）。"""
     try:
-        rows = DISCOVERY.read_index(repo_path)
+        latest = DISCOVERY.latest_rows(repo_path)
     except Exception:
         return set(), set()
     active_tasks, active_iids = _active_sets_for_repo(repo_path)
-    latest_by_task: dict[str, object] = {}
-    for row in rows:
-        latest_by_task[row.task] = row
     closed_tasks = {
-        task for task, row in latest_by_task.items()
-        if not row.open and task not in active_tasks
+        row.task for row in latest
+        if not row.open and row.task not in active_tasks
     }
     closed_iids = {
         m.group(1) for task in closed_tasks

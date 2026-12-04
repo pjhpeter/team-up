@@ -27,7 +27,7 @@ import re
 import subprocess
 import sys
 import time
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 from urllib.parse import quote
 
 HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
@@ -123,6 +123,7 @@ def _load(name: str, file: str) -> Any:
 
 
 _FS: Any = None
+_AL = _load("active_locks", "active_locks.py")
 _GP = _load("gitlab_projects", "gitlab_projects.py")
 _INTENT = _load("hwf_task_intent", "task_intent.py")
 _JC = _load("jev_client", "jev_client.py")
@@ -1054,8 +1055,16 @@ class Secretary:
             if not pane:
                 continue
             status = self.agent_status(pane)
-            busy_opt = self._query_busy_members(pane)
-            stalled, last_activity = self._eval_idle_stall(issue, owner, status, busy_opt, now, url=url)
+            agents_snapshot = self._list_agents_snapshot()
+            busy_opt = self._query_busy_members(pane, agents=agents_snapshot)
+            bg_work = (
+                self._scheduler_background_work(pane, owner=owner, now=now, agents=agents_snapshot)
+                if status in ("idle", "done") and not busy_opt
+                else None
+            )
+            stalled, last_activity = self._eval_idle_stall(
+                issue, owner, status, busy_opt, now, url=url, background_work=bg_work,
+            )
             if not stalled or issue.get("stall_alerted_activity") == last_activity:
                 continue
             pid = quote(issue["project"], safe="")
@@ -1312,9 +1321,10 @@ class Secretary:
         *,
         url: str = "",
         subtask_wait: Optional[Mapping[str, Any]] = None,
+        background_work: Optional[str] = None,
     ) -> tuple[bool, float]:
-        """判断进行中交付的调度者是否进入「空闲 + 0 活跃成员」静默空转，同时顺手刷新活跃时间戳。"""
-        if status == "working" or (busy is not None and len(busy) > 0):
+        """判断进行中交付的调度者是否进入「空闲 + 0 活跃成员 + 无后台任务」静默空转，同时顺手刷新活跃时间戳。"""
+        if status == "working" or (busy is not None and len(busy) > 0) or background_work:
             if isinstance(issue, dict):
                 issue["last_active_at"] = now
                 issue.pop("stall_alerted_activity", None)
@@ -1377,9 +1387,19 @@ class Secretary:
             )
             pane = owner.get("live_pane")
             if pane:
+                now_ts = self.bridge.now()
                 status = self.agent_status(pane)
-                parts.append(f"调度者{STATUS_TEXT.get(status, status)}")
-                busy_opt = self._query_busy_members(pane)
+                agents_snapshot = self._list_agents_snapshot()
+                busy_opt = self._query_busy_members(pane, agents=agents_snapshot)
+                bg_work = (
+                    self._scheduler_background_work(pane, owner=owner, now=now_ts, agents=agents_snapshot)
+                    if status in ("idle", "done")
+                    else None
+                )
+                if bg_work:
+                    parts.append(f"调度者{_AL.describe_background_work(bg_work)}")
+                else:
+                    parts.append(f"调度者{STATUS_TEXT.get(status, status)}")
                 busy = busy_opt or []
                 if busy:
                     parts.append(f"{'、'.join(busy)}正在干活")
@@ -1393,9 +1413,10 @@ class Secretary:
                         owner,
                         status,
                         busy_opt,
-                        self.bridge.now(),
+                        now_ts,
                         url=url,
                         subtask_wait=subtask_wait,
+                        background_work=bg_work,
                     )
                     if stalled:
                         alerts.append(f"进行中但调度者空闲且无活跃成员，已超过 {STALL_ALERT_S // 60} 分钟没有动静")
@@ -1479,12 +1500,70 @@ class Secretary:
         except Exception:
             return "unknown"
 
-    def _query_busy_members(self, scheduler_pane: str) -> Optional[list[str]]:
-        """查询调度者名下正在干活的成员角色；herdr 不可用或登记簿损坏时返回 None，无登记簿视为空列表。"""
+    def _list_agents_snapshot(self) -> Optional[list[dict[str, Any]]]:
+        """获取一次 Herdr 在线 agent 清单，供单轮巡检复用，避免重复调用。"""
         try:
-            agents = {a.get("pane_id"): a for a in json.loads(self.bridge.sh(["herdr", "agent", "list"]))["result"]["agents"]}
+            items = json.loads(self.bridge.sh(["herdr", "agent", "list"]))["result"]["agents"]
+            return [a for a in items if isinstance(a, dict)] if isinstance(items, list) else None
         except Exception:
             return None
+
+    def _read_pane_screen(self, pane: str) -> str:
+        """读取窗格底部输出，用于识别 agy 返回提示符后仍在运行的后台任务托盘。"""
+        try:
+            raw = self.bridge.sh(["herdr", "agent", "read", pane, "--lines", "24"])
+            return _AL.extract_herdr_read_text(raw)
+        except Exception:
+            return ""
+
+    def _read_ps_output(self) -> str:
+        """经由 bridge.sh 读取进程表，保证单测完全隔离本机宿主进程。"""
+        try:
+            return self.bridge.sh(["ps", "-axo", "pid,command"])
+        except Exception:
+            return ""
+
+    def _scheduler_background_work(
+        self,
+        pane: str,
+        *,
+        owner: Mapping[str, Any],
+        now: float,
+        agents: Optional[Sequence[Mapping[str, Any]]] = None,
+    ) -> Optional[str]:
+        """检查 Herdr 报 idle/done 的调度者是否实际正在跑后台等待或 agy 后台任务。"""
+        sched_name = str(owner.get("scheduler") or "")
+        agent_kind = ""
+        if agents:
+            for item in agents:
+                if str(item.get("pane_id") or "") == pane:
+                    if not sched_name:
+                        sched_name = str(item.get("name") or "")
+                    agent_kind = str(item.get("agent") or item.get("kind") or "")
+                    break
+        return _AL.blocking_reason(
+            sched_name,
+            pane,
+            agents=agents,
+            task=str(owner.get("task") or ""),
+            now=now,
+            ps_reader=self._read_ps_output,
+            state_root=self.home / "state",
+            screen_reader=self._read_pane_screen,
+            agent_kind=agent_kind,
+        )
+
+    def _query_busy_members(
+        self,
+        scheduler_pane: str,
+        *,
+        agents: Optional[Sequence[Mapping[str, Any]]] = None,
+    ) -> Optional[list[str]]:
+        """查询调度者名下正在干活的成员角色；herdr 不可用或登记簿损坏时返回 None，无登记簿视为空列表。"""
+        agent_list = list(agents) if agents is not None else self._list_agents_snapshot()
+        if agent_list is None:
+            return None
+        agents_by_pane = {a.get("pane_id"): a for a in agent_list}
         members_file = self.home / "state" / "members.json"
         if not members_file.exists():
             return []
@@ -1492,11 +1571,11 @@ class Secretary:
             members = json.loads(members_file.read_text())
         except Exception:
             return None
-        name = (agents.get(scheduler_pane) or {}).get("name")
+        name = (agents_by_pane.get(scheduler_pane) or {}).get("name")
         if not name:
             return []
         roles = {ROLE_TEXT.get(m.get("profile", ""), m.get("profile", "")) for p, m in members.items()
-                 if m.get("scheduler") == name and (agents.get(p) or {}).get("agent_status") == "working"}
+                 if m.get("scheduler") == name and (agents_by_pane.get(p) or {}).get("agent_status") == "working"}
         return sorted(r for r in roles if r)
 
     def busy_members(self, scheduler_pane: str) -> list[str]:

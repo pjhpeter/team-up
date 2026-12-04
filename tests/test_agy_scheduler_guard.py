@@ -257,6 +257,25 @@ class ResetAndStartSchedulerAgyTests(unittest.TestCase):
                 self.assertIn("recent member-wait exit", str(ctx2.exception))
                 mock_run.assert_not_called()
 
+            # 3. 无活跃锁文件，但 agy 底部托盘仍在运行后台命令（如历史启动的 wait-pipeline.py）-> 仍拒绝 /clear
+            tray_screen = (
+                "──────────────────────────────────────────────────────────────────────────\n"
+                ">\n"
+                "──────────────────────────────────────────────────────────────────────────\n"
+                "  ● [18:55:03] python3 ~/.hwf/scripts/wait-pipeline.py --repo /... running\n"
+                "──────────────────────────────────────────────────────────────────────────\n"
+                "? for shortcuts                      accept-edits · Gemini 4 Neon · medium\n"
+            )
+            state_dir_tray = Path(tmp) / "state-tray"
+            with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir_tray)}), \
+                 patch.object(RESET, "agent", return_value=fake_agent), \
+                 patch.object(RESET, "screen_text", return_value=tray_screen), \
+                 patch.object(RESET.subprocess, "run") as mock_run_tray:
+                with self.assertRaises(RuntimeError) as ctx3:
+                    RESET.reset("w18:pKQ")
+                self.assertIn("active agy background task", str(ctx3.exception))
+                mock_run_tray.assert_not_called()
+
     def test_start_scheduler_injects_trusted_workspaces_for_agy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "my-repo"

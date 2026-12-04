@@ -3055,7 +3055,44 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
             now_box[0] += INBOX.AL.WAKEUP_COOLDOWN_S + 2.0
             self.assertEqual(inbox.auto_clear_long_schedulers(), ["delivery-scheduler-w1-p1"])
 
-        # 7. 热重载监视列表包含 active_locks.py
+        # 7. wait-pipeline 活跃锁或 agy 底部后台任务托盘同样阻塞自动清脑，防止流水线等待期间误发 /clear
+        executed.clear()
+        state["scheduler_sessions"]["w1:p1"]["turns"] = 12
+        state["scheduler_sessions"]["w1:p1"]["needs_real_activity"] = False
+        with patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p1"}):
+            with INBOX.AL.ActiveWorkGuard(kind="wait-pipeline", target="develop@75867adb", task=task):
+                self.assertEqual(inbox.auto_clear_long_schedulers(), [])
+        now_box[0] = INBOX.time.time() + INBOX.AL.WAKEUP_COOLDOWN_S + 2.0
+
+        agy_running_screen = (
+            "──────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────\n"
+            "  ● [18:55:03] python3 ~/.hwf/scripts/wait-pipeline.py --repo /... running\n"
+            "──────────────────────────────────────────────────────────────────────────\n"
+            "? for shortcuts                      accept-edits · Gemini 4 Neon · medium\n"
+        )
+        orig_fake_run = fake_run
+
+        def fake_run_with_tray(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:3] == ["herdr", "agent", "read"]:
+                return subprocess.CompletedProcess(cmd, 0, agy_running_screen, "")
+            return orig_fake_run(cmd, **kw)
+
+        inbox.run = fake_run_with_tray
+        self.assertEqual(inbox.auto_clear_long_schedulers(), [])
+        inbox.run = orig_fake_run
+
+        # 8. /status 在调度者后台等待流水线时展示「正在后台等待流水线」而非「空闲」
+        status_world = FakeWorld([todo("mentioned", url=f"{URL}#note_6")], notes=[note(6, body="/status")])
+        status_world.agent_status = "idle"
+        status_world.screen = agy_running_screen
+        make(status_world).poll()
+        self.assertEqual(len(status_world.comments), 1)
+        self.assertIn("正在后台等待流水线", status_world.comments[0])
+        self.assertNotIn("空闲", status_world.comments[0])
+
+        # 9. 热重载监视列表包含 active_locks.py
         self.assertIn("active_locks.py", {p.name for p in INBOX.watched_scripts()})
 
     def test_split_plan_registry_progress_file_string_acceptance_and_prompt_contract(self) -> None:

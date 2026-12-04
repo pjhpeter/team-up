@@ -32,6 +32,8 @@ class World(TFB.World):
         self.owner = {"task": "frontend-web-v1-7", "live_pane": "w1:p1", "status": "in-progress"}
         self.agent_status = "working"
         self.agents: list[dict] = []
+        self.pane_screens: dict[str, str] = {}
+        self.ps_output = ""
         self.send_failures = 0  # 接下来几次往私聊发消息返回失败
         self.omp_out = ""
         self.omp_cmds: list[list[str]] = []
@@ -49,6 +51,10 @@ class World(TFB.World):
             return ok({"result": {"agents": self.agents}})
         if cmd[:3] == ["herdr", "agent", "get"]:
             return ok({"result": {"agent": {"agent_status": self.agent_status}}})
+        if cmd[:3] == ["herdr", "agent", "read"]:
+            return subprocess.CompletedProcess(cmd, 0, self.pane_screens.get(cmd[3], ""), "")
+        if cmd[0] == "ps":
+            return subprocess.CompletedProcess(cmd, 0, self.ps_output, "")
         if cmd[0] == "omp":
             self.omp_cmds.append(cmd)
         if cmd[0] == "omp" and self.omp_out:
@@ -1894,6 +1900,86 @@ class SecretaryTest(unittest.TestCase):
         self.sec._drop_issue(work_item_url)
         self.assertNotIn(closed_url, self.state["secretary"]["issues"])
         self.assertNotIn(work_item_url, self.state["secretary"]["followed"])
+
+    def test_agy_background_task_and_wait_pipeline_lock_prevent_false_stall_alert(self) -> None:
+        import os
+
+        state_file = self.home / "repo/.hwf/tmp/frontend-web-v1-7/STATE.md"
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(
+            "# #7\n\n<!-- hwf:top 本段只由 task-record.py 改 -->\n"
+            "- 当前阶段：等待部署流水线\n- 待用户事项：无\n<!-- /hwf:top -->\n",
+            encoding="utf-8",
+        )
+        os.utime(state_file, (self.now, self.now))
+
+        self.w.agent_status = "idle"
+        self.w.agents = [{
+            "pane_id": "w1:p1",
+            "name": "delivery-scheduler-w1-p1",
+            "agent": "agy",
+            "agent_status": "idle",
+        }]
+        self.w.pane_screens["w1:p1"] = (
+            "  已在后台挂起 wait-pipeline.py 等待波次 1 develop 部署流水线跑完。\n\n"
+            "──────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────\n"
+            "  ● [18:55:03] python3 ~/.hwf/scripts/wait-pipeline.py --repo /... running\n"
+            "──────────────────────────────────────────────────────────────────────────\n"
+            "? for shortcuts                      accept-edits · Gemini 4 Neon · medium\n"
+        )
+
+        # 1. agy 在后台跑 wait-pipeline.py 超过 20 分钟：绝不误报空转，且巡检明确标明后台等待流水线
+        self.now += 20 * 60
+        self.assertEqual(self.sec.check_idle_stalls(force=True), [])
+        patrol_wait = self.sec.patrol(force=True)
+        self.assertIsNotNone(patrol_wait)
+        self.assertIn("调度者正在后台等待流水线", patrol_wait)
+        self.assertNotIn("调度者空闲", patrol_wait)
+        self.assertNotIn("进行中但调度者空闲且无活跃成员", patrol_wait)
+
+        # 2. agy 跑任意其他后台命令（如 pnpm build）：同样免误报，巡检展示后台执行命令
+        self.w.pane_screens["w1:p1"] = (
+            "──────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────\n"
+            "  ● [19:10:00] pnpm build --filter web running\n"
+            "──────────────────────────────────────────────────────────────────────────\n"
+            "? for shortcuts                      accept-edits · Gemini 4 Neon · medium\n"
+        )
+        self.now += 20 * 60
+        self.assertEqual(self.sec.check_idle_stalls(force=True), [])
+        patrol_cmd = self.sec.patrol(force=True)
+        self.assertIsNotNone(patrol_cmd)
+        self.assertIn("调度者正在后台执行命令", patrol_cmd)
+        self.assertNotIn("进行中但调度者空闲且无活跃成员", patrol_cmd)
+
+        # 3. 后台任务结束且托盘清空：静默计时从刚结束时重新起算（10 分钟不报，16 分钟才报真离线空转）
+        self.w.pane_screens["w1:p1"] = (
+            "──────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────\n"
+            "? for shortcuts                      accept-edits · Gemini 4 Neon · medium\n"
+        )
+        self.now += 10 * 60
+        self.assertEqual(self.sec.check_idle_stalls(force=True), [])
+        self.now += 6 * 60
+        alerts = self.sec.check_idle_stalls(force=True)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("调度者疑似空转", alerts[0])
+
+        # 4. 活跃锁（ActiveWorkGuard kind=wait-pipeline）同样生效，无需依赖屏幕托盘
+        self.state["secretary"]["issues"][URL7].pop("stall_alerted_activity", None)
+        with unittest.mock.patch.dict(os.environ, {"HWF_STATE_DIR": str(self.home / "state"), "HERDR_PANE_ID": "w1:p1"}):
+            with SEC._AL.ActiveWorkGuard(kind="wait-pipeline", target="develop@75867adb", task="frontend-web-v1-7"):
+                self.now += 20 * 60
+                self.assertEqual(self.sec.check_idle_stalls(force=True), [])
+                patrol_lock = self.sec.patrol(force=True)
+                self.assertIn("调度者正在后台等待流水线", patrol_lock)
+
+        # 5. feishu-bridge 热重载监视列表包含 active_locks.py
+        self.assertIn("active_locks.py", {p.name for p in FB.watched_scripts()})
 
 
 if __name__ == "__main__":

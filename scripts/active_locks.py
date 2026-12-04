@@ -30,11 +30,30 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 WAKEUP_COOLDOWN_S = 20.0
-_TRACKED_WAIT_SCRIPTS = frozenset({"member-wait.py", "member-settle.py", "dev-review-loop.py"})
+_TRACKED_WAIT_SCRIPTS = frozenset({
+    "member-wait.py",
+    "member-settle.py",
+    "dev-review-loop.py",
+    "wait-pipeline.py",
+})
 _SAFE_RE = re.compile(r"[^A-Za-z0-9_.-]")
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_AGY_DIVIDER_RE = re.compile(r"^\s*[─━]{8,}\s*$")
+_AGY_PROMPT_RE = re.compile(r"^\s*[>❯](?:\s|$)")
+_AGY_FOOTER_CUE_RE = re.compile(
+    r"\?\s*for\s+shortcuts|\b(?:accept-edits|auto|plan)\b\s*·|·\s*[1-9]\d*\s+tasks?\b",
+    re.I,
+)
+_AGY_FOOTER_TASKS_RE = re.compile(r"·\s*([1-9]\d*)\s+tasks?\b", re.I)
+# agy 后台任务托盘位于 `>` 输入框底线与底部快捷键栏之间，单行格式如：
+#   ● [18:55:03] python3 ~/.hwf/scripts/wait-pipeline.py --repo /... running
+_AGY_RUNNING_TASK_RE = re.compile(
+    r"^\s*[●○◐◑◒◓◉•*\u2800-\u28FF]+\s+\[\d{2}:\d{2}:\d{2}\]\s+(?P<cmd>.+?)\s+running\s*$",
+    re.I,
+)
 
 
 def state_dir(state_root: Optional[Path] = None) -> Path:
@@ -302,31 +321,130 @@ def _extract_flag_value(tokens: Sequence[str], flag: str) -> str:
     return ""
 
 
+def extract_herdr_read_text(raw: str) -> str:
+    """兼容 `herdr agent read` 返回纯文本或 JSON 包装（result.text / result.content）。"""
+    if not raw:
+        return ""
+    stripped = raw.strip()
+    if stripped.startswith("{"):
+        try:
+            data = json.loads(stripped)
+            if isinstance(data, Mapping):
+                res = data.get("result")
+                if isinstance(res, Mapping):
+                    text_val = res.get("text") or res.get("content")
+                    if isinstance(text_val, str):
+                        return text_val
+        except ValueError:
+            pass
+    return raw
+
+
+def detect_agy_background_task(screen: str) -> Optional[str]:
+    """检测 agy 终端底部任务托盘或状态栏是否仍有运行中的后台任务。
+
+    Herdr 官方 agy.toml 在 agy 回到 `>` 提示符后一律报 idle，即使底部仍有
+    `● [HH:MM:SS] <cmd> running` 后台作业。此处只检查 `>` 输入框闭合分隔线之后
+    到状态栏之间的托盘区，避免对话正文引用同类文本时误判。
+    """
+    if not screen:
+        return None
+    cleaned = _ANSI_CSI_RE.sub("", screen).replace("\r\n", "\n").replace("\r", "\n")
+    lines = cleaned.splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines:
+        return None
+
+    # 从底部非空行定位 agy 状态栏（最多检查末 4 行以兼容窄屏折行）
+    footer_idx = -1
+    footer_fallback: Optional[str] = None
+    scan_floor = max(0, len(lines) - 4)
+    for idx in range(len(lines) - 1, scan_floor - 1, -1):
+        row = lines[idx]
+        if not row.strip():
+            continue
+        if _AGY_FOOTER_CUE_RE.search(row):
+            footer_idx = idx
+            m_tasks = _AGY_FOOTER_TASKS_RE.search(row)
+            if m_tasks:
+                count = int(m_tasks.group(1))
+                footer_fallback = f"{count} background task" + ("s" if count != 1 else "")
+            break
+    if footer_idx < 0:
+        return None
+
+    # 仅在状态栏上方末 24 行内查找 agy 底部输入框（由上下两条水平分隔线框住的 `>` 行）
+    window_start = max(0, footer_idx - 24)
+    prompt_idx = -1
+    for idx in range(footer_idx - 1, window_start, -1):
+        if _AGY_PROMPT_RE.match(lines[idx]) and _AGY_DIVIDER_RE.match(lines[idx - 1]):
+            prompt_idx = idx
+            break
+    if prompt_idx >= 0:
+        close_divider = -1
+        for idx in range(prompt_idx + 1, footer_idx):
+            if _AGY_DIVIDER_RE.match(lines[idx]):
+                close_divider = idx
+                break
+        if close_divider >= 0:
+            for row in lines[close_divider + 1 : footer_idx]:
+                if not row.strip() or _AGY_DIVIDER_RE.match(row):
+                    continue
+                m_run = _AGY_RUNNING_TASK_RE.match(row)
+                if m_run:
+                    cmd = " ".join(m_run.group("cmd").split())
+                    if len(cmd) > 80:
+                        cmd = cmd[:77] + "..."
+                    return cmd
+
+    return footer_fallback
+
+
+def describe_background_work(reason: str) -> str:
+    """将内部后台活跃原因映射为稳定的大白话状态文案（不含动态 PID/时间戳，避免巡检去重抖动）。"""
+    low = (reason or "").lower()
+    if "wait-pipeline" in low:
+        return "正在后台等待流水线"
+    if "dev-review-loop" in low:
+        return "正在后台运行开发评审闭环"
+    if "member-wait" in low or "member-settle" in low:
+        return "正在后台等待成员"
+    return "正在后台执行命令"
+
+
 def find_live_waiter_process(
     member_names: Sequence[str] | set[str],
     member_panes: Sequence[str] | set[str],
     *,
     task: str = "",
     ps_output: Optional[str] = None,
+    ps_reader: Optional[Callable[[], str]] = None,
 ) -> Optional[str]:
     """兜底扫描进程表，捕获未带锁文件但仍在等待该调度者成员或同任务的后台脚本。"""
     targets = {str(x) for x in member_names if x} | {str(x) for x in member_panes if x}
     if not targets and not task:
         return None
     if ps_output is None:
-        try:
-            res = subprocess.run(
-                ["ps", "-axo", "pid,command"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-            if res.returncode != 0:
+        if ps_reader is not None:
+            try:
+                ps_output = ps_reader() or ""
+            except Exception:
                 return None
-            ps_output = res.stdout
-        except (OSError, subprocess.SubprocessError):
-            return None
+        else:
+            try:
+                res = subprocess.run(
+                    ["ps", "-axo", "pid,command"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if res.returncode != 0:
+                    return None
+                ps_output = res.stdout
+            except (OSError, subprocess.SubprocessError):
+                return None
 
     self_pid = os.getpid()
     for raw_line in ps_output.splitlines():
@@ -395,9 +513,13 @@ def blocking_reason(
     now: Optional[float] = None,
     cooldown_s: float = WAKEUP_COOLDOWN_S,
     ps_output: Optional[str] = None,
+    ps_reader: Optional[Callable[[], str]] = None,
     state_root: Optional[Path] = None,
+    pane_screen: Optional[str] = None,
+    screen_reader: Optional[Callable[[str], str]] = None,
+    agent_kind: str = "",
 ) -> Optional[str]:
-    """统一安全断点判定：有活跃锁、刚退出冷却期、或进程表存在同任务/同成员等待进程时返回原因。"""
+    """统一后台活跃判定：活跃锁 / 刚退出冷却期 / 进程表兜底 / agy 底部运行中后台任务托盘。"""
     lock_reason = has_live_active_lock(
         scheduler_name,
         scheduler_pane,
@@ -411,4 +533,26 @@ def blocking_reason(
     member_panes, member_names = scheduler_registered_members(
         scheduler_name, agents=agents, state_root=state_root
     )
-    return find_live_waiter_process(member_names, member_panes, task=task, ps_output=ps_output)
+    ps_reason = find_live_waiter_process(
+        member_names, member_panes, task=task, ps_output=ps_output, ps_reader=ps_reader
+    )
+    if ps_reason:
+        return ps_reason
+
+    kind = (agent_kind or "").strip().lower()
+    if not kind and agents and scheduler_pane:
+        for agent in agents:
+            if str(agent.get("pane_id") or "") == scheduler_pane:
+                kind = str(agent.get("agent") or agent.get("kind") or "").strip().lower()
+                break
+    if scheduler_pane and kind in ("", "agy") and (pane_screen is not None or screen_reader is not None):
+        screen = pane_screen
+        if screen is None and screen_reader is not None:
+            try:
+                screen = screen_reader(scheduler_pane)
+            except Exception:
+                screen = ""
+        bg_cmd = detect_agy_background_task(screen or "")
+        if bg_cmd:
+            return f"active agy background task ({bg_cmd})"
+    return None

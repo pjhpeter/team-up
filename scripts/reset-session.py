@@ -49,11 +49,7 @@ def screen_text(target: str, lines: int = 40) -> str:
     )
     if result.returncode != 0:
         return ""
-    try:
-        data = json.loads(result.stdout)
-        return str(data.get("result", {}).get("text") or data.get("result", {}).get("content") or result.stdout)
-    except ValueError:
-        return result.stdout
+    return AL.extract_herdr_read_text(result.stdout)
 
 
 def _agy_db_snapshot() -> set[str]:
@@ -98,12 +94,17 @@ def reset(target: str) -> str:
         raise RuntimeError(f"{target} is {before.get('agent_status')}, not idle")
     sched_name = str(before.get("name") or "")
     sched_pane = str(before.get("pane_id") or "")
-    busy_reason = AL.blocking_reason(sched_name, sched_pane)
+    kind = str(before.get("agent") or before.get("kind") or "").lower()
+    busy_reason = AL.blocking_reason(
+        sched_name,
+        sched_pane,
+        agent_kind=kind,
+        screen_reader=(lambda p: screen_text(p, lines=24)),
+    )
     if busy_reason:
         raise RuntimeError(f"{target} has active background work ({busy_reason}), refuse to reset")
     session_obj = before.get("agent_session")
     old = session_obj.get("value") if isinstance(session_obj, dict) else None
-    kind = str(before.get("agent") or before.get("kind") or "").lower()
     if kind == "agy":
         return _reset_agy(target, old_session=str(old) if old else None)
     if not old:

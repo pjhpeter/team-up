@@ -118,6 +118,141 @@ class ActiveLocksTest(unittest.TestCase):
         self.assertEqual(list(AL.active_loops_dir().glob("*.json")), [])
         self.assertTrue(list(AL.cooldown_dir().glob("*.json")))
 
+    def test_detect_agy_background_task_tray_and_anti_false_positive(self) -> None:
+        # 1. 真实 agy 后台运行 wait-pipeline.py 托盘（带 ANSI 颜色码）
+        running_wait_pipeline = (
+            "  已在后台挂起 wait-pipeline.py 等待波次 1 develop 部署流水线跑完。\n\n"
+            "──────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────\n"
+            "  \x1b[33m●\x1b[0m [18:55:03] python3 ~/.hwf/scripts/wait-pipeline.py --repo /... running\n"
+            "──────────────────────────────────────────────────────────────────────────\n"
+            "? for shortcuts                      accept-edits · Gemini 4 Neon · medium\n"
+        )
+        detected = AL.detect_agy_background_task(running_wait_pipeline)
+        self.assertEqual(detected, "python3 ~/.hwf/scripts/wait-pipeline.py --repo /...")
+        self.assertEqual(AL.describe_background_work(f"active agy background task ({detected})"), "正在后台等待流水线")
+
+        # 2. 真正空闲的 agy：托盘区为空
+        idle_screen = (
+            "  批 3 常规评审通过。\n\n"
+            "──────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────\n"
+            "? for shortcuts                        accept-edits · Gemini 4 Neon · high\n"
+        )
+        self.assertIsNone(AL.detect_agy_background_task(idle_screen))
+
+        # 3. 对话正文里引用了 `● [18:55:03] ... running`，但在 `>` 输入框之上 -> 绝不误判
+        quoted_in_chat = (
+            "  排查日志看到一行：\n"
+            "  ● [18:55:03] python3 ~/.hwf/scripts/wait-pipeline.py --repo /... running\n\n"
+            "──────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────\n"
+            "? for shortcuts                      accept-edits · Gemini 4 Neon · medium\n"
+        )
+        self.assertIsNone(AL.detect_agy_background_task(quoted_in_chat))
+
+        # 4. 托盘里任务已结束（done/failed）不视为运行中；多任务混合时能命中仍在 running 的那条
+        finished_tray = (
+            "──────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────\n"
+            "  ● [18:55:03] python3 ~/.hwf/scripts/wait-pipeline.py --repo /... done\n"
+            "──────────────────────────────────────────────────────────────────────────\n"
+            "? for shortcuts                      accept-edits · Gemini 4 Neon · medium\n"
+        )
+        self.assertIsNone(AL.detect_agy_background_task(finished_tray))
+
+        mixed_tray = (
+            "──────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────\n"
+            "  ● [18:55:03] pnpm test done\n"
+            "  ⠋ [19:01:12] pnpm build --filter web running\n"
+            "──────────────────────────────────────────────────────────────────────────\n"
+            "? for shortcuts                      accept-edits · Gemini 4 Neon · medium\n"
+        )
+        self.assertEqual(AL.detect_agy_background_task(mixed_tray), "pnpm build --filter web")
+        self.assertEqual(AL.describe_background_work("active agy background task (pnpm build)"), "正在后台执行命令")
+
+        # 5. 紧凑折叠模式：状态栏显示 `· 2 tasks`
+        compact_footer = (
+            "──────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────\n"
+            "? for shortcuts · 2 tasks            accept-edits · Gemini 4 Neon · medium\n"
+        )
+        self.assertEqual(AL.detect_agy_background_task(compact_footer), "2 background tasks")
+
+        # 6. 非 agy 屏幕不误命中
+        self.assertIsNone(AL.detect_agy_background_task("codex > ready\n"))
+
+    def test_blocking_reason_uses_agy_tray_fallback_and_respects_agent_kind(self) -> None:
+        running_screen = (
+            "──────────────────────────────────────────────────────────────────────────\n"
+            ">\n"
+            "──────────────────────────────────────────────────────────────────────────\n"
+            "  ● [18:55:03] python3 ~/.hwf/scripts/wait-pipeline.py --repo /... running\n"
+            "──────────────────────────────────────────────────────────────────────────\n"
+            "? for shortcuts                      accept-edits · Gemini 4 Neon · medium\n"
+        )
+        reads: list[str] = []
+
+        def fake_reader(pane: str) -> str:
+            reads.append(pane)
+            return running_screen
+
+        # agy 无锁无 ps 命中时回退读屏托盘
+        reason = AL.blocking_reason(
+            "delivery-scheduler-w18-pzc",
+            "w18:pZC",
+            ps_output="",
+            agent_kind="agy",
+            screen_reader=fake_reader,
+        )
+        self.assertIsNotNone(reason)
+        self.assertIn("wait-pipeline.py", str(reason))
+        self.assertEqual(reads, ["w18:pZC"])
+
+        # 非 agy（如 codex）跳过 agy 读屏托盘
+        reads.clear()
+        self.assertIsNone(
+            AL.blocking_reason(
+                "delivery-scheduler-w18-pzk",
+                "w18:pZK",
+                ps_output="",
+                agent_kind="codex",
+                screen_reader=fake_reader,
+            )
+        )
+        self.assertEqual(reads, [])
+
+        # 已有活跃锁时直接命中第一层，不触发多余读屏
+        with AL.ActiveWorkGuard(kind="wait-pipeline", target="develop@75867adb", pane_id="w18:pZC"):
+            reason_lock = AL.blocking_reason(
+                "delivery-scheduler-w18-pzc",
+                "w18:pZC",
+                ps_output="",
+                agent_kind="agy",
+                screen_reader=fake_reader,
+            )
+        self.assertIn("active wait-pipeline", str(reason_lock))
+        self.assertEqual(reads, [])
+
+        # ps 兜底也能识别带 --task 的 wait-pipeline.py（绕过刚退出锁的冷却期）
+        ps_wp = "54321 python3 /Users/pengjiahui/.hwf/scripts/wait-pipeline.py --repo /r --ref develop --task frontend-look-monorepo-2\n"
+        reason_ps = AL.blocking_reason(
+            "delivery-scheduler-w18-pzc",
+            "w18:pZC",
+            task="frontend-look-monorepo-2",
+            ps_output=ps_wp,
+            now=time.time() + AL.WAKEUP_COOLDOWN_S + 2.0,
+        )
+        self.assertIsNotNone(reason_ps)
+        self.assertIn("live wait-pipeline.py", str(reason_ps))
+
 
 if __name__ == "__main__":
     unittest.main()

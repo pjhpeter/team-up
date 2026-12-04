@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location(
     "wait_pipeline", Path(__file__).resolve().parents[1] / "scripts/wait-pipeline.py"
@@ -194,6 +197,37 @@ class WaitPipelineTest(unittest.TestCase):
         )
         self.assertEqual(code, 3)
         self.assertEqual(info["status"], "timeout")
+
+    def test_main_holds_active_lock_in_herdr_pane_and_writes_cooldown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            saw_lock = {"reason": None}
+
+            def fake_wait(*_args, **_kwargs):
+                saw_lock["reason"] = WP.AL.has_live_active_lock(
+                    "delivery-scheduler-w18-pzc", "w18:pZC", state_root=state_dir
+                )
+                return 0, {"ok": True, "pipeline_id": 123, "status": "success", "elapsed_s": 5.0, "web_url": "https://git.example.com/p/123"}
+
+            with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir), "HERDR_PANE_ID": "w18:pZC"}), \
+                 patch.object(WP, "wait_for_pipeline", side_effect=fake_wait), \
+                 patch("builtins.print"):
+                rc = WP.main(["--host", "git.example.com", "--project", "frontend/look-monorepo", "--ref", "develop", "--sha", "75867adb"])
+
+            self.assertEqual(rc, 0)
+            self.assertIn("active wait-pipeline", str(saw_lock["reason"]))
+            self.assertEqual(list(WP.AL.active_loops_dir(state_dir).glob("*.json")), [])
+            self.assertEqual(len(list(WP.AL.cooldown_dir(state_dir).glob("*.json"))), 1)
+
+            # 在 Herdr 外部且未传 --task 时不落盘锁文件
+            state_dir_plain = Path(tmp) / "state-plain"
+            env_without_herdr = {"HWF_STATE_DIR": str(state_dir_plain), "HERDR_PANE_ID": ""}
+            with patch.dict(os.environ, env_without_herdr), \
+                 patch.object(WP, "wait_for_pipeline", return_value=(0, {"ok": True, "pipeline_id": 123, "status": "success"})), \
+                 patch("builtins.print"):
+                rc_plain = WP.main(["--host", "git.example.com", "--project", "frontend/look-monorepo", "--ref", "develop"])
+            self.assertEqual(rc_plain, 0)
+            self.assertFalse(WP.AL.active_loops_dir(state_dir_plain).exists())
 
 
 if __name__ == "__main__":

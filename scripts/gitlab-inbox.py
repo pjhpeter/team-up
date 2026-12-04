@@ -518,8 +518,21 @@ class Inbox:
         if pane is None:
             return result + f"会话状态：负责的调度者 `{info['scheduler']}` 已退出。"
         status = self.agent_state(pane)
+        status_word = STATUS_WORDS.get(status, status)
+        if status in ("idle", "done"):
+            bg_work = AL.blocking_reason(
+                str(info.get("scheduler") or ""),
+                pane,
+                task=str(info.get("task") or ""),
+                now=float(self.now()),
+                ps_reader=self._read_ps_output,
+                state_root=_state_root_dir(),
+                screen_reader=self._read_pane_screen,
+            )
+            if bg_work:
+                status_word = AL.describe_background_work(bg_work)
         other = "（它手上还有别的任务，新消息会交给空闲调度者接手）" if info["pane"] is None else ""
-        return result + f"会话状态：调度者 `{info['scheduler']}` {STATUS_WORDS.get(status, status)}{other}。"
+        return result + f"会话状态：调度者 `{info['scheduler']}` {status_word}{other}。"
 
     def _touch_scheduler_session(
         self,
@@ -613,6 +626,24 @@ class Inbox:
                 count += 1
         return count
 
+    def _read_pane_screen(self, pane: str) -> str:
+        """读取窗格底部输出，兜底识别 agy 返回提示符后仍在运行的后台命令托盘。"""
+        try:
+            res = self._exec(["herdr", "agent", "read", pane, "--lines", "24"])
+        except Exception:
+            return ""
+        if res.returncode != 0:
+            return ""
+        return AL.extract_herdr_read_text(res.stdout or "")
+
+    def _read_ps_output(self) -> str:
+        """经由 self._exec 读取进程表，便于单测隔离宿主进程。"""
+        try:
+            res = self._exec(["ps", "-axo", "pid,command"])
+        except Exception:
+            return ""
+        return res.stdout if res.returncode == 0 else ""
+
     def _scheduler_has_active_members(
         self,
         scheduler_name: str,
@@ -621,14 +652,16 @@ class Inbox:
         *,
         task: str = "",
     ) -> bool:
-        """检查归属该调度者的成员、后台等待/闭环（member-wait/settle/dev-review-loop）或退出冷却期（安全断点硬守卫）。"""
+        """检查归属该调度者的成员、后台等待/闭环（member-wait/settle/dev-review-loop/wait-pipeline）、退出冷却期或 agy 后台任务托盘（安全断点硬守卫）。"""
         if AL.blocking_reason(
             scheduler_name,
             scheduler_pane,
             agents=agents,
             task=task,
             now=float(self.now()),
+            ps_reader=self._read_ps_output,
             state_root=_state_root_dir(),
+            screen_reader=self._read_pane_screen,
         ):
             return True
         reg_path = _members_registry_path()

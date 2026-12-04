@@ -26,6 +26,7 @@ from urllib.parse import quote, urlencode
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
+import active_locks as AL
 import gitlab_projects as GP
 import poll_backoff as PB
 
@@ -335,6 +336,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--interval", type=float, default=DEFAULT_INTERVAL_S, help="轮询间隔秒数（默认 15）")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_S, help="最大等待秒数（默认 1800）")
     parser.add_argument("--max-net-errors", type=int, default=DEFAULT_MAX_NET_ERRORS, help="连续瞬断容忍轮数（默认 6）")
+    parser.add_argument("--task", default="", help="可选任务标识，供后台活跃锁与巡检关联（未传时自动绑定 HERDR_PANE_ID）")
     parser.add_argument("--allow-manual", action="store_true", help="将 manual 状态视为成功（退出码 0）")
     parser.add_argument("--json", action="store_true", help="以单行 JSON 输出结果")
     args = parser.parse_args(argv)
@@ -351,18 +353,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"wait-pipeline error: {exc}", file=sys.stderr)
         return 4
 
-    code, payload = wait_for_pipeline(
-        host,
-        project,
-        pipeline_id=args.pipeline,
-        ref=args.ref,
-        sha=args.sha,
-        job_name=args.job,
-        interval_s=args.interval,
-        timeout_s=args.timeout,
-        max_net_errors=args.max_net_errors,
-        allow_manual=args.allow_manual,
+    target_desc = (
+        f"pipeline:{args.pipeline}"
+        if args.pipeline
+        else (f"{args.ref or ''}@{args.sha[:8]}" if args.sha else str(args.ref or ""))
     )
+    # 登记后台等待活跃锁并在退出后保留短暂唤醒冷却期，防止被巡检误判空转或被收件箱提前 /clear
+    with AL.ActiveWorkGuard(
+        kind="wait-pipeline",
+        target=target_desc,
+        task=args.task or "",
+        install_signal_handlers=True,
+    ):
+        code, payload = wait_for_pipeline(
+            host,
+            project,
+            pipeline_id=args.pipeline,
+            ref=args.ref,
+            sha=args.sha,
+            job_name=args.job,
+            interval_s=args.interval,
+            timeout_s=args.timeout,
+            max_net_errors=args.max_net_errors,
+            allow_manual=args.allow_manual,
+        )
     if args.json:
         print(json.dumps(payload, ensure_ascii=False))
     else:

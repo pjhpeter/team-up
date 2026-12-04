@@ -358,6 +358,8 @@ class ScoutTest(unittest.TestCase):
         self.w.issue(6, self.t - 3 * HOUR, assignees=[])  # 未指派也未 @ 本人或机器人 → 忽略
         self.w.issue(7, self.t - 3 * HOUR, author={"username": "pjhagent", "name": "Agent"})
         self.w.issue(8, self.t - 3 * HOUR, labels=["herdr-auto"])
+        self.w.issue(81, self.t - 3 * HOUR, labels=["备忘"], assignees=[{"username": "pengjh"}],
+                     description="@pengjh 备忘轻单不触发主动接活")
         self.w.issue(9, self.t - 3 * HOUR, assignees=[{"username": "other_dev"}])  # 指派给他人 → 忽略
         self.w.issue(10, self.t - 3 * HOUR, assignees=[{"username": "pengjh"}])
         # #10 已在 gitlab-inbox.json 的 origins 中，不应重复判断
@@ -785,6 +787,35 @@ class ScoutTest(unittest.TestCase):
         self.assertIn("err=interrupted_turn", str(ctx.exception))
         self.assertIn("stopReason=toolUse", str(ctx.exception))
         self.assertIn("upstream hang", str(ctx.exception))
+
+    def test_memo_labeled_issue_is_ignored_in_todos_and_waiting_flush(self) -> None:
+        self.scout = self.make(user_token="user-tok")
+        self.first_tick()
+        # 1. 待办里提及的备忘单直接跳过，不入 waiting
+        self.w.issue(91, self.t - 3 * HOUR, labels=["备忘"], assignees=[], description="小毛病备忘")
+        self.w.user_todos = [{
+            "id": 991,
+            "action_name": "mentioned",
+            "target_type": "Issue",
+            "target_url": "https://g.example/frontend/web-v1/-/issues/91",
+            "target": self.w.issues[("frontend/web-v1", 91)],
+        }]
+        # 2. 即使入队后才被打上「备忘」标签，flush 到点时也会跳过
+        self.w.issue(92, self.t - 3 * HOUR, labels=["备忘"], assignees=[{"username": "pengjh"}])
+        self.scout.state["gitlab"]["waiting"]["issue:frontend/web-v1#92"] = {
+            "project": "frontend/web-v1",
+            "iid": 92,
+            "due": self.t - 60,
+            "trigger_ts": self.t - 3 * HOUR,
+            "trigger_kind": "assigned",
+            "reason": "指派给 pengjh",
+        }
+        self.w.judge = hits("R2")
+        self.scout.tick()
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.w.prompts, [])
+        self.assertIn("issue:frontend/web-v1#91", self.scout.state["judged"])
+        self.assertIn("issue:frontend/web-v1#92", self.scout.state["judged"])
 
 
 if __name__ == "__main__":

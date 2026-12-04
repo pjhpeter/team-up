@@ -925,6 +925,19 @@ class InboxTests(unittest.TestCase):
         self.assertEqual(inbox.state["origins"][other]["initiator"], "pengjh")
         self.assertFalse(world.launched[0].startswith(INBOX.CHAT_TAG))
 
+    def test_go_on_memo_issue_promotes_labels_to_demand_and_todo(self) -> None:
+        memo_url = "https://git.example/frontend/web-v1/-/issues/98"
+        t = todo("mentioned", labels=("备忘",), url=f"{memo_url}#note_6")
+        t["target"]["iid"] = 98
+        world = FakeWorld([t], notes=[note(6, body="@pjhagent /go")], owners={})
+        inbox = make(world)
+        inbox.poll()
+        self.assertEqual(inbox.state["origins"][memo_url]["mode"], INBOX.DELIVER)
+        self.assertEqual(
+            world.label_updates,
+            ["projects/10/issues/98?remove_labels=备忘&add_labels=需求,状态:待开始"],
+        )
+
     def test_concurrent_go_on_sibling_issues_mentioned_in_source_state_launch_independently(self) -> None:
         # 2026-12-04 #573/#574 回归：来源任务 #309 的 STATE.md 同时提及拆出的 #573 和 #574，
         # 不管 #309 调度者在线还是离线，两张新单同时发 /go 都必须各自独立拉起，
@@ -1102,6 +1115,28 @@ class InboxTests(unittest.TestCase):
         self.assertTrue(any("已收到" in c for c in world.comments))
         inbox.poll()  # 已转交的不重复
         self.assertEqual(len(world.prompts), 1)
+
+    def test_followed_memo_issue_ignores_casual_comment_but_launches_on_bare_go(self) -> None:
+        memo_url = "https://git.example/frontend/web-v1/-/issues/97"
+        memo_issue = {**self.issue(memo_url), "iid": 97, "labels": ["备忘"]}
+        world = FakeWorld([], notes=[note(8, body="下个月再看，先放着")], owners={})
+        world.authored = [memo_issue]
+        inbox = make(world, {"follow_since": SINCE})
+        inbox.poll()
+        self.assertEqual(world.launched, [])
+        self.assertEqual(world.prompts, [])
+        self.assertEqual(world.comments, [])
+        self.assertIn(8, inbox.state["forwarded"])
+
+        # 用户后续在该备忘轻单下直接发 /go（无需 @），立刻开工并把标签从「备忘」转为「需求 + 状态:待开始」
+        world.notes.append(note(9, body="/go"))
+        inbox.poll()
+        self.assertEqual(len(world.launched), 1)
+        self.assertEqual(inbox.state["origins"][memo_url]["mode"], INBOX.DELIVER)
+        self.assertEqual(
+            world.label_updates,
+            ["projects/10/issues/97?remove_labels=备忘&add_labels=需求,状态:待开始"],
+        )
 
     def test_first_follow_round_only_sets_watermark(self) -> None:
         world = FakeWorld([], notes=[note(8)])

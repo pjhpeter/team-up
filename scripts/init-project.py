@@ -7,7 +7,7 @@
         --smoke "国内=https://develop.example.com" --smoke "国际=https://app.develop.example.com"
 
 做的事（缺什么补什么）：
-  GitLab：9 个标签、登记池 issue、需求看板（6 列进度）；
+  GitLab：10 个标签（含备忘轻单标签）、需求看板（6 列进度）；
   收件箱：在入库的 ~/.hwf/gitlab-inbox.config.json 登记项目，在本机 gitlab-inbox.local.json 写仓库路径（重启收件箱生效）；
   仓库：docs/agents/herdr-project.yaml、docs/agents/issue-tracker.md、docs/agents/triage-labels.md、
         .gitignore 加 .hwf/tmp/、AGENTS.md 加交付流程段落、没有 CLAUDE.md 时建一个引用 AGENTS.md。
@@ -35,19 +35,12 @@ HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
 TEMPLATES = HWF_HOME / "templates/project"
 INBOX_CONFIG = HWF_HOME / "gitlab-inbox.config.json"
 
-REGISTRY_PREFIX = "登记池："
-REGISTRY_TITLE = "登记池：与需求无关的问题（只记录，不排期）"
-REGISTRY_BODY = (
-    "这张 issue 长期开着，专门记录**与当前需求无关**的问题（既有缺陷、测试债、别的模块的问题）。\n\n"
-    "- 每个问题一条评论，只记录、不排期、不派人。\n"
-    "- 想做哪一条，就在那条评论下回复「这个要做」，会开一张新的需求 issue。\n\n"
-    "规则见 `~/.hwf/PROTOCOL.md`。"
-)
 BOARD_NAME = "需求看板"
 STATUS_LABELS = ["状态:等你处理", "状态:待开始", "状态:方案中", "状态:开发中", "状态:测试中", "状态:待上线"]
 LABELS = [
     ("需求", "#1F75CB", "类型：根 issue，一个需求最上层的 issue（含 spec）。关闭 = 已上线或已作废"),
     ("子任务", "#6699CC", "类型：根 issue 下要并行开发才拆出的子 issue"),
+    ("备忘", "#7F8C8D", "类型：独立小问题/既有缺陷备忘轻单（只记录，不进需求看板、不自动接活；想做直接 /go，不做直接关单）"),
     ("状态:等你处理", "#E24329", "进度：需要你拍板、执行、澄清或决定做不做"),
     ("状态:待开始", "#9E9E9E", "进度：已排好，等人开工"),
     ("状态:方案中", "#8E44AD", "进度：写方案、方案/用例评审"),
@@ -150,20 +143,6 @@ class Init:
             self.warn(f"项目里还有 {len(extra)} 个流程不用的标签（没动）：{'、'.join(extra)}")
         return existing
 
-    def registry(self) -> Optional[int]:
-        found = [i for i in self.api_all(
-            f"projects/{self.pid}/issues?state=opened&in=title&search={quote(REGISTRY_PREFIX)}")
-            if i["title"].startswith(REGISTRY_PREFIX)]
-        if found:
-            iid = min(i["iid"] for i in found)
-            self.have(f"登记池 #{iid}")
-            if len(found) > 1:
-                self.warn(f"有 {len(found)} 张登记池，按最早的 #{iid}；其余请合并后关掉")
-            return iid
-        made = self.do("登记池 issue", lambda: self.api(f"projects/{self.pid}/issues", "POST", {
-            "title": REGISTRY_TITLE, "description": REGISTRY_BODY, "labels": "状态:等你处理"}))
-        return made["iid"] if made else None
-
     def board(self, label_ids: dict[str, int]) -> Optional[int]:
         boards = self.api(f"projects/{self.pid}/boards")
         board = next((b for b in boards if b["name"] == BOARD_NAME), None)
@@ -255,10 +234,9 @@ class Init:
         self.do(rel, write)
         return True
 
-    def project_yaml(self, registry: Optional[int], board: Optional[int], test: Optional[str], main: str) -> None:
+    def project_yaml(self, board: Optional[int], test: Optional[str], main: str) -> None:
         smoke = "\n".join(f"  - name: {n}\n    url: {u}" for n, u in self.smoke) or "  []"
         text = self.render("project.yaml", HOST=self.host, PROJECT=self.project,
-                           REGISTRY=str(registry) if registry else "null",
                            BOARD=str(board) if board else "null",
                            TEST_BRANCH=test or "null", MAIN_BRANCH=main, SMOKE=smoke)
         if self.write_new("docs/agents/herdr-project.yaml", text):
@@ -266,10 +244,9 @@ class Init:
                 self.warn("没给冒烟地址：交付到冒烟这步会先问你，之后可手动补进 docs/agents/herdr-project.yaml 的 smoke")
             return
         current = (self.repo / "docs/agents/herdr-project.yaml").read_text()
-        for key, val in (("registry_issue", registry), ("board_id", board)):
-            m = re.search(rf"^\s*{key}:\s*(\S+)", current, re.M)
-            if val and (not m or m.group(1) != str(val)):
-                self.warn(f"docs/agents/herdr-project.yaml 的 {key} 是 {m.group(1) if m else '空'}，GitLab 上实际是 {val}，请手改")
+        m = re.search(r"^\s*board_id:\s*(\S+)", current, re.M)
+        if board and (not m or m.group(1) != str(board)):
+            self.warn(f"docs/agents/herdr-project.yaml 的 board_id 是 {m.group(1) if m else '空'}，GitLab 上实际是 {board}，请手改")
 
     def repo_files(self) -> None:
         values = {"HOST": self.host, "PROJECT": self.project}
@@ -307,16 +284,14 @@ class Init:
         self.lines.append(f"项目 {self.host}/{self.project}（仓库 {self.repo}）"
                           + ("" if self.apply else "，只看不改；确认后加 --apply"))
         label_ids = self.labels()
-        registry = self.registry()
         board = self.board(label_ids)
         test, main = self.branches()
         self.inbox()
-        self.project_yaml(registry, board, test, main)
+        self.project_yaml(board, test, main)
         self.repo_files()
         if board:
             self.lines.append(f"需求看板：https://{self.host}/{self.project}/-/boards/{board}?label_name[]=需求")
-        if registry:
-            self.lines.append(f"登记池：https://{self.host}/{self.project}/-/issues/{registry}")
+        self.lines.append(f"备忘轻单：https://{self.host}/{self.project}/-/issues?state=opened&label_name[]=备忘")
         verb = "已完成" if self.apply else "待做"
         self.lines.append(f"{verb} {self.todo} 项" + ("；仓库里新建/改动的文件记得提交" if self.apply and self.todo else ""))
         print("\n".join(self.lines))

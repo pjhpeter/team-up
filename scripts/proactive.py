@@ -13,7 +13,7 @@
 范围与动作边界：
   - 仅扫描 GitLab（飞书自动接活已禁用）：覆盖机器人有权限且未归档的所有项目（或配置里显式指定的项目）。
   - Issue：只看指派给本人/机器人，或正文/待办提及本人/机器人且满 issue_delay_s 仍未处理的 open issue；
-    既没指派人也没 @ 本人/机器人的 issue 一律忽略；已由收件箱接管的 issue 跳过。
+    既没指派人也没 @ 本人/机器人的 issue、以及仅作记录的「备忘」轻单均自动忽略；已由收件箱接管的 issue 跳过。
   - 流水线：只看本人/机器人触发或合并引入的 main / release-* 失败流水线（排除允许失败和手动任务）。
   - observe 档：对 GitLab 只发 GET（ReadOnlyGitLab），只记录结果，不写评论。
   - auto 档：定位或按需自动 clone 本地仓，以只读 tools（read,grep,glob）调用 omp 产出根因/复现分析，
@@ -68,6 +68,7 @@ DEFAULTS: dict[str, Any] = {
     "jev_hit_threshold": 0.20,    # 经 48 条真实样本对账校准：>= 0.20 保持高召回并筛掉无关噪音
 }
 KINDS = {"GitLab issue": "gitlab_issue", "GitLab 流水线": "gitlab_pipeline"}
+MEMO_LABEL = "备忘"
 KIND_LABEL = {v: k for k, v in KINDS.items()}
 MODES = ("off", "observe", "auto")
 RULE_HEAD = re.compile(r"^##\s+(R\d+)\s+(.+?)\s*$")
@@ -572,7 +573,7 @@ class Scout:
                 key = f"issue:{project}#{iid}"
                 if key in self.state["judged"] or key in g["waiting"]:
                     continue
-                if self.label in (target.get("labels") or []):
+                if self._has_ignored_label(target.get("labels")):
                     self.state["judged"] = cap(self.state["judged"] + [key])
                     continue
                 created_at = item.get("created_at") or target.get("updated_at") or target.get("created_at")
@@ -588,6 +589,11 @@ class Scout:
                     "trigger_kind": "mentioned" if action != "assigned" else "assigned",
                     "reason": reason,
                 }
+
+    def _has_ignored_label(self, labels: Sequence[str] | None) -> bool:
+        """带收件箱开关标签或「备忘」轻单标签的 issue 一律不由主动接活自动介入。"""
+        items = labels or ()
+        return self.label in items or MEMO_LABEL in items
 
     def scan_project_issues(self, handled_urls: set[str]) -> None:
         g = self.state["gitlab"]
@@ -612,7 +618,7 @@ class Scout:
             if url and url in handled_urls:
                 self.state["judged"] = cap(self.state["judged"] + [key])
                 continue
-            if self.label in (issue.get("labels") or []):
+            if self._has_ignored_label(issue.get("labels")):
                 self.state["judged"] = cap(self.state["judged"] + [key])
                 continue
             assignees = [a.get("username", "") for a in (issue.get("assignees") or []) if isinstance(a, dict)]
@@ -666,7 +672,7 @@ class Scout:
                 continue
             del g["waiting"][key]
             self.state["judged"] = cap(self.state["judged"] + [key])
-            if issue.get("state") != "opened" or self.label in (issue.get("labels") or []):
+            if issue.get("state") != "opened" or self._has_ignored_label(issue.get("labels")):
                 continue
             url = GP.canon_issue_url(str(issue.get("web_url") or ""))
             if url and url in handled_urls:

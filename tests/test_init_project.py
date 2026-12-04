@@ -108,10 +108,13 @@ class InitProjectTest(unittest.TestCase):
         self.assertNotIn("group/demo", (self.tmp / "gitlab-inbox.local.json").read_text())
 
     def test_apply_then_rerun_is_noop(self) -> None:
-        self.run_init(apply=True)
+        init = self.run_init(apply=True)
         names = {l["name"] for l in self.gl.labels}
+        self.assertEqual(len(INIT.LABELS), 10)
+        self.assertIn("备忘", names)
         self.assertTrue({n for n, _, _ in INIT.LABELS} <= names)
-        self.assertEqual([i["title"] for i in self.gl.issues], [INIT.REGISTRY_TITLE])
+        # 2026-12-04 演进为独立「备忘」轻单，不再自动新建单张「登记池」issue
+        self.assertEqual(self.gl.issues, [])
         self.assertEqual([l["label"]["name"] for l in self.gl.boards[0]["lists"]], INIT.STATUS_LABELS)
         self.assertEqual(json.loads(self.inbox.read_text())["projects"], ["a/b", "group/demo"])
         local = json.loads((self.tmp / "gitlab-inbox.local.json").read_text())
@@ -119,9 +122,10 @@ class InitProjectTest(unittest.TestCase):
 
         cfg = yaml.safe_load((self.repo / "docs/agents/herdr-project.yaml").read_text())
         self.assertEqual(cfg["gitlab"], {"host": "git.example.com", "project": "group/demo",
-                                         "registry_issue": 1, "board_id": self.gl.boards[0]["id"]})
+                                         "board_id": self.gl.boards[0]["id"]})
         self.assertEqual(cfg["branches"], {"test": "develop", "main": "main"})
         self.assertEqual(cfg["smoke"], [{"name": "国内", "url": "https://dev.example.com"}])
+        self.assertTrue(any("备忘轻单：https://git.example.com/group/demo/-/issues?state=opened&label_name[]=备忘" in l for l in init.lines))
         agents = (self.repo / "AGENTS.md").read_text()
         self.assertTrue(agents.startswith("# 原有规则\n\n别删我"))
         self.assertIn("Herdr Issue 交付流程", agents)
@@ -133,6 +137,15 @@ class InitProjectTest(unittest.TestCase):
         again = self.run_init(apply=True)
         self.assertEqual(again.todo, 0)
         self.assertEqual(self.gl.writes, writes)
+
+    def test_existing_legacy_registry_issue_in_yaml_does_not_warn(self) -> None:
+        self.run_init(apply=True)
+        yaml_path = self.repo / "docs/agents/herdr-project.yaml"
+        yaml_path.write_text(
+            f"gitlab:\n  host: git.example.com\n  project: group/demo\n  registry_issue: 309\n  board_id: {self.gl.boards[0]['id']}\n"
+        )
+        again = self.run_init(apply=True)
+        self.assertFalse(any("registry_issue" in l for l in again.lines))
 
     def test_no_test_branch_and_no_smoke(self) -> None:
         self.gl.has_develop = False

@@ -4,8 +4,7 @@
 gitlab:
   host: {{HOST}}
   project: {{PROJECT}}
-  registry_issue: {{REGISTRY}}   # 登记池 issue 编号：与需求无关的问题记在这里
-  board_id: {{BOARD}}            # 需求看板编号，给用户的链接要带 ?label_name[]=需求
+  board_id: {{BOARD}}            # 需求看板编号，给用户的链接要带 ?label_name[]=需求；备忘轻单见 /-/issues?state=opened&label_name[]=备忘
 branches:
   test: {{TEST_BRANCH}}          # 先合进来冒烟的测试分支；没有就写 null（冒烟这步改为问用户）
   main: {{MAIN_BRANCH}}          # 上线分支

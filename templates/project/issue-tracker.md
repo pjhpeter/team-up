@@ -14,8 +14,8 @@ Issues and PRDs for this repo live in its GitLab project. Use available GitLab t
 ## Conventions
 
 - **Create or update an issue**: use the GitLab issue create or update operation with a title and Markdown description. Address an existing issue by project and issue IID.
-- **Labels**: 本仓库只有 9 个标签，见 `docs/agents/triage-labels.md`。spec/PRD 是根 issue，打 `需求`；实现子 issue 打 `子任务`；每张 open 的 issue 恰好一个 `状态:` 标签。
-- **少开 issue**：上线清单、评审残留、既有缺陷、测试债、与需求无关的问题不单独开 issue，规则见 `~/.agents/rules/topics/09-issue-writing.md`「少开 issue 铁律」。
+- **Labels**: 本仓库只有 10 个标签，见 `docs/agents/triage-labels.md`。spec/PRD 是根 issue，打 `需求`；实现子 issue 打 `子任务`；每张 open 的正式需求/子任务 issue 恰好一个 `状态:` 标签。与当前需求无关且确有修复价值的独立小问题建「备忘」轻单，只打 `备忘` 1 个标签（不加 `状态:` 或 `herdr-auto`）。
+- **少开 issue 与备忘轻单**：上线清单、分支移植与低价值碎建议不单独开 issue；独立真实小问题按 `~/.agents/rules/topics/09-issue-writing.md`「少开 issue 与「备忘」轻单铁律」建 `备忘` 轻单（需明确现象 + 代码位置或复现路径）。
 - **Spec and ticket skills**: when available, use `/to-spec` to write and publish the spec, and `/to-tickets` to split it into implementation tickets.
 - **Read an issue**: retrieve the issue and its relations, then retrieve its comments when the workflow depends on prior discussion.
 - **List issues**: query GitLab issues with the narrowest applicable project, label, state, milestone, or assignee filters.

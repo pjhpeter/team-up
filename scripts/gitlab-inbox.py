@@ -85,7 +85,10 @@ SCHEDULER_MAX_TURNS = 12
 SCHEDULER_MAX_DISPATCHES = 8
 SCHEDULER_MAX_AGE_S = 4 * 3600  # 保留配置字段兼容；自动清脑改按真实轮次/派活量/会话体积，不再用过夜墙钟误清
 READY_TO_SHIP_LABEL = "状态:待上线"
+TODO_STAGE_LABEL = "状态:待开始"
+DEMAND_LABEL = "需求"
 SUBTASK_LABEL = "子任务"
+MEMO_LABEL = "备忘"
 
 
 def _split_plans_path() -> Path:
@@ -1316,6 +1319,7 @@ class Inbox:
             return False
         origin["mode"] = DELIVER
         self.promote_watched_active(url)
+        self._promote_memo_issue(url, where)
         save_state(self.state)
         mode_hint = (
             "（debug 模式：普通开发角色保留单测，develop 部署后自动化验收，通过后提交 release MR）"
@@ -1331,12 +1335,49 @@ class Inbox:
             self.comment(where, f"@{user} 开始跑交付流程{mode_hint}。{receipt}")
         return True
 
+    def _promote_memo_issue(self, url: str, where: Mapping[str, Any]) -> None:
+        """备忘轻单收到 /go 开工后，自动移除「备忘」、补上「需求」（无进度标签时补「状态:待开始」），进入需求看板。"""
+        labels = where.get("labels")
+        if labels is None:
+            labels = self.labels_seen.get(url)
+        if not labels or MEMO_LABEL not in labels:
+            return
+        add: list[str] = []
+        if DEMAND_LABEL not in labels and SUBTASK_LABEL not in labels:
+            add.append(DEMAND_LABEL)
+        if not any(str(label).startswith(STAGE_PREFIX) for label in labels):
+            add.append(TODO_STAGE_LABEL)
+        base = f"projects/{where['project_id']}/issues/{where['iid']}"
+        params = [f"remove_labels={quote(MEMO_LABEL)}"]
+        if add:
+            params.append(f"add_labels={quote(','.join(add))}")
+        try:
+            self.api(f"{base}?{'&'.join(params)}", "PUT")
+        except InboxError as exc:
+            log(f"promote memo issue failed for {url}: {exc}")
+            return
+        self.labels_seen[url] = [label for label in labels if label != MEMO_LABEL] + add
+        log(f"{url}: promoted memo issue ({MEMO_LABEL} -> {', '.join(add) or 'kept'})")
+
+    def _should_trigger_memo_note(self, note: Mapping[str, Any]) -> bool:
+        """备忘轻单平时免打扰：仅当评论显式 @本账号，或发出 /go、debug 模式、/status 指令时才触发。"""
+        body = str(note.get("body") or "")
+        if f"@{self.me}".lower() in body.lower():
+            return True
+        if self.is_command(body, STATUS_COMMANDS):
+            return True
+        words = self.words(body)
+        return bool(words and (
+            words[0].lower() in GO_COMMANDS
+            or (len(words) <= 2 and "".join(words).lower() in DEBUG_WORDS)
+        ))
+
     def resume_stage(self, url: str, where: Mapping[str, Any]) -> str:
         """用户回复了「等你处理」的 issue：把进度标签改回进入等待前的阶段，返回给调度者的说明（没改返回空）。
 
         调度者常忘了在用户答复后改回（2026-11-13 #481 停在等你处理 40 分钟，秘书一直以为要用户处理），
         所以由收件箱兜底；用户的回复若只是追问、仍要他处理，调度者再改回 `状态:等你处理`。
-        找不到之前的阶段（例如登记池一建就是等你处理）就不动。失败只记日志，不影响转交。
+        找不到之前的阶段（例如首建就是等你处理）就不动。失败只记日志，不影响转交。
         """
         labels = where.get("labels")
         if labels is None:
@@ -1944,6 +1985,16 @@ class Inbox:
                         if not n.get("system") and n["author"]["username"] in self.allowed
                         and n["id"] not in self.state["forwarded"] and parse_time(n["created_at"]) >= floor),
                        key=lambda n: n["id"])
+        if MEMO_LABEL in (issue.get("labels") or []) and fresh:
+            kept = []
+            for note in fresh:
+                if self._should_trigger_memo_note(note):
+                    kept.append(note)
+                else:
+                    self.remember(note["id"])
+            if len(kept) != len(fresh):
+                save_state(self.state)
+            fresh = kept
         if fresh and not repo and project:
             repo = self.ensure_repo(project)
             if not repo:

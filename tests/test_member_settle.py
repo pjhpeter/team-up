@@ -197,11 +197,10 @@ class MainTest(SessionCase):
         if session is not None:
             info["agent_session"] = session
 
-        def fake_run(*args: str) -> str:
-            return json.dumps({"result": {"agent": info}}) if args[1] == "get" else screen
-
         out = self.dir / "reviews" / "r1.md"
-        with patch.object(SETTLE, "run", fake_run), patch.object(SETTLE.time, "sleep"), \
+        with patch.object(SETTLE.HR, "get_terminal", return_value=info), \
+                patch.object(SETTLE.HR, "read_screen", return_value=screen), \
+                patch.object(SETTLE.time, "sleep"), \
                 patch.object(sys, "argv", ["member-settle", "arch", str(out)]), \
                 patch("builtins.print") as printed:
             self.assertEqual(SETTLE.main(), 0)
@@ -306,19 +305,20 @@ class MainTest(SessionCase):
         current_status = "working"
         sleeps: list[int] = []
 
-        def fake_run(*args: str) -> str:
+        def fake_get(_target: str, **_kw: object) -> dict:
             nonlocal current_status
-            if args[1] == "get":
-                current_status = next(statuses)
-                return json.dumps({"result": {"agent": {"agent_status": current_status, "agent_session": session}}})
-            if current_status == "working" and "recent-unwrapped" in args:
-                raise RuntimeError("herdr agent read failed: agent_not_idle")
+            current_status = next(statuses)
+            return {"agent_status": current_status, "agent_session": session}
+
+        def fake_read(_target: str, **_kw: object) -> str:
             if current_status == "working":
                 return "正在输出...\n\n\n\n状态栏\n"
             return "⏺ 最终结论\n通过\n\n\n\n状态栏\n"
 
         out = self.dir / "reviews" / "transition.md"
-        with patch.object(SETTLE, "run", fake_run), patch.object(SETTLE.time, "sleep", sleeps.append), \
+        with patch.object(SETTLE.HR, "get_terminal", side_effect=fake_get), \
+                patch.object(SETTLE.HR, "read_screen", side_effect=fake_read), \
+                patch.object(SETTLE.time, "sleep", sleeps.append), \
                 patch.object(sys, "argv", ["member-settle", "arch", str(out)]), \
                 patch("builtins.print") as printed:
             self.assertEqual(SETTLE.main(), 0)

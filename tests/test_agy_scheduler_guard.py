@@ -43,8 +43,11 @@ class AgyPreToolUseTests(unittest.TestCase):
             GUARD.pre_tool_violation("run_command", {"CommandLine": "glab api projects/1/issues/2/notes -X POST -f body=hi"})
         )
         self.assertIsNotNone(GUARD.pre_tool_violation("run_command", {"CommandLine": "herdr agent wait my-dev"}))
+        self.assertIsNotNone(GUARD.pre_tool_violation("run_command", {"CommandLine": "hc wait my-dev"}))
+        self.assertIsNotNone(GUARD.pre_tool_violation("run_command", {"CommandLine": "hc send --wait my-dev hello"}))
         long_prompt = "herdr agent prompt my-dev " + ("x" * 2600)
         self.assertIsNotNone(GUARD.pre_tool_violation("run_command", {"CommandLine": long_prompt}))
+        self.assertIsNotNone(GUARD.pre_tool_violation("run_command", {"CommandLine": "hc send my-dev " + ("x" * 2600)}))
         self.assertIsNotNone(
             GUARD.pre_tool_violation("write_to_file", {"TargetFile": "/repo/.hwf/tmp/INDEX.md"})
         )
@@ -88,12 +91,12 @@ class AgyPreToolUseTests(unittest.TestCase):
         # Herdr 里非调度者（如 arch）放行
         with patch.object(GUARD, "_self_scheduler_name", return_value=""):
             self.assertEqual(
-                GUARD.handle_pre_tool_use(raw, env={"HERDR_ENV": "1", "HERDR_PANE_ID": "w1:t1:p1"}),
+                GUARD.handle_pre_tool_use(raw, env={"HC_TERMINAL_ID": "t_arch"}),
                 {"decision": "allow"},
             )
         # Herdr 里的 delivery-scheduler-* 被拦截
-        with patch.object(GUARD, "_self_scheduler_name", return_value="delivery-scheduler-w1-t1-p1"):
-            res = GUARD.handle_pre_tool_use(raw, env={"HERDR_ENV": "1", "HERDR_PANE_ID": "w1:t1:p1"})
+        with patch.object(GUARD, "_self_scheduler_name", return_value="delivery-scheduler-t_sched"):
+            res = GUARD.handle_pre_tool_use(raw, env={"HC_TERMINAL_ID": "t_sched"})
             self.assertEqual(res["decision"], "deny")
             self.assertIn("交互提问框", res["reason"])
 
@@ -202,15 +205,14 @@ class AgyStopGuardTests(unittest.TestCase):
 class ResetAndStartSchedulerAgyTests(unittest.TestCase):
     def test_reset_session_supports_agy_clear(self) -> None:
         fake_agent = {"agent": "agy", "agent_status": "done", "agent_session": None}
-        fake_sent = type("R", (), {"returncode": 0, "stdout": "{}", "stderr": ""})()
         with patch.object(RESET, "agent", return_value=fake_agent), \
              patch.object(RESET, "_agy_db_snapshot", side_effect=[{"old.db"}, {"old.db", "new.db"}]), \
              patch.object(RESET, "screen_text", return_value="Antigravity CLI 1.5.19"), \
-             patch.object(RESET.subprocess, "run", return_value=fake_sent) as mock_run:
+             patch.object(RESET.HR, "send_text") as mock_send:
             out = RESET.reset("delivery-scheduler-w1")
         self.assertTrue(out.startswith("agy-cleared:"))
-        mock_run.assert_called_once()
-        self.assertEqual(mock_run.call_args[0][0][-1], "/clear")
+        mock_send.assert_called_once()
+        self.assertEqual(mock_send.call_args[0][1], "/clear")
 
     def test_reset_session_supports_agy_clear_even_when_agent_session_reported(self) -> None:
         fake_agent = {
@@ -223,15 +225,14 @@ class ResetAndStartSchedulerAgyTests(unittest.TestCase):
                 "value": "25072b86-8308-4066-90a4-911ba45240fb",
             },
         }
-        fake_sent = type("R", (), {"returncode": 0, "stdout": "{}", "stderr": ""})()
         with patch.object(RESET, "agent", return_value=fake_agent), \
              patch.object(RESET, "_agy_db_snapshot", side_effect=[{"old.db"}, {"old.db"}]), \
              patch.object(RESET, "screen_text", return_value="Antigravity CLI 1.5.22"), \
-             patch.object(RESET.subprocess, "run", return_value=fake_sent) as mock_run:
+             patch.object(RESET.HR, "send_text") as mock_send:
             out = RESET.reset("delivery-scheduler-w18-ps0")
         self.assertTrue(out.startswith("agy-cleared:"))
-        mock_run.assert_called_once()
-        self.assertEqual(mock_run.call_args[0][0][-1], "/clear")
+        mock_send.assert_called_once()
+        self.assertEqual(mock_send.call_args[0][1], "/clear")
 
     def test_reset_session_refuses_when_active_wait_or_cooldown_exists(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -243,9 +244,9 @@ class ResetAndStartSchedulerAgyTests(unittest.TestCase):
                 "agent_status": "done",
                 "agent_session": None,
             }
-            with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir), "HERDR_PANE_ID": "w18:pKQ"}), \
+            with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir), "HC_TERMINAL_ID": "w18:pKQ"}), \
                  patch.object(RESET, "agent", return_value=fake_agent), \
-                 patch.object(RESET.subprocess, "run") as mock_run:
+                 patch.object(RESET.HR, "send_text") as mock_send:
                 # 1. 后台 member-wait 存活时拒绝 /clear
                 with RESET.AL.ActiveWorkGuard(kind="member-wait", target="i520-code-review"):
                     with self.assertRaises(RuntimeError) as ctx:
@@ -255,7 +256,7 @@ class ResetAndStartSchedulerAgyTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError) as ctx2:
                     RESET.reset("w18:pKQ")
                 self.assertIn("recent member-wait exit", str(ctx2.exception))
-                mock_run.assert_not_called()
+                mock_send.assert_not_called()
 
             # 3. 无活跃锁文件，但 agy 底部托盘仍在运行后台命令（如历史启动的 wait-pipeline.py）-> 仍拒绝 /clear
             tray_screen = (
@@ -270,11 +271,11 @@ class ResetAndStartSchedulerAgyTests(unittest.TestCase):
             with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir_tray)}), \
                  patch.object(RESET, "agent", return_value=fake_agent), \
                  patch.object(RESET, "screen_text", return_value=tray_screen), \
-                 patch.object(RESET.subprocess, "run") as mock_run_tray:
+                 patch.object(RESET.HR, "send_text") as mock_send_tray:
                 with self.assertRaises(RuntimeError) as ctx3:
                     RESET.reset("w18:pKQ")
                 self.assertIn("active agy background task", str(ctx3.exception))
-                mock_run_tray.assert_not_called()
+                mock_send_tray.assert_not_called()
 
     def test_start_scheduler_injects_trusted_workspaces_for_agy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -297,30 +298,31 @@ class ResetAndStartSchedulerAgyTests(unittest.TestCase):
             state_dir.mkdir()
             claims_file = state_dir / "scheduler-claims.json"
 
-            def fake_herdr_ok(*args: str, **_kw: object) -> dict[str, object]:
-                if args[:2] == ("tab", "create"):
-                    return {"result": {"tab": {"tab_id": "w9:t1"}, "root_pane": {"pane_id": "w9:p1"}}}
-                return {"result": {}}
-
             with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir)}), \
                  patch.object(START, "resolve_scheduler_launch", return_value=("agy", ["--model", "m"])), \
-                 patch.object(START, "herdr", side_effect=fake_herdr_ok):
+                 patch.object(START.HR, "find_space_for_scheduler", return_value="sp-1"), \
+                 patch.object(START.HR, "new_tab_id", return_value="tab-1"), \
+                 patch.object(START.HR, "start_terminal", return_value={"address": "t_sched1", "pane_id": "t_sched1", "name": "delivery-scheduler-x"}), \
+                 patch.object(START.HR, "wait_until_ready", return_value={"pane_id": "t_sched1", "agent_status": "idle"}), \
+                 patch.object(START.HR, "rename_tab"), \
+                 patch.object(START.HR, "send_text") as mock_send:
                 name = START.start(str(repo), "", "", "run task")
-            self.assertEqual(name, "delivery-scheduler-w9-p1")
-            self.assertIn("w9:p1", json.loads(claims_file.read_text(encoding="utf-8")))
-
-            def fake_herdr_fail(*args: str, **_kw: object) -> dict[str, object]:
-                if args[:2] == ("tab", "create"):
-                    return {"result": {"tab": {"tab_id": "w9:t2"}, "root_pane": {"pane_id": "w9:p2"}}}
-                raise RuntimeError("boom")
+            self.assertTrue(name.startswith("delivery-scheduler-"))
+            self.assertIn("t_sched1", json.loads(claims_file.read_text(encoding="utf-8")))
+            mock_send.assert_called_once()
 
             with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir)}), \
                  patch.object(START, "resolve_scheduler_launch", return_value=("agy", ["--model", "m"])), \
-                 patch.object(START, "herdr", side_effect=fake_herdr_fail), \
-                 patch.object(START.subprocess, "run"):
+                 patch.object(START.HR, "find_space_for_scheduler", return_value="sp-1"), \
+                 patch.object(START.HR, "new_tab_id", return_value="tab-2"), \
+                 patch.object(START.HR, "start_terminal", return_value={"address": "t_sched2", "pane_id": "t_sched2", "name": "delivery-scheduler-y"}), \
+                 patch.object(START.HR, "wait_until_ready", side_effect=RuntimeError("boom")), \
+                 patch.object(START.HR, "close_terminal") as mock_close:
                 with self.assertRaises(RuntimeError):
                     START.start(str(repo), "", "", "run task")
-            self.assertNotIn("w9:p2", json.loads(claims_file.read_text(encoding="utf-8")))
+            self.assertNotIn("t_sched2", json.loads(claims_file.read_text(encoding="utf-8")))
+            mock_close.assert_called_once()
+            self.assertEqual(mock_close.call_args[0][0], "t_sched2")
 
 
 if __name__ == "__main__":

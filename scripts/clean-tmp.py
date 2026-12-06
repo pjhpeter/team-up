@@ -308,7 +308,7 @@ def inspect_worktrees(
         return [], []
 
     try:
-        panes = _WR.herdr("pane", "list")["result"]["panes"]
+        panes = _WR.list_terminals(all_states=False)
     except Exception as exc:
         # 无法核验实时窗格占用时绝不盲删任何 worktree。
         return [], [(root, "pane_list_failed", str(exc))]

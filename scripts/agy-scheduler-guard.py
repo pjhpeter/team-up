@@ -7,7 +7,7 @@
   - 安装钩子:    python3 ~/.hwf/scripts/agy-scheduler-guard.py install-hooks
 
 隔离边界：
-  1. 仅当进程运行在 Herdr 中（HERDR_ENV=1 且有 HERDR_PANE_ID）且当前窗格登记名以
+  1. 仅当进程运行在 herdr-core 终端中（有 HC_TERMINAL_ID）且当前终端登记名以
      `delivery-scheduler-` 开头时才执行拦截；arch / arch-lite 及日常终端 agy 一律毫秒放行。
   2. 任何解析/子进程异常一律 fail-open 放行，绝不卡死调度者会话。
 """
@@ -29,12 +29,20 @@ SCRIPT = "python3 ~/.hwf/scripts/task-record.py"
 MAX_PROMPT_CHARS = 2500
 MAX_STOP_BLOCKS = 2
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import herdr_runtime as HR
+
 HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
 STATE_DIR = Path(os.environ.get("HWF_STATE_DIR", HWF_HOME / "state"))
 MEMBERS_FILE = STATE_DIR / "members.json"
 STOP_STATE_FILE = STATE_DIR / "agy-watch-guard-state.json"
 LOG_FILE = STATE_DIR / "agy-watch-guard.log"
-HERDR = os.environ.get("HERDR_DISCOVERY_BIN") or os.environ.get("HERDR_BIN_PATH") or "herdr"
+
+
+def _hc_bin() -> str:
+    return os.environ.get("HERDR_DISCOVERY_BIN") or os.environ.get("HC_BIN") or "hc"
 
 # PreToolUse 禁止在调度者内使用的交互弹框和内置子代理工具
 FORBIDDEN_ASK_TOOLS = {"ask_question", "ask_user_question", "ask_user"}
@@ -75,8 +83,11 @@ INDEX_WRITE_RE = re.compile(
 ISSUE_NOTE_RE = re.compile(r"\bglab\s+issue\s+(note|comment)\b")
 ISSUE_NOTES_API_RE = re.compile(r"\bglab\s+api\b[^|;&]*/issues/[^/\s]+/notes(?![/\w])")
 API_WRITE_RE = re.compile(r"(-X|--method)[=\s]+[\"']?POST|\s(-f|-F|--field|--raw-field)[=\s]", re.IGNORECASE)
-BARE_WAIT_RE = re.compile(r"\bherdr\s+agent\s+wait\s+(?!--help)\S")
-AGENT_PROMPT_RE = re.compile(r"\bherdr\s+agent\s+prompt\s+(?!--help)\S")
+BARE_WAIT_RE = re.compile(
+    r"(?:\b(?:herdr\s+agent\s+wait|hc\s+wait)\s+(?!--help)\S)"
+    r"|(?:\bhc\s+send\b[^\n;|&]*--wait\b)"
+)
+AGENT_PROMPT_RE = re.compile(r"\b(?:herdr\s+agent\s+prompt|hc\s+send)\s+(?!--help)\S")
 
 TOP_OPEN = "<!-- hwf-state-top -->"
 TOP_CLOSE = "<!-- /hwf-state-top -->"
@@ -105,7 +116,7 @@ def _note_reason() -> str:
 
 def _wait_reason() -> str:
     return (
-        "等成员不用裸 herdr agent wait（成员断网或卡住时会干等数小时）。"
+        "等成员不用裸 hc wait / hc send --wait（成员断网或卡住时会干等数小时）。"
         "改用 run_command（设 WaitMsBeforeAsync=500, IsDaemon=false）后台运行："
         "python3 ~/.hwf/scripts/member-wait.py <成员> [--until …] --repo <主仓库> --task <任务标识>。"
     )
@@ -115,7 +126,7 @@ def _prompt_len_reason(length: int) -> str:
     return (
         f"单条派活命令长达 {length} 字（上限 {MAX_PROMPT_CHARS} 字），会撑爆调度者与成员上下文。"
         "请把长背景、验收清单或代码位置写进 <主仓库>/.hwf/tmp/<任务标识>/dispatch-<角色>.md，"
-        "herdr agent prompt 里只写本次目标、可写范围和该文件绝对路径。"
+        "hc send 里只写本次目标、可写范围和该文件绝对路径。"
     )
 
 
@@ -395,31 +406,20 @@ def evaluate_stop(
 
 # ---------- 运行时查询与防死循环计数 ----------
 
-def _herdr_json(*args: str, timeout: int = 5) -> Optional[dict[str, Any]]:
-    try:
-        res = subprocess.run([HERDR, *args], capture_output=True, text=True, timeout=timeout, check=False)
-        if res.returncode != 0 or not res.stdout.strip():
-            return None
-        parsed = json.loads(res.stdout)
-        return parsed if isinstance(parsed, dict) else None
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
-
-
 def _self_scheduler_name(self_pane: str) -> str:
-    data = _herdr_json("agent", "get", self_pane)
-    agent = (data or {}).get("result", {}).get("agent")
-    if isinstance(agent, Mapping):
-        name = str(agent.get("name") or "")
-        if name.startswith(SCHEDULER_PREFIX):
-            return name
-    return ""
+    try:
+        info = HR.get_terminal(self_pane, binary=_hc_bin(), timeout=5)
+    except (HR.HerdrRuntimeError, OSError, ValueError, subprocess.SubprocessError):
+        return ""
+    name = str(info.get("name") or "")
+    return name if name.startswith(SCHEDULER_PREFIX) else ""
 
 
 def _list_agents() -> list[dict[str, Any]]:
-    data = _herdr_json("agent", "list")
-    agents = (data or {}).get("result", {}).get("agents")
-    return [a for a in agents if isinstance(a, dict)] if isinstance(agents, list) else []
+    try:
+        return HR.list_agents(binary=_hc_bin(), detailed=True, timeout=5)
+    except (HR.HerdrRuntimeError, OSError, ValueError, subprocess.SubprocessError):
+        return []
 
 
 def _read_registry() -> dict[str, Any]:
@@ -540,8 +540,8 @@ def install_hooks(
 # ---------- CLI 入口 ----------
 
 def handle_pre_tool_use(raw_stdin: str, env: Mapping[str, str] = os.environ) -> dict[str, Any]:
-    self_pane = env.get("HERDR_PANE_ID") or ""
-    if env.get("HERDR_ENV") != "1" or not self_pane:
+    self_pane = env.get("HC_TERMINAL_ID") or ""
+    if not self_pane:
         return {"decision": "allow"}
     try:
         payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
@@ -563,8 +563,8 @@ def handle_pre_tool_use(raw_stdin: str, env: Mapping[str, str] = os.environ) -> 
 
 
 def handle_stop(raw_stdin: str, env: Mapping[str, str] = os.environ) -> dict[str, Any]:
-    self_pane = env.get("HERDR_PANE_ID") or ""
-    if env.get("HERDR_ENV") != "1" or not self_pane:
+    self_pane = env.get("HC_TERMINAL_ID") or ""
+    if not self_pane:
         return {"decision": "stop"}
     try:
         payload = json.loads(raw_stdin) if raw_stdin.strip() else {}

@@ -138,7 +138,7 @@ class RecordError(RuntimeError):
 def scheduler_of(explicit: Optional[str]) -> tuple[str, str]:
     """本调度者的（登记名，pane）。"""
     name = _WR.current_scheduler(explicit)
-    agents = _WR.herdr("agent", "list")["result"]["agents"]
+    agents = _WR.list_agents()
     pane = next((str(a.get("pane_id") or "") for a in agents if a.get("name") == name), "")
     if not pane:
         raise RecordError(f"herdr 里找不到调度者 {name} 的 pane")

@@ -373,6 +373,8 @@ def compile_team_profile(
 
     args: list[str] = []
     if tool == "codex":
+        if "--no-daemon" not in extra_args:
+            args.append("--no-daemon")
         if model:
             args.extend(["-m", model])
         if thinking:
@@ -1107,36 +1109,9 @@ def parse_headless_output(
 # ---------- CLI ----------
 
 
-def _ensure_herdr_plugin_local_symlink(home: Path) -> Optional[Path]:
-    """若本机 Herdr 插件配置软链仍指向入库的 herdr/config.yaml，则原子迁到不入库的 herdr/config.local.yaml。"""
-    local_cfg = home / "herdr" / "config.local.yaml"
-    default_cfg = home / "herdr" / "config.yaml"
-    if not local_cfg.is_file() or not default_cfg.is_file():
-        return None
-    plugin_dir = Path.home() / ".config" / "herdr" / "plugins" / "config" / "herdr-workflows"
-    try:
-        res = subprocess.run(
-            [os.environ.get("HERDR_BIN_PATH") or "herdr", "plugin", "config-dir", "herdr-workflows"],
-            capture_output=True, text=True, timeout=5, check=False,
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            plugin_dir = Path(res.stdout.strip())
-    except (OSError, subprocess.SubprocessError):
-        pass
-    link = plugin_dir / "config.yaml"
-    if not link.is_symlink():
-        return None
-    try:
-        if link.resolve() != default_cfg.resolve():
-            return None
-        tmp = link.with_name(f".config.yaml.tmp-{os.getpid()}")
-        if tmp.exists() or tmp.is_symlink():
-            tmp.unlink()
-        tmp.symlink_to(local_cfg)
-        tmp.replace(link)
-        return link
-    except OSError:
-        return None
+def _ensure_herdr_plugin_local_symlink(_home: Path) -> Optional[Path]:
+    """已迁至 herdr-core (hc)，不再维护旧 herdr-workflows 插件软链。"""
+    return None
 
 
 def format_roles_table(hwf_home: Optional[Path] = None) -> str:

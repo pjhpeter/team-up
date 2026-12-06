@@ -49,8 +49,9 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 import active_locks as AL
+import herdr_runtime as HR
 
-HERDR = os.environ.get("HERDR_BIN") or os.environ.get("HERDR_DISCOVERY_BIN") or "herdr"
+HC = os.environ.get("HC_BIN") or os.environ.get("HERDR_BIN") or os.environ.get("HERDR_DISCOVERY_BIN") or "hc"
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -695,23 +696,21 @@ def record_review_budget_round(
 class LoopRunner:
     """封装外部命令调用，保持生产直调真实脚本且单测可控。"""
 
-    herdr_bin: str = HERDR
+    herdr_bin: str = HC
     python_bin: str = sys.executable
 
     def _run(self, argv: Sequence[str], *, timeout: int = 120) -> subprocess.CompletedProcess[str]:
         return subprocess.run(list(argv), capture_output=True, text=True, timeout=timeout, check=False)
 
     def current_scheduler_name(self) -> str:
-        pane = os.environ.get("HERDR_PANE_ID") or ""
-        if not pane:
-            return ""
-        res = self._run([self.herdr_bin, "agent", "get", pane], timeout=15)
-        if res.returncode != 0 or not res.stdout.strip():
+        tid = HR.current_terminal_id()
+        if not tid:
             return ""
         try:
-            name = str(json.loads(res.stdout).get("result", {}).get("agent", {}).get("name") or "")
+            info = HR.get_terminal(tid, binary=self.herdr_bin, timeout=15)
+            name = str(info.get("name") or "")
             return name if name.startswith("delivery-scheduler-") else ""
-        except ValueError:
+        except (HR.HerdrRuntimeError, ValueError):
             return ""
 
     def member_start(
@@ -746,12 +745,16 @@ class LoopRunner:
         return data
 
     def agent_prompt(self, target: str, text: str) -> None:
-        res = self._run([self.herdr_bin, "agent", "prompt", target, text], timeout=60)
-        if res.returncode != 0:
-            raise RuntimeError(res.stderr.strip() or res.stdout.strip() or f"herdr agent prompt {target} 失败")
+        try:
+            HR.send_text(target, text, binary=self.herdr_bin, timeout=60)
+        except HR.HerdrRuntimeError as exc:
+            raise RuntimeError(str(exc)) from exc
 
     def pane_close(self, pane_id: str) -> None:
-        self._run([self.herdr_bin, "pane", "close", pane_id], timeout=20)
+        try:
+            HR.close_terminal(pane_id, binary=self.herdr_bin, timeout=20)
+        except HR.HerdrRuntimeError:
+            pass
 
     def member_wait(self, target: str, *, repo: str, task: str) -> tuple[int, str]:
         cmd = [

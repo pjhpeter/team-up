@@ -55,26 +55,56 @@ def write_index(rows: list[tuple[str, str, str]], states: dict[str, str] | None 
         (tmp / task / "STATE.md").write_text(text)
 
 
+def _to_hc_term(a: dict[str, Any]) -> dict[str, Any]:
+    raw_id = a.get("pane_id")
+    term: dict[str, Any] = {
+        "address": raw_id,
+        "name": a.get("name"),
+        "cwd": a.get("cwd", ROOT),
+        "state": "live",
+        "status": {"state": a.get("agent_status", "idle")},
+        "labels": dict(a.get("labels") or {}),
+    }
+    if "foreground_cwd" in a:
+        term["foreground"] = {"cwd": a["foreground_cwd"]}
+    if "agent" in a:
+        term["agent"] = a["agent"]
+    if "interactive_ready" in a:
+        term["interactive_ready"] = a["interactive_ready"]
+    if "launch_pending" in a:
+        term["launch_pending"] = a["launch_pending"]
+    return term
+
+
 def fake_herdr(
     agents: list[dict[str, Any]] | None = None,
     list_stdout: str | None = None,
     list_rc: int = 0,
 ) -> Callable[..., subprocess.CompletedProcess[str]]:
+    by_addr = {str(a.get("pane_id")): _to_hc_term(a) for a in (agents or []) if a.get("pane_id") is not None}
+
     def run(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
-        # 只允许 agent list：任何其他 herdr 调用（包括读屏）都让测试失败。
-        if argv[1:] != ["agent", "list"]:
-            raise AssertionError(f"unexpected herdr call: {argv}")
-        stdout = list_stdout if list_stdout is not None else json.dumps(
-            {"result": {"agents": agents or []}})
-        return subprocess.CompletedProcess(argv, list_rc, stdout, "list error")
+        if argv[1:3] == ["ls", "--json"]:
+            if list_stdout is not None:
+                stdout = list_stdout
+            else:
+                stdout = json.dumps({"hidden_finished": 0, "terminals": [_to_hc_term(a) for a in (agents or [])]})
+            return subprocess.CompletedProcess(argv, list_rc, stdout, "list error")
+        if argv[1:3] == ["get", "--json"]:
+            addr = argv[3]
+            found = by_addr.get(addr)
+            if found is None:
+                return subprocess.CompletedProcess(argv, 3, "", "not_found")
+            return subprocess.CompletedProcess(argv, 0, json.dumps(found), "")
+        raise AssertionError(f"unexpected hc call: {argv}")
 
     return run
 
 
 def run_cli(side_effect: Any, env: str = "1") -> tuple[int, str, str, MagicMock]:
     out, err = io.StringIO(), io.StringIO()
-    with patch.dict(os.environ, {"HERDR_ENV": env}), \
-         patch.object(DISCOVERY.subprocess, "run", side_effect=side_effect) as run, \
+    with patch.dict(os.environ, {"HC_TERMINAL_ID": "t_caller"} if env == "1" else {}, clear=False), \
+         patch.object(DISCOVERY.HR.subprocess, "run", side_effect=side_effect) as run, \
          contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         rc = DISCOVERY.cli([ROOT])
     return rc, out.getvalue(), err.getvalue(), run
@@ -250,8 +280,7 @@ class ClaimTests(CleanRepo):
 
     def test_owner_of_does_not_claim(self) -> None:
         out, err = io.StringIO(), io.StringIO()
-        with patch.dict(os.environ, {"HERDR_ENV": "1"}), \
-             patch.object(DISCOVERY.subprocess, "run", side_effect=fake_herdr([candidate()])), \
+        with patch.object(DISCOVERY.HR.subprocess, "run", side_effect=fake_herdr([candidate()])), \
              contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             DISCOVERY.cli([ROOT, "--owner-of", "https://g/x/-/issues/1"])
         self.assertFalse(DISCOVERY.CLAIMS_PATH.exists())
@@ -430,15 +459,15 @@ class FailClosedTests(CleanRepo):
         self.assertEqual(rc, 1)
         self.assertEqual(out, "")
 
-    def test_requires_managed_pane_before_discovery(self) -> None:
+    def test_works_outside_managed_pane_with_hc_daemon(self) -> None:
         rc, out, _, run = run_cli(fake_herdr([candidate()]), env="0")
-        self.assert_failed(rc, out)
-        run.assert_not_called()
+        self.assertEqual((rc, out), (0, "w9:p2"))
+        self.assertTrue(run.called)
 
     def test_inventory_failure_does_not_mean_no_scheduler(self) -> None:
         rc, out, err, _ = run_cli(fake_herdr(list_rc=1))
         self.assert_failed(rc, out)
-        self.assertIn("exited 1", err)
+        self.assertIn("exit 1", err)
 
     def test_cli_exit_two_reports_version_mismatch(self) -> None:
         rc, out, err, _ = run_cli(fake_herdr(list_rc=2))
@@ -446,12 +475,12 @@ class FailClosedTests(CleanRepo):
         self.assertIn("syntax/version mismatch", err)
 
     def test_null_result_raises_type_error_and_fails_closed(self) -> None:
-        rc, out, _, _ = run_cli(fake_herdr(list_stdout=json.dumps({"result": None})))
+        rc, out, _, _ = run_cli(fake_herdr(list_stdout=json.dumps({"terminals": None})))
         self.assert_failed(rc, out)
 
     def test_invalid_json_and_bad_shape_fail_closed(self) -> None:
-        for stdout in ("not json", json.dumps({"result": {"agents": {}}}),
-                       json.dumps({"result": {"agents": ["x"]}}), json.dumps({})):
+        for stdout in ("not json", json.dumps({"terminals": {}}),
+                       json.dumps({"terminals": ["x"]}), json.dumps({})):
             with self.subTest(stdout=stdout):
                 rc, out, _, _ = run_cli(fake_herdr(list_stdout=stdout))
                 self.assert_failed(rc, out)

@@ -46,33 +46,27 @@ class FakeHerdr:
         self.tabs: list[dict] = []
         self.closed: list[str] = []
 
-    def __call__(self, *args: str, timeout: int = 30) -> dict:
-        cmd = args[:2]
-        if cmd == ("agent", "list"):
-            alive = {p["pane_id"] for p in self.panes}
-            # 模拟真实 herdr agent list 不带 interactive_ready 字段
-            return {
-                "result": {
-                    "agents": [
-                        {k: v for k, v in a.items() if k != "interactive_ready"}
-                        for a in self.agents
-                        if a["pane_id"] in alive
-                    ]
-                }
-            }
-        if cmd == ("agent", "get"):
-            target = args[2]
-            found = next(a for a in self.agents if a["pane_id"] == target or a["name"] == target)
-            return {"result": {"agent": dict(found)}}
-        if cmd == ("pane", "list"):
-            return {"result": {"panes": list(self.panes)}}
-        if cmd == ("tab", "list"):
-            return {"result": {"tabs": list(self.tabs)}}
-        if cmd == ("pane", "close"):
-            self.closed.append(args[2])
-            self.panes = [p for p in self.panes if p["pane_id"] != args[2]]
-            return {}
-        raise AssertionError(f"unexpected herdr {args}")
+    def list_agents(self, **_kw: object) -> list[dict]:
+        alive = {p["pane_id"] for p in self.panes}
+        return [
+            {k: v for k, v in a.items() if k != "interactive_ready"}
+            for a in self.agents
+            if a["pane_id"] in alive
+        ]
+
+    def get_terminal(self, target: str, **_kw: object) -> dict:
+        found = next(a for a in self.agents if a["pane_id"] == target or a["name"] == target)
+        return dict(found)
+
+    def list_terminals(self, **_kw: object) -> list[dict]:
+        return list(self.panes)
+
+    def app_tab_labels(self, **_kw: object) -> dict[str, str]:
+        return {str(t["tab_id"]): str(t.get("label") or "") for t in self.tabs}
+
+    def close_terminal(self, target: str, **_kw: object) -> None:
+        self.closed.append(target)
+        self.panes = [p for p in self.panes if p["pane_id"] != target]
 
 
 class MemberReleaseTest(unittest.TestCase):
@@ -80,7 +74,7 @@ class MemberReleaseTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.state = Path(tmp.name)
-        env = patch.dict(os.environ, {"HWF_STATE_DIR": str(self.state), "HERDR_PANE_ID": "w1:pS"})
+        env = patch.dict(os.environ, {"HWF_STATE_DIR": str(self.state), "HC_TERMINAL_ID": "w1:pS"})
         env.start()
         self.addCleanup(env.stop)
         patcher = patch.object(MR._WR, "CLOSE_WAIT_S", 0)
@@ -96,7 +90,12 @@ class MemberReleaseTest(unittest.TestCase):
 
     def run_cli(self, fake: FakeHerdr, *argv: str) -> tuple[int, str]:
         out = io.StringIO()
-        with patch.object(MR._WR, "herdr", fake), contextlib.redirect_stdout(out):
+        with patch.object(MR._WR, "list_agents", fake.list_agents), \
+             patch.object(MR._WR, "get_terminal", fake.get_terminal), \
+             patch.object(MR._WR, "list_terminals", fake.list_terminals), \
+             patch.object(MR._WR, "app_tab_labels", fake.app_tab_labels), \
+             patch.object(MR._WR, "close_terminal", fake.close_terminal), \
+             contextlib.redirect_stdout(out):
             code = MR.main(list(argv))
         return code, out.getvalue()
 

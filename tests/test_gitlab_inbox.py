@@ -74,8 +74,8 @@ class FakeWorld:
         self.issue_queries: list[str] = []
         self.note_queries: list[str] = []
         self.reset_rc = 0
-        self.agent_status = "working"  # herdr agent get 返回的调度者状态
-        self.screen = ""  # herdr agent read 返回的屏幕
+        self.agent_status = "working"  # hc get 返回的调度者状态
+        self.screen = ""  # hc read 返回的屏幕
         self.keys: list[list[str]] = []  # 每次 send-keys 发的键
         self.after_keys: str | None = "working"  # 按键后调度者变成的状态（None = 不变）
         self.resets: list[str] = []
@@ -154,29 +154,105 @@ class FakeWorld:
             task, pane = self.owners.get(argv[4], (None, None))
             out = json.dumps({"task": task, "pane": pane, "live_pane": pane, "scheduler": "delivery-scheduler-w1-p1" if task else None,
                               "status": self.index_status if task else None})
-        elif argv[:3] == ["herdr", "agent", "list"]:
-            out = json.dumps({"result": {"agents": self.agents_list}}) if self.agents_list else ""
-        elif argv[:3] == ["herdr", "agent", "get"]:
-            out = json.dumps({"result": {"agent": {"agent_status": self.agent_status,
-                                                   "terminal_title_stripped": self.agent_title}}})
-        elif argv[0] == "hwf":
-            values = [argv[i + 1] for i, a in enumerate(argv) if a == "--input"]
-            inputs = dict(v.split("=", 1) for v in values)
-            self.launched.append(inputs["task"])
-            self.params.append((inputs["model"], inputs["thinking"]))
+        elif argv[:2] == ["hc", "ls"]:
+            terms = [_to_hc_terminal(a) for a in self.agents_list]
+            out = json.dumps({"hidden_finished": 0, "terminals": terms})
+        elif argv[:2] == ["hc", "get"]:
+            target = argv[-1]
+            found = next((a for a in self.agents_list if (a.get("address") or a.get("pane_id")) == target or a.get("name") == target), None)
+            if found is not None:
+                out = json.dumps(_to_hc_terminal(found))
+            else:
+                out = json.dumps({
+                    "address": target,
+                    "name": None,
+                    "state": "live",
+                    "status": {"state": self.agent_status},
+                    "labels": {"hwf.tab_label": self.agent_title} if self.agent_title else {},
+                })
+        elif len(argv) >= 3 and argv[1].endswith("start-scheduler.py") and "--launch" in argv:
+            def _arg_val(flag: str) -> str:
+                return argv[argv.index(flag) + 1] if flag in argv else ""
+            self.launched.append(_arg_val("--task"))
+            self.params.append((_arg_val("--model"), _arg_val("--thinking")))
+            out = json.dumps({"ok": True})
         elif argv[:3] == ["omp", "models", "find"]:
             out = json.dumps({"models": [m for m in MODELS if argv[3] in m["selector"]]})
-        elif argv[:3] == ["herdr", "agent", "prompt"]:
+        elif argv[:2] == ["hc", "send"]:
             rc = self.prompt_rc
-            self.prompt_panes.append(argv[3])
-            self.prompts.append(argv[4])
-        elif argv[:3] == ["herdr", "agent", "read"]:
-            out = self.screen
-        elif argv[:3] == ["herdr", "agent", "send-keys"]:
-            self.keys.append(argv[4:])
+            # hc send --json [--force] <target> <text>
+            pos = [a for a in argv[2:] if not a.startswith("-")]
+            self.prompt_panes.append(pos[0])
+            self.prompts.append(pos[1])
+            out = json.dumps({"ok": rc == 0}) if rc == 0 else "send failed"
+        elif argv[:2] == ["hc", "read"]:
+            out = json.dumps({"complete": True, "how": "screen", "text": self.screen})
+        elif argv[:2] == ["hc", "keys"]:
+            # hc keys --json <target> <keys...>
+            idx = 3 if (len(argv) > 2 and argv[2] == "--json") else 2
+            self.keys.append(argv[idx + 1:])
             if self.after_keys is not None:
                 self.agent_status = self.after_keys
+            out = json.dumps({"ok": True})
         return subprocess.CompletedProcess(argv, rc, out if rc == 0 else "", out if rc else "")
+
+
+def _to_hc_terminal(item: dict[str, Any]) -> dict[str, Any]:
+    """把测试中的简写终端描述转换为真实 hc ls/get JSON 结构。"""
+    labels = dict(item.get("labels") or {})
+    if item.get("workspace_id") and "herdr.space" not in labels:
+        labels["herdr.space"] = str(item["workspace_id"])
+    if item.get("tab_id") and "herdr.tab" not in labels:
+        labels["herdr.tab"] = str(item["tab_id"])
+    sess = item.get("agent_session")
+    if isinstance(sess, dict) and sess.get("value") and "hwf.session" not in labels:
+        labels["hwf.session"] = str(sess["value"])
+    status: Any = item.get("status")
+    if status is None and item.get("agent_status"):
+        status = {"state": str(item["agent_status"])}
+    out: dict[str, Any] = {
+        "address": str(item.get("address") or item.get("pane_id") or ""),
+        "name": item.get("name"),
+        "state": str(item.get("state") or "live"),
+        "status": status,
+        "cwd": str(item.get("cwd") or ""),
+        "labels": labels,
+        "parent": item.get("parent"),
+    }
+    if item.get("agent"):
+        out["agent"] = item["agent"]
+    if item.get("argv"):
+        out["argv"] = list(item["argv"])
+    return out
+
+
+def _hc_list_get_reply(
+    cmd: list[str],
+    items: list[dict[str, Any]],
+    *,
+    closed: list[str] | None = None,
+) -> subprocess.CompletedProcess[str] | None:
+    """统一处理 hc ls / hc get / hc kill / hc rm 测试桩。"""
+    closed_set = set(closed or [])
+    alive = [t for t in items if str(t.get("address") or t.get("pane_id") or "") not in closed_set]
+    if cmd[:2] == ["hc", "ls"]:
+        return subprocess.CompletedProcess(
+            cmd, 0, json.dumps({"hidden_finished": 0, "terminals": [_to_hc_terminal(t) for t in alive]}), ""
+        )
+    if cmd[:2] == ["hc", "get"]:
+        target = cmd[-1]
+        for t in alive:
+            if (t.get("address") or t.get("pane_id")) == target or t.get("name") == target:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(_to_hc_terminal(t)), "")
+        return subprocess.CompletedProcess(cmd, 3, "", '{"error":{"kind":"not_found"}}')
+    if cmd[:2] == ["hc", "kill"]:
+        target = cmd[-1]
+        if closed is not None:
+            closed.append(target)
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True}), "")
+    if cmd[:2] == ["hc", "rm"]:
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True}), "")
+    return None
 
 
 def make(world: FakeWorld, state: dict[str, Any] | None = None) -> Any:
@@ -464,8 +540,9 @@ class InboxTests(unittest.TestCase):
         prompted: list[str] = []
         original = world.__call__
         def spy(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
-            if argv[:3] == ["herdr", "agent", "prompt"]:
-                prompted.append(argv[3])
+            if argv[:2] == ["hc", "send"]:
+                pos = [a for a in argv[2:] if not a.startswith("-")]
+                prompted.append(pos[0])
             return original(argv, **kw)
         make(spy).poll()  # type: ignore[arg-type]
         self.assertEqual(prompted, ["w3:p1"])
@@ -1090,7 +1167,7 @@ class InboxTests(unittest.TestCase):
         world = FakeWorld([todo()])
         original = world.__call__
         def failing(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
-            if argv[0] == "hwf":
+            if len(argv) >= 3 and argv[1].endswith("start-scheduler.py") and "--launch" in argv:
                 return subprocess.CompletedProcess(argv, 1, "", "boom")
             return original(argv, **kw)
         inbox = make(failing)  # type: ignore[arg-type]
@@ -1323,8 +1400,9 @@ class ProtocolChangeTests(unittest.TestCase):
         def call(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
             if argv[0] == "git":
                 return subprocess.CompletedProcess(argv, 0, rev + "\n", "")
-            if argv[:3] == ["herdr", "agent", "list"]:
-                return subprocess.CompletedProcess(argv, 0, json.dumps({"result": {"agents": agents}}), "")
+            hc_res = _hc_list_get_reply(argv, agents)
+            if hc_res is not None:
+                return hc_res
             return inner(argv, **kw)
         world.call = call  # type: ignore[attr-defined]
         return world
@@ -1437,7 +1515,7 @@ class ProtocolChangeTests(unittest.TestCase):
         original_call = world.call
 
         def call(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
-            if argv[:3] == ["herdr", "agent", "list"]:
+            if argv[:2] == ["hc", "ls"]:
                 return subprocess.CompletedProcess(argv, 1, "", "Agent list unavailable")
             return original_call(argv, **kw)
 
@@ -2042,17 +2120,18 @@ class DynamicAllProjectAndAuthBoundaryTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             if any("find-scheduler.py" in str(x) for x in cmd):
                 return subprocess.CompletedProcess(cmd, 0, json.dumps({"task": "backend-api-88", "pane": "w9:p1"}), "")
-            if cmd[0] == "herdr":
-                if cmd[1:3] == ["agent", "list"]:
-                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"agents": []}}), "")
-                if cmd[1:3] == ["agent", "get"]:
-                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"agent": {"agent_status": "idle"}}}), "")
-                if cmd[1:3] == ["team", "start"]:
-                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"window_id": "w9", "pane_id": "w9:p1"}}), "")
-                if cmd[1:3] == ["agent", "prompt"]:
-                    prompts.append(cmd[cmd.index("--text") + 1] if "--text" in cmd else cmd[-1])
-                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"ok": True}}), "")
-                return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {}}), "")
+            if len(cmd) >= 3 and cmd[1].endswith("start-scheduler.py") and "--launch" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True}), "")
+            if cmd[0] == "hc":
+                if cmd[1] == "ls":
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"hidden_finished": 0, "terminals": []}), "")
+                if cmd[1] == "get":
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"address": cmd[-1], "state": "live", "status": {"state": "idle"}}), "")
+                if cmd[1] == "send":
+                    pos = [a for a in cmd[2:] if not a.startswith("-")]
+                    prompts.append(pos[1])
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True}), "")
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True}), "")
             if cmd[0] == "glab":
                 method = cmd[cmd.index("-X") + 1]
                 path = unquote(cmd[cmd.index("-X") + 2])
@@ -2204,7 +2283,7 @@ class DynamicAllProjectAndAuthBoundaryTests(unittest.TestCase):
             if cmd[0] == "git" and "clone" in cmd:
                 git_clones.append(cmd)
                 return subprocess.CompletedProcess(cmd, 0, "", "")
-            if cmd[0] == "hwf":
+            if len(cmd) >= 3 and cmd[1].endswith("start-scheduler.py") and "--launch" in cmd:
                 launched.append(cmd)
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             if cmd[:2] == ["glab", "api"]:
@@ -2281,9 +2360,9 @@ class DynamicAllProjectAndAuthBoundaryTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 0, "{}", "")
                 if "/notes" in endpoint and "-X" in cmd and "POST" in cmd:
                     return subprocess.CompletedProcess(cmd, 0, "{}", "")
-            if cmd[:2] == ["herdr", "agent"] and "list" in cmd:
-                return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"agents": []}}), "")
-            if cmd[0] == "hwf":
+            if cmd[:2] == ["hc", "ls"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"hidden_finished": 0, "terminals": []}), "")
+            if len(cmd) >= 3 and cmd[1].endswith("start-scheduler.py") and "--launch" in cmd:
                 return subprocess.CompletedProcess(cmd, 0, "", "")
             return subprocess.CompletedProcess(cmd, 0, "[]", "")
 
@@ -2924,14 +3003,15 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
 
         def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
             executed.append(list(cmd))
-            if cmd[:3] == ["herdr", "agent", "list"]:
-                return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"agents": agents_payload}}), "")
+            hc_res = _hc_list_get_reply(cmd, agents_payload)
+            if hc_res is not None:
+                return hc_res
             if len(cmd) >= 2 and cmd[1].endswith("reset-session.py"):
                 return subprocess.CompletedProcess(cmd, 0, "cleared-agy\n", "")
             if len(cmd) >= 3 and cmd[1].endswith("task-record.py") and cmd[2] == "state-compact":
                 return subprocess.CompletedProcess(cmd, 0, "compacted\n", "")
-            if cmd[:3] == ["herdr", "agent", "prompt"]:
-                return subprocess.CompletedProcess(cmd, 0, "ok", "")
+            if cmd[:2] == ["hc", "send"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True}), "")
             return subprocess.CompletedProcess(cmd, 0, "{}", "")
 
         state: dict[str, Any] = {
@@ -2979,7 +3059,7 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         self.assertEqual(state["scheduler_sessions"]["w1:p1"]["turns"], 0)
         self.assertTrue(any(len(c) >= 3 and c[1].endswith("task-record.py") and c[2] == "state-compact" for c in executed))
         self.assertTrue(any(len(c) >= 2 and c[1].endswith("reset-session.py") and c[2] == "w1:p1" for c in executed))
-        prompts = [c[4] for c in executed if c[:3] == ["herdr", "agent", "prompt"]]
+        prompts = [[a for a in c[2:] if not a.startswith("-")][1] for c in executed if c[:2] == ["hc", "send"]]
         self.assertEqual(len(prompts), 1)
         self.assertIn("自动清脑续跑", prompts[0])
         self.assertIn("STATE.md", prompts[0])
@@ -3044,7 +3124,7 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         executed.clear()
         state["scheduler_sessions"]["w1:p1"]["turns"] = 12
         state["scheduler_sessions"]["w1:p1"]["needs_real_activity"] = False
-        with patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p1"}):
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "w1:p1"}):
             with INBOX.AL.ActiveWorkGuard(kind="member-wait", target="i7-dev-fe", task=task):
                 self.assertEqual(inbox.auto_clear_long_schedulers(), [])
                 self.assertFalse(any(len(c) >= 2 and c[1].endswith("reset-session.py") for c in executed))
@@ -3059,7 +3139,7 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         executed.clear()
         state["scheduler_sessions"]["w1:p1"]["turns"] = 12
         state["scheduler_sessions"]["w1:p1"]["needs_real_activity"] = False
-        with patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p1"}):
+        with patch.dict(os.environ, {"HC_TERMINAL_ID": "w1:p1"}):
             with INBOX.AL.ActiveWorkGuard(kind="wait-pipeline", target="develop@75867adb", task=task):
                 self.assertEqual(inbox.auto_clear_long_schedulers(), [])
         now_box[0] = INBOX.time.time() + INBOX.AL.WAKEUP_COOLDOWN_S + 2.0
@@ -3075,8 +3155,10 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         orig_fake_run = fake_run
 
         def fake_run_with_tray(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
-            if cmd[:3] == ["herdr", "agent", "read"]:
-                return subprocess.CompletedProcess(cmd, 0, agy_running_screen, "")
+            if cmd[:2] == ["hc", "read"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"complete": True, "how": "screen", "text": agy_running_screen}), ""
+                )
             return orig_fake_run(cmd, **kw)
 
         inbox.run = fake_run_with_tray
@@ -3364,29 +3446,21 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        agents = [
+        terminals = [
             {"name": f"delivery-scheduler-w18-p{i}", "pane_id": f"w18:p{i}", "workspace_id": "w18",
              "tab_id": f"w18:t{i}", "cwd": str(self.repo), "agent_status": "idle"}
             for i in range(1, 7)
-        ]
-        panes = [
-            {"pane_id": f"w18:p{i}", "workspace_id": "w18", "tab_id": f"w18:t{i}"}
-            for i in range(1, 7)
         ] + [
-            {"pane_id": "w18:p6b", "workspace_id": "w18", "tab_id": "w18:t6"},  # 同 tab 额外窗格保护 p6
-            {"pane_id": "w18:p0", "workspace_id": "w18", "tab_id": "w18:t0"},   # 常驻桥接窗格
+            {"pane_id": "w18:p6b", "workspace_id": "w18", "tab_id": "w18:t6"},  # 同 tab 额外终端保护 p6
+            {"pane_id": "w18:p0", "workspace_id": "w18", "tab_id": "w18:t0"},   # 常驻桥接终端
         ]
 
         closed_panes: list[str] = []
 
         def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
-            if cmd[:3] == ["herdr", "agent", "list"]:
-                return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"agents": agents}}), "")
-            if cmd[:3] == ["herdr", "pane", "list"]:
-                return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"panes": panes}}), "")
-            if cmd[:3] == ["herdr", "pane", "close"]:
-                closed_panes.append(cmd[3])
-                return subprocess.CompletedProcess(cmd, 0, "{}", "")
+            hc_res = _hc_list_get_reply(cmd, terminals, closed=closed_panes)
+            if hc_res is not None:
+                return hc_res
             return subprocess.CompletedProcess(cmd, 0, "{}", "")
 
         u542 = "https://git.bootingai.net/frontend/web-v1/-/issues/542"
@@ -3460,24 +3534,17 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
             "| `frontend-web-v1-309` | #309 新 | `delivery-scheduler-w18-pb` / `w18:pB` | done |\n",
             encoding="utf-8",
         )
-        agents = [
+        terminals = [
             {"name": "delivery-scheduler-w18-pa", "pane_id": "w18:pA", "workspace_id": "w18",
              "tab_id": "w18:tA", "cwd": str(self.repo), "agent_status": "idle"},
-        ]
-        panes = [
-            {"pane_id": "w18:pA", "workspace_id": "w18", "tab_id": "w18:tA"},
             {"pane_id": "w18:p0", "workspace_id": "w18", "tab_id": "w18:t0"},
         ]
         closed_panes: list[str] = []
 
         def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
-            if cmd[:3] == ["herdr", "agent", "list"]:
-                return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"agents": agents}}), "")
-            if cmd[:3] == ["herdr", "pane", "list"]:
-                return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"panes": panes}}), "")
-            if cmd[:3] == ["herdr", "pane", "close"]:
-                closed_panes.append(cmd[3])
-                return subprocess.CompletedProcess(cmd, 0, "{}", "")
+            hc_res = _hc_list_get_reply(cmd, terminals, closed=closed_panes)
+            if hc_res is not None:
+                return hc_res
             return subprocess.CompletedProcess(cmd, 0, "{}", "")
 
         inbox = INBOX.Inbox(CONFIG, {}, run=fake_run, jev=None)
@@ -3485,8 +3552,8 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         self.assertEqual(inbox.reap_idle_schedulers(), ["delivery-scheduler-w18-pa"])
         self.assertEqual(closed_panes, ["w18:pA"])
 
-    def test_reap_idle_schedulers_respects_claims_and_last_workspace_pane(self) -> None:
-        """占座期内的 pane 与 workspace 最后一个 pane 即使对应已完工子单也绝不关闭。"""
+    def test_reap_idle_schedulers_respects_claims_and_live_subagents(self) -> None:
+        """占座期内的调度者与名下仍有存活子代理的调度者，即使对应已完工子单也绝不关闭。"""
         index_dir = self.repo / ".hwf" / "tmp"
         index_dir.mkdir(parents=True, exist_ok=True)
         (index_dir / "INDEX.md").write_text(
@@ -3497,16 +3564,14 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
             "| `frontend-web-v1-602` | #602 | `delivery-scheduler-w2-p1` / `w2:p1` | done |\n",
             encoding="utf-8",
         )
-        agents = [
+        terminals = [
             {"name": "delivery-scheduler-w1-p1", "pane_id": "w1:p1", "workspace_id": "w1",
              "tab_id": "w1:t1", "cwd": str(self.repo), "agent_status": "idle"},
             {"name": "delivery-scheduler-w2-p1", "pane_id": "w2:p1", "workspace_id": "w2",
              "tab_id": "w2:t1", "cwd": str(self.repo), "agent_status": "idle"},
-        ]
-        panes = [
-            {"pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t1"},
-            {"pane_id": "w1:p0", "workspace_id": "w1", "tab_id": "w1:t0"},  # w1 有两个窗格，但 p1 在占座期
-            {"pane_id": "w2:p1", "workspace_id": "w2", "tab_id": "w2:t1"},  # w2 只有这最后一个窗格
+            {"name": "i602-dev", "pane_id": "w2:p2", "workspace_id": "w2",
+             "parent": "w2:p1", "cwd": str(self.repo), "agent_status": "idle"},  # 挂载在 w2:p1 下的存活子代理
+            {"pane_id": "w1:p0", "workspace_id": "w1", "tab_id": "w1:t0"},
         ]
         claims_file = self.state_dir / "scheduler-claims.json"
         claims_file.write_text(json.dumps({"w1:p1": 950.0}), encoding="utf-8")
@@ -3514,13 +3579,9 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         closed_panes: list[str] = []
 
         def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
-            if cmd[:3] == ["herdr", "agent", "list"]:
-                return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"agents": agents}}), "")
-            if cmd[:3] == ["herdr", "pane", "list"]:
-                return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"panes": panes}}), "")
-            if cmd[:3] == ["herdr", "pane", "close"]:
-                closed_panes.append(cmd[3])
-                return subprocess.CompletedProcess(cmd, 0, "{}", "")
+            hc_res = _hc_list_get_reply(cmd, terminals, closed=closed_panes)
+            if hc_res is not None:
+                return hc_res
             return subprocess.CompletedProcess(cmd, 0, "{}", "")
 
         u601 = "https://git.bootingai.net/frontend/web-v1/-/issues/601"
@@ -3541,7 +3602,7 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
             state["scheduler_sessions"] = {"w1:p1": {"started_at": 100.0, "turns": 3, "last_activity_at": 200.0}}
             self.assertEqual(inbox.rotate_oversized_idle_schedulers(), [])
 
-            # 占座过期后，w1:p1 可安全关闭，w2:p1 因是 w2 最后一个窗格仍不关闭
+            # 占座过期后，w1:p1 可安全关闭，w2:p1 因名下仍有存活子代理仍不关闭
             claims_file.write_text(json.dumps({"w1:p1": 100.0}), encoding="utf-8")
             self.assertEqual(inbox.reap_idle_schedulers(), ["delivery-scheduler-w1-p1"])
             self.assertEqual(closed_panes, ["w1:p1"])
@@ -3557,27 +3618,18 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
             "| `frontend-web-v1-701` | #701 | `delivery-scheduler-w18-p70` / `w18:p70` | closed |\n",
             encoding="utf-8",
         )
-        agents = [
+        terminals = [
             {"name": "delivery-scheduler-w18-p70", "pane_id": "w18:p70", "workspace_id": "w18",
              "tab_id": "w18:t70", "cwd": str(self.repo), "agent_status": "idle"},
-        ]
-        panes = [
-            {"pane_id": "w18:p70", "workspace_id": "w18", "tab_id": "w18:t70"},
             {"pane_id": "w18:p0", "workspace_id": "w18", "tab_id": "w18:t0"},
         ]
         closed_panes: list[str] = []
         reset_panes: list[str] = []
 
         def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
-            if cmd[:3] == ["herdr", "agent", "list"]:
-                alive = [a for a in agents if a["pane_id"] not in closed_panes]
-                return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"agents": alive}}), "")
-            if cmd[:3] == ["herdr", "pane", "list"]:
-                alive = [p for p in panes if p["pane_id"] not in closed_panes]
-                return subprocess.CompletedProcess(cmd, 0, json.dumps({"result": {"panes": alive}}), "")
-            if cmd[:3] == ["herdr", "pane", "close"]:
-                closed_panes.append(cmd[3])
-                return subprocess.CompletedProcess(cmd, 0, "{}", "")
+            hc_res = _hc_list_get_reply(cmd, terminals, closed=closed_panes)
+            if hc_res is not None:
+                return hc_res
             if len(cmd) >= 2 and cmd[1].endswith("reset-session.py"):
                 reset_panes.append(cmd[2])
                 return subprocess.CompletedProcess(cmd, 0, "agy-cleared:1\n", "")

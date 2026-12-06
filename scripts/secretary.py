@@ -14,7 +14,7 @@
   明确的斜杠指令和帮助入口由桥处理；模型 runner 与消息转达继续共用秘书现有实现。
 看哪些 issue：收件箱登记的发起/关注 issue（state/gitlab-inbox.json 的 origins 与 watched_issues）、私聊直接关注的 issue（followed），加上飞书桥里还没关闭的群聊/历史话题。
 免打扰下 Agent 评论按 hwf-kind 标记与已知过程回执过滤，只推待办/风险/实质答复/整项交付完成；私聊关注的 issue 也保留其他人评论。详尽模式除固定转交回执外全转。
-巡检只读：GitLab GET、find-scheduler --owner-of、herdr agent get、本机 INDEX/STATE 修改时间。
+巡检只读：GitLab GET、find-scheduler --owner-of、hc get、本机 INDEX/STATE 修改时间。
 """
 from __future__ import annotations
 
@@ -29,6 +29,11 @@ import sys
 import time
 from typing import Any, Mapping, Optional, Sequence
 from urllib.parse import quote
+
+_SEC_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SEC_SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SEC_SCRIPTS_DIR)
+import herdr_runtime as _HR
 
 HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
 PATROL_S = 30 * 60  # 白天每半小时巡检一次
@@ -1495,24 +1500,37 @@ class Secretary:
 
     def agent_status(self, pane: str) -> str:
         try:
-            out = self.bridge.sh(["herdr", "agent", "get", pane])
-            return str(json.loads(out)["result"]["agent"].get("agent_status") or "unknown")
+            out = self.bridge.sh(["hc", "get", "--json", pane])
+            return str(_HR.parse_hc_get_payload(out).get("agent_status") or "unknown")
         except Exception:
             return "unknown"
 
     def _list_agents_snapshot(self) -> Optional[list[dict[str, Any]]]:
         """获取一次 Herdr 在线 agent 清单，供单轮巡检复用，避免重复调用。"""
         try:
-            items = json.loads(self.bridge.sh(["herdr", "agent", "list"]))["result"]["agents"]
-            return [a for a in items if isinstance(a, dict)] if isinstance(items, list) else None
+            listed = _HR.parse_hc_list_payload(self.bridge.sh(["hc", "ls", "--json"]))
+            out: list[dict[str, Any]] = []
+            for item in listed:
+                if item.get("state") == "finished":
+                    continue
+                addr = str(item.get("pane_id") or "")
+                detailed = item
+                if addr:
+                    try:
+                        detailed = _HR.parse_hc_get_payload(self.bridge.sh(["hc", "get", "--json", addr]))
+                    except Exception:
+                        detailed = item
+                if _HR.is_agent_terminal(detailed):
+                    out.append(detailed)
+            return out
         except Exception:
             return None
 
     def _read_pane_screen(self, pane: str) -> str:
-        """读取窗格底部输出，用于识别 agy 返回提示符后仍在运行的后台任务托盘。"""
+        """读取终端底部输出，用于识别 agy 返回提示符后仍在运行的后台任务托盘。"""
         try:
-            raw = self.bridge.sh(["herdr", "agent", "read", pane, "--lines", "24"])
-            return _AL.extract_herdr_read_text(raw)
+            raw = self.bridge.sh(["hc", "read", "--json", "--lines", "24", pane])
+            return _HR.extract_read_text(raw)
         except Exception:
             return ""
 

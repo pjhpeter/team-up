@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""herdr_runtime.py 单元测试（含归一化、错误处理、会话定位与真实隔离 hc 集成冒烟）。"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+import unittest
+
+SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import herdr_runtime as HR
+
+
+class NormalizationTests(unittest.TestCase):
+    def test_normalize_get_payload_with_status_object_and_labels(self) -> None:
+        raw = {
+            "address": "t7",
+            "name": "i589-dev",
+            "state": "live",
+            "status": {"state": "idle", "app": "codex"},
+            "cwd": "/repo/wt",
+            "foreground": {"cwd": "/repo/wt/sub", "name": "codex", "pid": 42},
+            "argv": ["codex", "--no-daemon", "-m", "gpt-6.2-sol"],
+            "pid": 42,
+            "created_ms": 1700000000000,
+            "parent": "t3",
+            "reported": True,
+            "labels": {
+                "herdr.space": "sp1",
+                "herdr.tab": "tb1",
+                "hwf.role": "dev",
+                "hwf.issue": "589",
+                "hwf.title": "dev-gpt-6.2-sol-#589",
+                "hwf.session": "sess-xyz",
+            },
+        }
+        norm = HR.normalize_terminal(raw)
+        self.assertEqual(norm["pane_id"], "t7")
+        self.assertEqual(norm["address"], "t7")
+        self.assertEqual(norm["agent"], "codex")
+        self.assertEqual(norm["agent_status"], "idle")
+        self.assertTrue(norm["interactive_ready"])
+        self.assertEqual(norm["space_id"], "sp1")
+        self.assertEqual(norm["workspace_id"], "sp1")
+        self.assertEqual(norm["tab_id"], "tb1")
+        self.assertEqual(norm["cwd"], "/repo/wt")
+        self.assertEqual(norm["foreground_cwd"], "/repo/wt/sub")
+        self.assertEqual(norm["label"], "dev-gpt-6.2-sol-#589")
+        self.assertEqual(norm["agent_session"], {"agent": "codex", "kind": "id", "value": "sess-xyz"})
+        self.assertTrue(HR.is_agent_terminal(norm))
+
+    def test_normalize_ls_payload_string_status_and_plain_shell(self) -> None:
+        payload = json.dumps({
+            "hidden_finished": 0,
+            "terminals": [
+                {"address": "t1", "agent": "zsh", "cwd": "/tmp", "state": "live", "turn": 0},
+                {"address": "t2", "agent": "antigravity-cli", "name": "delivery-scheduler-a1", "cwd": "/repo", "state": "live", "status": "working"},
+            ],
+        })
+        terms = HR.parse_hc_list_payload(payload)
+        self.assertEqual(len(terms), 2)
+        self.assertFalse(HR.is_agent_terminal(terms[0]))
+        self.assertEqual(terms[0]["agent_status"], "unknown")
+        self.assertTrue(HR.is_agent_terminal(terms[1]))
+        self.assertEqual(terms[1]["agent"], "agy")
+        self.assertEqual(terms[1]["agent_status"], "working")
+
+    def test_extract_read_text_formats(self) -> None:
+        self.assertEqual(HR.extract_read_text('{"complete":true,"text":"hello\\nworld"}'), "hello\nworld")
+        self.assertEqual(HR.extract_read_text('{"result":{"text":"legacy"}}'), "legacy")
+        self.assertEqual(HR.extract_read_text("plain screen"), "plain screen")
+
+    def test_parse_hc_error_and_not_found(self) -> None:
+        kind, msg = HR.parse_hc_error('{"error":{"kind":"not_found","message":"no terminal \\"t9\\"","hint":"see hc ls"}}', "")
+        self.assertEqual(kind, "not_found")
+        self.assertIn("no terminal", msg)
+        err = HR.HerdrRuntimeError(msg, returncode=3, kind=kind)
+        self.assertTrue(HR.is_not_found_error(err))
+
+
+class SessionDiscoveryTests(unittest.TestCase):
+    def test_discover_codex_session_by_cwd_and_created_ms(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "wt-589"
+            repo.mkdir()
+            sdir = root / "codex" / "sessions" / "2026" / "12" / "06"
+            sdir.mkdir(parents=True)
+            sid = "01a24b6c-e343-7f60-b6d2-2f716d1f3d50"
+            fpath = sdir / f"rollout-2026-12-06T20-55-57-{sid}.jsonl"
+            fpath.write_text(
+                json.dumps({
+                    "type": "session_meta",
+                    "timestamp": "2026-12-06T20:55:57Z",
+                    "payload": {"id": sid, "cwd": str(repo), "timestamp": "2026-12-06T20:55:57Z"},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            now_ms = int((time.time() - 5) * 1000)
+            info = {"agent": "codex", "cwd": str(repo), "created_ms": now_ms, "labels": {}}
+            found = HR.discover_session(info, codex_dir=str(root / "codex"), use_lsof=False)
+            self.assertEqual(found, (sid, str(fpath)))
+
+    def test_discover_droid_session_by_encoded_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo-a"
+            repo.mkdir()
+            enc = HR.encode_project_dir(str(repo))
+            sdir = root / "factory" / "sessions" / enc
+            sdir.mkdir(parents=True)
+            sid = "50a112b9-135b-45b9-9daa-44170c0af1e1"
+            fpath = sdir / f"{sid}.jsonl"
+            fpath.write_text(json.dumps({"type": "session_start", "id": sid, "cwd": str(repo)}) + "\n", encoding="utf-8")
+            info = {"agent": "droid", "cwd": str(repo), "created_ms": int((time.time() - 5) * 1000), "labels": {}}
+            found = HR.discover_session(info, factory_dir=str(root / "factory"), use_lsof=False)
+            self.assertEqual(found, (sid, str(fpath)))
+
+
+    def test_discover_session_ignore_label_finds_rotated_session(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "wt-rot"
+            repo.mkdir()
+            sdir = root / "codex" / "sessions" / "2026" / "12" / "06"
+            sdir.mkdir(parents=True)
+            sid1 = "01a24b6c-e343-7f60-b6d2-000000000001"
+            sid2 = "01a24b6c-e343-7f60-b6d2-000000000002"
+            f1 = sdir / f"rollout-2026-12-06T20-00-01-{sid1}.jsonl"
+            f2 = sdir / f"rollout-2026-12-06T20-00-02-{sid2}.jsonl"
+            f1.write_text(json.dumps({"type": "session_meta", "payload": {"id": sid1, "cwd": str(repo)}}) + "\n", encoding="utf-8")
+            f2.write_text(json.dumps({"type": "session_meta", "payload": {"id": sid2, "cwd": str(repo)}}) + "\n", encoding="utf-8")
+            now = time.time()
+            os.utime(f1, (now - 10, now - 10))
+            os.utime(f2, (now, now))
+            info = {
+                "agent": "codex",
+                "cwd": str(repo),
+                "created_ms": int((now - 20) * 1000),
+                "labels": {"hwf.session": sid1},
+            }
+            # 默认优先读 hwf.session；reset-session 传入 ignore_label=True 时应发现新会话 sid2
+            self.assertEqual(HR.discover_session(info, codex_dir=str(root / "codex"), use_lsof=False), (sid1, str(f1)))
+            self.assertEqual(
+                HR.discover_session(info, codex_dir=str(root / "codex"), use_lsof=False, ignore_label=True),
+                (sid2, str(f2)),
+            )
+
+    def test_app_ipc_disabled_for_isolated_session_and_resolve_executable(self) -> None:
+        self.assertIsNone(HR.app_ls(env={"HC_SESSION": "hwf-verify"}))
+        ok, reason = HR.app_do("tab.rename", {"id": "t1", "name": "x"}, env={"HC_SESSION": "hwf-verify"})
+        self.assertFalse(ok)
+        self.assertIn("isolated", reason)
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "fake-agent-bin"
+            exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            exe.chmod(0o755)
+            self.assertEqual(HR.resolve_executable("fake-agent-bin", env={"PATH": tmp}), str(exe))
+            self.assertEqual(HR.resolve_executable("nonexistent-xyz-bin", env={"PATH": tmp}), "nonexistent-xyz-bin")
+
+
+if __name__ == "__main__":
+    unittest.main()

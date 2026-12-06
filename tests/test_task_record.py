@@ -27,8 +27,8 @@ ISSUE = "https://git.example.com/group/proj/-/work_items/47"
 MR = "https://git.example.com/group/proj/-/merge_requests/9"
 
 
-def herdr(*args: str, timeout: int = 30) -> dict[str, Any]:
-    return {"result": {"agents": [{"name": SCHED, "pane_id": "w1:pS"}]}}
+def list_agents() -> list[dict[str, Any]]:
+    return [{"name": SCHED, "pane_id": "w1:pS"}]
 
 
 class FakeGlab:
@@ -70,11 +70,11 @@ class Case(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.repo = os.path.realpath(tmp.name)
         self.glab = FakeGlab()
-        for target, value in (("herdr", herdr), ("glab_api", self.glab)):
+        for target, value in (("list_agents", list_agents), ("glab_api", self.glab)):
             patcher = patch.object(TR._WR, target, value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        patcher = patch.dict(os.environ, {"HERDR_PANE_ID": "w1:pS"})
+        patcher = patch.dict(os.environ, {"HC_TERMINAL_ID": "w1:pS"})
         patcher.start()
         self.addCleanup(patcher.stop)
 

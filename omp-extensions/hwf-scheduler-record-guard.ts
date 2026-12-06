@@ -19,13 +19,13 @@ const INDEX_WRITE = /(>>?\s*["']?[^\s"'|;&]*\.hwf\/tmp\/INDEX\.md)|(\b(sed\s+-i|
 const ISSUE_NOTE = /\bglab\s+issue\s+(note|comment)\b/;
 const ISSUE_NOTES_API = /\bglab\s+api\b[^|;&]*\/issues\/[^/\s]+\/notes(?![\/\w])/;
 const API_WRITE = /(-X|--method)[=\s]+["']?POST|\s(-f|-F|--field|--raw-field)[=\s]/i;
-const BARE_WAIT = /\bherdr\s+agent\s+wait\s+(?!--help)\S/;
-const AGENT_PROMPT = /\bherdr\s+agent\s+prompt\s+(?!--help)\S/;
+const BARE_WAIT = /(?:\b(?:herdr\s+agent\s+wait|hc\s+wait)\s+(?!--help)\S)|(?:\bhc\s+send\b[^\n;|&]*--wait\b)/;
+const AGENT_PROMPT = /\b(?:herdr\s+agent\s+prompt|hc\s+send)\s+(?!--help)\S/;
 const MAX_PROMPT_CHARS = 2500;
-const WAIT_REASON = "等成员不用 herdr agent wait（2026-11-19 #484：成员断网后 herdr 仍报 working，干等了约 2 小时没人发现）。改用：python3 ~/.hwf/scripts/member-wait.py <成员> [--until …] --repo <主仓库> --task <任务标识>，用 bash async: true 后台运行；它每次最多等 10 分钟，会看屏幕判断卡住，并自动更新 issue 正文。";
+const WAIT_REASON = "等成员不用裸 hc wait / hc send --wait（成员断网后仍报 working，会干等数小时没人发现）。改用：python3 ~/.hwf/scripts/member-wait.py <成员> [--until …] --repo <主仓库> --task <任务标识>，用 bash async: true 后台运行；它每次最多等 10 分钟，会看屏幕判断卡住，并自动更新 issue 正文。";
 
 function promptLengthReason(len) {
-  return `单条派活命令长达 ${len} 字（上限 ${MAX_PROMPT_CHARS} 字）：万字长派活会撑爆调度者与成员上下文。请把长背景、验收清单或代码位置写进 <主仓库>/.hwf/tmp/<任务标识>/dispatch-<角色>.md，herdr agent prompt 里只写本次目标、可写范围和该文件的绝对路径（见 ~/.hwf/PROTOCOL.md 第四节）。`;
+  return `单条派活命令长达 ${len} 字（上限 ${MAX_PROMPT_CHARS} 字）：万字长派活会撑爆调度者与成员上下文。请把长背景、验收清单或代码位置写进 <主仓库>/.hwf/tmp/<任务标识>/dispatch-<角色>.md，hc send 里只写本次目标、可写范围和该文件的绝对路径（见 ~/.hwf/PROTOCOL.md 第四节）。`;
 }
 
 function normalizePath(rawPath) {
@@ -83,11 +83,13 @@ function noteReason() {
 }
 
 function schedulerName(selfPane) {
+  const hcBin = process.env.HC_BIN || "hc";
   return new Promise((resolve) => {
-    execFile("herdr", ["agent", "get", selfPane], { timeout: 5000 }, (error, stdout) => {
+    execFile(hcBin, ["get", "--json", selfPane], { timeout: 5000 }, (error, stdout) => {
       if (error) return resolve(null);
       try {
-        resolve(String(JSON.parse(stdout)?.result?.agent?.name ?? ""));
+        const parsed = JSON.parse(stdout);
+        resolve(String(parsed?.name ?? parsed?.result?.agent?.name ?? ""));
       } catch {
         resolve(null);
       }
@@ -96,8 +98,8 @@ function schedulerName(selfPane) {
 }
 
 export default function (pi) {
-  const selfPane = process.env.HERDR_PANE_ID;
-  if (process.env.HERDR_ENV !== "1" || !selfPane || process.env.OMPCODE === "1") return;
+  const selfPane = process.env.HC_TERMINAL_ID;
+  if (!selfPane || process.env.OMPCODE === "1") return;
 
   let isScheduler = false;
   let checkedAt = 0;

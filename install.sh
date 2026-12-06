@@ -49,27 +49,7 @@ fi
 if [ -f "$HWF/roles.yaml" ] && python3 -c 'import yaml' 2>/dev/null; then
   python3 "$HWF/scripts/role_config.py" sync
 fi
-dir=$(herdr plugin config-dir herdr-workflows 2>/dev/null || echo "$HOME/.config/herdr/plugins/config/herdr-workflows")
-mkdir -p "$dir"
-target="$dir/config.yaml"
-if [ -f "$HWF/herdr/config.local.yaml" ]; then
-  src="$HWF/herdr/config.local.yaml"
-else
-  src="$HWF/herdr/config.yaml"
-fi
-if grep -q "/Users/pengjiahui/.hwf" "$src" && [ "$HOME" != "/Users/pengjiahui" ]; then
-  # 别人的机器且未装 PyYAML 无法 sync：复制一份并替换路径
-  [ -e "$target" ] && [ ! -L "$target" ] && cp -p "$target" "$target.bak-$(date +%Y%m%d%H%M%S)"
-  rm -f "$target"
-  sed "s#/Users/pengjiahui/.hwf#$HWF#g" "$src" > "$target"
-  echo "[已复制] Herdr 角色配置（已替换成本机路径）→ $target"
-elif [ -L "$target" ] && [ "$(readlink "$target")" = "$src" ]; then
-  echo "[已有]   Herdr 角色配置链接"
-else
-  [ -e "$target" ] && cp -p "$target" "$target.bak-$(date +%Y%m%d%H%M%S)"
-  ln -sfn "$src" "$target"
-  echo "[已链接] Herdr 角色配置 → $src"
-fi
+echo "[已就绪] 角色配置由 ~/.hwf/roles.yaml（与本机 roles.local.yaml）热读，无需旧 herdr 插件链接"
 
 # 3. omp 扩展 + agy Hooks：调度者改 INDEX、发 issue 评论、停回合忘挂等待或弹框/私开子代理时硬拦截
 ext="$HOME/.omp/agent/extensions"
@@ -108,7 +88,7 @@ done
 
 # 5. 依赖检查
 python3 -c 'import yaml' 2>/dev/null && echo "[已有]   python3 + PyYAML（只有测试用到）" || echo "[注意]   测试需要 PyYAML：python3 -m pip install pyyaml"
-for c in herdr glab swiftc omp claude codex droid agy; do
+for c in hc herdr-app glab swiftc omp claude codex droid agy; do
   command -v "$c" >/dev/null 2>&1 && echo "[已有]   $c" || echo "[注意]   没装 $c（角色配置里用到）"
 done
 echo "装好了。每个要接入的仓库跑一次：python3 $HWF/scripts/init-project.py <仓库路径> --apply"

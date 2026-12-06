@@ -35,18 +35,18 @@ class Clock:
 
 
 class World:
-    """回放 herdr agent get / agent read；screens 按调用次序给屏幕，用完重复最后一屏。"""
+    """回放 hc get / hc read；screens 按调用次序给屏幕，用完重复最后一屏。"""
 
     def __init__(self, statuses: list[str], screens: list[str]) -> None:
         self.statuses, self.screens = statuses, screens
         self.gets = self.reads = 0
 
-    def __call__(self, *args: str) -> str:
-        if args[:2] == ("agent", "get"):
-            status = self.statuses[min(self.gets, len(self.statuses) - 1)]
-            self.gets += 1
-            return json.dumps({"result": {"agent": {"name": "i47-code-review", "pane_id": "w1:p9",
-                                                    "agent_status": status}}})
+    def get_terminal(self, _target: str, **_kw: object) -> dict[str, Any]:
+        status = self.statuses[min(self.gets, len(self.statuses) - 1)]
+        self.gets += 1
+        return {"name": "i47-code-review", "pane_id": "w1:p9", "agent_status": status, "state": "live"}
+
+    def read_screen(self, _target: str, **_kw: object) -> str:
         screen = self.screens[min(self.reads, len(self.screens) - 1)]
         self.reads += 1
         return "\n".join(screen.split("\n") + FOOTER)
@@ -67,7 +67,8 @@ class Case(unittest.TestCase):
         self.clock = Clock()
 
     def run_wait(self, world: World, repo: bool = True) -> tuple[int, str]:
-        with patch.object(MW, "herdr", world):
+        with patch.object(MW.HR, "get_terminal", world.get_terminal), \
+             patch.object(MW.HR, "read_screen", world.read_screen):
             return MW.wait("i47-code-review", {"idle", "done", "blocked"}, self.repo if repo else None,
                            TASK if repo else None, self.clock, self.clock.sleep)
 
@@ -126,40 +127,35 @@ class WaitTests(Case):
         self.assertLessEqual(self.clock.now - 1_000_000.0, MW.MAX_WAIT_S + MW.POLL_S)
 
     def test_reads_visible_source_while_working_to_avoid_agent_not_idle(self) -> None:
-        seen_sources: list[str] = []
+        seen_visible: list[bool] = []
 
-        def strict_herdr(*args: str) -> str:
-            if args[:2] == ("agent", "get"):
-                if seen_sources:
-                    return json.dumps({"result": {"agent": {"name": "i494-dev-fe", "pane_id": "w18:pAJ",
-                                                            "agent_status": "done"}}})
-                return json.dumps({"result": {"agent": {"name": "i494-dev-fe", "pane_id": "w18:pAJ",
-                                                        "agent_status": "working"}}})
-            source = args[args.index("--source") + 1]
-            seen_sources.append(source)
-            if source == "recent-unwrapped":
-                raise MW.WaitError('herdr agent read 失败：{"error":{"code":"agent_not_idle"}}')
+        def fake_get(_target: str, **_kw: object) -> dict[str, Any]:
+            st = "done" if seen_visible else "working"
+            return {"name": "i494-dev-fe", "pane_id": "w18:pAJ", "agent_status": st, "state": "live"}
+
+        def fake_read(_target: str, *, visible_only: bool = False, **_kw: object) -> str:
+            seen_visible.append(visible_only)
             return "\n".join(["• Editing file.vue"] + FOOTER)
 
-        with patch.object(MW, "herdr", strict_herdr):
+        with patch.object(MW.HR, "get_terminal", fake_get), patch.object(MW.HR, "read_screen", fake_read):
             code, text = MW.wait("i494-dev-fe", {"idle", "done", "blocked"}, None, None, self.clock, self.clock.sleep)
         self.assertEqual((code, text), (MW.EXIT_OK, "i494-dev-fe 已到 done"))
-        self.assertEqual(seen_sources, ["visible"])
+        self.assertEqual(seen_visible, [True])
 
     def test_missing_agent_cleans_state_and_returns_clean_error(self) -> None:
         calls = 0
 
-        def vanishing_herdr(*args: str) -> str:
+        def fake_get(_target: str, **_kw: object) -> dict[str, Any]:
             nonlocal calls
             calls += 1
             if calls == 1:
-                return json.dumps({"result": {"agent": {"name": "i494-test", "pane_id": "w18:pB2",
-                                                        "agent_status": "working"}}})
-            if calls == 2:
-                return "\n".join(["• Running browser"] + FOOTER)
-            raise MW.WaitError('herdr agent get 失败：{"error":{"code":"agent_not_found"}}')
+                return {"name": "i494-test", "pane_id": "w18:pB2", "agent_status": "working", "state": "live"}
+            raise MW.HR.HerdrRuntimeError("not_found: i494-test", returncode=3)
 
-        with patch.object(MW, "herdr", vanishing_herdr):
+        def fake_read(_target: str, **_kw: object) -> str:
+            return "\n".join(["• Running browser"] + FOOTER)
+
+        with patch.object(MW.HR, "get_terminal", fake_get), patch.object(MW.HR, "read_screen", fake_read):
             code, text = MW.wait("i494-test", {"idle", "done"}, None, None, self.clock, self.clock.sleep)
         self.assertEqual(code, MW.EXIT_ERROR)
         self.assertIn("已不存在", text)
@@ -190,7 +186,8 @@ class WaitTests(Case):
                 })
 
         world = World(["working"], ["? Overwrite local config file? (y/N): "])
-        with patch.object(MW, "herdr", world):
+        with patch.object(MW.HR, "get_terminal", world.get_terminal), \
+             patch.object(MW.HR, "read_screen", world.read_screen):
             code, text = MW.wait(
                 "i47-code-review", {"idle", "done"}, self.repo, TASK,
                 self.clock, self.clock.sleep, jev=FakeWaitJev(),
@@ -226,7 +223,8 @@ class WaitTests(Case):
                 })
 
         world = World(["working"], ["[transport] upstream socket closed unexpectedly, retrying #14"])
-        with patch.object(MW, "herdr", world):
+        with patch.object(MW.HR, "get_terminal", world.get_terminal), \
+             patch.object(MW.HR, "read_screen", world.read_screen):
             code, text = MW.wait(
                 "i47-code-review", {"idle", "done"}, self.repo, TASK,
                 self.clock, self.clock.sleep, jev=FakeWaitJev(),

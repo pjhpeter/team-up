@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """GitLab 收件箱：轮询本机 glab 账号的待办与发起 issue 评论，转交给 Herdr 调度者。
 
-必须在 Herdr 管理的 pane 里常驻运行（find-scheduler.py 与 team-up 入口都要求 HERDR_ENV=1）：
+常驻运行（依赖 hc CLI 管理 Herdr Desktop / herdr-core 终端会话）：
 
     python3 ~/.hwf/scripts/gitlab-inbox.py            # 每 interval_seconds 轮询一次
     python3 ~/.hwf/scripts/gitlab-inbox.py --once     # 只跑一轮（调试）
@@ -13,7 +13,7 @@
 状态 ~/.hwf/state/gitlab-inbox.json：已发起的 issue、每个发起 issue 已转交到的评论 id、已转交的评论 id。
 
 三类事件（只认 allowed_users 的操作；其他人的待办原样留着，不碰）：
-  1. 指派：白名单用户把带开关标签的 issue 指派给本账号 → hwf run team-up 开一个对话模式的调度者（按 ~/.hwf/PROTOCOL.md 第 0 节先只读轻读摸底、按需升级 arch），用户发 `/go` 或明确说开工才进入交付流程；`/go debug` 或单独的 debug、改bug、修bug、极简、minimal 模式指令进入 debug 流程：普通开发角色保留单测，develop 部署后自动化验收，再提交 release MR。
+  1. 指派：白名单用户把带开关标签的 issue 指派给本账号 → start-scheduler.py --launch 开一个对话模式的调度者（按 ~/.hwf/PROTOCOL.md 第 0 节先只读轻读摸底、按需升级 arch），用户发 `/go` 或明确说开工才进入交付流程；`/go debug` 或单独的 debug、改bug、修bug、极简、minimal 模式指令进入 debug 流程：普通开发角色保留单测，develop 部署后自动化验收，再提交 release MR。
      issue 描述里可写 `/model <模型>`、`/thinking <强度>` 两行指定调度者参数。
      入口复用空闲调度者或新建一个，允许多个调度者并行，不必等在途交付结束。
      本账号自己指派（调度者拆出的子 issue）作者不在白名单，天然被忽略，不会重复发起。
@@ -59,6 +59,7 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 import active_locks as AL
 import gitlab_projects as GP
+import herdr_runtime as HR
 import jev_client as JC
 import jev_gates as JG
 import poll_backoff as PB
@@ -74,6 +75,7 @@ STATE_PATH = HWF_HOME / "state" / "gitlab-inbox.json"
 FIND_SCHEDULER = HWF_HOME / "scripts" / "find-scheduler.py"
 RESET_SESSION = HWF_HOME / "scripts" / "reset-session.py"
 # 相对当前脚本定位同目录脚本，确保在非 ~/.hwf 检出路径（如 GitLab CI 容器）下也能找到
+START_SCHEDULER = Path(__file__).resolve().with_name("start-scheduler.py")
 CLEAN_TMP = Path(__file__).resolve().with_name("clean-tmp.py")
 TASK_RECORD = Path(__file__).resolve().with_name("task-record.py")
 DEFAULT_MAX_ACTIVE_SUBTASKS = 2
@@ -485,12 +487,45 @@ class Inbox:
             raise InboxError(f"find-scheduler exited {result.returncode}: {result.stderr.strip()}")
         return json.loads(result.stdout)
 
+    def _hc_list_terminals(self, *, detailed: bool = True) -> list[dict[str, Any]] | None:
+        res = self._exec(["hc", "ls", "--json"])
+        if res.returncode != 0 or not (res.stdout or "").strip():
+            return None
+        try:
+            items = HR.parse_hc_list_payload(res.stdout)
+        except ValueError:
+            return None
+        out: list[dict[str, Any]] = []
+        for item in items:
+            if item.get("state") == "finished":
+                continue
+            addr = str(item.get("pane_id") or "")
+            if detailed and addr:
+                detail_res = self._exec(["hc", "get", "--json", addr])
+                if detail_res.returncode == 0 and (detail_res.stdout or "").strip():
+                    try:
+                        out.append(HR.parse_hc_get_payload(detail_res.stdout))
+                        continue
+                    except ValueError:
+                        pass
+            out.append(item)
+        return out
+
+    def _hc_list_agents(self, *, detailed: bool = True) -> list[dict[str, Any]] | None:
+        terms = self._hc_list_terminals(detailed=detailed)
+        if terms is None:
+            return None
+        return [t for t in terms if HR.is_agent_terminal(t)]
+
     def agent_state(self, pane: str) -> str:
         """只读会话进程状态；终端标题可能属于同一调度者的其他任务。"""
-        result = self._exec(["herdr", "agent", "get", pane])
-        if result.returncode != 0:
+        result = self._exec(["hc", "get", "--json", pane])
+        if result.returncode != 0 or not (result.stdout or "").strip():
             return "unknown"
-        agent = json.loads(result.stdout)["result"]["agent"]
+        try:
+            agent = HR.parse_hc_get_payload(result.stdout)
+        except ValueError:
+            return "unknown"
         return str(agent.get("agent_status") or "unknown")
 
     def status_text(self, repo: str, url: str, where: Mapping[str, Any]) -> str:
@@ -627,14 +662,14 @@ class Inbox:
         return count
 
     def _read_pane_screen(self, pane: str) -> str:
-        """读取窗格底部输出，兜底识别 agy 返回提示符后仍在运行的后台命令托盘。"""
+        """读取终端底部输出，兜底识别 agy 返回提示符后仍在运行的后台命令托盘。"""
         try:
-            res = self._exec(["herdr", "agent", "read", pane, "--lines", "24"])
+            res = self._exec(["hc", "read", "--json", "--lines", "24", pane])
         except Exception:
             return ""
         if res.returncode != 0:
             return ""
-        return AL.extract_herdr_read_text(res.stdout or "")
+        return HR.extract_read_text(res.stdout or "")
 
     def _read_ps_output(self) -> str:
         """经由 self._exec 读取进程表，便于单测隔离宿主进程。"""
@@ -775,35 +810,26 @@ class Inbox:
         """自动关闭已完工的空闲调度者窗格（含子单与普通单；默认每仓保留 0 个，关闭单窗格 tab）。
 
         安全护栏：近期刚走入口（launch 宽限期）、仍在占座期、名下有未收尾任务或活跃成员/后台锁、
-        所在 tab 含其他窗格、或是 workspace 最后一个窗格时一律跳过，绝不误关。
+        名下仍有存活子代理、或所在 tab 含其他终端时一律跳过，绝不误关。
         """
         now = float(self.now())
         if self._in_reap_launch_grace(now):
             return []
 
-        agents_res = self._exec(["herdr", "agent", "list"])
-        if agents_res.returncode != 0 or not agents_res.stdout.strip():
+        panes = self._hc_list_terminals(detailed=True)
+        if panes is None:
             return []
-        panes_res = self._exec(["herdr", "pane", "list"])
-        if panes_res.returncode != 0 or not panes_res.stdout.strip():
-            return []
-        try:
-            agents = json.loads(agents_res.stdout)["result"]["agents"]
-            panes = json.loads(panes_res.stdout)["result"]["panes"]
-        except (ValueError, KeyError, TypeError):
-            return []
+        agents = [t for t in panes if HR.is_agent_terminal(t)]
 
-        ws_pane_count: dict[str, int] = {}
         tab_pane_count: dict[str, int] = {}
+        live_children_by_parent: dict[str, int] = {}
         for p in panes:
-            if not isinstance(p, Mapping):
-                continue
-            ws_id = str(p.get("workspace_id") or "")
             tab_id = str(p.get("tab_id") or "")
-            if ws_id:
-                ws_pane_count[ws_id] = ws_pane_count.get(ws_id, 0) + 1
             if tab_id:
                 tab_pane_count[tab_id] = tab_pane_count.get(tab_id, 0) + 1
+            parent_id = str(p.get("parent") or "")
+            if parent_id:
+                live_children_by_parent[parent_id] = live_children_by_parent.get(parent_id, 0) + 1
 
         fs = find_scheduler_module()
         busy_names = self._busy_scheduler_names(agents, fs)
@@ -816,12 +842,13 @@ class Inbox:
             for agent in agents
             if str(agent.get("name") or "").startswith("delivery-scheduler-") and agent.get("cwd")
         }
-        latest_fn = getattr(fs, "latest_rows", None) or fs.read_index
-        for repo_path in repo_paths:
-            real_repo = os.path.realpath(repo_path)
-            for row in latest_fn(repo_path):
-                if row.scheduler:
-                    latest_by_repo_sched[(real_repo, row.scheduler)] = row
+        latest_fn = getattr(fs, "latest_rows", None) or getattr(fs, "read_index", None)
+        if latest_fn is not None:
+            for repo_path in repo_paths:
+                real_repo = os.path.realpath(repo_path)
+                for row in latest_fn(repo_path):
+                    if row.scheduler:
+                        latest_by_repo_sched[(real_repo, row.scheduler)] = row
 
         subtask_targets: list[tuple[Mapping[str, Any], str]] = []
         normal_by_repo: dict[str, list[tuple[Mapping[str, Any], str]]] = {}
@@ -829,7 +856,6 @@ class Inbox:
             name = str(agent.get("name") or "")
             pane = str(agent.get("pane_id") or "")
             status = str(agent.get("agent_status") or "")
-            ws_id = str(agent.get("workspace_id") or "")
             tab_id = str(agent.get("tab_id") or "")
             cwd = str(agent.get("cwd") or "")
             if not name.startswith("delivery-scheduler-") or not pane:
@@ -840,9 +866,9 @@ class Inbox:
                 continue
             if self._scheduler_has_active_members(name, pane, agents):
                 continue
-            if not tab_id or tab_pane_count.get(tab_id, 0) != 1:
+            if live_children_by_parent.get(pane, 0) > 0:
                 continue
-            if not ws_id or ws_pane_count.get(ws_id, 0) <= 1:
+            if tab_id and tab_pane_count.get(tab_id, 0) > 1:
                 continue
             real_cwd = os.path.realpath(cwd) if cwd else ""
             latest_row = latest_by_repo_sched.get((real_cwd, name)) if real_cwd else None
@@ -881,12 +907,9 @@ class Inbox:
         for agent, kind, last_task in close_plan:
             name = str(agent["name"])
             pane = str(agent["pane_id"])
-            ws_id = str(agent.get("workspace_id") or "")
-            if ws_pane_count.get(ws_id, 0) <= 1:
-                continue
-            res = self._exec(["herdr", "pane", "close", pane])
+            res = self._exec(["hc", "kill", "--json", pane])
             if res.returncode == 0:
-                ws_pane_count[ws_id] -= 1
+                self._exec(["hc", "rm", "--json", pane])
                 sessions.pop(pane, None)
                 closed.append(name)
                 log(f"closed idle {kind} scheduler {name} ({pane}, task={last_task or '-'})")
@@ -896,14 +919,28 @@ class Inbox:
             save_state(self.state)
         return closed
 
+    @staticmethod
+    def _resolve_agent_session_file(agent: Mapping[str, Any]) -> str:
+        """解析调度者底层会话文件路径；UUID 类（如 agy）返回空串改走轮次与派发判定。"""
+        session_obj = agent.get("agent_session") if isinstance(agent.get("agent_session"), Mapping) else {}
+        session_kind = str(session_obj.get("kind") or "")
+        session_val = str(session_obj.get("value") or "")
+        if session_val:
+            if session_kind == "path" or (not session_kind and Path(session_val).is_absolute()):
+                return session_val
+            return ""
+        # hc 终端未显式标 hwf.session 时，仅对纯文件型 Agent 在具备 created_ms 与 cwd 时按时间窗发现会话文件
+        kind = str(agent.get("agent") or "").lower()
+        if kind in ("omp", "codex", "droid") and agent.get("cwd") and agent.get("created_ms"):
+            discovered = HR.discover_session(agent, use_lsof=False)
+            if discovered and discovered[1] and Path(discovered[1]).is_absolute():
+                return str(discovered[1])
+        return ""
+
     def rotate_oversized_idle_schedulers(self) -> list[str]:
         """接新单或轮询收尾时，为名下无任何在途任务且超限/曾跑过活的空闲调度者自动开新会话（兼容 agy）。"""
-        result = self._exec(["herdr", "agent", "list"])
-        if result.returncode != 0 or not result.stdout.strip():
-            return []
-        try:
-            agents = json.loads(result.stdout)["result"]["agents"]
-        except (ValueError, KeyError, TypeError):
+        agents = self._hc_list_agents(detailed=True)
+        if not agents:
             return []
         now = float(self.now())
         sessions: dict[str, Any] = self.state.get("scheduler_sessions") or {}
@@ -912,15 +949,7 @@ class Inbox:
             name = str(agent.get("name") or "")
             pane = str(agent.get("pane_id") or "")
             status = str(agent.get("agent_status") or "")
-            session_obj = agent.get("agent_session") if isinstance(agent.get("agent_session"), Mapping) else {}
-            session_kind = str(session_obj.get("kind") or "")
-            session_val = str(session_obj.get("value") or "")
-            # 仅 kind=="path"（或兼容未标 kind 的绝对路径）按文件大小判定；UUID 类 kind=="id"（如 agy）走轮次与时长判定
-            session_file = (
-                session_val
-                if session_val and (session_kind == "path" or (not session_kind and Path(session_val).is_absolute()))
-                else ""
-            )
+            session_file = self._resolve_agent_session_file(agent)
             if not name.startswith("delivery-scheduler-") or not pane:
                 continue
             if status == "working":
@@ -978,12 +1007,8 @@ class Inbox:
         sessions: dict[str, Any] = self.state.get("scheduler_sessions") or {}
         if not sessions:
             return []
-        result = self._exec(["herdr", "agent", "list"])
-        if result.returncode != 0 or not result.stdout.strip():
-            return []
-        try:
-            agents = json.loads(result.stdout)["result"]["agents"]
-        except (ValueError, KeyError, TypeError):
+        agents = self._hc_list_agents(detailed=True)
+        if not agents:
             return []
 
         now = float(self.now())
@@ -1027,14 +1052,7 @@ class Inbox:
             if meta.get("needs_real_activity"):
                 continue
 
-            session_obj = agent.get("agent_session") if isinstance(agent.get("agent_session"), Mapping) else {}
-            session_kind = str(session_obj.get("kind") or "")
-            session_val = str(session_obj.get("value") or "")
-            session_file = (
-                session_val
-                if session_val and (session_kind == "path" or (not session_kind and Path(session_val).is_absolute()))
-                else ""
-            )
+            session_file = self._resolve_agent_session_file(agent)
             session_size = 0
             if session_file:
                 try:
@@ -1081,7 +1099,7 @@ class Inbox:
             self._touch_scheduler_session(pane, task=task, repo=repo, url=str(meta.get("url") or ""), name=name)
             resume_text = (
                 f"[GitLab 收件箱] 长任务上下文自动清脑续跑（{reason}），你已在新会话中。你是任务 {task} 的调度者："
-                f"先读 ~/.hwf/PROTOCOL.md，用 herdr agent get 核对登记身份（不要改名），再读取 "
+                '先读 ~/.hwf/PROTOCOL.md，用 hc get "$HC_TERMINAL_ID" 核对登记身份（不要改名），再读取 '
                 f"{state_file} 恢复状态并继续推进当前未完成工作；如当前正在等待用户回复或子单完成，保持等待即可，不要向用户发多余问候。"
             )
             self.prompt(pane, resume_text, count_turn=False)
@@ -1100,13 +1118,18 @@ class Inbox:
             return False
         self.rotate_oversized_idle_schedulers()
         origin = self.state["origins"].get(url or "") or {}
-        result = self._exec(
-            ["hwf", "run", "team-up", "--detach", "--json", "--input", f"task={task}{NOTIFY_REMINDER}",
-             "--input", f"model={origin.get('model', '')}", "--input", f"thinking={origin.get('thinking', '')}"],
-            cwd=repo, timeout=LAUNCH_TIMEOUT_S,
-        )
+        cmd = [
+            sys.executable, str(START_SCHEDULER), "--launch",
+            "--repo", repo,
+            "--task", f"{task}{NOTIFY_REMINDER}",
+        ]
+        if origin.get("model"):
+            cmd.extend(["--model", str(origin["model"])])
+        if origin.get("thinking"):
+            cmd.extend(["--thinking", str(origin["thinking"])])
+        result = self._exec(cmd, cwd=repo, timeout=LAUNCH_TIMEOUT_S)
         if result.returncode != 0:
-            raise InboxError(f"hwf run team-up failed: {result.stderr.strip() or result.stdout.strip()}")
+            raise InboxError(f"start-scheduler --launch failed: {result.stderr.strip() or result.stdout.strip()}")
         self.state["launched_at"][key] = time.time()
         save_state(self.state)
         return True
@@ -1138,7 +1161,7 @@ class Inbox:
         return model, thinking, ""
 
     def prompt(self, pane: str, text: str, *, count_turn: bool = True) -> bool:
-        result = self._exec(["herdr", "agent", "prompt", pane, text + NOTIFY_REMINDER])
+        result = self._exec(["hc", "send", "--json", pane, text + NOTIFY_REMINDER])
         if result.returncode != 0:
             log(f"prompt to {pane} rejected: {result.stderr.strip()}")
             return False
@@ -1157,7 +1180,7 @@ class Inbox:
         save_state(self.state)
         self.prompt(pane, (
             f"[GitLab 收件箱] 用户要求清空上下文，你已在新会话中。你是任务 {task} 的调度者：先读 "
-            "~/.hwf/PROTOCOL.md，用 herdr agent get 核对登记身份（不要改名），再按 .hwf/tmp/INDEX.md 与该任务 "
+            '~/.hwf/PROTOCOL.md，用 hc get "$HC_TERMINAL_ID" 核对登记身份（不要改名），再按 .hwf/tmp/INDEX.md 与该任务 '
             "STATE.md 接续；在 STATE 记录新会话。结束回合或收到关闭通知前，按 ~/.hwf/PROTOCOL.md 门槛 3–4 核验交付证据与剩余工作。"),
             count_turn=False)
         return result.stdout
@@ -2350,8 +2373,8 @@ class Inbox:
         return "\n".join(lines)
 
     def read_screen(self, pane: str) -> str:
-        result = self._exec(["herdr", "agent", "read", pane, "--source", "visible"])
-        return result.stdout if result.returncode == 0 else ""
+        result = self._exec(["hc", "read", "--json", "--lines", "0", pane])
+        return HR.extract_read_text(result.stdout or "") if result.returncode == 0 else ""
 
     def choice_of(self, body: str) -> int | None:
         """评论是不是「选第几项」：只有一个数字（可带「选」「第」「项」，可带 @本账号 与飞书来源尾巴）。"""
@@ -2390,7 +2413,7 @@ class Inbox:
             return True
         steps = number - 1 - dialog["cursor"]
         keys = ["down"] * steps if steps > 0 else ["up"] * -steps
-        result = self._exec(["herdr", "agent", "send-keys", pane, *keys, "enter"])
+        result = self._exec(["hc", "keys", "--json", pane, *keys, "enter"])
         if result.returncode != 0:
             log(f"send-keys to {pane} failed: {result.stderr.strip()}")
             self.comment(origin, f"@{user} 按键没发出去（{result.stderr.strip()[:100]}），请到电脑上选。")
@@ -2423,10 +2446,9 @@ class Inbox:
         names = {row.scheduler for repo in repo_paths for row in fs.active_rows(repo) if row.scheduler}
         if not names:
             return []
-        result = self._exec(["herdr", "agent", "list"])
-        if result.returncode != 0:
-            raise InboxError(f"herdr agent list failed: {result.stderr.strip()}")
-        agents = json.loads(result.stdout)["result"]["agents"]
+        agents = self._hc_list_agents(detailed=True)
+        if agents is None:
+            raise InboxError("hc ls failed")
         return sorted(a["pane_id"] for a in agents if a.get("name") in names and a.get("pane_id"))
 
     def notify_protocol_change(self) -> None:
@@ -3594,8 +3616,9 @@ def watched_scripts(base_dir: Path | None = None) -> tuple[Path, ...]:
     return tuple(
         root / name
         for name in (
-            "gitlab-inbox.py", "active_locks.py", "gitlab_projects.py", "find-scheduler.py", "proactive.py",
-            "retrospect.py", "jev_client.py", "jev_gates.py", "poll_backoff.py", "role_config.py",
+            "gitlab-inbox.py", "herdr_runtime.py", "start-scheduler.py", "active_locks.py", "gitlab_projects.py",
+            "find-scheduler.py", "proactive.py", "retrospect.py", "jev_client.py", "jev_gates.py",
+            "poll_backoff.py", "role_config.py",
         )
     )
 
@@ -3636,9 +3659,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--once", action="store_true", help="run a single polling round")
     args = parser.parse_args(argv)
-    if os.environ.get("HERDR_ENV") != "1":
-        print("gitlab-inbox must run inside a Herdr-managed pane", file=sys.stderr)
-        return 1
     watched = watched_scripts()
     baseline = snapshot_mtimes(watched)
     config = load_config()

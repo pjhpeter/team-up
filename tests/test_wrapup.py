@@ -109,19 +109,29 @@ class FakeHerdr:
         self.tabs = tabs or []
         self.closed: list[str] = []
 
-    def __call__(self, *args: str, timeout: int = 30) -> dict:
-        if args[:2] == ("agent", "list"):
-            return {"result": {"agents": [a for a in self.agents if a["pane_id"] in {p["pane_id"] for p in self.panes}]}}
-        if args[:2] == ("pane", "list"):
-            return {"result": {"panes": list(self.panes)}}
-        if args[:2] == ("tab", "list"):
-            return {"result": {"tabs": list(self.tabs)}}
-        if args[:2] == ("pane", "close"):
-            self.closed.append(args[2])
-            if args[2] not in self.stuck:
-                self.panes = [p for p in self.panes if p["pane_id"] != args[2]]
-            return {}
-        raise AssertionError(f"unexpected herdr {args}")
+    def list_agents(self) -> list[dict]:
+        alive = {p["pane_id"] for p in self.panes}
+        return [dict(a) for a in self.agents if a["pane_id"] in alive]
+
+    def list_terminals(self, **_kw: object) -> list[dict]:
+        return [dict(p) for p in self.panes]
+
+    def app_tab_labels(self) -> dict[str, str]:
+        return {str(t["tab_id"]): str(t.get("label") or "") for t in self.tabs}
+
+    def close_terminal(self, target: str) -> None:
+        self.closed.append(target)
+        if target not in self.stuck:
+            self.panes = [p for p in self.panes if p["pane_id"] != target]
+
+    def patch_wr(self):
+        from contextlib import ExitStack
+        stack = ExitStack()
+        stack.enter_context(patch.object(WR, "list_agents", self.list_agents))
+        stack.enter_context(patch.object(WR, "list_terminals", self.list_terminals))
+        stack.enter_context(patch.object(WR, "app_tab_labels", self.app_tab_labels))
+        stack.enter_context(patch.object(WR, "close_terminal", self.close_terminal))
+        return stack
 
 
 class FakeGlab:
@@ -173,7 +183,7 @@ class Case(unittest.TestCase):
         self.state.mkdir()
         self.wt = str(base / "worktrees/proj")
         for key, value in {"HWF_WORKTREE_ROOT": str(base / "worktrees"), "HWF_STATE_DIR": str(self.state),
-                           "HERDR_PANE_ID": "w1:pS"}.items():
+                           "HC_TERMINAL_ID": "w1:pS"}.items():
             patcher = patch.dict(os.environ, {key: value})
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -200,7 +210,7 @@ class Case(unittest.TestCase):
 
     def run_wrapup(self, herdr: FakeHerdr, *extra: str) -> tuple[int, str]:
         out = io.StringIO()
-        with patch.object(WR, "herdr", herdr), redirect_stdout(out):
+        with herdr.patch_wr(), redirect_stdout(out):
             code = WR.main(["--repo", self.repo, "--task", TASK, "--issue", ISSUE, "--release", "release-40",
                             "--status", "done（已上线）", "--port", "3167", *extra])
         return code, out.getvalue()
@@ -393,13 +403,14 @@ class WrapupTest(Case):
         self.assertEqual(code, 0, out)
         self.assertEqual(herdr.closed, [])
 
-    def test_last_pane_in_workspace_is_kept(self) -> None:
+    def test_cross_space_subagent_is_closed_and_scheduler_self_is_kept(self) -> None:
         self.registry({"w2:pA": SCHED})
         herdr = FakeHerdr([agent(SCHED, "w1:pS"), agent("i47-dev", "w2:pA")])
         code, out = self.run_wrapup(herdr)
         self.assertEqual(code, 0, out)
-        self.assertEqual(herdr.closed, [])
-        self.assertIn("最后一个 pane", next(iter(self.glab.notes.values())))
+        self.assertEqual(herdr.closed, ["w2:pA"])
+        self.assertIn("w1:pS", [p["pane_id"] for p in herdr.panes])
+        self.assertIn("已关闭 i47-dev / w2:pA", next(iter(self.glab.notes.values())))
 
     def test_refuses_other_schedulers_task_before_touching_anything(self) -> None:
         self.registry({"w1:pA": SCHED})
@@ -415,7 +426,7 @@ class WrapupTest(Case):
     def test_status_must_be_terminal(self) -> None:
         with patch("sys.stderr", io.StringIO()):
             out = io.StringIO()
-            with patch.object(WR, "herdr", FakeHerdr([agent(SCHED, "w1:pS")])), redirect_stdout(out):
+            with FakeHerdr([agent(SCHED, "w1:pS")]).patch_wr(), redirect_stdout(out):
                 code = WR.main(["--repo", self.repo, "--task", TASK, "--issue", ISSUE, "--release", "r",
                                 "--status", "blocked"])
         self.assertEqual(code, 1)
@@ -530,7 +541,7 @@ class WrapupTest(Case):
         # 对话模式未开工关单：--no-issue-note + cancelled 不发 GitLab 评论，也不要求 --release
         self.glab.notes.clear()
         buf = io.StringIO()
-        with patch.object(WR, "herdr", FakeHerdr([agent(SCHED, "w1:pS")])), redirect_stdout(buf):
+        with FakeHerdr([agent(SCHED, "w1:pS")]).patch_wr(), redirect_stdout(buf):
             code2 = WR.main([
                 "--repo", self.repo, "--task", TASK, "--issue", ISSUE,
                 "--status", "cancelled（对话模式未开工，用户已关闭 issue）", "--no-issue-note",

@@ -36,8 +36,11 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 import active_locks as AL
+import herdr_runtime as HR
 
-HERDR = os.environ.get("HERDR_BIN", "herdr")
+
+def _hc_bin() -> str:
+    return os.environ.get("HC_BIN") or os.environ.get("HERDR_BIN") or "hc"
 VERDICT = re.compile(r"^\s*(通过|需修改|常规评审通过|预审完成|待澄清)\s*$")
 SUMMARY_HEAD = "## 给用户的摘要"
 FULL_HEAD = "## 完整内容"
@@ -54,15 +57,8 @@ SCROLL_BACK_RE = re.compile(
 SCROLL_FRESH_MAX_AGE_SECONDS = 1800
 
 
-def run(*args: str) -> str:
-    result = subprocess.run([HERDR, *args], capture_output=True, text=True, timeout=60, check=False)
-    if result.returncode != 0:
-        raise RuntimeError(f"herdr {' '.join(args[:3])} failed: {result.stderr.strip() or result.stdout.strip()}")
-    return result.stdout
-
-
 def agent_info(target: str) -> dict:
-    return json.loads(run("agent", "get", target)).get("result", {}).get("agent", {})
+    return HR.get_terminal(target, binary=_hc_bin(), timeout=30)
 
 
 def status(info: dict) -> str:
@@ -70,13 +66,8 @@ def status(info: dict) -> str:
 
 
 def read_screen(target: str, lines: int) -> str:
-    """优先读未折行历史；成员刚在收尾仍报 agent_not_idle 时退回可视屏幕，避免第一次读屏直接报错退出。"""
-    try:
-        return run("agent", "read", target, "--lines", str(lines), "--source", "recent-unwrapped")
-    except RuntimeError as error:
-        if "agent_not_idle" not in str(error):
-            raise
-        return run("agent", "read", target, "--lines", str(lines), "--source", "visible")
+    """读取终端输出历史（hc read --json --lines N）。"""
+    return HR.read_screen(target, lines=lines, visible_only=False, binary=_hc_bin(), timeout=30)
 
 
 def body(screen: str) -> str:
@@ -560,6 +551,53 @@ def on_screen(reply: str, screen: str) -> bool:
     return False
 
 
+def _check_session_path(
+    path: str,
+    info: dict,
+    screen: str,
+    *,
+    min_reply_ts: float | None = None,
+) -> tuple[str | None, str]:
+    try:
+        reply, meta = last_reply_with_meta(path)
+    except (OSError, sqlite3.Error) as error:
+        return None, f"读会话记录失败：{error}"
+    if not reply:
+        return None, f"会话记录里没有回复：{path}"
+
+    raw_reply_ts = meta.get("reply_ts")
+    raw_mtime = meta.get("file_mtime")
+    effective_ts = float(raw_reply_ts) if isinstance(raw_reply_ts, (int, float)) else (
+        float(raw_mtime) if isinstance(raw_mtime, (int, float)) else None
+    )
+    after_last_user = bool(meta.get("after_last_user", True))
+
+    if not after_last_user:
+        return None, f"会话记录中最新用户指令后尚无新回复（旧回复）：{path}"
+
+    if min_reply_ts is not None and effective_ts is not None and effective_ts < min_reply_ts - 2.0:
+        return None, f"会话记录最后一条回复早于本轮派活时间（旧回复）：{path}"
+
+    if on_screen(reply, screen):
+        return reply, path
+
+    if after_last_user:
+        if min_reply_ts is not None and effective_ts is not None and effective_ts >= min_reply_ts - 2.0:
+            return reply, f"{path}（已按会话 ID 与派活时间戳核验）"
+        if screen_is_scrolled_back(screen):
+            last_user = str(meta.get("last_user_text") or "")
+            prompt_hit = _prompt_visible_on_screen(last_user, screen)
+            fresh_idle = (
+                status(info) in {"idle", "done"}
+                and effective_ts is not None
+                and (time.time() - effective_ts) <= SCROLL_FRESH_MAX_AGE_SECONDS
+            )
+            if prompt_hit or fresh_idle:
+                return reply, f"{path}（屏幕滚屏未到底，已按会话 ID 与时间戳核验）"
+
+    return None, f"会话记录最后一条回复与屏幕对不上（可能是旧回复）：{path}"
+
+
 def read_reply(info: dict, screen: str, *, min_reply_ts: float | None = None) -> tuple[str | None, str]:
     """返回 (原始 Markdown, 说明)。取不到时原始 Markdown 为 None，说明写原因。不因此让核对失败。"""
     session = info.get("agent_session")
@@ -567,54 +605,25 @@ def read_reply(info: dict, screen: str, *, min_reply_ts: float | None = None) ->
         path = session_file(session)
         if not path:
             return None, f"找不到 {session.get('agent')} 的会话记录文件"
-        try:
-            reply, meta = last_reply_with_meta(path)
-        except (OSError, sqlite3.Error) as error:
-            return None, f"读会话记录失败：{error}"
-        if not reply:
-            return None, f"会话记录里没有回复：{path}"
+        return _check_session_path(path, info, screen, min_reply_ts=min_reply_ts)
 
-        raw_reply_ts = meta.get("reply_ts")
-        raw_mtime = meta.get("file_mtime")
-        effective_ts = float(raw_reply_ts) if isinstance(raw_reply_ts, (int, float)) else (
-            float(raw_mtime) if isinstance(raw_mtime, (int, float)) else None
-        )
-        after_last_user = bool(meta.get("after_last_user", True))
-
-        # 若会话记录中最新用户指令后尚无助手新回复，即使屏幕残留上一轮文字也绝不把旧回复当本轮
-        if not after_last_user:
-            return None, f"会话记录中最新用户指令后尚无新回复（旧回复）：{path}"
-
-        # 若调用方提供本轮派活时间戳，硬拦截明显早于本轮发活的旧回复
-        if min_reply_ts is not None and effective_ts is not None and effective_ts < min_reply_ts - 2.0:
-            return None, f"会话记录最后一条回复早于本轮派活时间（旧回复）：{path}"
-
-        if on_screen(reply, screen):
-            return reply, path
-
-        # 滚屏未到底或调用方带本轮时间锚点时，按 session_id + 轮次 + 时间戳保留完整 Markdown 原文
-        if after_last_user:
-            if min_reply_ts is not None and effective_ts is not None and effective_ts >= min_reply_ts - 2.0:
-                return reply, f"{path}（已按会话 ID 与派活时间戳核验）"
-            if screen_is_scrolled_back(screen):
-                last_user = str(meta.get("last_user_text") or "")
-                prompt_hit = _prompt_visible_on_screen(last_user, screen)
-                fresh_idle = (
-                    status(info) in {"idle", "done"}
-                    and effective_ts is not None
-                    and (time.time() - effective_ts) <= SCROLL_FRESH_MAX_AGE_SECONDS
-                )
-                if prompt_hit or fresh_idle:
-                    return reply, f"{path}（屏幕滚屏未到底，已按会话 ID 与时间戳核验）"
-
-        return None, f"会话记录最后一条回复与屏幕对不上（可能是旧回复）：{path}"
+    # hc 原生反查：按 hwf.session / lsof / cwd + created_ms 定位各执行体会话文件
+    discovered = HR.candidate_session_files(info)
+    last_reason = ""
+    for _sid, path in discovered:
+        reply, reason = _check_session_path(path, info, screen, min_reply_ts=min_reply_ts)
+        if reply is not None:
+            return reply, reason
+        last_reason = reason
 
     if info.get("agent") == "agy":
         candidates = agy_candidate_dbs(info)
-        if not candidates:
+        if not candidates and not discovered:
             return None, "找不到 agy 的会话记录文件"
-        last_reason = f"会话记录里没有回复：{candidates[0]}"
+        seen = {p for _s, p in discovered}
         for db_path in candidates:
+            if db_path in seen:
+                continue
             try:
                 reply = last_agy_reply(db_path)
             except (OSError, sqlite3.Error) as error:
@@ -626,9 +635,9 @@ def read_reply(info: dict, screen: str, *, min_reply_ts: float | None = None) ->
             if on_screen(reply, screen):
                 return reply, db_path
             last_reason = f"会话记录最后一条回复与屏幕对不上（可能是旧回复）：{db_path}"
-        return None, last_reason
+        return None, last_reason or "找不到 agy 的会话记录文件"
 
-    return None, "herdr 没有报告这个成员的会话记录"
+    return None, last_reason or "未找到这个成员的会话记录文件"
 
 
 def text_lines(text: str) -> int:
@@ -654,15 +663,24 @@ def comment_body(reply: str) -> tuple[str | None, str]:
 
 
 def resolve_session_id(info: dict, reply: str | None, source: str) -> str:
-    """提取成员当前有效会话标识：优先 agent_session.value，agy 无该字段时取已核对的对话 .db 名。"""
+    """提取成员当前有效会话标识：优先 agent_session.value，否则从已核对的会话文件路径提取。"""
     session = info.get("agent_session")
     if isinstance(session, dict):
         val = str(session.get("value") or "").strip()
         if val:
             return val
     raw_source = source.split("（", 1)[0].strip()
-    if reply is not None and raw_source.endswith(".db"):
-        return Path(raw_source).stem
+    if reply is not None and raw_source:
+        if raw_source.endswith(".db"):
+            return Path(raw_source).stem
+        if raw_source.endswith(".jsonl"):
+            base = os.path.basename(raw_source)
+            m = re.search(r"rollout-[0-9T-]+-([0-9a-f-]{36})\.jsonl$", base)
+            if m:
+                return m.group(1)
+            if str(info.get("agent") or "").lower() == "omp":
+                return raw_source
+            return Path(raw_source).stem
     return ""
 
 
@@ -738,7 +756,10 @@ def main() -> int:
         reply, source = read_reply(info, screen, min_reply_ts=opts.min_reply_ts)
         session_id = resolve_session_id(info, reply, source)
         if session_id:
-            backfill_role_ledger_session(str(info.get("pane_id") or ""), session_id)
+            tid = str(info.get("pane_id") or "")
+            backfill_role_ledger_session(tid, session_id)
+            if tid and not (info.get("labels") or {}).get("hwf.session"):
+                HR.persist_session_label(tid, session_id, binary=_hc_bin())
         result = reply if reply is not None else screen
         if not result.endswith("\n"):
             result += "\n"
@@ -768,8 +789,8 @@ def main() -> int:
             print(f"format: screen（屏幕文字，排版已损坏，转贴时要注明）| 原因：{source}")
         print(f"verdict line: {verdicts[-1] if verdicts else 'none'}")
         if second_status == "blocked":
-            print("--- blocked: detection ---")
-            print(run("agent", "read", opts.target, "--source", "detection").rstrip())
+            print("--- blocked: visible ---")
+            print(HR.read_screen(opts.target, lines=0, visible_only=True, binary=_hc_bin(), timeout=30).rstrip())
         print(f"--- last {opts.tail} lines ---")
         print("\n".join(result.rstrip("\n").split("\n")[-opts.tail:]))
         return 0

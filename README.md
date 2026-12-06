@@ -22,15 +22,15 @@ python3 ~/.hwf/scripts/init-project.py ~/code/<仓库> --apply --smoke "国内=h
 | `PROTOCOL.md` | 唯一核心交付协议：入口模式、六条铁律红线、四道交卷硬门槛、角色资源菜单与运行底座脚本速查 |
 | `protocol/` | 两份底座参考手册：`communication.md`（通知模式、独立需求边界与收件箱）与 `worktrees.md`（worktree 生命周期、清理边界与资料保全），按需查阅 |
 | `skills/` | 成员干活的具体做法（install.sh 链接到 `~/.agents/skills/` 和 `~/.claude/skills/`，不走团队流程时也能用）：`scoped-code-review` 限定范围的代码评审（第一优先严查单测真实性，无越界且无不可逆风险直接放行），`real-browser-acceptance` 真实浏览器或桌面验收、过程录屏与附件上传、服务清理，`test-first-evidence` 针对 `debug`/不可逆高危切片与假单测反证的测试先行红绿留证，`acceptance-test-cases` 复杂改造按需可选的测试用例矩阵。协议管红线与硬门槛，skill 管怎么做 |
-| `workflows/team-up.yaml` | Herdr 启动团队的入口（优先复用空闲调度者，否则统一通过 `start-scheduler.py` 按 `roles.yaml` 新开调度者并为 `agy` 自动注入 `trustedWorkspaces`） |
-| `roles.yaml` | **全部角色的团队默认配置源（入库）**：统一配置 11 个交付团队成员（`team`，其中 `scheduler` 默认 `agy` + `gemini-4-neon-medium`）和 4 个后台服务（`services`：`secretary`、`proactive`、`retrospect`、`typesafe`）的 CLI 工具、模型与思考强度；**本机个人调整写在不入库的 `roles.local.yaml`**（只写要覆盖的角色，换 `tool` 整条替换，同 `tool` 逐字段覆盖；10 个成员和 4 个后台服务改完免重启自动生效，改 `scheduler` 跑一次 `python3 ~/.hwf/scripts/role_config.py sync` 同步不入库的 `herdr/config.local.yaml`；可用 `role_config.py show` 一键看来源与生效参数、`check` 校验） |
-| `herdr/config.yaml` | 仅由入库 `roles.yaml` 自动生成的团队默认 Herdr 配置（请勿手工编辑；本机合并 `roles.local.yaml` 后生成不入库的 `herdr/config.local.yaml`，`install.sh` 与 `role_config.py sync` 将 Herdr 插件配置软链指向后者，不污染 git） |
+| `scripts/herdr_runtime.py` & `scripts/start-scheduler.py` | Herdr Desktop（`hc` / `herdr-core` + `herdr-app`）统一运行时底座与团队启动入口（`start-scheduler.py --launch` 优先复用空闲调度者，否则按 `roles.yaml` 新开调度者 Tab 并为 `agy` 自动注入 `trustedWorkspaces`；成员默认以侧边栏子代理挂载在所属调度者下方） |
+| `roles.yaml` | **全部角色的团队默认配置源（入库）**：统一配置 11 个交付团队成员（`team`，其中 `scheduler` 默认 `agy` + `gemini-4-neon-medium`）和 4 个后台服务（`services`：`secretary`、`proactive`、`retrospect`、`typesafe`）的 CLI 工具、模型与思考强度；**本机个人调整写在不入库的 `roles.local.yaml`**（只写要覆盖的角色，换 `tool` 整条替换，同 `tool` 逐字段覆盖；全部交付角色与后台服务改完免重启热读生效；可用 `role_config.py show` 一键看来源与生效参数、`check` 校验） |
+| `herdr/config.yaml` | 仅由入库 `roles.yaml` 自动生成的团队默认配置参考（请勿手工编辑；`start-scheduler.py` 与 `member-start.py` 运行时直接热读 `roles.yaml` + `roles.local.yaml`） |
 | `herdr/droid-arch.json` | 备用 droid 会话配置（架构师现已改用 `agy` + `gemini-4-neon-xhigh`；若在 `roles.yaml` 把任意角色切为 `droid`，`role_config.py sync` 会自动托管生成对应 `herdr/droid-<role>.json`） |
 | `member-omp.yml` | 成员的 omp 上下文压缩设置（约 20 万词元压缩；目前没有角色使用） |
 | `scheduler-omp.yml` | 调度者的上下文压缩设置 |
 | `scripts/` | 跨项目发现与仓库自动克隆公共模块（`gitlab_projects.py`：全量非归档项目发现、缓存、自动 clone 与路径持久化）、收件箱（支持跨全部非归档项目监听本人与机器人的指派与 @、对话模式自然语言开工识别、过期跟进单定期修剪、重开巡检 14 天清理与分批增量查询、每日例行触发过期目录清理、**受控父子单自动编排（双发布模式 + 全机最多 2 个活跃子单并发上限 + 齐活唤醒父单）**、空闲 `agy` 与超大调度者会话自动轮转，以及**长任务安全断点自动瘦身 `STATE.md` 并 `/clear` 续跑（按 12 轮外部消息 / 8 次成员派发 / 会话超体积触发，避免过夜墙钟误清与自激循环）**）、飞书桥（含跨项目议题关联、14 天静默话题自动归档与发言自动恢复、默认过滤已关单并优先路由在途待办任务）、常驻轮询瞬时断网退避与去重（`poll_backoff.py`）、TypeSafe Jev 公共客户端（`jev_client.py`：概率决策、钥匙串读密与图片尺寸自动归一化）、Jev 规则库与遥测演进引擎（`jev_gates.py`：读取 `jev-gates.json`、记录滚动遥测 `state/jev-gates.jsonl`、校验红线并自动演进清单）、团队铁律语义预检（`semantic-lint.py`：进代码评审前按动态清单并行扫描红线与提示项）、周期复盘（`retrospect.py`：含倒序分页防超百条评论漏算、流程健康度体检、可勾选待办复制与核心四问自检 HTML）、主动接活（`proactive.py`：仅面向 GitLab 全量非归档项目，Jev 概率初筛 + 大模型研判 + `auto` 只读分析回帖与有界重试 + 可点选批量标注 HTML 报告）、找调度者、按角色领取与跨目录复用成员（`member-start.py`，同步回收同单各角色多余空闲副本窗格）、成员监听与静默屏幕排障（`member-wait.py`）、**`dev ↔ code-review` 受控自动闭环（`dev-review-loop.py`：后台托管开发 → `semantic-lint` 报红自修 → 独立评审与连续打回 2 轮熔断，支持 `pass` 清零、`unclear` 自动复检不扣次、`--arch-ruling`（核验 `role-ledger`）/ `--user-ruling` 解锁，与单步独立评审自由切换，同步登记 `active-loops/` 防长任务清脑误中断）**、同单成员受限只读问答工具（`member-ask.py`，静默留存观察）、阶段中释放空闲成员（`member-release.py`，支持待上线与长时阻塞前 `--all-idle` 释放空闲成员及已退回命令行的本单空壳窗格）、测试账号分配与套餐标签筛选（`test-account.py`：支持 `free`/`paid`/`plus-trial`/`region:*` 标签筛选、`pool` 脱敏总览与 `tag` 状态标注）、测试浏览器脱敏自动登录（`test-browser.py`：支持独立 Chrome profile 与 `ego-browser` 空间脱敏注入）、给调度者 tab 起名、成员收尾、上传方案和测试用例为 snippet 并回读核对（`upload-snippet.py`）、统一轻量录屏（`test-record.py`：网页 `ego-browser` 与 Electron 单窗口输出 `.mp4`）、测试录屏与截图上传 GitLab 附件并做空白废片/明文密码视觉拦截与回读核对（`upload-media.py`）、单文件 HTML 报告在线直开上传与 SHA-256 回读核验（`upload-html.py`）、任务记录与评论（`task-record.py`：写 INDEX 行、STATE 顶部与进入等待态前倒序分页核对未答用户留言、长记录自动归档 `STATE-history.md`、**`split-plan` 父子拆单登记与 DAG/发布方式校验**、`brief-html` 一键生成 30 秒恢复现场与核心四问交互 HTML、按通知模式发评论、拦截敏感凭据外泄与长文未先写结论、拦截交卷评论缺失或折叠藏匿的逐条验收录屏对账表、**在 `delivery-done` 自动校验「代码作者 ≠ 代码评审者 ≠ 真机验收者」独立性硬门禁（支持父单跨关联子单联查）**、请用户同意前自查权限、核对需求理解卡、核对汇总分支完整性 `release-check`）、交付收尾（`wrapup.py`：倒序分页核对未答用户留言、关成员、删本单与跨仓登记 worktree、发收尾回执、写 INDEX）、跨仓库清理过期临时目录与陈旧 worktree（`clean-tmp.py`：支持安全清掉常见可再生构建/测试缓存后回收并按原因分类汇报保留目录）、新项目接入等脚本 |
 | `templates/project/` | 新项目接入时写进仓库的文件模板 |
-| `omp-extensions/` 与 `scripts/agy-scheduler-guard.py` | 调度者双工具硬守卫：`agy-scheduler-guard.py`（由 `install.sh` 幂等挂载进 `~/.gemini/config/hooks.json` 的 `hwf-scheduler` 分组，仅对 `delivery-scheduler-*` 窗格生效）拦截手改 `INDEX.md`、直接修改业务代码或 worktree 文件（含手工解冲突）、裸 `glab` 发评论、裸 `herdr agent wait`、超 2500 字派活、终端交互弹框 `ask_question`、内置子代理代干活，以及忘挂后台 `member-wait.py` / 无待办静默躺平；`omp-extensions/` 保留兼容 `omp` 调度者（`install.sh` 链接到 `~/.omp/agent/extensions/`） |
+| `omp-extensions/` 与 `scripts/agy-scheduler-guard.py` | 调度者双工具硬守卫：`agy-scheduler-guard.py`（由 `install.sh` 幂等挂载进 `~/.gemini/config/hooks.json` 的 `hwf-scheduler` 分组，仅对 `delivery-scheduler-*` 终端生效）拦截手改 `INDEX.md`、直接修改业务代码或 worktree 文件（含手工解冲突）、裸 `glab` 发评论、裸 `hc wait` / `hc send --wait`、超 2500 字派活、终端交互弹框 `ask_question`、内置子代理代干活，以及忘挂后台 `member-wait.py` / 无待办静默躺平；`omp-extensions/` 保留兼容 `omp` 调度者（`install.sh` 链接到 `~/.omp/agent/extensions/`） |
 | `tests/` | 脚本的单元测试，CI 每次推送都跑 |
 | `gitlab-inbox.config.json` | 收件箱共用配置：省略或清空 `projects` 时动态覆盖机器人可访问的全部非归档项目（也可显式指定列表），配置白名单、开关标签、轮询间隔；`proactive` 段是 GitLab 主动接活运行参数，`retrospect` 段是周二/周五中午周期复盘定时参数，`typesafe` 段是 TypeSafe Jev 钥匙串服务名配置（各服务的工具、模型与思考强度统一在 `roles.yaml` 管理；未配密钥时各关卡自动回退原确定性规则与大模型流程） |
 | `jev-gates.json` | Jev 五道决策关卡的阈值与关卡 4/5 检查清单（按文件 mtime 自动热加载，免重启生效；安全与授权红线标 `protected: true` 锁死，其余常规项由周期复盘在数据达标并通过单测后自动新增、调优或淘汰） |
@@ -116,49 +116,32 @@ python3 ~/.hwf/scripts/init-project.py ~/code/<仓库> --apply --smoke "国内=h
 | 手动跑一次并推送飞书私聊 + ntfy | `python3 ~/.hwf/scripts/retrospect.py run --days 3.5` |
 | 只采集本周期过程数据做检查（不调模型） | `python3 ~/.hwf/scripts/retrospect.py collect --days 3.5` |
 
-## Herdr 后台服务管理（macOS LaunchAgent）
+## Herdr Desktop 与 `herdr-core` 运行说明
 
-**问题**：平时在 iTerm2 里直接敲 `herdr`，后台服务挂在 iTerm2 名下，不小心按 `Cmd+Q` 退出 iTerm2 会把所有正在跑的窗格和会话一起杀掉。
-**办法**：用 macOS 自带的 LaunchAgent（`~/Library/LaunchAgents/dev.herdr.server.plist`）把 `herdr server` 托管给系统后台，登录后自动启动；你在 iTerm2 里敲 `herdr` 只是打开「显示器」连上去看，关掉或退出 iTerm2 后台照常运行。
-**为什么配合集成**：安装 `herdr integration install antigravity-cli` 后，`agy` 窗格也会上报会话 ID；电脑重启或服务重启时，`droid`、`agy`、`codex`、`claude` 窗格都会自动恢复对话上下文。
+team-up 原生运行在 Herdr Desktop（`herdr-app` + `herdr-core` / `hc`）上：
+- 每个 GitLab issue 占一个独立的调度者 Tab；由调度者领取的 `arch` / `dev` / `code-review` / `test` 等成员以 `hc` 侧边栏子代理运行在对应调度者下方，点击可 Peek 查看或置顶，进入 `blocked` 时侧边栏自动标红。
+- 关掉桌面端窗口后，`herdr-core` 后台 daemon 继续保活所有调度者、成员和常驻脚本；再次打开 `Herdr.app` 即刻无缝恢复界面。
 
 ### 日常管理命令速查
 
 | 要做的事 | 命令 |
 | --- | --- |
-| 打开 Herdr 工作面板（连上后台服务） | `herdr` |
-| 查看 `herdr server` 运行状态 | `herdr status server` |
-| 手动停止后台服务（正常退出，不会自动重拉） | `herdr server stop` |
-| 停掉后重新拉起后台服务 | `launchctl kickstart "gui/$(id -u)/dev.herdr.server"` |
-| 查看后台服务日志 | `tail -n 50 ~/.config/herdr/launchd-server.stderr.log ~/.config/herdr/launchd-server.stdout.log` |
-| 补装或检查 `agy` 会话恢复集成 | `herdr integration install antigravity-cli && herdr integration status` |
-| 重启飞书监听窗格（重拉服务或重启电脑后补跑） | `python3 ~/.hwf/scripts/feishu-bridge.py` |
-| 重启 GitLab 监听窗格（重拉服务或重启电脑后补跑） | `python3 ~/.hwf/scripts/gitlab-inbox.py` |
-| 彻底取消开机自启并移除后台服务 | `launchctl bootout "gui/$(id -u)/dev.herdr.server" && rm ~/Library/LaunchAgents/dev.herdr.server.plist` |
-
-### 核对是否由系统托管（`PPID` 为 `1` 即正常）
-
-```sh
-herdr status server && ps -o pid,ppid,command -p "$(launchctl print "gui/$(id -u)/dev.herdr.server" | awk '/pid =/{print $3; exit}')"
-```
-
-### 从普通 iTerm2 切换为系统后台托管（或改完 plist 后重载）
-
-必须在 **Herdr 外面**新开一个普通终端标签页执行（在 Herdr 里面执行会把当前会话一并停掉）：
-
-```sh
-herdr server stop && while herdr status server | grep -q "status: running"; do sleep 0.3; done && (launchctl bootout "gui/$(id -u)/dev.herdr.server" 2>/dev/null || true) && launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/dev.herdr.server.plist && sleep 1 && herdr status server
-```
+| 打开 Herdr Desktop 界面 | `open -a Herdr` |
+| 查看所有运行中的调度者与成员 | `hc ls` |
+| 查看桌面端 Space / Tab 结构 | `herdr-app ls` |
+| 查看某个终端详情与最近输出 | `hc get <name\|id>` / `hc read --lines 80 <name\|id>` |
+| 手动为一个仓库拉起调度者 | `python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task "<任务说明>"` |
+| 启动/重启飞书监听（常驻终端） | `python3 ~/.hwf/scripts/feishu-bridge.py` |
+| 启动/重启 GitLab 收件箱（常驻终端） | `python3 ~/.hwf/scripts/gitlab-inbox.py` |
 
 > **使用提醒**：
-> 1. 电脑重启并输入密码**登录进桌面**后，`herdr server` 会自动在后台启动；请勿在 macOS「系统设置 → 通用 → 登录项与扩展」中关闭它。
-> 2. 重启电脑或重拉服务后，已记录会话 ID 的 Agent 窗格会自动恢复，但 `feishu-bridge.py` 与 `gitlab-inbox.py` 两个普通 Python 脚本窗格需切回对应标签页重新运行。
-> 3. 升级 `~/.local/bin/herdr` 二进制后若截图或录屏提示无权限，在「系统设置 → 隐私与安全性 → 屏幕录制」重新勾选 `~/.local/bin/herdr` 即可。
+> 1. 首次打开 `Herdr.app` 时若截图或录屏提示无权限，在「系统设置 → 隐私与安全性 → 屏幕录制」中勾选 `Herdr.app` 即可。
+> 2. 电脑重启后，打开 `Herdr.app` 并切回常驻终端重跑 `feishu-bridge.py` 与 `gitlab-inbox.py` 即可恢复监听。
 
 ## 怎么改
 
 1. 在 `~/.hwf` 里建分支：`git switch -c <改什么>`。
 2. 按 `PROTOCOL.md`「规则维护方式」修改对应条款，不追加事故流水账；workflow 用 loader 校验，脚本只跑直接相关的测试文件或用例。
-3. 只改自己本机用的模型或工具时，编辑不入库的 `~/.hwf/roles.local.yaml`（只写要覆盖的角色，10 个交付成员与 4 个后台服务改完免重启生效；改动 `scheduler` 跑一次 `python3 ~/.hwf/scripts/role_config.py sync` 刷新不入库的 `herdr/config.local.yaml`，不影响仓库）；只有要调整所有人共用的默认配置时，才改 `~/.hwf/roles.yaml` 并跑 `role_config.py sync` 把 `herdr/config.yaml` 一同提交（其他电脑首次安装或更换环境跑一次 `install.sh` 即可自动同步并建软链）。
+3. 只改自己本机用的模型或工具时，编辑不入库的 `~/.hwf/roles.local.yaml`（只写要覆盖的角色，全部交付角色与后台服务改完免重启热读生效）；只有要调整所有人共用的默认配置时，才改 `~/.hwf/roles.yaml` 并跑 `role_config.py sync` 把 `herdr/config.yaml` 一同提交。
 
 协议入口、主题、skill 与角色配置在本机更新后，下次读取时生效；收件箱监听 `PROTOCOL.md`、`protocol/`、`skills/`、`roles.yaml` 与 `herdr/` 的提交变化并提醒在途调度者。新增 skill 后要再跑一次 `install.sh` 才会链接到各 Agent。常驻的 `gitlab-inbox.py` 与 `feishu-bridge.py` 检测到自身及依赖模块（含 `role_config.py`）变化且语法检查通过后，会在空闲时自动重新加载（窗格打印 `hot-reloading ...`）；`roles.yaml`、`roles.local.yaml` 与 `jev-gates.json` 按 mtime 热读，修改后免重启生效；修改本机 JSON 配置仍需在原窗格重启相应进程。

@@ -38,7 +38,7 @@ class ActiveLocksTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.state = Path(tmp.name)
-        env = patch.dict(os.environ, {"HWF_STATE_DIR": str(self.state), "HERDR_PANE_ID": "w18:pKQ"})
+        env = patch.dict(os.environ, {"HWF_STATE_DIR": str(self.state), "HC_TERMINAL_ID": "w18:pKQ"})
         env.start()
         self.addCleanup(env.stop)
 

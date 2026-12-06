@@ -1,55 +1,49 @@
 #!/usr/bin/env python3
-"""让一个 Herdr 里的调度者开新会话（清空上下文），确认会话确实已切换才算成功。
+"""让一个 Herdr Desktop 里的调度者开新会话（清空上下文），确认会话确实已切换才算成功。
 
-    python3 ~/.hwf/scripts/reset-session.py <pane-or-name>
+    python3 ~/.hwf/scripts/reset-session.py <terminal-or-name>
 
-exit 0 + stdout = 新会话标识（omp 等为新会话路径，agy 为 agy-cleared:<时间戳>）；
+exit 0 + stdout = 新会话标识（新会话 ID/路径，agy 为新会话 ID 或 agy-cleared:<时间戳>）；
 exit 1 = 未能确认（原因写 stderr），调用方不得当作已清空。
 team-up 入口复用调度者前、GitLab 收件箱处理用户 `/new` 评论时都调用本脚本。
 
 只在 idle/done 时清空：正在干活时插入清屏命令会丢掉进行中的回合。
-- omp / codex / claude / droid（有 agent_session.value）：发送 `/new` 并轮询等待 agent_session 换新。
-- agy：始终发送 `/clear`（即使已装 herdr antigravity-cli 集成并上报了 agent_session），等待回到 idle/done 且确认会话换新、新增对话 db 或屏幕回到欢迎界面。
+- omp / codex / claude / droid：发送 `/new` 并轮询等待会话标识换新（优先读 hwf.session / 反查最新会话文件）。
+- agy：始终发送 `/clear`（严禁发 `/new`），等待回到 idle/done 且确认会话换新、新增对话 db 或屏幕回到欢迎界面。
 """
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import time
-from typing import Any, Sequence
+from typing import Any, Optional, Sequence
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 import active_locks as AL
+import herdr_runtime as HR
 
 WAIT_S = 15
-HERDR = os.environ.get("HERDR_DISCOVERY_BIN") or os.environ.get("HERDR_BIN_PATH") or "herdr"
 AGY_CONV_DIR = Path.home() / ".gemini/antigravity-cli/conversations"
 
 
+def _hc_bin() -> str:
+    return os.environ.get("HERDR_DISCOVERY_BIN") or os.environ.get("HC_BIN") or "hc"
+
+
 def agent(target: str) -> dict[str, Any]:
-    result = subprocess.run([HERDR, "agent", "get", target], capture_output=True, text=True, timeout=10, check=False)
-    if result.returncode != 0:
-        raise RuntimeError(f"herdr agent get {target} failed: {result.stderr.strip()}")
-    return json.loads(result.stdout)["result"]["agent"]
+    return HR.get_terminal(target, binary=_hc_bin(), timeout=10)
 
 
 def screen_text(target: str, lines: int = 40) -> str:
-    result = subprocess.run(
-        [HERDR, "agent", "read", target, "--lines", str(lines)],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    if result.returncode != 0:
+    try:
+        return HR.read_screen(target, lines=lines, binary=_hc_bin(), timeout=10)
+    except HR.HerdrRuntimeError:
         return ""
-    return AL.extract_herdr_read_text(result.stdout)
 
 
 def _agy_db_snapshot() -> set[str]:
@@ -61,28 +55,45 @@ def _agy_db_snapshot() -> set[str]:
         return set()
 
 
-def _reset_agy(target: str, old_session: str | None = None) -> str:
+def _current_session(info: dict[str, Any], *, prefer_discover: bool = False) -> Optional[str]:
+    if not prefer_discover:
+        sess = info.get("agent_session")
+        if isinstance(sess, dict) and sess.get("value"):
+            return str(sess["value"]).strip()
+    found = HR.discover_session(info, ignore_label=prefer_discover)
+    if found:
+        return found[0]
+    if not prefer_discover:
+        sess = info.get("agent_session")
+        if isinstance(sess, dict) and sess.get("value"):
+            return str(sess["value"]).strip()
+    return None
+
+
+def _reset_agy(target: str, old_session: Optional[str] = None) -> str:
     before_dbs = _agy_db_snapshot()
-    sent = subprocess.run(
-        [HERDR, "agent", "prompt", target, "/clear"],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
-    if sent.returncode != 0 and "agent_prompt_stalled" not in sent.stdout + sent.stderr:
-        raise RuntimeError(f"sending /clear to {target} failed: {sent.stderr.strip() or sent.stdout.strip()}")
+    try:
+        HR.send_text(target, "/clear", binary=_hc_bin(), timeout=15)
+    except HR.HerdrRuntimeError as exc:
+        if "stalled" not in str(exc).lower():
+            raise RuntimeError(f"sending /clear to {target} failed: {exc}") from exc
     deadline = time.time() + WAIT_S
     while time.time() < deadline:
         cur = agent(target)
         if cur.get("agent_status") in ("idle", "done"):
-            cur_session_obj = cur.get("agent_session")
-            cur_session = cur_session_obj.get("value") if isinstance(cur_session_obj, dict) else None
+            cur_session = _current_session(cur, prefer_discover=True)
             if cur_session and old_session and cur_session != old_session:
+                HR.persist_session_label(target, cur_session, binary=_hc_bin())
                 return str(cur_session)
             after_dbs = _agy_db_snapshot()
+            new_dbs = after_dbs - before_dbs
             screen = screen_text(target, lines=40)
-            if (after_dbs - before_dbs) or ("Antigravity CLI" in screen):
+            if new_dbs or ("Antigravity CLI" in screen):
+                if new_dbs:
+                    newest = sorted(new_dbs)[-1]
+                    sid = Path(newest).stem
+                    HR.persist_session_label(target, sid, binary=_hc_bin())
+                    return f"agy-cleared:{sid}"
                 return f"agy-cleared:{int(time.time())}"
         time.sleep(0.5)
     raise RuntimeError(f"agy session of {target} did not confirm /clear within {WAIT_S}s")
@@ -94,7 +105,7 @@ def reset(target: str) -> str:
         raise RuntimeError(f"{target} is {before.get('agent_status')}, not idle")
     sched_name = str(before.get("name") or "")
     sched_pane = str(before.get("pane_id") or "")
-    kind = str(before.get("agent") or before.get("kind") or "").lower()
+    kind = str(before.get("agent") or "").lower()
     busy_reason = AL.blocking_reason(
         sched_name,
         sched_pane,
@@ -103,21 +114,22 @@ def reset(target: str) -> str:
     )
     if busy_reason:
         raise RuntimeError(f"{target} has active background work ({busy_reason}), refuse to reset")
-    session_obj = before.get("agent_session")
-    old = session_obj.get("value") if isinstance(session_obj, dict) else None
+    old = _current_session(before)
     if kind == "agy":
-        return _reset_agy(target, old_session=str(old) if old else None)
+        return _reset_agy(target, old_session=old)
     if not old:
-        raise RuntimeError(f"{target} has no agent_session (kind={kind or 'unknown'})")
-    sent = subprocess.run([HERDR, "agent", "prompt", target, "/new"], capture_output=True, text=True,
-                          timeout=10, check=False)
-    if sent.returncode != 0 and "agent_prompt_stalled" not in sent.stdout + sent.stderr:
-        raise RuntimeError(f"sending /new to {target} failed: {sent.stderr.strip() or sent.stdout.strip()}")
+        raise RuntimeError(f"{target} has no discoverable session (kind={kind or 'unknown'})")
+    try:
+        HR.send_text(target, "/new", binary=_hc_bin(), timeout=15)
+    except HR.HerdrRuntimeError as exc:
+        if "stalled" not in str(exc).lower():
+            raise RuntimeError(f"sending /new to {target} failed: {exc}") from exc
     deadline = time.time() + WAIT_S
     while time.time() < deadline:
-        cur_session = agent(target).get("agent_session")
-        session = cur_session.get("value") if isinstance(cur_session, dict) else None
+        cur = agent(target)
+        session = _current_session(cur, prefer_discover=True)
         if session and session != old:
+            HR.persist_session_label(target, session, binary=_hc_bin())
             return str(session)
         time.sleep(1)
     raise RuntimeError(f"session of {target} did not change within {WAIT_S}s")
@@ -125,7 +137,7 @@ def reset(target: str) -> str:
 
 def main(argv: Sequence[str]) -> int:
     if len(argv) != 1:
-        print("usage: reset-session.py <pane-or-name>", file=sys.stderr)
+        print("usage: reset-session.py <terminal-or-name>", file=sys.stderr)
         return 1
     try:
         sys.stdout.write(reset(argv[0]))

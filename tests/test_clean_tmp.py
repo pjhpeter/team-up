@@ -124,9 +124,8 @@ class ExpiredWorktreesTest(unittest.TestCase):
                 return [(str(standalone_clone), "h", "main", False)]
             return [(str(self.repo), "h", "main", False)] + [(str(p), "h", "feat", False) for p in all_wts]
 
-        def fake_herdr(*args: str, timeout: int = 30):
-            assert args[:2] == ("pane", "list")
-            return {"result": {"panes": [{"pane_id": "w1:p1", "cwd": str(pane_busy)}]}}
+        def fake_list_terms(**_kw):
+            return [{"pane_id": "w1:p1", "cwd": str(pane_busy)}]
 
         def fake_git(_repo: str, *args: str):
             return subprocess.CompletedProcess([], 0, "", "")
@@ -140,7 +139,7 @@ class ExpiredWorktreesTest(unittest.TestCase):
         with (
             patch.object(CLEAN.DISCOVERY, "open_origin_tasks", return_value=frozenset()),
             patch.object(CLEAN._WR, "list_worktrees", side_effect=fake_list_wts),
-            patch.object(CLEAN._WR, "herdr", side_effect=fake_herdr),
+            patch.object(CLEAN._WR, "list_terminals", side_effect=fake_list_terms),
             patch.object(CLEAN._WR, "git", side_effect=fake_git),
             patch.object(CLEAN._WR, "unsaved_reason", side_effect=fake_unsaved),
             patch.object(CLEAN._WR, "saved_ref", side_effect=fake_saved),
@@ -212,7 +211,7 @@ class ExpiredWorktreesTest(unittest.TestCase):
         with (
             patch.object(CLEAN.DISCOVERY, "open_origin_tasks", return_value=frozenset()),
             patch.object(CLEAN._WR, "list_worktrees", side_effect=fake_list_wts),
-            patch.object(CLEAN._WR, "herdr", return_value={"result": {"panes": []}}),
+            patch.object(CLEAN._WR, "list_terminals", return_value=[]),
             patch.object(CLEAN._WR, "git", return_value=subprocess.CompletedProcess([], 0, "", "")),
             patch.object(CLEAN._WR, "unsaved_reason", return_value=None),
             patch.object(CLEAN._WR, "saved_ref", return_value="origin/develop"),
@@ -271,7 +270,7 @@ class ExpiredWorktreesTest(unittest.TestCase):
         with (
             patch.object(CLEAN.DISCOVERY, "open_origin_tasks", return_value=frozenset()),
             patch.object(CLEAN._WR, "list_worktrees", side_effect=fake_list_wts),
-            patch.object(CLEAN._WR, "herdr", return_value={"result": {"panes": []}}),
+            patch.object(CLEAN._WR, "list_terminals", return_value=[]),
             patch.object(CLEAN._WR, "git", side_effect=fake_git),
             patch.object(CLEAN._WR, "unsaved_reason", side_effect=fake_unsaved),
             patch.object(CLEAN._WR, "saved_ref", return_value="origin/develop"),
@@ -318,7 +317,7 @@ class ExpiredWorktreesTest(unittest.TestCase):
         with (
             patch.object(CLEAN.DISCOVERY, "open_origin_tasks", return_value=frozenset()),
             patch.object(CLEAN._WR, "list_worktrees", side_effect=fake_list_wts),
-            patch.object(CLEAN._WR, "herdr", return_value={"result": {"panes": []}}),
+            patch.object(CLEAN._WR, "list_terminals", return_value=[]),
             patch.object(CLEAN._WR, "git", side_effect=fake_git),
             patch.object(CLEAN._WR, "unsaved_reason", return_value=None),
             patch.object(CLEAN._WR, "saved_ref", return_value=None),

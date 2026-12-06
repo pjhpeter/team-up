@@ -69,15 +69,15 @@ export function analyzeSession(jsonl) {
       for (const part of message.content) {
         if (part?.type !== "toolCall") continue;
         const command = bashCommand(part);
-        for (const m of command.matchAll(/herdr agent prompt\s+((?:--?\S+\s+)*)(\S+)/g)) {
+        for (const m of command.matchAll(/(?:herdr agent prompt|hc send)\s+((?:--?\S+\s+)*)(\S+)/g)) {
           const target = cleanTarget(m[2]);
           if (target && target !== "--help" && !target.startsWith(SCHEDULER_PREFIX)) {
             prompted.add(target);
           }
         }
-        // 2026-11-19 #484 起只用 member-wait.py 等成员；旧的 herdr agent wait 仍算覆盖，记录守卫会另行拦下。
+        // 只用 member-wait.py 等成员；裸 wait 仍算覆盖，记录守卫会另行拦下。
         // dev-review-loop.py 内部托管 member-start/member-wait/member-settle，在后台运行期间视作全覆盖。
-        const waits = [...command.matchAll(/(?:herdr agent wait|member-wait\.py)\s+([^\s;|&)]+)/g)]
+        const waits = [...command.matchAll(/(?:herdr agent wait|hc wait|member-wait\.py)\s+([^\s;|&)]+)/g)]
           .map((m) => m[1])
           .filter((t) => t !== "--help")
           .map((t) => cleanTarget(t) ?? "*");
@@ -302,12 +302,13 @@ function readRegistry() {
   }
 }
 
-function listAgents() {
+function execHcJson(args) {
+  const hcBin = process.env.HC_BIN || "hc";
   return new Promise((resolve) => {
-    execFile("herdr", ["agent", "list"], { timeout: 5000 }, (error, stdout) => {
+    execFile(hcBin, args, { timeout: 5000 }, (error, stdout) => {
       if (error) return resolve(null);
       try {
-        resolve(JSON.parse(stdout)?.result?.agents ?? null);
+        resolve(JSON.parse(stdout));
       } catch {
         resolve(null);
       }
@@ -315,10 +316,42 @@ function listAgents() {
   });
 }
 
+function normalizeHcTerm(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const st = raw.status && typeof raw.status === "object" ? raw.status.state : raw.status;
+  const labels = raw.labels && typeof raw.labels === "object" ? raw.labels : {};
+  const fg = raw.foreground && typeof raw.foreground === "object" ? raw.foreground : {};
+  return {
+    pane_id: String(raw.address ?? raw.pane_id ?? ""),
+    name: raw.name ?? null,
+    agent_status: String(raw.state === "finished" ? "finished" : (st ?? raw.agent_status ?? "unknown")),
+    cwd: String(raw.cwd ?? fg.cwd ?? ""),
+    foreground_cwd: String(fg.cwd ?? raw.cwd ?? ""),
+    tab_id: String(labels["herdr.tab"] ?? raw.tab_id ?? ""),
+    parent: raw.parent ?? null,
+    labels,
+  };
+}
+
+async function listAgents() {
+  const listed = await execHcJson(["ls", "--json"]);
+  const terms = Array.isArray(listed?.terminals) ? listed.terminals : null;
+  if (!terms) return null;
+  const live = terms.filter((t) => String(t?.state ?? "live") !== "finished");
+  const detailed = await Promise.all(
+    live.map(async (t) => {
+      const addr = String(t?.address ?? "");
+      const full = addr ? await execHcJson(["get", "--json", addr]) : null;
+      return normalizeHcTerm(full || t);
+    })
+  );
+  return detailed.filter(Boolean);
+}
+
 export default function (pi) {
-  const selfPane = process.env.HERDR_PANE_ID;
-  // OMP 子进程里嵌套的 omp 会继承 OMPCODE=1，不是 pane 的根调度者。
-  if (process.env.HERDR_ENV !== "1" || !selfPane || process.env.OMPCODE === "1") return;
+  const selfPane = process.env.HC_TERMINAL_ID;
+  // OMP 子进程里嵌套的 omp 会继承 OMPCODE=1，不是终端的根调度者。
+  if (!selfPane || process.env.OMPCODE === "1") return;
 
   let lastSignature = "";
   let blocksForSignature = 0;

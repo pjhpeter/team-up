@@ -33,15 +33,19 @@ import sys
 import time
 from typing import Any, Callable, Optional
 
-HERDR = os.environ.get("HERDR_BIN", "herdr")
 STATE_DIR = Path(os.environ.get("HWF_STATE_DIR") or Path.home() / ".hwf/state") / "member-wait"
 NTFY_URL = "https://ntfy.sh/pjh-herdr-task"
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 import active_locks as AL
+import herdr_runtime as HR
 import jev_client as JC
 import jev_gates as JG
+
+
+def _hc_bin() -> str:
+    return os.environ.get("HC_BIN") or os.environ.get("HERDR_BIN") or "hc"
 
 MAX_WAIT_S, POLL_S, ERROR_GRACE_S, JEV_QUIET_S, QUIET_S, REPEAT_S = 600, 30, 300, 180, 900, 3600
 JEV_STALL_PROB_MIN = 0.80
@@ -61,29 +65,26 @@ class WaitError(RuntimeError):
     pass
 
 
-def herdr(*args: str) -> str:
-    result = subprocess.run([HERDR, *args], capture_output=True, text=True, timeout=60, check=False)
-    if result.returncode != 0:
-        raise WaitError(f"herdr {' '.join(args[:3])} 失败：{result.stderr.strip() or result.stdout.strip()}")
-    return result.stdout
-
-
 def agent(target: str) -> dict[str, Any]:
-    return json.loads(herdr("agent", "get", target)).get("result", {}).get("agent", {})
+    try:
+        return HR.get_terminal(target, binary=_hc_bin(), timeout=30)
+    except HR.HerdrRuntimeError as exc:
+        raise WaitError(str(exc)) from exc
 
 
 def is_missing_agent(error: Exception) -> bool:
-    text = str(error)
-    return "agent_not_found" in text or "pane_not_found" in text
+    return HR.is_not_found_error(error) or (
+        isinstance(error.__cause__, HR.HerdrRuntimeError) and HR.is_not_found_error(error.__cause__)
+    )
 
 
 def screen_tail(target: str) -> str:
-    """屏幕末尾的正文：去掉随费用/计时刷新的状态栏与转圈计时，只留能判断有没有进展的文字。
-
-    注意：成员处于 working 时，herdr 对 recent-unwrapped 会报 agent_not_idle；
-    固定用 --source visible 可在运行态稳定读取屏幕，且跨轮次保持同一折行口径。
-    """
-    lines = herdr("agent", "read", target, "--lines", "60", "--source", "visible").rstrip("\n").split("\n")
+    """屏幕末尾的正文：去掉随费用/计时刷新的状态栏与转圈计时，只留能判断有没有进展的文字。"""
+    try:
+        raw = HR.read_screen(target, lines=60, visible_only=True, binary=_hc_bin(), timeout=30)
+    except HR.HerdrRuntimeError as exc:
+        raise WaitError(str(exc)) from exc
+    lines = raw.rstrip("\n").split("\n")
     body = lines[:-4] if len(lines) > 4 else lines
     cleaned = [re.sub(r"\(\d+[hms][\d hms]*•[^)]*\)|\d+h \d+m \d+s|\d+m \d+s|\d+s\b|[\u2800-\u28ff]", "", line)
                for line in body]
@@ -236,6 +237,9 @@ def wait(target: str, until: set[str], repo: Optional[str], task: Optional[str],
             name = str(info.get("name") or target)
             pane = str(info.get("pane_id") or target)
             last_pane = pane
+            if info.get("state") == "finished" or status == "finished":
+                state_file(pane).unlink(missing_ok=True)
+                return EXIT_ERROR, f"{name} 进程已退出（state=finished），请用 STATE / hc ls --all 核对产物后处理"
             if status in until:
                 state_file(pane).unlink(missing_ok=True)
                 return EXIT_OK, f"{name} 已到 {status}"
@@ -244,7 +248,7 @@ def wait(target: str, until: set[str], repo: Optional[str], task: Optional[str],
         except WaitError as error:
             if is_missing_agent(error):
                 state_file(last_pane).unlink(missing_ok=True)
-                return EXIT_ERROR, f"{target} 已不存在（会话已退出或窗格已关闭），请用 STATE/herdr pane list 核对产物后处理"
+                return EXIT_ERROR, f"{target} 已不存在（会话已退出或终端已关闭），请用 STATE / hc ls --all 核对产物后处理"
             raise
         kind, reason = diagnose(tail)
         since, pane_record = remember(pane, hashlib.sha256(tail.encode()).hexdigest(), now)
@@ -279,7 +283,7 @@ def wait(target: str, until: set[str], repo: Optional[str], task: Optional[str],
                 sent = ntfy(f"成员卡住：{name}", f"{task or name}：{reason}。需要你处理。")
                 return EXIT_USER, (f"{name} 卡住，需要用户处理：{reason}。不要再换会话重试；"
                                    f"已写进「等你处理」，ntfy {'已发送' if sent else '未发送成功'}。")
-            return EXIT_STUCK, (f"{name} 卡住：{reason}。关掉这个会话（herdr pane close {pane}），"
+            return EXIT_STUCK, (f"{name} 卡住：{reason}。关掉这个会话（hc kill {pane} && hc rm {pane}），"
                                 "用 member-start.py 开新会话，把原派活内容原样重发，再用 member-wait.py 等。")
         if now - start >= MAX_WAIT_S:
             return EXIT_TIMEOUT, f"{name} 等满 10 分钟仍是 {status}，屏幕在变；按协议问一次 checkpoint 后续挂"

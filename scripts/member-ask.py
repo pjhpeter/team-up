@@ -6,7 +6,7 @@
         [--timeout 300] [--wait-idle 30] [--json]
 
 四道硬护栏（缺一不可）：
-  1. 严格同单隔离：通过 HERDR_PANE_ID + members.json 校验调用方与目标属于同一调度者、同一 issue；
+  1. 严格同单隔离：通过 HC_TERMINAL_ID + members.json 校验调用方与目标属于同一调度者、同一 issue；
      禁止跨 issue 喊人、禁止自问自答、禁止成员直接点名调度者，也不会自动拉起新窗格。
   2. 单对上限 3 次：同一对角色（如 dev-be <-> dev-fe）在同单内累计最多直连问答 3 次，超限自动拦下升级调度者。
   3. 禁止嵌套反问（防死锁）：当成员正在回答别人的 member-ask 时，禁止再调 member-ask 反问或链式转问。
@@ -40,7 +40,11 @@ import time
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
-HERDR = os.environ.get("HERDR_BIN") or os.environ.get("HERDR_DISCOVERY_BIN") or "herdr"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+import herdr_runtime as HR
+
+HC = os.environ.get("HC_BIN") or os.environ.get("HERDR_BIN") or os.environ.get("HERDR_DISCOVERY_BIN") or "hc"
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -145,7 +149,7 @@ def resolve_caller_and_target(
     error_code 为空字符串表示校验与解析成功。
     """
     if not caller_pane:
-        return None, None, "no_herdr_pane", "不在 Herdr 窗格内（缺少 HERDR_PANE_ID），无法使用 member-ask.py", []
+        return None, None, "no_herdr_pane", "不在 Herdr 终端内（缺少 HC_TERMINAL_ID），无法使用 member-ask.py", []
 
     caller_agent = next((a for a in agents if str(a.get("pane_id") or "") == caller_pane), None)
     if not caller_agent:
@@ -469,39 +473,23 @@ def append_peer_chat_log(
 
 @dataclass
 class AskRunner:
-    herdr_bin: str = HERDR
-
-    def _herdr(self, *args: str, timeout: int = 30) -> str:
-        res = subprocess.run([self.herdr_bin, *args], capture_output=True, text=True, timeout=timeout, check=False)
-        if res.returncode != 0:
-            raise RuntimeError(res.stderr.strip() or res.stdout.strip() or f"herdr {' '.join(args[:2])} 失败")
-        return res.stdout
+    herdr_bin: str = HC
 
     def list_agents(self) -> list[dict[str, Any]]:
-        data = json.loads(self._herdr("agent", "list"))
-        agents = data.get("result", {}).get("agents")
-        return [a for a in agents if isinstance(a, dict)] if isinstance(agents, list) else []
+        return HR.list_agents(binary=self.herdr_bin, detailed=True, timeout=30)
 
     def get_agent(self, target: str) -> dict[str, Any]:
-        data = json.loads(self._herdr("agent", "get", target))
-        agent = data.get("result", {}).get("agent")
-        return agent if isinstance(agent, dict) else {}
+        return HR.get_terminal(target, binary=self.herdr_bin, timeout=30)
 
     def read_screen(self, target: str, lines: int = 200) -> str:
-        ms = _load_script_module("hwf_member_settle_for_ask", "member-settle.py")
-        try:
-            return self._herdr("agent", "read", target, "--lines", str(lines), "--source", "recent-unwrapped")
-        except RuntimeError as err:
-            if "agent_not_idle" not in str(err):
-                raise
-            return self._herdr("agent", "read", target, "--lines", str(lines), "--source", "visible")
+        return HR.read_screen(target, lines=lines, visible_only=False, binary=self.herdr_bin, timeout=30)
 
     def screen_body(self, screen: str) -> str:
         ms = _load_script_module("hwf_member_settle_for_ask", "member-settle.py")
         return str(ms.body(screen))
 
     def prompt(self, target: str, text: str) -> None:
-        self._herdr("agent", "prompt", target, text, timeout=60)
+        HR.send_text(target, text, binary=self.herdr_bin, timeout=60)
 
     def extract_reply(self, info: dict[str, Any], screen: str) -> tuple[Optional[str], str]:
         ms = _load_script_module("hwf_member_settle_for_ask", "member-settle.py")
@@ -536,7 +524,7 @@ def ask_peer(
 ) -> dict[str, Any]:
     """执行一次受控的同单成员只读问答并返回结构化结果字典。"""
     active_runner = runner or AskRunner()
-    pane = caller_pane if caller_pane is not None else (os.environ.get("HERDR_PANE_ID") or "")
+    pane = caller_pane if caller_pane is not None else HR.current_terminal_id()
     workdir = cwd or os.getcwd()
     clean_question = (question or "").strip()
     if not clean_question:

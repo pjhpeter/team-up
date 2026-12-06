@@ -133,7 +133,7 @@ class ActiveWorkGuard:
     ) -> None:
         self.kind = kind
         self.scheduler = scheduler
-        self.pane_id = (os.environ.get("HERDR_PANE_ID") or "") if pane_id is None else pane_id
+        self.pane_id = (os.environ.get("HC_TERMINAL_ID") or "") if pane_id is None else pane_id
         self.task = task
         self.target = target
         self.stage_tag = stage_tag
@@ -322,7 +322,7 @@ def _extract_flag_value(tokens: Sequence[str], flag: str) -> str:
 
 
 def extract_herdr_read_text(raw: str) -> str:
-    """兼容 `herdr agent read` 返回纯文本或 JSON 包装（result.text / result.content）。"""
+    """兼容 `hc read --json`（顶层 text）与纯文本输出。"""
     if not raw:
         return ""
     stripped = raw.strip()
@@ -330,6 +330,8 @@ def extract_herdr_read_text(raw: str) -> str:
         try:
             data = json.loads(stripped)
             if isinstance(data, Mapping):
+                if isinstance(data.get("text"), str):
+                    return str(data["text"])
                 res = data.get("result")
                 if isinstance(res, Mapping):
                     text_val = res.get("text") or res.get("content")

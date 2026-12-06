@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """只读发现本仓库可复用的 Herdr 调度者，供 team-up 入口分支。
 
-stdout / 退出码契约（team-up.yaml 依赖本契约，修改须同步）：
+stdout / 退出码契约（start-scheduler.py 与 gitlab-inbox.py 依赖本契约，修改须同步）：
   exit 0 + stdout = 一个 pane id → 复用该调度者。stdout 只含 pane id，
            不带换行、空白或任何其他文本（直接渲染为 agent target）。
   exit 0 + stdout 为空           → 没有空闲调度者，入口新建一个（允许多个调度者并行，2026-10-22 用户指示）。
@@ -43,6 +43,11 @@ import subprocess
 import sys
 import time
 from typing import Any, Iterator, Mapping, Sequence
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import herdr_runtime as HR
 
 NAME_PREFIX = "delivery-scheduler-"
 REUSABLE_STATES = frozenset({"idle", "done"})
@@ -263,22 +268,17 @@ def release_claim(pane: str, *, only_before: float | None = None) -> bool:
         return True
 
 
+def _hc_bin() -> str:
+    return os.environ.get("HERDR_DISCOVERY_BIN") or os.environ.get("HC_BIN") or "hc"
+
+
 def load_inventory() -> list[dict[str, Any]]:
-    binary = os.environ.get("HERDR_DISCOVERY_BIN") or os.environ.get("HERDR_BIN_PATH") or "herdr"
-    result = subprocess.run(
-        [binary, "agent", "list"],
-        capture_output=True, text=True, timeout=LIST_TIMEOUT_S, check=False,
-    )
-    if result.returncode == HERDR_SYNTAX_EXIT:
-        raise RuntimeError(
-            f"herdr agent list: CLI syntax/version mismatch (exit 2): {result.stderr.strip()}"
-        )
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"herdr agent list exited {result.returncode}: {result.stderr.strip()}"
-        )
-    data = json.loads(result.stdout)
-    agents = data["result"]["agents"]  # 结构不符时抛 KeyError/TypeError → fail closed。
+    try:
+        agents = HR.list_agents(binary=_hc_bin(), detailed=True, timeout=LIST_TIMEOUT_S)
+    except HR.HerdrRuntimeError as exc:
+        if exc.returncode == HERDR_SYNTAX_EXIT:
+            raise RuntimeError(f"hc ls: CLI syntax/version mismatch (exit 2): {exc}") from exc
+        raise RuntimeError(str(exc)) from exc
     if not isinstance(agents, list) or not all(isinstance(a, dict) for a in agents):
         raise ValueError("Invalid Herdr agent inventory")
     return agents
@@ -359,9 +359,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--owner-of", metavar="ISSUE_URL",
                         help='print JSON {"task": id|null, "pane": pane|null} for the open delivery owning the issue')
     args = parser.parse_args(argv)
-    if os.environ.get("HERDR_ENV") != "1":
-        raise RuntimeError("Run this workflow inside a Herdr-managed pane")
-
     agents = load_inventory()
     if args.owner_of:
         sys.stdout.write(json.dumps(owner_of(args.owner_of, args.cwd, agents)))

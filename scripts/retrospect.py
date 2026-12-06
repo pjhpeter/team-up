@@ -65,7 +65,7 @@ BOUNCE_HINT_RE = re.compile(r"需修改|阻断|不通过|打回|退回|失败|�
 
 LOG_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})")
 CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.I)
-PROMPT_CMD_RE = re.compile(r"herdr\s+agent\s+prompt\s+\S+\s+(['\"])(.*?)\1", re.S)
+PROMPT_CMD_RE = re.compile(r"(?:herdr\s+agent\s+prompt|hc\s+send)\s+(?:--\S+\s+)*\S+\s+(['\"])(.*?)\1", re.S)
 RECEIPT_NOTE_RE = re.compile(
     r"^(@\S+\s+)?(?:已收到(?:，已转交目标 issue|目标 issue)|开始跑交付流程|已切到(?:免打扰|详尽)模式|已清空调度者上下文)"
 )
@@ -344,7 +344,7 @@ def _collect_omp_sessions(omp_root: Path, since_ts: float) -> list[dict[str, Any
                         compactions += 1
                     if '"async":true' in line or '"async": true' in line:
                         async_bash_calls += 1
-                    if "herdr agent prompt" in line:
+                    if "herdr agent prompt" in line or "hc send" in line:
                         for m in PROMPT_CMD_RE.finditer(line):
                             prompt_lengths.append(len(m.group(2)))
                     ts_match = re.search(r'"timestamp"\s*:\s*"([^"]+)"', line)
@@ -403,31 +403,35 @@ def _filter_timed_lines(lines: Sequence[str], since_ts: float) -> list[str]:
 
 
 def _read_herdr_daemon_panes(run: Runner) -> tuple[list[str], list[str]]:
-    """兜底从常驻 Herdr 窗格读取收件箱与飞书桥缓冲日志（补充持久化日志启用前的窗口）。"""
-    herdr_bin = find_executable("herdr", (Path.home() / ".local" / "bin" / "herdr",))
+    """兜底从常驻 Herdr 终端读取收件箱与飞书桥缓冲日志（补充持久化日志启用前的窗口）。"""
+    hc_bin = find_executable("hc", (Path.home() / ".local" / "bin" / "hc",))
     try:
-        res = run([herdr_bin, "pane", "list"], capture_output=True, text=True, timeout=10)
+        res = run([hc_bin, "ls", "--json"], capture_output=True, text=True, timeout=10)
         if res.returncode != 0:
             return [], []
         payload = json.loads(res.stdout)
-        panes = (payload.get("result") or {}).get("panes") or []
+        terms = payload.get("terminals") or []
     except Exception:
         return [], []
 
     inbox_lines: list[str] = []
     feishu_lines: list[str] = []
-    for pane in panes:
-        if pane.get("agent"):
+    for term in terms:
+        if term.get("name") or term.get("status"):
             continue
-        pid = pane.get("pane_id")
-        if not pid:
+        tid = term.get("address")
+        if not tid:
             continue
         try:
-            read_res = run([herdr_bin, "pane", "read", str(pid), "--lines", "400"],
+            read_res = run([hc_bin, "read", "--json", "--lines", "400", str(tid)],
                            capture_output=True, text=True, timeout=10)
         except Exception:
             continue
-        text = read_res.stdout or ""
+        raw_out = read_res.stdout or ""
+        try:
+            text = str(json.loads(raw_out).get("text") or "")
+        except ValueError:
+            text = raw_out
         if any(k in text for k in ("feishu-websocket", "lark:", "catch-up skip chat", "intent failed")):
             feishu_lines.extend(text.splitlines())
         elif any(k in text for k in ("gitlab-inbox", "[proactive]", "launched team-up", "protocol ")):
@@ -642,21 +646,26 @@ def _collect_gitlab_issues(host: str, projects: Mapping[str, str], allowed_users
 def _collect_pane_and_worktree_hygiene(files: Files, run: Runner, worktrees_root: Path,
                                        omp_root: Path) -> dict[str, Any]:
     members = files.read_json(files.members_state, {})
-    herdr_bin = find_executable("herdr", (Path.home() / ".local" / "bin" / "herdr",))
+    hc_bin = find_executable("hc", (Path.home() / ".local" / "bin" / "hc",))
     idle_by_scheduler_role: dict[str, int] = {}
     live_member_panes = 0
     idle_member_panes = 0
     try:
-        res = run([herdr_bin, "pane", "list"], capture_output=True, text=True, timeout=10)
+        res = run([hc_bin, "ls", "--json"], capture_output=True, text=True, timeout=10)
         if res.returncode == 0:
-            panes = ((json.loads(res.stdout).get("result") or {}).get("panes") or [])
-            live_by_id = {str(p.get("pane_id")): p for p in panes}
+            terms = (json.loads(res.stdout).get("terminals") or [])
+            live_by_id = {
+                str(t.get("address")): t
+                for t in terms
+                if str(t.get("state") or "live") != "finished"
+            }
             for pid, meta in members.items():
-                p = live_by_id.get(pid)
-                if not p:
+                t = live_by_id.get(pid)
+                if not t:
                     continue
                 live_member_panes += 1
-                st = str(p.get("agent_status") or "")
+                raw_st = t.get("status")
+                st = str(raw_st.get("state") if isinstance(raw_st, dict) else (raw_st or "unknown"))
                 if st in ("idle", "done", "unknown"):
                     idle_member_panes += 1
                     key = f"{meta.get('scheduler', '?')}:{meta.get('profile', '?')}"

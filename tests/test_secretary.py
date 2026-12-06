@@ -47,12 +47,36 @@ class World(TFB.World):
         if cmd[0] == "lark-cli" and cmd[1:3] == ["im", "+messages-send"] and self.send_failures:
             self.send_failures -= 1
             return ok({"ok": False, "error": {"message": "TLS handshake timeout"}})
-        if cmd[:3] == ["herdr", "agent", "list"]:
-            return ok({"result": {"agents": self.agents}})
-        if cmd[:3] == ["herdr", "agent", "get"]:
-            return ok({"result": {"agent": {"agent_status": self.agent_status}}})
-        if cmd[:3] == ["herdr", "agent", "read"]:
-            return subprocess.CompletedProcess(cmd, 0, self.pane_screens.get(cmd[3], ""), "")
+        if cmd[:2] == ["hc", "ls"]:
+            terms = [
+                {
+                    "address": a.get("pane_id") or a.get("address") or "",
+                    "name": a.get("name"),
+                    "state": "live",
+                    "status": a.get("agent_status") or a.get("status") or "unknown",
+                    "cwd": a.get("cwd") or "",
+                }
+                for a in self.agents
+            ]
+            return ok({"hidden_finished": 0, "terminals": terms})
+        if cmd[:2] == ["hc", "get"]:
+            target = cmd[-1]
+            found = next((a for a in self.agents if a.get("pane_id") == target or a.get("name") == target), None)
+            if target == self.owner.get("live_pane"):
+                st = self.agent_status
+            else:
+                st = (found.get("agent_status") if found else None) or self.agent_status
+            return ok({
+                "address": (found.get("pane_id") if found else target),
+                "name": (found.get("name") if found else None),
+                "state": "live",
+                "status": {"state": st},
+                "cwd": (found.get("cwd") if found else ""),
+                "labels": (found.get("labels") if found else {}) or {},
+            })
+        if cmd[:2] == ["hc", "read"]:
+            target = cmd[-1]
+            return ok({"complete": True, "how": "screen", "text": self.pane_screens.get(target, "")})
         if cmd[0] == "ps":
             return subprocess.CompletedProcess(cmd, 0, self.ps_output, "")
         if cmd[0] == "omp":
@@ -1971,7 +1995,7 @@ class SecretaryTest(unittest.TestCase):
 
         # 4. 活跃锁（ActiveWorkGuard kind=wait-pipeline）同样生效，无需依赖屏幕托盘
         self.state["secretary"]["issues"][URL7].pop("stall_alerted_activity", None)
-        with unittest.mock.patch.dict(os.environ, {"HWF_STATE_DIR": str(self.home / "state"), "HERDR_PANE_ID": "w1:p1"}):
+        with unittest.mock.patch.dict(os.environ, {"HWF_STATE_DIR": str(self.home / "state"), "HC_TERMINAL_ID": "w1:p1"}):
             with SEC._AL.ActiveWorkGuard(kind="wait-pipeline", target="develop@75867adb", task="frontend-web-v1-7"):
                 self.now += 20 * 60
                 self.assertEqual(self.sec.check_idle_stalls(force=True), [])

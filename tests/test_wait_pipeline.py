@@ -209,7 +209,7 @@ class WaitPipelineTest(unittest.TestCase):
                 )
                 return 0, {"ok": True, "pipeline_id": 123, "status": "success", "elapsed_s": 5.0, "web_url": "https://git.example.com/p/123"}
 
-            with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir), "HERDR_PANE_ID": "w18:pZC"}), \
+            with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir), "HC_TERMINAL_ID": "w18:pZC"}), \
                  patch.object(WP, "wait_for_pipeline", side_effect=fake_wait), \
                  patch("builtins.print"):
                 rc = WP.main(["--host", "git.example.com", "--project", "frontend/look-monorepo", "--ref", "develop", "--sha", "75867adb"])
@@ -221,7 +221,7 @@ class WaitPipelineTest(unittest.TestCase):
 
             # 在 Herdr 外部且未传 --task 时不落盘锁文件
             state_dir_plain = Path(tmp) / "state-plain"
-            env_without_herdr = {"HWF_STATE_DIR": str(state_dir_plain), "HERDR_PANE_ID": ""}
+            env_without_herdr = {"HWF_STATE_DIR": str(state_dir_plain), "HC_TERMINAL_ID": ""}
             with patch.dict(os.environ, env_without_herdr), \
                  patch.object(WP, "wait_for_pipeline", return_value=(0, {"ok": True, "pipeline_id": 123, "status": "success"})), \
                  patch("builtins.print"):

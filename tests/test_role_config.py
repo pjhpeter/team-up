@@ -214,6 +214,7 @@ services: {}
                 {
                     "kind": "codex",
                     "args": [
+                        "--no-daemon",
                         "-m", "gpt-5.4",
                         "-c", "model_reasoning_effort=xhigh",
                         "-c", "model_auto_compact_token_limit=180000",

@@ -10,10 +10,9 @@
 
 步骤（某一步失败也继续做完能做的，最后如实写回执、不改 INDEX、退出码 1）：
 1. stop-test-services.py 关闭本任务 worktree 里的测试服务，回读端口空闲。
-2. 关闭本调度者名下的成员 pane：登记簿 members.json 记在本调度者名下的，加上本调度者 tab 里未登记的 i<编号>-* 成员。
-   调度者名下还有别的未收尾任务（同批兄弟任务）时，只关 i<编号>-*。所在 workspace 只剩这一个 pane 时保留
-   （关掉会连带关闭 workspace）。只认还在运行、登记名符合成员格式的 agent，不碰调度者、用户 pane 与当前 pane。
-   关完回读 pane list / agent list，再跑一次 stop-test-services，防止成员退出后服务成了孤儿进程。
+2. 关闭本调度者名下的子代理成员终端：登记簿 members.json 记在本调度者名下的，加上挂在本调度者下的 i<编号>-* 子代理。
+   调度者名下还有别的未收尾任务（同批兄弟任务）时，只关 i<编号>-*。只认还在运行、登记名符合成员格式的终端，不碰调度者、用户终端与当前终端。
+   关完回读 hc ls，再跑一次 stop-test-services，防止成员退出后服务成了孤儿进程。
 3. 本任务 worktree（<worktree 根>/*/<任务标识>-*/，含后端等其他仓库，以及嵌在它们里面的）同时满足 没有未保存内容
    （工作区与 HEAD 一致、无未跟踪文件、暂存内容在历史里）、HEAD 已在任一远端分支（或按内容进了 release/main）、
    没有 pane 在用 时 git worktree remove --force，回读 git worktree list；不满足的保留并写明原因（保留不算失败）。
@@ -55,6 +54,10 @@ def _load(name: str, filename: str) -> Any:
     return module
 
 
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+import herdr_runtime as HR
+
 _FS = _load("find_scheduler", "find-scheduler.py")
 _MS = _load("member_start", "member-start.py")
 _GP = _load("gitlab_projects", "gitlab_projects.py")
@@ -71,8 +74,28 @@ def worktree_root() -> Path:
     return Path(os.environ.get("HWF_WORKTREE_ROOT") or Path.home() / ".herdr/worktrees").resolve()
 
 
-def herdr(*args: str, timeout: int = 30) -> dict[str, Any]:
-    return _MS.herdr(*args, timeout=timeout)
+def _hc_bin() -> str:
+    return os.environ.get("HERDR_DISCOVERY_BIN") or os.environ.get("HC_BIN") or "hc"
+
+
+def get_terminal(target: str) -> dict[str, Any]:
+    return HR.get_terminal(target, binary=_hc_bin(), timeout=30)
+
+
+def list_agents() -> list[dict[str, Any]]:
+    return HR.list_agents(binary=_hc_bin(), detailed=True, timeout=30)
+
+
+def list_terminals(*, all_states: bool = False) -> list[dict[str, Any]]:
+    return HR.list_terminals(all_states=all_states, detailed=True, binary=_hc_bin(), timeout=30)
+
+
+def app_tab_labels() -> dict[str, str]:
+    return HR.app_tab_labels()
+
+
+def close_terminal(target: str) -> None:
+    HR.close_terminal(target, remove=True, binary=_hc_bin(), timeout=30)
 
 
 def run(argv: Sequence[str], cwd: Optional[str] = None, timeout: int = 120) -> subprocess.CompletedProcess[str]:
@@ -122,11 +145,11 @@ def parse_issue(url: str) -> Issue:
 def current_scheduler(explicit: Optional[str]) -> str:
     if explicit:
         return explicit
-    pane = os.environ.get("HERDR_PANE_ID")
-    me = next((a for a in herdr("agent", "list")["result"]["agents"] if a.get("pane_id") == pane), None)
+    tid = HR.current_terminal_id()
+    me = next((a for a in list_agents() if a.get("pane_id") == tid), None)
     name = str((me or {}).get("name") or "")
     if not name.startswith(_FS.NAME_PREFIX):
-        raise WrapupError(f"当前 pane {pane} 上不是已登记的调度者；从调度者 pane 运行，或用 --scheduler 指定登记名")
+        raise WrapupError(f"当前终端 {tid} 上不是已登记的调度者；从调度者终端运行，或用 --scheduler 指定登记名")
     return name
 
 
@@ -346,10 +369,9 @@ def _extract_issue_num(text: object) -> Optional[str]:
 
 def _load_tab_labels() -> dict[str, str]:
     try:
-        tabs = herdr("tab", "list")["result"]["tabs"]
-    except (RuntimeError, KeyError, TypeError, AssertionError):
+        return app_tab_labels()
+    except (RuntimeError, KeyError, TypeError, AssertionError, OSError):
         return {}
-    return {str(t.get("tab_id") or ""): str(t.get("label") or "") for t in tabs if t.get("tab_id")}
 
 
 def _is_orphan_member_shell(
@@ -359,26 +381,27 @@ def _is_orphan_member_shell(
     tabs: set[str],
     tab_labels: dict[str, str],
 ) -> bool:
-    """识别启动失败未进 members.json、已退回命令行的本单孤儿空壳窗格。"""
+    """识别启动失败未进 members.json、已退回命令行或只留标题的本单孤儿终端。"""
     if member.get("name") or member.get("agent"):
         return False
     ws = str(member.get("workspace_id") or "")
-    if scheduler_workspaces and ws not in scheduler_workspaces:
+    if scheduler_workspaces and ws and ws not in scheduler_workspaces:
         return False
     label = str(member.get("label") or "")
     match = ORPHAN_MEMBER_LABEL_RE.match(label)
     if not match or match.group(1) != iid:
         return False
     tab_id = str(member.get("tab_id") or "")
-    return tab_id in tabs or tab_labels.get(tab_id, "").strip() == f"#{iid} 成员"
+    return (not tab_id) or (tab_id in tabs) or tab_labels.get(tab_id, "").strip() == f"#{iid} 成员"
 
 
 def pick_members(scheduler: str, iid: str, only_issue: bool, agents: Sequence[dict[str, Any]],
                  registry: dict[str, Any], skip_panes: set[str],
                  panes: Optional[Sequence[dict[str, Any]]] = None,
                  problems: Optional[list[str]] = None) -> list[dict[str, Any]]:
-    """同时检查登记窗格、运行中 Agent 与本单空壳窗格；身份不明的登记项必须阻止完成。"""
+    """同时检查登记终端、运行中子 Agent 与本单孤儿终端；身份不明的登记项必须阻止完成。"""
     tabs = team_tabs(scheduler, agents, registry)
+    scheduler_panes = {str(a.get("pane_id") or "") for a in agents if a.get("name") == scheduler and a.get("pane_id")}
     scheduler_workspaces = {
         str(a.get("workspace_id") or "") for a in agents if a.get("name") == scheduler and a.get("workspace_id")
     }
@@ -400,10 +423,17 @@ def pick_members(scheduler: str, iid: str, only_issue: bool, agents: Sequence[di
         if not pane or pane in skip_panes or name.startswith(_FS.NAME_PREFIX):
             continue
         entry = registry.get(pane) or {}
-        owner = entry.get("scheduler")
+        labels = member.get("labels") if isinstance(member.get("labels"), dict) else {}
+        owner = entry.get("scheduler") or labels.get("hwf.scheduler")
+        if owner is None and member.get("parent") and member.get("parent") in scheduler_panes:
+            owner = scheduler
         named = bool(MEMBER_NAME.fullmatch(name))
-        label = str(member.get("label") or "")
-        pane_iid = _extract_issue_num(entry.get("issue")) or _extract_issue_num(label)
+        label = str(member.get("label") or labels.get("hwf.title") or "")
+        pane_iid = (
+            _extract_issue_num(entry.get("issue"))
+            or (str(labels.get("hwf.issue")) if str(labels.get("hwf.issue") or "").isdigit() else None)
+            or _extract_issue_num(label)
+        )
         if not named and pane_iid is None and (owner == scheduler or (owner is None and label)):
             pane_iid = _extract_issue_num(get_tab_labels().get(str(member.get("tab_id") or "")))
         this_issue = name.startswith(f"i{iid}-") if named else (pane_iid == iid)
@@ -421,19 +451,18 @@ def pick_members(scheduler: str, iid: str, only_issue: bool, agents: Sequence[di
             continue
         reason = ""
         if not named:
-            profile = str(entry.get("profile") or "")
+            profile = str(entry.get("profile") or labels.get("hwf.role") or "")
             if (
                 name
                 or not profile
                 or not label.startswith(f"{profile}-")
-                or member.get("tab_id") != entry.get("tab_id")
                 or pane_iid is None
             ):
-                reason = "登记窗格的当前身份无法确认"
-            elif member.get("agent") and member.get("agent_status") not in ("idle", "done"):
+                reason = "登记终端的当前身份无法确认"
+            elif member.get("agent") and member.get("agent_status") not in ("idle", "done", "finished"):
                 reason = "无名 Agent 尚未结束或状态不明"
             elif only_issue and not this_issue:
-                reason = "无法确定登记窗格属于本次 issue"
+                reason = "无法确定登记终端属于本次 issue"
         if reason:
             if problems is None:
                 raise WrapupError(f"{pane}：{reason}")
@@ -445,44 +474,42 @@ def pick_members(scheduler: str, iid: str, only_issue: bool, agents: Sequence[di
 
 def close_members(members: Sequence[dict[str, Any]], dry_run: bool) -> Members:
     result = Members()
-    panes = herdr("pane", "list")["result"]["panes"]
-    left: dict[str, int] = {}
-    for pane in panes:
-        left[pane.get("workspace_id")] = left.get(pane.get("workspace_id"), 0) + 1
+    self_tid = HR.current_terminal_id()
     to_close = []
     for member in members:
-        label = f"{member.get('name')} / {member['pane_id']}"
-        workspace = member.get("workspace_id")
-        if left.get(workspace, 0) <= 1:
-            result.kept.append(f"{label}（是 workspace {workspace} 最后一个 pane，关掉会连带关闭 workspace）")
+        pid = str(member.get("pane_id") or "")
+        name = str(member.get("name") or "")
+        label = f"{name} / {pid}"
+        if not pid or pid == self_tid or name.startswith(_FS.NAME_PREFIX):
+            result.kept.append(f"{label}（调度者自身，保留）")
             continue
-        left[workspace] -= 1
         to_close.append(member)
     if dry_run:
         result.closed = [f"{m.get('name')} / {m['pane_id']}" for m in to_close]
         return result
     for member in to_close:
         try:
-            herdr("pane", "close", member["pane_id"])
+            close_terminal(str(member["pane_id"]))
         except RuntimeError as error:
             result.problems.append(f"{member.get('name')} / {member['pane_id']} 关闭失败：{error}")
-    targets = {m["pane_id"] for m in to_close}
+    targets = {str(m["pane_id"]) for m in to_close}
     deadline = time.time() + CLOSE_WAIT_S
-    while True:
-        alive_panes = {p.get("pane_id") for p in herdr("pane", "list")["result"]["panes"]}
-        alive_agents = {a.get("pane_id") for a in herdr("agent", "list")["result"]["agents"]}
-        still = targets & (alive_panes | alive_agents)
+    still: set[str] = set()
+    while targets:
+        alive_terms = {str(t.get("pane_id") or "") for t in list_terminals(all_states=False)}
+        still = targets & alive_terms
         if not still or time.time() >= deadline:
             break
-        time.sleep(1)
+        time.sleep(0.5)
     for member in to_close:
-        label = f"{member.get('name')} / {member['pane_id']}"
-        if member["pane_id"] in still:
+        pid = str(member["pane_id"])
+        label = f"{member.get('name')} / {pid}"
+        if pid in still:
             if not any(label in p for p in result.problems):
                 result.problems.append(f"{label} 关闭后回读仍在")
         else:
             result.closed.append(label)
-    forget(m["pane_id"] for m in to_close if m["pane_id"] not in still)
+    forget(str(m["pane_id"]) for m in to_close if str(m["pane_id"]) not in still)
     return result
 
 
@@ -908,20 +935,20 @@ def wrapup(opts: argparse.Namespace) -> int:
     if not services.ok:
         problems.append(f"测试服务：{services.summary}")
 
-    agents = herdr("agent", "list")["result"]["agents"]
+    agents = list_agents()
     siblings = [r for r in _FS.latest_rows(repo) if r.scheduler == scheduler and r.task != opts.task and r.open]
-    skip = {p for p in (os.environ.get("HERDR_PANE_ID"),) if p}
+    skip = {p for p in (HR.current_terminal_id(),) if p}
     skip |= {str(a.get("pane_id")) for a in agents if a.get("name") == scheduler}
     registry = _MS.read_registry()
     selection_problems: list[str] = []
-    initial_panes = herdr("pane", "list")["result"]["panes"]
+    initial_panes = list_terminals(all_states=True)
     picked = pick_members(scheduler, issue.iid, bool(siblings), agents, registry, skip,
                           initial_panes, selection_problems)
     members = close_members(picked, opts.dry_run)
     members.problems.extend(selection_problems)
     if not opts.dry_run:
-        post_agents = herdr("agent", "list")["result"]["agents"]
-        post_panes = herdr("pane", "list")["result"]["panes"]
+        post_agents = list_agents()
+        post_panes = list_terminals(all_states=False)
         alive_ids = {str(p.get("pane_id")) for p in post_panes} | {str(a.get("pane_id")) for a in post_agents}
         dead_registered = [pid for pid in _MS.read_registry() if pid not in alive_ids]
         forget(dead_registered)
@@ -942,7 +969,7 @@ def wrapup(opts: argparse.Namespace) -> int:
             services = again
             problems.append(f"成员退出后测试服务：{again.summary}")
 
-    panes = herdr("pane", "list")["result"]["panes"]
+    panes = list_terminals(all_states=False)
     if opts.dry_run:
         panes = [p for p in panes if p.get("pane_id") not in {m["pane_id"] for m in picked}]
     problems += judge_worktrees(worktrees, opts.release, panes, services.ok)
@@ -1012,7 +1039,7 @@ def wrapup(opts: argparse.Namespace) -> int:
     state_synced = update_state_top_closed(repo, opts.task, opts.status)
     if not siblings:
         # 仅释放本次收尾开始前的旧占座，让短任务收尾关单后无需苦等 10 分钟占座 TTL 即可被自动关闭 tab。
-        scheduler_panes = {p for p in (os.environ.get("HERDR_PANE_ID"),) if p}
+        scheduler_panes = {p for p in (HR.current_terminal_id(),) if p}
         scheduler_panes |= {str(a.get("pane_id")) for a in agents if a.get("name") == scheduler and a.get("pane_id")}
         for spane in scheduler_panes:
             try:

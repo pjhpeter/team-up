@@ -54,7 +54,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 | `PROTOCOL.md` | 唯一核心交付协议：入口摸底分流、六条铁律红线、四道交卷硬门槛、角色菜单与运行底座速查 |
 | `protocol/` | 两份底座手册：`communication.md`（通知模式、独立需求边界与收件箱行为）与 `worktrees.md`（worktree 生命周期与资料保全） |
 | `docs/` | 面向人阅读的完整使用与运维文档（团队模式、飞书接入与秘书、主动接活、桌面演进思路） |
-| `skills/` | 成员作业手册（`install.sh` 链接至 `~/.agents/skills/` 与 `~/.claude/skills/`）：`scoped-code-review`、`real-browser-acceptance`、`test-first-evidence`、`acceptance-test-cases` |
+| `skills/` | 成员作业手册（`install.sh` 链接至 `~/.agents/skills/`、`~/.claude/skills/` 与 `~/.codex/skills/`）：`scoped-code-review`、`real-browser-acceptance`、`test-first-evidence`、`acceptance-test-cases` |
 | `roles.yaml` | **全部角色的团队默认配置源（入库）**：定义 11 个交付角色（`team`）与 4 个后台服务（`services`：`secretary` / `proactive` / `retrospect` / `typesafe`）。本机个人覆盖写在不入库的 `roles.local.yaml`，**全部角色与后台服务改完免重启热读生效** |
 | `herdr/` | `herdr/config.yaml` 为 `role_config.py sync` 生成的团队默认配置参考（请勿手改）；如需将角色切为 `droid`，会自动托管对应 `droid-<role>.json` |
 | `scripts/herdr_runtime.py` | Herdr Desktop（`hc` + `herdr-app`）统一运行时底座：封装终端启停、标签、状态轮询、桌面布局编排与多工具会话文件反查 |

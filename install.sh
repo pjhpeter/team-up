@@ -70,7 +70,7 @@ else
   echo "[注意]   未检测到 agy / ~/.gemini，跳过 agy Hooks 安装"
 fi
 
-# 4. 成员 skill：链接到所有 Agent 共用的 ~/.agents/skills；Claude Code 只读 ~/.claude/skills，再按其惯例链一层
+# 4. 成员 skill：链接到所有 Agent 共用的 ~/.agents/skills；Claude Code 与 Codex/Pi 再按惯例链一层
 mkdir -p "$HOME/.agents/skills"
 for d in "$HWF"/skills/*/; do
   name=$(basename "$d")
@@ -82,6 +82,12 @@ for d in "$HWF"/skills/*/; do
   ln -sfn "$HWF/skills/$name" "$link"
   if [ -d "$HOME/.claude/skills" ] && { [ ! -e "$HOME/.claude/skills/$name" ] || [ -L "$HOME/.claude/skills/$name" ]; }; then
     ln -sfn "../../.agents/skills/$name" "$HOME/.claude/skills/$name"
+  fi
+  if [ -d "$HOME/.codex" ]; then
+    mkdir -p "$HOME/.codex/skills"
+    if [ ! -e "$HOME/.codex/skills/$name" ] || [ -L "$HOME/.codex/skills/$name" ]; then
+      ln -sfn "../../.agents/skills/$name" "$HOME/.codex/skills/$name"
+    fi
   fi
   echo "[已链接] skill ${name} → $HWF/skills/$name"
 done

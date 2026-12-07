@@ -208,6 +208,7 @@ class ResetAndStartSchedulerAgyTests(unittest.TestCase):
         with patch.object(RESET, "agent", return_value=fake_agent), \
              patch.object(RESET, "_agy_db_snapshot", side_effect=[{"old.db"}, {"old.db", "new.db"}]), \
              patch.object(RESET, "screen_text", return_value="Antigravity CLI 1.5.19"), \
+             patch.object(RESET.HR, "persist_session_label"), \
              patch.object(RESET.HR, "send_text") as mock_send:
             out = RESET.reset("delivery-scheduler-w1")
         self.assertTrue(out.startswith("agy-cleared:"))
@@ -228,6 +229,7 @@ class ResetAndStartSchedulerAgyTests(unittest.TestCase):
         with patch.object(RESET, "agent", return_value=fake_agent), \
              patch.object(RESET, "_agy_db_snapshot", side_effect=[{"old.db"}, {"old.db"}]), \
              patch.object(RESET, "screen_text", return_value="Antigravity CLI 1.5.22"), \
+             patch.object(RESET.HR, "persist_session_label"), \
              patch.object(RESET.HR, "send_text") as mock_send:
             out = RESET.reset("delivery-scheduler-w18-ps0")
         self.assertTrue(out.startswith("agy-cleared:"))
@@ -300,6 +302,7 @@ class ResetAndStartSchedulerAgyTests(unittest.TestCase):
 
             with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir)}), \
                  patch.object(START, "resolve_scheduler_launch", return_value=("agy", ["--model", "m"])), \
+                 patch.object(START.HR, "list_agents", return_value=[]), \
                  patch.object(START.HR, "find_space_for_scheduler", return_value="sp-1"), \
                  patch.object(START.HR, "new_tab_id", return_value="tab-1"), \
                  patch.object(START.HR, "start_terminal", return_value={"address": "t_sched1", "pane_id": "t_sched1", "name": "delivery-scheduler-x"}), \
@@ -313,6 +316,7 @@ class ResetAndStartSchedulerAgyTests(unittest.TestCase):
 
             with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir)}), \
                  patch.object(START, "resolve_scheduler_launch", return_value=("agy", ["--model", "m"])), \
+                 patch.object(START.HR, "list_agents", return_value=[]), \
                  patch.object(START.HR, "find_space_for_scheduler", return_value="sp-1"), \
                  patch.object(START.HR, "new_tab_id", return_value="tab-2"), \
                  patch.object(START.HR, "start_terminal", return_value={"address": "t_sched2", "pane_id": "t_sched2", "name": "delivery-scheduler-y"}), \

@@ -441,9 +441,11 @@ services:
 """.strip() + "\n",
             )
             seen_cmds: list[list[str]] = []
+            seen_envs: list[dict[str, str]] = []
 
-            def fake_run(cmd, **_kw):
+            def fake_run(cmd, **kw):
                 seen_cmds.append(list(cmd))
+                seen_envs.append(dict(kw.get("env") or {}))
                 if cmd[0] == "omp":
                     out = json.dumps({
                         "type": "turn_end",
@@ -469,6 +471,7 @@ services:
             self.assertEqual(text1, '{"action":"answer"}')
             self.assertEqual(seen_cmds[0][0], "omp")
             self.assertIn("gpt-5.4-mini", seen_cmds[0])
+            self.assertEqual(seen_envs[0].get("AGENTS_MEMORY_QUIET"), "1")
 
             # 不重启实例，直接修改 roles.yaml 切到 claude
             _write_roles(
@@ -489,6 +492,7 @@ services:
             self.assertEqual(seen_cmds[1][0], "claude")
             self.assertIn("claude-haiku-4-5", seen_cmds[1])
             self.assertIn("minimal", seen_cmds[1])
+            self.assertEqual(seen_envs[1].get("AGENTS_MEMORY_QUIET"), "1")
 
             # 切到 claude 后若发生工具调用（num_turns > 1），forbid_tools 依然拦截
             sec.bridge.run = lambda cmd, **_kw: subprocess.CompletedProcess(
@@ -514,9 +518,11 @@ services:
 """.strip() + "\n",
             )
             seen_cmds: list[list[str]] = []
+            seen_envs: list[dict[str, str]] = []
 
-            def fake_run(cmd, **_kw):
+            def fake_run(cmd, **kw):
                 seen_cmds.append(list(cmd))
+                seen_envs.append(dict(kw.get("env") or {}))
                 if cmd[0] == "omp":
                     out = json.dumps({
                         "type": "turn_end",
@@ -555,6 +561,8 @@ services:
             self.assertEqual(scout.cfg["daily_cap"], 3)
             self.assertEqual(seen_cmds[1][:2], ["codex", "exec"])
             self.assertEqual(seen_cmds[2][:2], ["codex", "exec"])
+            for env in seen_envs:
+                self.assertEqual(env.get("AGENTS_MEMORY_QUIET"), "1")
 
     def test_retrospect_hot_reloads_tool_and_updates_html_label(self) -> None:
         with tempfile.TemporaryDirectory(prefix="hwf-retro-hot-") as tmp:
@@ -572,9 +580,11 @@ services:
 """.strip() + "\n",
             )
             seen_cmds: list[list[str]] = []
+            seen_envs: list[dict[str, str]] = []
 
-            def fake_run(cmd, **_kw):
+            def fake_run(cmd, **kw):
                 seen_cmds.append(list(cmd))
+                seen_envs.append(dict(kw.get("env") or {}))
                 out = json.dumps({"type": "result", "is_error": False, "num_turns": 1, "result": '{"summary":"ok"}'})
                 return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
 
@@ -588,7 +598,9 @@ services:
             prompt_file.write_text("review logs", encoding="utf-8")
             self.assertEqual(retro.ask_model(prompt_file), '{"summary":"ok"}')
             self.assertEqual(seen_cmds[0][0], "claude")
+            self.assertEqual(seen_envs[0].get("AGENTS_MEMORY_QUIET"), "1")
             self.assertEqual(retro._model_label(), "claude (claude-opus-4-7, high)")
+            self.assertEqual(RC.headless_env({"FOO": "bar"}), {"FOO": "bar", "AGENTS_MEMORY_QUIET": "1"})
 
             digest = RETRO.collect_digest(
                 {"host": "git.example.com"},

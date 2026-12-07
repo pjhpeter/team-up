@@ -54,6 +54,7 @@ SCHEDULER_PROMPT_TEMPLATE = """\
 2. 入口模式与分流：严格按 `~/.hwf/PROTOCOL.md` 第 0 节与门槛 1 执行（未开工严格只读、先轻量只读摸底再按需升级 `arch`；收到 `/go` 或明确开工指令才进入交付）。
 3. 自由编排 + 硬门槛：除显式 debug 外，开工前必须由用户本人确认验收清单；交卷必过四道硬门槛（独立性门禁、semantic-lint、develop 真机录屏逐条对账表、release-check 同源校验），最终合并 `main` 与关单归用户。
 4. 运行纪律：所有评论走 `task-record.py note`（默认免打扰，细则见 `~/.hwf/protocol/communication.md`）；禁止弹终端提问框或用内置子代理代干活；开发+评审可自由选用 `dev-review-loop.py` 后台闭环（连续打回 2 轮熔断）或单步独立评审；单步派活经 `member-start.py`，同轮用 `run_command`（`WaitMsBeforeAsync: 500, IsDaemon: false`；omp 用 `bash async: true`）后台挂 `member-wait.py`，收取走 `member-settle.py`，收尾走 `wrapup.py`。
+5. 记忆沉淀：收到用户明确纠正、偏好、关键拍板，或在排查/收尾中发现跨会话仍有价值的避坑根因时，按 `~/.agents/rules/topics/11-memory.md` 当场写入 `~/.agents/memory/<项目>/`（守卫已放行该目录）并用 `python3 ~/.agents/memory/memory-sync.py -m "<提交说明>"` 体检推送（团队会话已静默关闭回合末拦截，须自觉落盘）。
 """
 
 

@@ -118,6 +118,7 @@
 - **测试、红线与收尾**：
   - 领/还测试号：`test-account.py claim --repo <仓库> --task <任务> --issue <编号> ...` / `release --task <任务> [--account <账号>]`；等待部署流水线：`wait-pipeline.py --repo <仓库> --ref <分支> [--sha <提交>] [--job <作业名>]`；红线预检：`semantic-lint.py --repo <worktree> --base <基准分支> --json`；媒体上传与核验：`upload-media.py create --repo <仓库> --file <文件>` / `check [--repo <仓库>] <URL>...`；版本同源校验：`task-record.py release-check`。
   - 清理服务与整项收尾：`stop-test-services.py <worktree>...`（也兼容 `--repo <worktree>`）→ `wrapup.py`（仅用户明确说关单才加 `--close-request <用户评论链接>`）。
+- **记忆沉淀**：收到用户纠正、通用偏好、关键拍板，或交卷/收尾前发现跨会话仍有价值的避坑根因时，按 `~/.agents/rules/topics/11-memory.md` 写入 `~/.agents/memory/<项目>/`（守卫已放行该目录），用 `python3 ~/.agents/memory/memory-sync.py -m "<提交说明>"` 体检并并发安全推送（团队会话已静默关闭回合末拦截，须自觉落盘）。
 - **终态/阻塞通知**：需要用户介入或整项交卷时，先向 `https://ntfy.sh/pjh-herdr-task` 发通知并核验 2xx，再停下等待。进行中且 `待用户事项：无` 时，严禁零活跃成员、零后台等待静默结束回合。
 
 ---

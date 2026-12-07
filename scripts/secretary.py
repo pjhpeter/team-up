@@ -2024,7 +2024,7 @@ class Secretary:
             return None
         try:
             r = self.bridge.run(cmd, capture_output=True, text=True, timeout=int(cfg["timeout_s"]),
-                                check=False, stdin=subprocess.DEVNULL)
+                                check=False, stdin=subprocess.DEVNULL, env=_RC.headless_env())
         except subprocess.TimeoutExpired:
             self.intent_error = "timeout"
             return None

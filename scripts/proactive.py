@@ -1128,7 +1128,8 @@ class Scout:
             raise ScoutError(str(e)) from e
         try:
             r = self.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                         cwd=str(self.files.cwd), timeout=cfg["judge_timeout_s"], check=False)
+                         cwd=str(self.files.cwd), timeout=cfg["judge_timeout_s"], check=False,
+                         env=RC.headless_env())
         except subprocess.TimeoutExpired as e:
             raise ScoutError(f"{tool} timed out after {cfg['judge_timeout_s']}s") from e
         except OSError as e:
@@ -1167,6 +1168,7 @@ class Scout:
             r = self.run(
                 cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                 cwd=str(cwd), timeout=cfg["auto_timeout_s"], check=False,
+                env=RC.headless_env(),
             )
         except subprocess.TimeoutExpired as e:
             raise ScoutError(f"readonly {tool} timed out after {cfg['auto_timeout_s']}s", retryable=True) from e

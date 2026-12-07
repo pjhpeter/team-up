@@ -678,6 +678,15 @@ def resolve_service_role(
 
 # ---------- 无头后台推理统一适配器（secretary / proactive / retrospect） ----------
 
+# 无头后台服务同属自动化会话，通过环境变量声明静默约定，避免记忆 Hook 注入整理提醒或拦截回合结束。
+HEADLESS_QUIET_ENV: Mapping[str, str] = {"AGENTS_MEMORY_QUIET": "1"}
+
+
+def headless_env(base_env: Optional[Mapping[str, str]] = None) -> dict[str, str]:
+    merged = dict(os.environ if base_env is None else base_env)
+    merged.update(HEADLESS_QUIET_ENV)
+    return merged
+
 
 def _merge_system_and_user_prompt(system_prompt: str, prompt: str) -> str:
     if not system_prompt:

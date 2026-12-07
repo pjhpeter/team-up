@@ -2171,7 +2171,12 @@ class Retrospect:
             )
         except RC.RoleConfigError as err:
             raise RetrospectError(str(err)) from err
-        run_kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": timeout_s}
+        run_kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "timeout": timeout_s,
+            "env": RC.headless_env(),
+        }
         # 非 droid 工具走子进程工作目录读取 digest-input.json；droid 自身通过 --cwd 传递。
         if tool != "droid":
             run_kwargs["cwd"] = str(self.files.cwd)

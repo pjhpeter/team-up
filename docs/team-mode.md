@@ -1,0 +1,245 @@
+# Herdr 团队模式详解
+
+> 适合谁：想让多个 AI Agent 像真实工程小团队一样，接力把一个 GitLab 需求从分析做到上线的同事。
+> 本文讲当前在用的完整做法与运行架构；规则本体是仓库根目录的 [`PROTOCOL.md`](../PROTOCOL.md)，有冲突以它为准。
+
+## 先说人话
+
+**遇到的问题**：让单个 AI 从头做到尾，很容易「自己写、自己评、自己说通过」，像让学生自己批改自己的卷子；需求一复杂，单会话上下文也越滚越长，做到后面就忘了前面定过的边界。
+
+**怎么解决**：像真实团队一样分工——一个「调度者」只负责技术统筹与推进，架构分析、代码实现、代码评审、真机验收分别由不同成员（甚至不同厂家的模型）承担，互相挑刺；进度与验收证据全部沉淀在 GitLab issue 与任务记录里，谁接手都能续跑。
+
+**为什么这样做**：跨模型独立把关能拦住单模型盲点；每个 issue 独立会话、用完即清，上下文保持干净；开头验收清单与结尾合 `main` 由你本人亲自拍板，中间机械守门交给脚本与 Hook 兜底。
+
+**运行底座**：本流程原生运行在 **Herdr Desktop（`Herdr.app` + `herdr-app` + `herdr-core` / `hc`）** 上：
+- **每个 GitLab issue 占 1 个干净的调度者 Tab**（自动归入对应仓库的 Space，如 `web-v1`）；
+- **成员以侧边栏子代理挂载在所属调度者下方**（`hc run --parent <调度者ID> --no-notify --outlive-parent`），默认折叠不刷满标签栏，点击可 Peek 偷看或 Keep 固定成独立标签，进入 `blocked` 时侧边栏自动标红；
+- **关闭窗口不断电**：关掉 `Herdr.app` 窗口后，`herdr-core` 后台守护进程继续保活所有调度者、成员与常驻监听服务，重新打开桌面端即刻恢复现场。
+- *(旧版终端 `herdr 0.9.5` + `hwf` 的最后一个稳定基线封存在 git tag `1.0.0`，当前 `main` 为 Herdr Desktop + `hc` 单轨架构。)*
+
+## 整体怎么跑
+
+```mermaid
+flowchart LR
+  U[你在 GitLab 或飞书<br/>打标签+指派] --> I[gitlab-inbox.py<br/>Herdr Desktop 常驻轮询]
+  I --> E[start-scheduler.py --launch]
+  E --> S[调度者 Tab · agy<br/>自由编排、不写代码]
+  S -->|侧边栏子代理| A[arch 架构师<br/>验收卡与风险裁决]
+  S -->|侧边栏子代理| L[arch-lite 按需写方案]
+  S -->|侧边栏子代理| D[dev / dev-fe / dev-be<br/>实现与真实单测]
+  S -->|侧边栏子代理| C[code-review 独立评审]
+  S -->|侧边栏子代理| T[test 独立真机录屏验收]
+  S --> G[(GitLab<br/>issue / 进度 / MR)]
+  U -. 评论回复 .-> I
+```
+
+## 角色与模型
+
+全部角色（11 个交付团队成员 + 4 个后台服务）的默认工具、模型与思考强度统一定义在入库的 [`roles.yaml`](../roles.yaml)；**只改自己本机用的模型或工具时，编辑不入库的 `~/.hwf/roles.local.yaml`**（只写要覆盖的角色，不会弄脏 git）：
+
+- **本机个人覆盖（`~/.hwf/roles.local.yaml`，不入库）**：换 `tool`（如 `codex` 换 `agy` / `droid`）时整条角色替换，不串入旧工具专属参数；同 `tool` 或省略 `tool` 时只覆盖所写字段（如单改 `model` 或 `thinking`）。**全部 11 个交付角色（含 `scheduler`）与 4 个后台服务均在运行时直接热读 `roles.yaml` + `roles.local.yaml`，改完免重启生效**，不再依赖旧版插件软链。
+- **改全员默认配置（`~/.hwf/roles.yaml`，入库）**：改完 `team` 段后跑一次 `python3 ~/.hwf/scripts/role_config.py sync` 同步生成参考配置 `herdr/config.yaml` 一同提交。随时可用 `role_config.py show` 查看全部角色当前生效参数与来源（`default` / `local`），用 `role_config.py check` 校验合法性与同步状态。
+
+当前默认配置：
+
+| 角色 | 干什么 | 默认工具 + 模型 |
+| --- | --- | --- |
+| `scheduler` 调度者 | 本需求技术负责人：先轻量只读摸底，局部简单单发 3 行极简验收卡默认走极简短路径，跨模块或复杂单立刻升级 `arch`；自主排兵布阵、维护 issue 与状态、推进交付；**严禁直接写业务代码、手工解冲突或自审**，配备 `agy-scheduler-guard.py` Hooks 守卫拦截违规操作与静默躺平 | `agy` + `gemini-4-neon-medium`，medium |
+| `arch` 架构师 | 按需升级：仅在轻读摸底命中升级条件时出动（超出少数局部文件、碰公共组件/状态/跨端契约、做法不唯一、不可逆风险、复杂跨链路根因或需拆单），负责查代码起草验收卡、评方案与关键裁决 | `agy` + `gemini-4-neon-xhigh`，xhigh |
+| `arch-lite` 方案作者 | 按需启用：做法不唯一或大改造时写技术方案与回滚表，不自审 | `agy` + `claude-opus-5-5-medium`，medium |
+| `code-review` 代码评审 | 独立审冻结 diff、**第一优先严查单测真实性（防 mock 核心逻辑凑绿灯）**；常规/复杂单必走，无越界且无不可逆风险直接放行；局部简单单走极简短路径默认免审（中途超界自动升级补审） | `codex` + `gpt-6.2-astra`，medium |
+| `dev` / `dev-fe` / `dev-be` | 分别负责通用、前端、后端开发；常规需求一次交付可运行代码与真实单测；`debug`/不可逆高危切片走先红后绿留证 | `codex` + `gpt-6.2-sol`，medium |
+| `test` 测试 | 独立执行网页（Ego Lite）和 Electron 真机验收、成段录屏与上传 | `codex` + `gpt-6.2-sol`，medium |
+| `precheck` / `test-writer` / `test-herdr` | 按需可选：超大 diff 机械预审 / 复杂改造用例矩阵 / 需访问 Herdr socket 的验证任务 | `codex`（见 `roles.yaml`） |
+| `secretary` 秘书（后台服务） | 飞书消息意图识别、批量传话、巡检管理与总览问答 | `omp` + `jc-gpt/gpt-6-luna`，medium |
+| `proactive` 主动接活（后台服务） | GitLab 闲置 issue / 失败流水线研判与只读排查 | `omp` + `jc-gpt/gpt-6-luna`，medium |
+| `retrospect` 周期复盘（后台服务） | 周二/周五中午过程复盘、双向体检与 Jev 关卡演进 | `droid` + `gemini-4-carbon`，high |
+| `typesafe` Jev（后台服务） | 概率快筛、免打扰补判、红线语义预检 | `typesafe` + `jev-1.14.0` |
+
+**成员具体作业手册放在 `skills/`**（由 `install.sh` 链接到 `~/.agents/skills/` 和 `~/.claude/skills/`，单人模式也可直接复用）：
+
+| skill | 适用角色 | 管什么 |
+| --- | --- | --- |
+| `scoped-code-review` | `code-review` | 限定范围代码评审（第一优先查单测真实性，无越界无不可逆风险直接放行）与回改增量核验 |
+| `real-browser-acceptance` | `test` | 真实浏览器或 Electron 真机验收、人工登录即刻交接、成段录屏与上传、每轮清理服务 |
+| `test-first-evidence` | `dev` / `code-review` | `debug` 修 bug、不可逆高危核心切片及假单测定点反证的先红后绿留证与核验 |
+| `acceptance-test-cases` | 按需可选 | 复杂跨模块改造需要提前写测试矩阵时按需启用 |
+
+派活保持精简：单条 `hc send` 派活消息不超过 2500 字（较长背景或验收清单先写入 `.hwf/tmp/<任务标识>/dispatch-<角色>.md` 并传路径），只写本次独有的目标、范围、版本与交付位置。
+
+## 一个需求怎么交付（自由编排 + 四道交卷硬门槛）
+
+**思路**：把重流程收口为单页核心协议 [`PROTOCOL.md`](../PROTOCOL.md)（配合 `protocol/communication.md` 与 `protocol/worktrees.md` 两份底座手册）：中间如何拆分与编排由调度者自主判断，只用**六条铁律红线**和**四道交卷硬门槛**把一头一尾与核心风险锁死。
+
+```mermaid
+flowchart TD
+  U[收到需求 /go] --> P[调度者轻量只读摸底<br/>1-2 分钟看清局部改动面]
+  P -->|局部简单单| C1[门槛1：调度者发 3 行极简验收卡<br/>默认极简短路径]
+  P -->|跨模块 / 公共组件 / 风险 / 歧义| C2[门槛1：升级 arch 深度分析<br/>起草 4 项验收卡（必要时附拆单计划）]
+  C1 --> UC1{{你本人确认验收清单}}
+  C2 --> UC2{{你本人确认验收清单}}
+  UC1 --> DEV1[dev 实现 + 真实单测 + semantic-lint]
+  DEV1 -->|未超界| DEP1[合入 develop 等部署成功]
+  DEV1 -->|超界 / 碰公共模块 / 新风险| CR
+  UC2 --> DEV2[dev 实现 + 真实单测 + semantic-lint<br/>仅 debug/不可逆高危留先红后绿证据]
+  DEV2 --> CR[门槛2：独立 code-review 审 diff 与单测真实性<br/>无越界无不可逆风险直接放行；有风险升级 arch]
+  CR --> DEP2[合入 develop 等部署成功]
+  DEP1 --> TEST[门槛3：独立 test 真机逐条录屏验收]
+  DEP2 --> TEST
+  TEST --> REL[门槛4：release-check 同源校验 + 独立性硬门禁<br/>标准单 作者≠审者≠验者 ｜ 极简单 作者≠验者]
+  REL --> M{{你本人对照清单验收<br/>决定合并 main 与关单}}
+```
+
+关键机制一览：
+- **先轻读分流，中途越界自动升级**：简单局部改动走**极简短路径**（调度者直发 3 行极简卡，免独立代码评审，仍保留单测、`semantic-lint` 与独立真机录屏验收）；只要动手后发现超出局部范围、碰公共基础组件/状态或新冒出不可逆风险，立刻自动升级补独立 `code-review`（必要时请 `arch` 裁决）。
+- **一头一尾归用户**：开工前确认编号验收清单（显式 `debug` 除外）；结尾在折叠区外贴出「验收标准逐条对账表」（含视频播放器、起止时间段与上传直链）和待合 `main` MR，由你本人验收后再决定合 `main` 与关单。`main` 的 MR 永不自动合并，也不带自动关单语法。
+- **脚本硬守住独立性与红线**：
+  - `member-start.py` 每次领人自动落账 `role-ledger.jsonl`，`task-record.py` 在 `release-check` 与 `delivery-done` 自动校验「代码作者 ≠ 代码评审者 ≠ 真机验收者」（极简短路径与 `debug` 豁免评审但硬校验作者 ≠ 验收者；父子拆单跨全部子单联查，子单不因极简免审）。
+  - 冻结 diff 放行前必跑 `scripts/semantic-lint.py` 扫描灰度开关、明文密钥、远端命令等红线，命中退出码 `2` 直接打回自修。
+  - **受控自动接力（`dev-review-loop.py`，可与单步评审自由切换）**：后台托管「开发 → `semantic-lint` 报红自修（≤2 次）→ 独立 `code-review` → 打回单趟返修与增量复审」；按「**连续打回 2 轮熔断**」记账（`approved` 立刻清零、`unclear` 自动复检一次不扣次），连续满 2 轮或触发架构师升级时熔断退出 `3`，须由 `arch` 落盘裁定（`--arch-ruling`，核验 `role-ledger.jsonl`）或你拍板（`--user-ruling <评论链接>`）解锁并清零计数。
+
+## 单元测试边界与 `debug` 短路线
+
+- **常规需求**：不强制每个切片拍红跑源码快照，`dev` 直接交付可运行代码 + 真实有效单测，由 `code-review` 第一优先严查单测真实性；怀疑假单测时打回走 `test-evidence.py` 补基线红跑反证。
+- **`debug` 修 bug 与不可逆高危切片**（资金/数据迁移/鉴权/持久化状态机）：保留 `scripts/test-evidence.py` 先红后绿留证。
+- **显式 `debug` 短路线**（发 `/go debug`、`/go 修bug`、`/go 改bug`）：免验收卡与整项代码评审，走 `dev（先红后绿单测+修复）→ develop 部署 → 独立 test 真机录屏验收 → release-check + delivery-done 交卷`。
+
+## 开工前极简人话验收卡
+
+开工前调度者先做 1–2 分钟轻量只读摸底，按改动面分流（刚在对话模式完成分析转 `/go` 且已覆盖影响面时不重派 `arch` 重写全文）：
+- **局部简单单（3 行极简卡）**：① 改哪块（附已核对 `file:line`）及确认无不可逆风险；② 1–3 条编号验收清单（`<用户可见结果> ｜ 证据：<怎么证明>`，默认只含 `smoke` 中 `default` 不为 `false` 的站点）；③ 说明默认走极简短路径（免评审，保留单测 + `semantic-lint` + 独立真机录屏）。
+- **常规/复杂单（`arch` 起草 4 项）**：① 改哪块、有无不可逆风险与回滚做法；② 编号验收清单；③ 团队造不出来的外部前提；④ 前后端并行时补接口约定（需拆单时同卡附发布方式与子单清单一次拍板）。
+
+## 自动化测试与真机录屏验收
+
+```mermaid
+flowchart TD
+  S[开新会话] --> P[预检 ≤10 分钟<br/>版本/服务/浏览器/主流程/造数]
+  P -->|不满足| B[立即停下报阻塞]
+  P -->|部分造不出| H[缺项标阻塞，其余照测]
+  P -->|全部就绪| T[逐条实测并成段录屏取证]
+  H --> T
+```
+
+- **预检与止损**：开测前先做 ≤10 分钟预检；同一验收点造条件连续失败 2 次即标阻塞跳过；阻塞原因未变不原样重派；每次测试（含复测）开新会话。
+- **统一录屏与上传核验**：按验收编号成段用 `scripts/test-record.py` 录成紧凑 `.mp4`（界面或文案回改后旧录屏作废必须重录），经 `scripts/upload-media.py create` 上传（自动拦截白屏/崩溃废片与暴露明文密码画面）并用 `check` 核验可访问与 SHA-256；交卷评论必须在 `<details>` 折叠区外贴出逐条「验收标准对账表」（含播放器、起止时间段与 `/-/project/<项目ID>/uploads/...` 裸直链）。需要在线直开的长图文 HTML 报告走 `scripts/upload-html.py` 上传并校验 SHA-256。
+- **浏览器、桌面端与测试账号**：网页测试只用已运行的默认 Ego Lite（严禁手动多开/重启 `ego lite.app`，遵守 `Fetch.enable` 防自锁约定）；桌面原生能力走 Electron 窗口验收；测试账号通过 `scripts/test-account.py` 按标签（`free`/`paid`/`plus-trial`/`region:cn`/`region:intl`）领取并由 `scripts/test-browser.py --mode ego` 脱敏自动登录；遇到真人验证码或人工登录门槛即刻交接，在就绪窗口等你完成登录。
+- **部署等待**：代码合入 `develop` 后统一用 `scripts/wait-pipeline.py --repo <主仓库> --ref <分支>` 等待流水线（内置瞬时网络抖动短重试）。
+
+## 不可逆风险与前后端并行
+
+- **不可逆风险务实边界**：只针对存量数据改删/迁移、升版本、强制上线顺序/跨端不兼容、资金扣款、放宽鉴权要求可操作回滚方案与上线顺序；无风险常规需求 `code-review` 通过即放行，不再机械拉架构师复签。严禁借防风险索要不存在的隔离环境或改造 CI 基建。
+- **前后端并行**：同一需求同时改前后端时，由 `arch` 先定好接口约定（路径、字段、错误码、兼容性），你确认后 `dev-be` 与 `dev-fe` 同步开发、各自独立评审；合并 `develop` 与上线 `main` 均严格「先后端、后前端」，后端部署好后再由 `test` 连真实后端验收前端。
+
+## 大任务拆子单与调度者防爆上下文
+
+```mermaid
+flowchart TD
+  P[父单：arch 验收卡附拆单清单与发布方式] --> OK{{你一次性拍板父单与拆单}}
+  OK --> REG[父单登记 split-plan]
+  REG --> INBOX[收件箱自动推进<br/>按依赖解锁，全机最多 2 个活跃子单]
+  INBOX --> C1[子单独立调度者 Tab<br/>干净上下文，免重复确认]
+  C1 --> MODE{发布方式}
+  MODE -->|一起上线 shared| S1[子单过单测 + 独立评审<br/>合入共用 release-父单]
+  S1 --> S2[全部子单齐活 → 唤醒父单<br/>统一合 develop 做全链路真机录屏验收]
+  S2 --> S3{{父单跨子单独立性硬校验<br/>统一合 main}}
+  MODE -->|分开上线 independent| I1[子单独立 release-子单<br/>各自完整真机验收]
+  I1 --> I2{{各子单直推飞书私聊 父#X → 子#Y<br/>各自合 main 后自动唤醒父单收尾}}
+```
+
+| 维度 | 一起上线（`shared`） | 分开上线（`independent`） |
+| --- | --- | --- |
+| 汇总分支 | 共用父单的 `release-<父单>` | 各子单独立 `release-<子单>` |
+| 真机验收 | 子单过单测 + 独立评审合入父分支，齐活后父单统一合 `develop` 做全链路录屏验收 | 各子单各自合 `develop` 录屏验收并各自请用户合 `main` |
+| 独立性硬校验 | 父单交卷时跨全部关联子单联查「作者 ≠ 审者 ≠ 真机验者」 | 各子单各自过 `delivery-done` 硬门禁 |
+| 飞书通知 | 子单过程留 GitLab 不刷飞书（仅阻塞透传） | 不另开话题，直推私聊并标明「父#X → 子#Y」 |
+
+- **调度者安全断点自动清脑**：任何在途调度者单会话达 **12 轮外部消息**、**自上次清脑后派发成员 ≥8 次**或**会话文件超体积上限**时，收件箱仅在安全断点（调度者 `idle`、手头 0 个活跃/阻塞子代理、无存活的 `active_locks.py` 后台锁且已过 20 秒唤醒冷却期、且 `agy` 底部托盘无运行中后台命令）自动瘦身 `STATE.md`、执行 `reset-session.py` 清空上下文，再从 `STATE.md` 无缝续跑（不再按 4 小时过夜墙钟误清，也不会自激循环）。
+- **收尾自动关窗**：任务彻底收尾关单（或 `shared` 子单合入父分支收尾）后，收件箱默认在安全断点自动关闭该调度者 Tab，避免空转会话堆积。
+
+## GitLab 看板、10 标签体系与日常指挥
+
+标签精简为 10 个：`需求`、`子任务`、`备忘`、6 个 `状态:`（`等你处理` / `待开始` / `方案中` / `开发中` / `测试中` / `待上线`）、`herdr-auto`。正式需求/子任务始终只保留 1 个 `状态:` 标签；与当前需求无关的既有小问题统一建仅带 `备忘` 标签的轻单（不进需求看板、不自动接活，评论 `/go` 自动转正交付，不做直接关单）。
+
+| 看什么 / 做什么 | 怎么做 |
+| --- | --- |
+| 看需求全局进度 | 项目「需求看板」（`?label_name[]=需求`，地址见 `docs/agents/herdr-project.yaml`） |
+| 看单张任务进度与上线清单 | 根 issue 正文顶部（已验证结果/下一步/是否等你处理）、勾选列表与「上线清单」表 |
+| 切回长任务 30 秒恢复现场 | `python3 ~/.hwf/scripts/task-record.py brief-html --repo <主仓库> --task <任务标识> --open` |
+| 发起任务 | 新建 issue 打 `herdr-auto` 并指派给 Agent（或在任意非归档项目 `@Agent`）；先进入只读**对话模式** |
+| 开工交付 | 评论 `/go` 或自然语言明确说开工（`/go debug` / `/go 修bug` 走 debug 短路线） |
+| 常用控制命令 | `/status`（收件箱直答进度不打扰调度者）、`/new`（清脑续跑）、`/免打扰`、`/详尽`；描述写 `/model ...`、`/thinking ...` 指定调度者参数；选项题直接回复数字代选 |
+
+**通知模式**（默认免打扰）：
+- **免打扰（默认）**：等你处理、风险、对你提问的实质答复、`/status`、整项交卷立即推飞书私聊（重要节点附 `ntfy`）；步骤完成汇总、方案/用例存档、正常收尾回执只留 GitLab 备查。
+- **详尽（`/详尽`）**：每个小阶段进展、汇总与回执均写 GitLab 并推飞书私聊。
+
+**防卡住与防静默躺平**：
+- `member-wait.py` 每次最多等 10 分钟并持续看屏幕：静止满 3 分钟先调 Jev 诊断是否停在确认框或隐蔽报错；持续断网报错满 5 分钟或干活静止 15 分钟判为卡住，自动换新会话重做（鉴权/额度/确认框或 1 小时二次卡住则立刻报阻塞找你）。
+- 调度者 `agy` Hooks 与 `omp` 扩展会拦截「进行中且无待用户事项、却 0 活跃成员且 0 后台等待」的静默停止；飞书秘书白天每 5 分钟快检空转（排除 `active_locks.py` 后台任务、`agy` 托盘运行态以及等待子单中的父单），满 15 分钟即刻私聊告警。
+
+## 子代理生命周期、收尾与 worktree 清理
+
+- **阶段中用完即释**：结果交接完且无下一项明确工作就释放子代理。同一任务同角色默认最多保留 1 个空闲候补（跨目录派活时 `member-start.py` 自动切目录重启并回收多余空闲副本）；进入 `状态:待上线` 或长阻塞等待前，统一跑 `member-release.py --issue <编号> --all-idle` 释放本单全部空闲子代理（不删 worktree、分支和证据）。
+- **整单收尾核对**：`member-start.py` 通过 `hc` 标签（`hwf.role`、`hwf.issue`、`hwf.scheduler`、`hwf.session`）与 `state/members.json` 精确跟踪成员归属；`wrapup.py` 核对原 issue 无未答用户留言、停止测试服务、用 `hc kill` + `hc rm` 回收本单全部空闲子代理并回读校验（仍有活跃工作或身份不明成员时保留并报未完成，绝不误关）、清理干净且已推送远端的本单临时 worktree、更新 `INDEX.md` 并留下收尾回执。
+- **跨仓历史清理**：收件箱每日例行跑 `clean-tmp.py` 回收超过 10 天、干净且已推送远端的历史 worktree（自动清掉 `.vite`、`__pycache__`、`coverage` 等可再生缓存后回收；保留目录按原因分类汇报）。
+
+## 飞书指挥、主动接活与周期复盘
+
+- **飞书指挥与私聊秘书**：详见 [飞书接入与秘书指南](feishu-setup.md)。
+- **GitLab 主动接活**：详见 [GitLab 主动接活指南](proactive.md)。
+- **每周二、周五 12:00 周期复盘**：常驻收件箱自动汇总本周期交付流程、飞书桥、收件箱、Jev 五道决策关卡与流程健康度数据，由 `services.retrospect`（默认 `droid` + `gemini-4-carbon`，high）围绕「**松绑但不放纵，反对纯打补丁**」输出双向体检与分类建议，并对 `jev-gates.json` 做受保护自动演进（安全/授权红线锁死不动，跨仓重复 ≥2 次疏漏才沉淀提示项，满 30 天零命中或高豁免误伤旧规则自动淘汰，须跑过单测才生效）。完后推送飞书私聊 + `ntfy`，并生成本机交互报告 `~/.hwf/state/retrospect-latest.html`（合盖漏过 12:00 时 72 小时内唤醒自动补跑）。
+
+## 怎么装与日常运行
+
+前提：安装好 **Herdr Desktop（`Herdr.app` + `herdr-app` + `herdr-core` / `hc`）**、`glab`（已登录）以及角色配置里用到的 Agent CLI（`agy` / `codex` / `omp` / `droid` / `claude`）。
+
+```sh
+# 1. 克隆到 ~/.hwf 并执行安装（链接 skill、安装 agy Hooks 与 omp 扩展、校验依赖）
+git clone git@git.bootingai.net:ai-hub/skills/workflow/team-up.git ~/.hwf
+sh ~/.hwf/install.sh
+
+# 2. 每个要接入的业务仓库运行一次（先不加 --apply 可预览）
+python3 ~/.hwf/scripts/init-project.py ~/code/<仓库> --apply \
+  --smoke "国内=https://<测试环境地址>"
+
+# 3. 打开 Herdr Desktop，在目标仓库 Space（如 web-v1）下开两个常驻标签页：
+#    - 标签页「gitlab 监听」：
+python3 ~/.hwf/scripts/gitlab-inbox.py
+#    - 标签页「飞书监听」（可选，先按 docs/feishu-setup.md 配好）：
+python3 ~/.hwf/scripts/feishu-bridge.py
+```
+
+`init-project.py` 会自动补齐 10 个标签、需求看板、本机收件箱路径登记与 `docs/agents/herdr-project.yaml`，支持幂等重跑。
+
+不走 GitLab 收件箱、想手动为一个仓库拉起调度者时，直接运行：
+
+```sh
+python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task "<issue 链接或具体需求>"
+```
+
+常用运维命令速查：
+
+| 要做的事 | 命令 |
+| --- | --- |
+| 打开 Herdr Desktop 界面 | `open -a Herdr` |
+| 查看全部运行中的调度者与子代理 | `hc ls` |
+| 查看桌面端 Space / Tab / 子代理布局 | `herdr-app ls` |
+| 查看某个终端详情与最近输出 | `hc get <name\|id>` / `hc read --lines 80 <name\|id>` |
+| 查看全部角色当前生效模型与来源 | `python3 ~/.hwf/scripts/role_config.py show` |
+
+> **提示**：首次在 Herdr Desktop 里录屏/截图若提示缺权限，到「系统设置 → 隐私与安全性 → 屏幕录制」勾选 `Herdr.app`；电脑重启后打开 `Herdr.app`，在常驻标签页重跑 `gitlab-inbox.py` 与 `feishu-bridge.py` 即可恢复监听。
+
+## 个性化配置与改动协作
+
+- **替换账号或白名单**：在 `~/.hwf/gitlab-inbox.local.json`（不入库）覆盖 `allowed_users` 等字段。
+- **调整本机角色模型**：编辑 `~/.hwf/roles.local.yaml`（不入库），仅写要覆盖的角色，全部角色与后台服务免重启热生效。
+- **任务记录与证据目录**：统一保存在各业务仓的 `.hwf/tmp/<任务标识>/`（不提交；大包拆检放 `/tmp/hwf-inspect-<编号>/` 用完即删），`STATE.md` 写长后自动把历史阶段无损归档至 `STATE-history.md`。
+- **修改流程或文档**：按 [`PROTOCOL.md`](../PROTOCOL.md)「规则维护方式」保持单一出处、不写事故流水账，改动代码与协议时同步核对 `README.md` 与 `docs/`；常驻的 `gitlab-inbox.py` 与 `feishu-bridge.py` 检测到自身及依赖模块更新会在空闲轮次自动热重载。
+
+## 已知限制
+
+- 依赖本机运行 Herdr Desktop / `herdr-core`；电脑关机或休眠期间轮询暂停，唤醒后自动补收。
+- 收件箱依靠独立的 Agent GitLab 账号区分人类指令与 Agent 发言，暂不建议拿本人账号充当 Agent 账号。
+- 交付成员默认以免审批（YOLO）权限运行，请只在受信任的仓库中使用；禁止远程服务器执行命令、保护凭据等全局红线仍然严格生效。
+- 多角色跨模型协作的额度消耗高于单 Agent；明确修 bug 可直接发 `/go debug` 走短路线，局部简单单默认走极简短路径。

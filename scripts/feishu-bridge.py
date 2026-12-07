@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """飞书桥：把飞书对话和 GitLab issue 双向同步。Agent 团队仍只认 GitLab，本脚本不碰 Herdr。
 
-    python3 ~/.hwf/scripts/feishu-bridge.py            # 常驻（建议放在一个 Herdr 窗格里）
+    python3 ~/.hwf/scripts/feishu-bridge.py            # 常驻（建议放在 Herdr Desktop 一个常驻标签页里）
     python3 ~/.hwf/scripts/feishu-bridge.py --check    # 只检查配置、令牌与飞书连接后退出
 
 分工（2026-11-02 用户指示，方案 A：每人一个飞书应用，桥跑在自己电脑上）：
@@ -20,7 +20,7 @@
 发到 GitLab 的内容用用户自己的 GitLab 令牌（钥匙串里取），这样收件箱才认得是用户本人在说话。
 
 依赖：lark-cli（首次使用按引导建好机器人应用，只用机器人身份）、glab。
-接入步骤见 Wiki「飞书接入」。配置：~/.hwf/feishu-bridge.local.json（本机，不入库；open_id 每个应用不同，所以整份放本机），例：
+接入步骤见 docs/feishu-setup.md。配置：~/.hwf/feishu-bridge.local.json（本机，不入库；open_id 每个应用不同，所以整份放本机），例：
   {
     "default_project": "frontend/web-v1",
     "users": {"ou_xxx": "pengjh"},

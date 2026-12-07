@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -91,15 +92,18 @@ class SessionDiscoveryTests(unittest.TestCase):
             root = Path(tmp)
             repo = root / "wt-589"
             repo.mkdir()
-            sdir = root / "codex" / "sessions" / "2026" / "12" / "06"
+            now_dt = datetime.now(timezone.utc)
+            iso_ts = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            fname_ts = now_dt.strftime("%Y-%m-%dT%H-%M-%S")
+            sdir = root / "codex" / "sessions" / now_dt.strftime("%Y") / now_dt.strftime("%m") / now_dt.strftime("%d")
             sdir.mkdir(parents=True)
             sid = "01a24b6c-e343-7f60-b6d2-2f716d1f3d50"
-            fpath = sdir / f"rollout-2026-12-06T20-55-57-{sid}.jsonl"
+            fpath = sdir / f"rollout-{fname_ts}-{sid}.jsonl"
             fpath.write_text(
                 json.dumps({
                     "type": "session_meta",
-                    "timestamp": "2026-12-06T20:55:57Z",
-                    "payload": {"id": sid, "cwd": str(repo), "timestamp": "2026-12-06T20:55:57Z"},
+                    "timestamp": iso_ts,
+                    "payload": {"id": sid, "cwd": str(repo), "timestamp": iso_ts},
                 }) + "\n",
                 encoding="utf-8",
             )

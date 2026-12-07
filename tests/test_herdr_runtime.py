@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
@@ -168,6 +169,87 @@ class SessionDiscoveryTests(unittest.TestCase):
             exe.chmod(0o755)
             self.assertEqual(HR.resolve_executable("fake-agent-bin", env={"PATH": tmp}), str(exe))
             self.assertEqual(HR.resolve_executable("nonexistent-xyz-bin", env={"PATH": tmp}), "nonexistent-xyz-bin")
+
+
+class WaitUntilReadyTests(unittest.TestCase):
+    def test_transient_blocked_recovers_to_idle_within_grace(self) -> None:
+        """agy 启动期 OAuth 自动续期会短暂上报 blocked，宽限内转 idle 应放行。"""
+        polls = iter([
+            {"address": "t4", "state": "live", "agent_status": "blocked", "reported": True},
+            {"address": "t4", "state": "live", "agent_status": "blocked", "reported": True},
+            {"address": "t4", "state": "live", "agent_status": "idle", "reported": True},
+        ])
+        clock = iter([0.0, 0.0, 0.5])
+        with (
+            mock.patch.object(HR, "get_terminal", side_effect=lambda *a, **kw: next(polls)) as mock_get,
+            mock.patch.object(HR, "read_screen", return_value="Signing in...") as mock_read,
+            mock.patch.object(HR.time, "monotonic", side_effect=lambda: next(clock)),
+            mock.patch.object(HR.time, "sleep", return_value=None),
+        ):
+            info = HR.wait_until_ready("t4", timeout_s=90.0, kind="agy", poll_s=0.5)
+        self.assertEqual(info["agent_status"], "idle")
+        self.assertEqual(mock_get.call_count, 3)
+        mock_read.assert_not_called()
+
+    def test_persistent_blocked_beyond_grace_raises_with_screen(self) -> None:
+        """连续卡在 blocked 超过宽限窗口时应等满宽限后再报错并附屏幕内容。"""
+        clock = iter([0.0, 0.0, 5.0, 15.1])
+        with (
+            mock.patch.object(
+                HR,
+                "get_terminal",
+                return_value={"address": "t5", "state": "live", "agent_status": "blocked", "reported": True},
+            ) as mock_get,
+            mock.patch.object(HR, "read_screen", return_value="Please sign in via browser"),
+            mock.patch.object(HR.time, "monotonic", side_effect=lambda: next(clock)),
+            mock.patch.object(HR.time, "sleep", return_value=None),
+        ):
+            with self.assertRaises(HR.HerdrRuntimeError) as ctx:
+                HR.wait_until_ready("t5", timeout_s=90.0, kind="agy", poll_s=0.5)
+        self.assertEqual(mock_get.call_count, 3)
+        self.assertIn("blocked during startup", str(ctx.exception))
+        self.assertIn("Please sign in via browser", str(ctx.exception))
+
+    def test_blocked_grace_resets_after_leaving_blocked(self) -> None:
+        """离开 blocked 态后宽限计时重置，再次短暂 blocked 仍可恢复。"""
+        polls = iter([
+            {"address": "t6", "state": "live", "agent_status": "blocked", "reported": True},
+            {"address": "t6", "state": "live", "agent_status": "working", "reported": True},
+            {"address": "t6", "state": "live", "agent_status": "blocked", "reported": True},
+            {"address": "t6", "state": "live", "agent_status": "blocked", "reported": True},
+            {"address": "t6", "state": "live", "agent_status": "idle", "reported": True},
+        ])
+        # started=0.0；第 1 次 blocked 在 t=0.0，t=10.0 切 working 重置，t=12.0 再次 blocked，t=22.0 仅持续 10s (<15s)
+        clock = iter([0.0, 0.0, 10.0, 12.0, 22.0])
+        with (
+            mock.patch.object(HR, "get_terminal", side_effect=lambda *a, **kw: next(polls)) as mock_get,
+            mock.patch.object(HR, "read_screen", return_value="Signing in...") as mock_read,
+            mock.patch.object(HR.time, "monotonic", side_effect=lambda: next(clock)),
+            mock.patch.object(HR.time, "sleep", return_value=None),
+        ):
+            info = HR.wait_until_ready("t6", timeout_s=90.0, kind="agy", poll_s=0.5)
+        self.assertEqual(info["agent_status"], "idle")
+        self.assertEqual(mock_get.call_count, 5)
+        mock_read.assert_not_called()
+
+    def test_blocked_when_overall_deadline_reached_raises_blocked(self) -> None:
+        """总超时小于宽限窗口且全程 blocked 时，到期应按 blocked 报错而非泛化超时。"""
+        clock = iter([0.0, 0.0, 1.0, 2.5])
+        with (
+            mock.patch.object(
+                HR,
+                "get_terminal",
+                return_value={"address": "t7", "state": "live", "agent_status": "blocked", "reported": True},
+            ) as mock_get,
+            mock.patch.object(HR, "read_screen", return_value="Trust workspace?"),
+            mock.patch.object(HR.time, "monotonic", side_effect=lambda: next(clock)),
+            mock.patch.object(HR.time, "sleep", return_value=None),
+        ):
+            with self.assertRaises(HR.HerdrRuntimeError) as ctx:
+                HR.wait_until_ready("t7", timeout_s=2.0, kind="agy", poll_s=0.5)
+        self.assertEqual(mock_get.call_count, 3)
+        self.assertIn("blocked during startup", str(ctx.exception))
+        self.assertIn("Trust workspace?", str(ctx.exception))
 
 
 if __name__ == "__main__":

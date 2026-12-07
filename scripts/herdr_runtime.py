@@ -543,14 +543,17 @@ def wait_until_ready(
     timeout_s: float = 90.0,
     kind: str = "",
     poll_s: float = 0.5,
+    blocked_grace_s: float = 15.0,
     binary: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> dict[str, Any]:
     """等待新启动的交互式 Agent 达到可接收输入状态（idle/done）。"""
     started = time.monotonic()
     deadline = started + max(1.0, float(timeout_s))
+    grace = max(0.0, float(blocked_grace_s))
     norm_kind = normalize_kind(kind)
     last_info: dict[str, Any] = {}
+    blocked_since: Optional[float] = None
     while True:
         info = get_terminal(target, binary=binary, timeout=15, env=env)
         last_info = info
@@ -566,22 +569,29 @@ def wait_until_ready(
         st = info.get("agent_status")
         if st in ("idle", "done"):
             return info
+        now = time.monotonic()
         if st == "blocked":
-            snippet = ""
-            try:
-                snippet = read_screen(target, lines=30, visible_only=True, binary=binary, timeout=10, env=env).strip()
-            except HerdrRuntimeError:
-                pass
-            raise HerdrRuntimeError(f"terminal {target} blocked during startup: {snippet[-300:]}")
+            # 启动期短暂 blocked（如 agy 自动刷新过期 OAuth 令牌时的 Signing in...）允许在宽限内自行恢复
+            if blocked_since is None:
+                blocked_since = now
+            if (now - blocked_since) >= grace or now >= deadline:
+                snippet = ""
+                try:
+                    snippet = read_screen(target, lines=30, visible_only=True, binary=binary, timeout=10, env=env).strip()
+                except HerdrRuntimeError:
+                    pass
+                raise HerdrRuntimeError(f"terminal {target} blocked during startup: {snippet[-300:]}")
+        else:
+            blocked_since = None
         # 少数不发 OSC 7501 的工具（如 claude）在短暂静默后通过屏幕提示符兜底确认就绪
-        if norm_kind == "claude" and not info.get("reported") and (time.monotonic() - started) >= 6.0:
+        if norm_kind == "claude" and not info.get("reported") and (now - started) >= 6.0:
             try:
                 scr = read_screen(target, lines=20, visible_only=True, binary=binary, timeout=10, env=env)
                 if any(tok in scr for tok in ("❯", "> ", "Claude Code")):
                     return info
             except HerdrRuntimeError:
                 pass
-        if time.monotonic() >= deadline:
+        if now >= deadline:
             raise HerdrRuntimeError(
                 f"terminal {target} did not become ready within {timeout_s:.0f}s (status={last_info.get('agent_status')})"
             )

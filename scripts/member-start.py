@@ -4,7 +4,7 @@
     python3 ~/.hwf/scripts/member-start.py <profile> --task <任务> [--cwd DIR] [--exclude NAME ...] [--keep-session]
         [--model-override MODEL --authorized-by <用户授权的 issue 评论链接>]
 
-成员运行形态：作为当前调度者的侧边栏子 Agent 启动（hc run --bg --parent <scheduler_id> --no-notify --outlive-parent），
+成员运行形态：作为当前调度者的侧边栏子 Agent 启动（经 hc 的 terminal.run 接口，等价于 hc run --bg --parent <scheduler_id> --no-notify --outlive-parent），
 不切分当前终端也不污染顶栏 Tab；桌面端折叠在调度者侧边栏下（blocked 时自动红点提醒，点开即看），关窗后后台照常运行。
 
 步骤：
@@ -546,6 +546,7 @@ def start_member_terminal(
         no_notify=True,
         outlive_parent=True,
         labels=labels,
+        terminal_env=HR.TEAM_TERMINAL_ENV,
         binary=binary,
     )
     tid = str(created.get("address") or "")

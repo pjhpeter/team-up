@@ -305,13 +305,14 @@ class ResetAndStartSchedulerAgyTests(unittest.TestCase):
                  patch.object(START.HR, "list_agents", return_value=[]), \
                  patch.object(START.HR, "find_space_for_scheduler", return_value="sp-1"), \
                  patch.object(START.HR, "new_tab_id", return_value="tab-1"), \
-                 patch.object(START.HR, "start_terminal", return_value={"address": "t_sched1", "pane_id": "t_sched1", "name": "delivery-scheduler-x"}), \
+                 patch.object(START.HR, "start_terminal", return_value={"address": "t_sched1", "pane_id": "t_sched1", "name": "delivery-scheduler-x"}) as mock_start, \
                  patch.object(START.HR, "wait_until_ready", return_value={"pane_id": "t_sched1", "agent_status": "idle"}), \
                  patch.object(START.HR, "rename_tab"), \
                  patch.object(START.HR, "send_text") as mock_send:
                 name = START.start(str(repo), "", "", "run task")
             self.assertTrue(name.startswith("delivery-scheduler-"))
             self.assertIn("t_sched1", json.loads(claims_file.read_text(encoding="utf-8")))
+            self.assertEqual(mock_start.call_args.kwargs["terminal_env"], {"AGENTS_MEMORY_QUIET": "1"})
             mock_send.assert_called_once()
 
             with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir)}), \

@@ -373,6 +373,7 @@ def compile_team_profile(
 
     args: list[str] = []
     if tool == "codex":
+        # 不带 --no-daemon 时 Codex 的钩子由共享后台服务执行，拿不到本终端的环境变量（如 TEAM_TERMINAL_ENV）。
         if "--no-daemon" not in extra_args:
             args.append("--no-daemon")
         if model:

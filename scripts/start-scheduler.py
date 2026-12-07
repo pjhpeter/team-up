@@ -7,7 +7,7 @@
 2. 完整 team-up 入口（优先复用本仓空闲调度者并 reset-session，无空闲或指定 model/thinking 时新建）：
    python3 ~/.hwf/scripts/start-scheduler.py --launch --repo <repo> --task <需求文本> [--model M] [--thinking T]
 
-调度者在 Herdr Desktop 中作为顶级保留标签页运行（hc run --bg --keep --no-parent + herdr.space / herdr.tab 标签），
+调度者在 Herdr Desktop 中作为顶级保留标签页运行（经 hc 的 terminal.run 接口，等价于 hc run --bg --keep --no-parent + herdr.space / herdr.tab 标签），
 无桌面窗口时在 herdr-core 后台同样稳定运行。任一步失败就销毁刚创建的终端并释放占座。
 """
 
@@ -151,6 +151,7 @@ def start(repo: str, model: str, thinking: str, prompt: str) -> str:
         no_notify=True,
         outlive_parent=True,
         labels=labels,
+        terminal_env=HR.TEAM_TERMINAL_ENV,
         binary=binary,
     )
     tid = str(created.get("address") or "")

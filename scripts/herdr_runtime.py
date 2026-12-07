@@ -24,6 +24,9 @@ HC_NOT_FOUND_EXIT = 3
 HC_BLOCKED_EXIT = 9
 
 DEFAULT_SPACE_ID = "sp-hwf-team"
+# 团队终端（调度者与成员）启动时声明的环境变量。AGENTS_MEMORY_QUIET 是共用记忆库的静默约定：
+# 这些会话里的「用户消息」来自调度流程而不是真人，不需要记忆整理提醒和回合末记忆检查。
+TEAM_TERMINAL_ENV: Mapping[str, str] = {"AGENTS_MEMORY_QUIET": "1"}
 KNOWN_AGENT_KINDS = frozenset({"agy", "codex", "claude", "droid", "omp", "pi"})
 SHELL_NAMES = frozenset({"sh", "zsh", "bash", "fish", "dash", "ksh", "nu", "pwsh", "powershell"})
 
@@ -371,6 +374,59 @@ def hc_json(
     return dict(parsed) if isinstance(parsed, Mapping) else {"data": parsed}
 
 
+def hc_rpc(
+    method: str,
+    params: Mapping[str, Any],
+    *,
+    binary: Optional[str] = None,
+    timeout: int = 30,
+    env: Optional[Mapping[str, str]] = None,
+) -> dict[str, Any]:
+    """经 `hc connect` 发一次 JSON-RPC 请求，用于 hc 命令行没有对应参数的能力。"""
+    request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": dict(params)}, ensure_ascii=False)
+    run_env = dict(os.environ) if env is None else dict(env)
+    res = subprocess.run(
+        [binary or hc_bin(env), "connect"],
+        input=request + "\n",
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+        env=run_env,
+    )
+    reply: Optional[Mapping[str, Any]] = None
+    for line in (res.stdout or "").splitlines():
+        try:
+            parsed = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(parsed, Mapping) and parsed.get("id") == 1:
+            reply = parsed
+            break
+    if reply is None:
+        detail = (res.stderr or res.stdout or "").strip()[:200]
+        raise HerdrRuntimeError(
+            f"hc {method} returned no reply (exit {res.returncode}): {detail or 'empty output'}",
+            returncode=res.returncode or 1,
+            stdout=res.stdout,
+            stderr=res.stderr,
+        )
+    error = reply.get("error")
+    if isinstance(error, Mapping):
+        data = error.get("data")
+        kind = str(data.get("kind") or "") if isinstance(data, Mapping) else ""
+        # hc connect 出错时退出码仍是 0，这里补回命令行同类错误的退出码，调用方按 returncode 判断的逻辑不用分两套。
+        raise HerdrRuntimeError(
+            f"hc {method} failed: {error.get('message') or 'unknown error'}",
+            returncode=HC_NOT_FOUND_EXIT if kind == "not_found" else 1,
+            kind=kind,
+            stdout=res.stdout,
+            stderr=res.stderr,
+        )
+    result = reply.get("result")
+    return dict(result) if isinstance(result, Mapping) else {}
+
+
 def get_terminal(
     target: str,
     *,
@@ -506,35 +562,42 @@ def start_terminal(
     keep: bool = False,
     no_notify: bool = True,
     outlive_parent: bool = True,
+    terminal_env: Optional[Mapping[str, str]] = None,
     binary: Optional[str] = None,
     timeout: int = 30,
     env: Optional[Mapping[str, str]] = None,
 ) -> dict[str, Any]:
+    """后台启动一个终端。`terminal_env` 是给终端里的程序加的环境变量，`env` 是调用 hc 自身用的环境。
+
+    `hc run` 命令行不把调用方的环境变量带进新终端，也没有传环境变量的参数，
+    只有 `terminal.run` 接口的 env 能做到，所以这里不走命令行。
+    """
     if not argv:
         raise HerdrRuntimeError("start_terminal requires non-empty argv")
-    args: list[str] = ["run", "--bg", "--json"]
+    params: dict[str, Any] = {
+        "argv": [resolve_executable(str(argv[0]), env=env), *(str(a) for a in argv[1:])],
+        # 接口缺省目录是 hc 核心进程的目录，命令行缺省是调用方当前目录，这里保持后者。
+        "cwd": cwd or os.getcwd(),
+        "keep": keep,
+        "no_notify": no_notify,
+        "outlive_parent": outlive_parent,
+    }
     if name:
-        args.extend(["--name", name])
-    if cwd:
-        args.extend(["--cwd", cwd])
+        params["name"] = name
     if no_parent:
-        args.append("--no-parent")
-    elif parent:
-        args.extend(["--parent", parent])
-    if keep:
-        args.append("--keep")
-    if no_notify:
-        args.append("--no-notify")
-    if outlive_parent:
-        args.append("--outlive-parent")
-    for k, v in (labels or {}).items():
-        if v is not None and str(v) != "":
-            args.extend(["--label", f"{k}={v}"])
-    resolved_argv = [resolve_executable(str(argv[0]), env=env), *(str(a) for a in argv[1:])]
-    args.append("--")
-    args.extend(resolved_argv)
-    raw = hc_json(*args, binary=binary, timeout=timeout, env=env)
-    return normalize_terminal(raw)
+        params["no_parent"] = True
+    else:
+        if parent:
+            params["parent"] = parent
+        caller = current_terminal_id(env)
+        if caller:
+            params["caller"] = caller
+    clean_labels = {str(k): str(v) for k, v in (labels or {}).items() if v is not None and str(v) != ""}
+    if clean_labels:
+        params["labels"] = clean_labels
+    if terminal_env:
+        params["env"] = {str(k): str(v) for k, v in terminal_env.items()}
+    return normalize_terminal(hc_rpc("terminal.run", params, binary=binary, timeout=timeout, env=env))
 
 
 def wait_until_ready(

@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
@@ -250,6 +251,69 @@ class WaitUntilReadyTests(unittest.TestCase):
         self.assertEqual(mock_get.call_count, 3)
         self.assertIn("blocked during startup", str(ctx.exception))
         self.assertIn("Trust workspace?", str(ctx.exception))
+
+
+class StartTerminalTests(unittest.TestCase):
+    def _start(self, reply: dict, **kw: object) -> tuple[dict, mock.MagicMock]:
+        done = subprocess.CompletedProcess(["hc", "connect"], 0, json.dumps(reply) + "\n", "")
+        with mock.patch.object(HR.subprocess, "run", return_value=done) as run:
+            return HR.start_terminal(**kw), run
+
+    def test_terminal_env_is_declared_through_terminal_run(self) -> None:
+        """hc run 命令行不把调用方环境变量带进终端，团队终端的环境声明只能走 terminal.run 的 env 参数。"""
+        reply = {"jsonrpc": "2.0", "id": 1, "result": {"address": "t7", "name": "i1-dev", "state": "live"}}
+        out, run = self._start(
+            reply,
+            argv=["/bin/echo", "hi"],
+            cwd="/repo",
+            name="i1-dev",
+            parent="t3",
+            labels={"hwf.kind": "codex", "hwf.repo": ""},
+            terminal_env=HR.TEAM_TERMINAL_ENV,
+            env={"HC_TERMINAL_ID": "t3", "PATH": "/bin"},
+        )
+        self.assertEqual(run.call_args.args[0], ["hc", "connect"])
+        request = json.loads(run.call_args.kwargs["input"])
+        self.assertEqual(request["method"], "terminal.run")
+        self.assertEqual(
+            request["params"],
+            {
+                "argv": ["/bin/echo", "hi"],
+                "cwd": "/repo",
+                "name": "i1-dev",
+                "parent": "t3",
+                "caller": "t3",
+                "keep": False,
+                "no_notify": True,
+                "outlive_parent": True,
+                "labels": {"hwf.kind": "codex"},
+                "env": {"AGENTS_MEMORY_QUIET": "1"},
+            },
+        )
+        self.assertEqual(out["address"], "t7")
+
+    def test_no_parent_wins_and_env_is_omitted_when_not_declared(self) -> None:
+        reply = {"jsonrpc": "2.0", "id": 1, "result": {"address": "t8", "state": "live"}}
+        _out, run = self._start(
+            reply, argv=["/bin/echo"], cwd="/repo", no_parent=True, parent="t3", keep=True, env={"PATH": "/bin"}
+        )
+        params = json.loads(run.call_args.kwargs["input"])["params"]
+        self.assertEqual(params["no_parent"], True)
+        self.assertEqual(params["keep"], True)
+        for absent in ("parent", "caller", "env", "labels", "name"):
+            self.assertNotIn(absent, params)
+
+    def test_rpc_error_keeps_kind_and_not_found_exit(self) -> None:
+        reply = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {"code": -32000, "data": {"kind": "not_found"}, "message": 'no terminal "t999"'},
+        }
+        with self.assertRaises(HR.HerdrRuntimeError) as caught:
+            self._start(reply, argv=["/bin/echo"], cwd="/repo", parent="t999", env={"PATH": "/bin"})
+        self.assertEqual(caught.exception.kind, "not_found")
+        self.assertEqual(caught.exception.returncode, HR.HC_NOT_FOUND_EXIT)
+        self.assertIn("t999", str(caught.exception))
 
 
 if __name__ == "__main__":

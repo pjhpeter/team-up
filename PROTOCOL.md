@@ -113,6 +113,7 @@
   - 单步领取成员：`python3 ~/.hwf/scripts/member-start.py <role> --task <任务> --cwd <目录>`（长上下文先写 `.hwf/tmp/<任务>/dispatch-<角色>.md` 再传路径，只给目标、范围、验收标准和交付路径，不教步骤）。
   - 单步派活同轮必挂后台等待：`python3 ~/.hwf/scripts/member-wait.py <成员> --repo <主仓库> --task <任务>`（默认 `agy` 调度者用 `run_command` 设 `WaitMsBeforeAsync: 500, IsDaemon: false`；`omp` 调度者用 `bash async: true`）。退出码 `3` 正常续挂；`4` 卡住换新会话重派；`5` 需用户处理先报阻塞。
   - 收取原文：`python3 ~/.hwf/scripts/member-settle.py <成员> <落盘路径>`（校验 `finished: yes` 且非折行 `screen`）。
+  - 将终端回复收取到独立的 *-terminal.md。成员已落盘的详细报告沿原路径读取，勿将其用作收取目标。若两者撞名，先从原会话恢复详细原文，再派回改。
   - 释放空闲成员：`python3 ~/.hwf/scripts/member-release.py --issue <编号> --all-idle`。
 - **测试、红线与收尾**：
   - 领/还测试号：`test-account.py claim --repo <仓库> --task <任务> --issue <编号> ...` / `release --task <任务> [--account <账号>]`；等待部署流水线：`wait-pipeline.py --repo <仓库> --ref <分支> [--sha <提交>] [--job <作业名>]`；红线预检：`semantic-lint.py --repo <worktree> --base <基准分支> --json`；媒体上传与核验：`upload-media.py create --repo <仓库> --file <文件>` / `check [--repo <仓库>] <URL>...`；版本同源校验：`task-record.py release-check`。

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updated_at": "2026-12-03T14:35:00+08:00",
+  "updated_at": "2026-12-08T12:00:19+08:00",
   "thresholds": {
     "proactive_hit_min": {
       "value": 0.2,
@@ -17,7 +17,7 @@
       "description": "关卡1：飞书观察群判定为旧事件延续的最低概率"
     },
     "secretary_fast_relay_min": {
-      "value": 0.72,
+      "value": 0.7,
       "min": 0.7,
       "max": 0.95,
       "protected": false,
@@ -276,7 +276,12 @@
       "protected": true,
       "threshold": 0.75,
       "min_outer_chars": 0,
-      "kinds": ["todo", "risk", "answer", "delivery-done"],
+      "kinds": [
+        "todo",
+        "risk",
+        "answer",
+        "delivery-done"
+      ],
       "created_at": "2026-11-24",
       "title_zh": "评论正文暴露明文密码或密钥",
       "error_zh": "Jev 检测到评论疑似包含明文密码或敏感密钥（置信度 {prob:.0%}），请移除凭据后再发",
@@ -290,7 +295,12 @@
       "protected": false,
       "threshold": 0.85,
       "min_outer_chars": 350,
-      "kinds": ["todo", "risk", "answer", "delivery-done"],
+      "kinds": [
+        "todo",
+        "risk",
+        "answer",
+        "delivery-done"
+      ],
       "created_at": "2026-11-24",
       "title_zh": "长评论未在开头亮出结论或待办",
       "error_zh": "长评论未按「先说结论，再说细节」开头亮出结果或待用户决定事项；请把结论/待办提炼到前两句，将排查经过移入 `<details>` 折叠区后再发",

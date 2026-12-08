@@ -1,4 +1,4 @@
-"""秘书：和机器人的私聊窗口就是秘书，统一转达各交付的消息、白天每半小时巡检（23:00-次日 09:00 停止巡检播报）、回答提问、转发用户的快速回复。
+"""秘书：和机器人的私聊窗口就是秘书，统一转达各交付的消息、白天每半小时巡检（23:00-次日 09:00 停止巡检播报）、凭已掌握的现状回答进度提问、转发用户的快速回复。
 
 问题：同时跑多个交付时，按单建话题不仅没人点进去看，过程存档还会把真正要拍板的消息淹没。
 办法：私聊窗口统一由秘书承接，建单和关联只做普通回复（不新建飞书话题），免打扰模式下只把需要用户决定、实质答复和整项交卷马上发到私聊主窗口（过程存档与步骤汇总留 GitLab，发 /详尽 则每条都转），巡检有变化或异常才汇报。
@@ -9,12 +9,14 @@
   开启：白名单用户第一次在私聊里说话，桥就记下这个私聊窗口，之后的转达和巡检都发到这里，不需要命令。
   自然消息（包括对转达的回复、名称指代、进度提问）统一走 classify_intent：
     create / relay / answer / clarify → 桥分别负责建单、原文转达、只读答复或追问。
+    问某张任务的现状（进度、在干什么、卡在哪）由秘书按现查的事实直接答；原因、取舍、指令和授权仍原文转给调度者，拿不准时转交并附现状。
     mode 只表达本次授权；引用、附件和历史不能让普通查询升级成开工指令。
     结构或目标校验失败返回 None，由桥告知用户尚未执行，不回退旧语义入口。
   明确的斜杠指令和帮助入口由桥处理；模型 runner 与消息转达继续共用秘书现有实现。
 看哪些 issue：收件箱登记的发起/关注 issue（state/gitlab-inbox.json 的 origins 与 watched_issues）、私聊直接关注的 issue（followed），加上飞书桥里还没关闭的群聊/历史话题。
 免打扰下 Agent 评论按 hwf-kind 标记与已知过程回执过滤，只推待办/风险/实质答复/整项交付完成；私聊关注的 issue 也保留其他人评论。详尽模式除固定转交回执外全转。
 巡检只读：GitLab GET、find-scheduler --owner-of、hc get、本机 INDEX/STATE 修改时间。
+唯一的写动作是催办：进行中任务停工满 15 分钟时用 hc send 往调度者终端发一条提醒（不写 GitLab），再过 15 分钟仍没恢复才告警用户。
 """
 from __future__ import annotations
 
@@ -42,6 +44,8 @@ PATROL_QUIET_END_HOUR = 9  # 夜间静默结束（当地时间 09:00 起恢复�
 IDLE_ALERT_S = 3 * 3600  # 在途交付超过这么久没有任何动静，巡检里标出来
 STALL_ALERT_S = 15 * 60  # 进行中交付的调度者空闲且 0 活跃成员超过此时长，发出空转告警
 STALL_CHECK_S = 5 * 60  # 未到定时巡检时，按 5 分钟间隔快检调度者空转
+STALL_NUDGE_COOLDOWN_S = 2 * 3600  # 同一任务两次催办至少隔这么久；冷却期内再停工直接告警用户，避免催办和应答来回空转
+FACTS_FRESH_CAP = 3  # 回答提问时最多现查这么多张任务，其余用上次巡检的快照
 REVIEW_WIP_LIMIT = 3  # 同时等待用户拍板或确认上线的任务达到此阈值时，在总览与巡检顶部发出审核过载提醒
 MSG_MAP_CAP = 500
 PATROL_MSG_CAP = 50
@@ -52,7 +56,7 @@ PATROL_PAUSE_COMMANDS = frozenset({"/暂停巡检", "/移出巡检", "/暂停跟
 PATROL_RESUME_COMMANDS = frozenset({"/恢复巡检", "/加入巡检", "/恢复跟踪", "/unmute-patrol", "/patrol-resume"})
 PATROL_ALL_WORDS = frozenset({"全部", "所有", "all", "*"})
 # 自然语言触发巡检移出/恢复的共享词干，供飞书桥分流与 Jev 快转回退共用，避免各写一套。
-PATROL_NATURAL_HINTS = ("巡检", "取消跟踪", "停止跟踪", "移出跟踪", "恢复跟踪", "不再跟踪", "别再跟踪", "不要再跟踪", "别跟踪", "不用跟踪")
+PATROL_NATURAL_HINTS = ("巡检", "巡查", "取消跟踪", "停止跟踪", "移出跟踪", "恢复跟踪", "不再跟踪", "别再跟踪", "不要再跟踪", "别跟踪", "不用跟踪")
 # 纯查询或切通知粒度的斜杠命令不代表恢复推进，不自动解除暂停巡检。
 NON_RESUMING_SLASH_COMMANDS = frozenset({"/status", "/免打扰", "/quiet", "/详尽", "/verbose"})
 PATROL_MSG_MARKERS = ("半小时巡检", "已暂停巡检", "移出巡检", "暂停巡检", "恢复巡检")
@@ -105,9 +109,9 @@ DEFAULT_MODEL = {"tool": "omp", "model": "jc-gpt/gpt-6-luna", "thinking": "mediu
 INTRO = (
     "以后我也是你的秘书，所有在跑的需求都在这个窗口跟进：\n"
     "1. 需要你拍板、答复你的问题和整项交卷的消息，我马上转到这里（默认免打扰，步骤汇总与过程存档留 GitLab；发 /详尽 则每条都转）\n"
-    "2. 白天每半小时看一遍总览，有变化或卡住了才汇报（23:00-次日 09:00 停止巡检播报）；已暂停的需求可发「/暂停巡检 #编号」或直接说「把 #编号 移出巡检」，发「/恢复巡检」恢复\n"
+    "2. 白天每半小时看一遍总览：等你处理的事排最前，其余只报有变化或卡住的（23:00-次日 09:00 停止巡检播报）；调度者停工我先直接催它一次，催不动再告诉你；已暂停的需求可发「/暂停巡检 #编号」或直接说「把 #编号 移出巡检」，发「/恢复巡检」恢复\n"
     "3. 对某条转达点「回复」，我把你的话转给那个需求；也可以发「#编号 内容」\n"
-    "4. 想问某个需求的调度者，直接说「帮我问 481 的调度…」，我替你问，回复会转到这里\n"
+    "4. 问某个需求的进度、在干什么、卡在哪（如「481 现在什么情况」），我按查到的现状直接答；要调度者才能回答的（为什么、怎么取舍）和各种指令，我原话转给它，回复会转到这里\n"
     "5. 发「进度」看总览，发「帮助」看用法，其他话直接问我"
 )
 
@@ -172,6 +176,7 @@ class Secretary:
         self.state.setdefault("patrol_paused", {})  # canon URL → {project, iid, title, paused_at}（移出定时巡检与空转告警）
         self.state.setdefault("patrol_msgs", {})  # 巡检/暂停列表消息 id → [canon URL, ...]（供直接引用回复批量操作）
         self._last_overview_urls: list[str] = []
+        self._last_overview_entries: list[dict[str, Any]] = []
         self.merge_link_forms()
         self._explicit_cfg: dict[str, Any] = dict(bridge.cfg.get("secretary") or {})
         self.cfg = self.effective_model_cfg()
@@ -291,9 +296,7 @@ class Secretary:
 
     def single_task_url(self, text: str) -> Optional[str]:
         """解析单一可访问且未归档项目的 issue 链接；引用作者和任务存在性由调用方另行验证。"""
-        links = re.findall(r"https?://[^\s<>()\[\]\"，。；！？]+", text)
-        task_links = {canon(url.split("#", 1)[0].split("?", 1)[0]).rstrip(".,;")
-                      for url in links if "/-/issues/" in url or "/-/work_items/" in url}
+        task_links = set(_GP.find_issue_urls(text))
         if len(task_links) != 1:
             return None
         url = next(iter(task_links))
@@ -681,6 +684,7 @@ class Secretary:
                     or "？" in summary_text
                 ):
                     known["last_question_at"] = now_ts
+                    known["last_question"] = self.brief(summary_text)
             if forward and self.should_forward(
                 n, include_users=known.get("private_thread", False), verbose=verbose, issue=known
             ):
@@ -947,12 +951,8 @@ class Secretary:
             return []
         if not any(marker in text for marker in PATROL_MSG_MARKERS):
             return []
-        links = re.findall(r"https?://[^\s<>()\[\]\"，。；！？]+", text)
         urls: list[str] = []
-        for link in links:
-            if "/-/issues/" not in link and "/-/work_items/" not in link:
-                continue
-            cu = canon(link.split("#", 1)[0].split("?", 1)[0]).rstrip(".,;")
+        for cu in _GP.find_issue_urls(text):
             try:
                 proj, _ = _GP.parse_issue_url(self.bridge.host, cu)
             except ValueError:
@@ -1010,7 +1010,10 @@ class Secretary:
         self.state["last_patrol"] = now
         self.state["last_stall_check"] = now
         lines = self.overview()
+        entries = list(self._last_overview_entries)
         patrol_urls = list(self._last_overview_urls)
+        # 不管这次发不发，都留一份快照，用户随时问「现在什么情况」时当材料。
+        self.state["status_snapshot"] = {"at": now, "lines": {e["url"]: self.snapshot_text(e) for e in entries}}
         banner = self.review_load_banner(lines)
         body_lines = ([banner, *lines] if banner else lines)
         digest = "\n".join(body_lines)
@@ -1021,19 +1024,87 @@ class Secretary:
             return None
         if not force and digest == self.state.get("last_digest"):
             return None
+        previous = self.state.get("patrol_lines") or {}
         self.state["last_digest"] = digest
+        self.state["patrol_lines"] = {e["url"]: e["line"] for e in entries}
         empty_text = (
             f"现在没有巡检中的需求（另有 {paused_count} 个已暂停巡检，发「/恢复巡检」查看或恢复）。"
             if paused_count else "现在没有在跑的需求。"
         )
-        text = f"**半小时巡检（{time.strftime('%H:%M', time.localtime(now))}）**\n" + (digest or empty_text)
+        body = self.patrol_body(entries, previous, banner, full=force)
+        text = f"**半小时巡检（{time.strftime('%H:%M', time.localtime(now))}）**\n" + (body or empty_text)
         mid = self.say(text, f"sec-patrol-{int(now)}")
         if mid and patrol_urls:
             self.remember_patrol_msg(mid, patrol_urls)
         return text
 
+    @staticmethod
+    def snapshot_text(entry: Mapping[str, Any]) -> str:
+        asks = "；".join(entry.get("asks") or [])
+        return str(entry["line"]) + (f"\n  要你处理：{asks}" if asks else "")
+
+    @staticmethod
+    def patrol_body(entries: Sequence[Mapping[str, Any]], previous: Mapping[str, str], banner: str = "",
+                    *, full: bool = False) -> str:
+        """巡检正文：先列等用户处理的事（各一句要做什么），再列有变化或有异常的，没变化的只合成一行。"""
+        asking = [e for e in entries if e.get("asks")]
+        rest = [e for e in entries if not e.get("asks")]
+        shown = [e for e in rest if full or e.get("alerts") or previous.get(e["url"]) != e["line"]]
+        quiet = [e for e in rest if not (full or e.get("alerts") or previous.get(e["url"]) != e["line"])]
+        out = [banner] if banner else []
+        if asking:
+            out.append(f"**等你处理 {len(asking)} 件**")
+            for e in asking:
+                line = f"- [{e['ref']}]({e['url']}) {e['title']}：{'；'.join(e['asks'])}"
+                others = e.get("other_alerts") or []
+                out.append(line + ("\n  ⚠️ " + "；".join(others) if others else ""))
+        if shown:
+            out.append(f"**{'其他在跑' if full else '有变化或异常'} {len(shown)} 件**")
+            out.extend(str(e["line"]) for e in shown)
+        if quiet:
+            refs = "、".join(f"[{e['ref']}]({e['url']})" for e in quiet)
+            out.append(f"其余 {len(quiet)} 个没有变化：{refs}")
+        return "\n".join(out)
+
+    def _stall_phase(self, issue: Mapping[str, Any], now: float) -> str:
+        """停工后的处理阶段：nudge 该催调度者了；waiting 刚催过、再等等；alert 催过仍没恢复，该告诉用户。"""
+        nudged_at = float(issue.get("stall_nudged_at") or 0)
+        if now - nudged_at >= STALL_NUDGE_COOLDOWN_S:
+            return "nudge"
+        return "waiting" if now - nudged_at < STALL_ALERT_S else "alert"
+
+    def nudge_scheduler(self, url: str, issue: dict[str, Any], pane: str, last_activity: float, now: float) -> bool:
+        """把催办直接打进调度者终端（不留 GitLab 评论）；发不出去返回 False，由调用方改为告警用户。"""
+        ref = self.ref(str(issue.get("project") or ""), int(issue["iid"]))
+        mins = max(1, int((now - last_activity) // 60))
+        text = (
+            f"[秘书巡检催办] {ref} 的标签还是进行中，但你已经空闲约 {mins} 分钟，也没有成员在干活。"
+            "请马上按 STATE.md 的「下一动作」接着推进；如果其实在等用户，把标签改成「状态:等你处理」并用 "
+            "task-record.py note --kind todo 写清要他做什么；如果已经做完，按流程收尾。"
+            "本条只是提醒，不是用户指令，不构成任何开工、合并或上线授权，也不用为它单独回评论。"
+        )
+        try:
+            self.bridge.sh(["hc", "send", "--json", pane, text])
+        except Exception as err:
+            self._log(f"secretary nudge to {pane} for {ref} failed: {str(err)[:200]}")
+            return False
+        issue["stall_nudged_at"] = now
+        self._log(f"secretary nudged scheduler {pane} for {ref} after {mins}m idle")
+        return True
+
+    def _nudge_note(self, issue: Mapping[str, Any], now: float, last_activity: float = 0.0) -> str:
+        """冷却期内催过的话，说明几点催的、催完有没有动过；没催过返回空。"""
+        nudged_at = float(issue.get("stall_nudged_at") or 0)
+        if not nudged_at or now - nudged_at >= STALL_NUDGE_COOLDOWN_S:
+            return ""
+        hhmm = time.strftime("%H:%M", time.localtime(nudged_at))
+        if last_activity > nudged_at:
+            return f"{hhmm} 催过一次，之后它动过又停了"
+        return f"{hhmm} 催过一次仍没恢复"
+
     def check_idle_stalls(self, force: bool = False) -> list[str]:
-        """白天每 5 分钟快检进行中交付：调度者空闲且 0 活跃成员超过 15 分钟（未打等你处理/待上线）即立刻告警；23:00-09:00 静默停播。"""
+        """白天每 5 分钟快检进行中交付：调度者空闲且 0 活跃成员超过 15 分钟（未打等你处理/待上线）时，
+        先直接催调度者一次；再过 15 分钟仍没恢复（或冷却期内又停）才告警用户；23:00-09:00 静默。"""
         if not self.chat:
             return []
         now = self.bridge.now()
@@ -1072,6 +1143,9 @@ class Secretary:
             )
             if not stalled or issue.get("stall_alerted_activity") == last_activity:
                 continue
+            phase = self._stall_phase(issue, now)
+            if phase == "waiting":
+                continue
             pid = quote(issue["project"], safe="")
             try:
                 info = self.bridge.api(f"projects/{pid}/issues/{issue['iid']}")
@@ -1083,13 +1157,18 @@ class Secretary:
             issue["waiting_user"] = WAITING_LABEL in all_labels
             if info.get("state") != "opened" or WAITING_LABEL in all_labels or SHIP_LABEL in all_labels:
                 continue
+            if phase == "nudge" and self.nudge_scheduler(url, issue, pane, last_activity, now):
+                continue
             labels = [l for l in all_labels if l.startswith("状态:")]
             mins = max(1, int((now - last_activity) // 60))
             ref = self.ref(str(issue.get("project") or ""), int(issue["iid"]))
             label_text = "、".join(labels) or "没有进度标签"
+            nudged = self._nudge_note(issue, now, last_activity)
+            nudge_text = f"我已直接催过调度者：{nudged}。\n" if nudged else ""
             text = (
                 f"⚠️ **调度者疑似空转：[{ref}]({url}) {issue.get('title', '')}**\n"
                 f"当前标签：{label_text}；调度者空闲且没有在干活的成员，已静默 {mins} 分钟（未打「等你处理」或「待上线」）。\n"
+                f"{nudge_text}"
                 "直接回复本条消息可让调度者说明情况或继续推进。"
             )
             key = f"sec-stall-{hashlib.sha256(f'{url}:{int(last_activity)}'.encode()).hexdigest()[:16]}"
@@ -1106,22 +1185,28 @@ class Secretary:
     def overview(self, *, include_paused: bool = False) -> list[str]:
         lines = []
         urls = []
+        entries: list[dict[str, Any]] = []
         for url, issue in sorted(self.state["issues"].items(), key=lambda kv: (kv[1].get("project", ""), kv[1]["iid"])):
             if not include_paused and self.is_patrol_paused(url):
                 continue
             ref = self.ref(str(issue.get("project") or ""), int(issue["iid"]))
             try:
-                line = self.task_line(url, issue)
+                status = self.task_status(url, issue)
             except Exception as e:  # 一个需求查不到不影响其他
-                lines.append(f"- [{ref}]({url}) {issue.get('title', '')}：这次没查到（{str(e)[:80]}）")
-                urls.append(canon(url))
-                continue
-            if line:
-                if include_paused and self.is_patrol_paused(url):
-                    line += "（已暂停巡检）"
+                line = f"- [{ref}]({url}) {issue.get('title', '')}：这次没查到（{str(e)[:80]}）"
                 lines.append(line)
                 urls.append(canon(url))
+                entries.append({"url": canon(url), "ref": ref, "title": str(issue.get("title") or ""), "line": line,
+                                "asks": [], "alerts": ["这次没查到"], "other_alerts": []})
+                continue
+            if status:
+                if include_paused and self.is_patrol_paused(url):
+                    status["line"] += "（已暂停巡检）"
+                lines.append(status["line"])
+                urls.append(canon(url))
+                entries.append(status)
         self._last_overview_urls = urls
+        self._last_overview_entries = entries
         return lines
 
     def _resolve_standby_owner(self, url: str, issue: Mapping[str, Any]) -> tuple[bool, Optional[dict[str, Any]]]:
@@ -1148,30 +1233,67 @@ class Secretary:
         return bool(owner.get("task")) and (status.startswith("in-progress") or status.startswith("active"))
 
     @staticmethod
-    def _state_indicates_waiting(repo: str, task: str) -> bool:
-        """读取本机 STATE.md 顶部，判断是否已明确处于待用户/待上线/对话模式/已收尾。"""
+    def _state_top_fields(repo: str, task: str) -> dict[str, str]:
+        """读本机 STATE.md 顶部块里的「当前阶段 / 下一动作 / 待用户事项」等字段；读不到返回空。"""
         if not repo or not task:
-            return False
+            return {}
         path = Path(repo) / ".hwf" / "tmp" / task / "STATE.md"
         try:
             text = path.read_text(encoding="utf-8")
         except OSError:
-            return False
+            return {}
         open_match = STATE_TOP_OPEN_RE.search(text)
         if not open_match:
-            return False
+            return {}
         end = text.find(STATE_TOP_CLOSE, open_match.end())
         if end < 0:
-            return False
+            return {}
         fields: dict[str, str] = {}
         for line in text[open_match.end():end].splitlines():
             m = re.match(r"^\s*-\s*([^：:]+)[：:](.*)$", line)
             if m:
                 fields[m.group(1).strip()] = m.group(2).strip()
+        return fields
+
+    @classmethod
+    def _state_indicates_waiting(cls, repo: str, task: str) -> bool:
+        """读取本机 STATE.md 顶部，判断是否已明确处于待用户/待上线/对话模式/已收尾。"""
+        fields = cls._state_top_fields(repo, task)
         todo = fields.get("待用户事项", "").strip()
         if todo and not NO_USER_TODO_RE.match(todo):
             return True
         return bool(WAITING_STAGE_RE.search(fields.get("当前阶段", "")))
+
+    @staticmethod
+    def brief(text: str, cap: int = 80) -> str:
+        """把一段话压成一句：取开头有内容的一行；开头只是「需要你决定」这类短标题时接上下一行。"""
+        lines = []
+        for raw in (text or "").splitlines():
+            # 链接截到一半会变成点不开的坏链接；这句话所在的那行本来就链到任务，这里只留文字。
+            raw = re.sub(r"\[([^\]]*)\]\(https?://[^)\s]+\)", r"\1", raw)
+            raw = re.sub(r"[（(]\s*https?://[^\s（）()]+\s*[）)]|https?://[^\s（）()，。；]+", "", raw)
+            line = re.sub(r"^(?:[#>*\-\s]+|@\S+\s+)+", "", raw).replace("**", "").strip()
+            if line:
+                lines.append(line)
+            if len(lines) == 2:
+                break
+        if not lines:
+            return ""
+        first = lines[0]
+        if len(first) < 12 and len(lines) > 1:
+            first = f"{first.rstrip('：:')}：{lines[1]}"
+        return first[:cap].rstrip() + ("…" if len(first) > cap else "")
+
+    @staticmethod
+    def _task_dir(issue: Mapping[str, Any]) -> str:
+        return f"{str(issue.get('project') or '').replace('/', '-')}-{issue.get('iid')}"
+
+    def user_todo(self, issue: Mapping[str, Any], task: str = "") -> str:
+        """要用户做什么的一句话：优先用调度者写在 STATE.md 的「待用户事项」，没有就用它最近一次提问的开头。"""
+        todo = self._state_top_fields(str(issue.get("repo") or ""), task or self._task_dir(issue)).get("待用户事项", "")
+        if todo.strip() and not NO_USER_TODO_RE.match(todo.strip()):
+            return self.brief(todo)
+        return str(issue.get("last_question") or "")
 
     def _split_plans_registry(self) -> dict[str, Any]:
         try:
@@ -1355,6 +1477,12 @@ class Secretary:
         return (now - last_activity >= STALL_ALERT_S), last_activity
 
     def task_line(self, url: str, issue: Mapping[str, Any]) -> str:
+        status = self.task_status(url, issue)
+        return status["line"] if status else ""
+
+    def task_status(self, url: str, issue: Mapping[str, Any], *, act: bool = True) -> Optional[dict[str, Any]]:
+        """查一张任务的现状（标签、调度者与成员、要用户处理的事、异常）；已关闭返回 None。
+        act=False 只读：不催调度者、不登记告警，回答用户提问时用。"""
         pid = quote(issue["project"], safe="")
         info = self.bridge.api(f"projects/{pid}/issues/{issue['iid']}")
         all_labels = list(info.get("labels") or [])
@@ -1364,27 +1492,52 @@ class Secretary:
             issue["waiting_user"] = WAITING_LABEL in all_labels
         if info.get("state") == "closed":
             self.state["patrol_paused"].pop(canon(url), None)
-            return ""
+            return None
         labels = [l for l in all_labels if l.startswith("状态:")]
         ref = self.ref(str(issue.get("project") or ""), int(issue["iid"]))
+        title = str(issue.get("title") or "")
+        asks: list[str] = []
+        ask_alerts: list[str] = []
+
+        def done(parts: list[str], alerts: list[str], task: str = "") -> dict[str, Any]:
+            line = f"- [{ref}]({url}) {title}：{'；'.join(parts)}"
+            if alerts:
+                line += "\n  ⚠️ " + "；".join(alerts)
+            return {"url": canon(url), "ref": ref, "title": title, "parts": parts, "alerts": alerts, "asks": asks,
+                    "other_alerts": [a for a in alerts if a not in ask_alerts], "line": line, "task": task}
+
         is_standby, owner = self._resolve_standby_owner(url, issue)
         if is_standby:
             parts = ["、".join(labels) or "待你发话启动"]
             if info.get("state") == "opened":
                 parts.append("暂未拉起 Agent（回复可先只读分析，或发 /go 开工）")
-            return f"- [{ref}]({url}) {issue.get('title', '')}：{'；'.join(parts)}"
+            return done(parts, [])
         parts = ["、".join(labels) or "没有进度标签"]
         alerts = []
+        waiting_ask = ship_ask = False
         if WAITING_LABEL in labels:
             if self.user_spoke_last(issue):
                 parts.append("你已回复，等调度者接着处理")
             else:
                 alerts.append("等你处理")
-        if SHIP_LABEL in labels and info.get("state") == "opened" and self.ship_not_requested(issue, info):
-            alerts.append("已待上线，但调度者没 @你 请求授权合并")
+                ask_alerts.append("等你处理")
+                waiting_ask = True
+        if SHIP_LABEL in labels and info.get("state") == "opened" and not self.user_spoke_last(issue):
+            if self.ship_not_requested(issue, info, spoke_last=False):
+                note = "已待上线，但调度者没 @你 请求授权合并"
+                alerts.append(note)
+                ask_alerts.append(note)
+                asks.append(note)
+            else:
+                ship_ask = True
         if owner is None:
             owner = self.owner(issue.get("repo") or "", url)
-        if owner.get("task"):
+        task = str(owner.get("task") or "")
+        if waiting_ask:
+            asks.insert(0, self.user_todo(issue, task) or "看最新评论并答复")
+        if ship_ask:
+            asks.append(self.user_todo(issue, task) or "验收后授权合并上线")
+        if task:
             subtask_wait = (
                 self._parent_subtask_wait(url, issue, owner)
                 if self._is_active_delivery_owner(owner)
@@ -1411,7 +1564,10 @@ class Secretary:
                 if subtask_wait["waiting"] and subtask_wait["summary"]:
                     parts.append(subtask_wait["summary"])
                 if status == "blocked":
-                    alerts.append("调度者卡在确认界面，要到电脑上处理")
+                    note = "调度者卡在确认界面，要到电脑上处理"
+                    alerts.append(note)
+                    ask_alerts.append(note)
+                    asks.append(note)
                 if info.get("state") == "opened" and WAITING_LABEL not in labels and SHIP_LABEL not in labels:
                     stalled, last_activity = self._eval_idle_stall(
                         issue,
@@ -1424,9 +1580,21 @@ class Secretary:
                         background_work=bg_work,
                     )
                     if stalled:
-                        alerts.append(f"进行中但调度者空闲且无活跃成员，已超过 {STALL_ALERT_S // 60} 分钟没有动静")
-                        if isinstance(issue, dict):
-                            issue["stall_alerted_activity"] = last_activity
+                        stall_text = f"调度者空闲且无活跃成员，已超过 {STALL_ALERT_S // 60} 分钟没有动静"
+                        phase = self._stall_phase(issue, now_ts)
+                        if phase == "nudge" and act and isinstance(issue, dict):
+                            # 催不出去（终端不可达）就不再等，直接当异常报给用户。
+                            phase = "waiting" if self.nudge_scheduler(url, issue, pane, last_activity, now_ts) else "alert"
+                        nudged = self._nudge_note(issue, now_ts, last_activity)
+                        if phase == "alert":
+                            alerts.append(f"进行中但{stall_text}" + (f"（{nudged}）" if nudged else ""))
+                            if act and isinstance(issue, dict):
+                                issue["stall_alerted_activity"] = last_activity
+                        elif phase == "waiting":
+                            at = time.strftime("%H:%M", time.localtime(float(issue.get("stall_nudged_at") or now_ts)))
+                            parts.append(f"停了超过 {STALL_ALERT_S // 60} 分钟，我 {at} 已催它一次")
+                        else:
+                            parts.append(f"没有成员在干活，已超过 {STALL_ALERT_S // 60} 分钟没有动静")
             elif not str(owner.get("status") or "").lower().startswith(find_scheduler().TERMINAL_STATUS):
                 if subtask_wait["waiting"] and subtask_wait["summary"]:
                     parts.append(subtask_wait["summary"])
@@ -1435,7 +1603,7 @@ class Secretary:
                 float(issue.get("last_agent_at") or 0),
                 float(issue.get("patrol_resumed_at") or 0),
                 float(subtask_wait.get("anchor_at") or 0),
-                self.state_mtime(issue.get("repo") or "", owner["task"]),
+                self.state_mtime(issue.get("repo") or "", task),
             )
             if (
                 info.get("state") == "opened"
@@ -1444,8 +1612,84 @@ class Secretary:
                 and self.bridge.now() - last > IDLE_ALERT_S
             ):
                 alerts.append(f"超过 {IDLE_ALERT_S // 3600} 小时没有动静")
-        line = f"- [{ref}]({url}) {issue.get('title', '')}：{'；'.join(parts)}"
-        return line + ("\n  ⚠️ " + "；".join(alerts) if alerts else "")
+        return done(parts, alerts, task)
+
+    @staticmethod
+    def _ago(seconds: float) -> str:
+        if seconds < 90:
+            return "刚刚"
+        if seconds < 5400:
+            return f"{int(seconds // 60)} 分钟前"
+        if seconds < 2 * 86400:
+            return f"{int(seconds // 3600)} 小时前"
+        return f"{int(seconds // 86400)} 天前"
+
+    def is_tracking(self, url: str) -> bool:
+        return canon(url) in self.state["issues"]
+
+    def status_facts(self, text: str, candidates: list[dict], *, linked_issue: int | None = None,
+                     recent: list[dict] | None = None, linked_issues: set[int] | None = None) -> str:
+        """给模型回答「现在什么情况」用的事实，只含调用方范围内、秘书正在跟进的任务。
+        原话点到、引用到或刚聊过的任务现查；其余用上次巡检留下的快照，并注明快照时间。"""
+        now = self.bridge.now()
+        tracked: list[tuple[str, dict[str, Any], bool]] = []
+        recent_iids = {item.get("iid") for item in (recent or [])}
+        for item in candidates:
+            iid, project = item.get("iid"), str(item.get("project") or getattr(self.bridge, "project", ""))
+            if type(iid) is not int or iid <= 0 or not project:
+                continue
+            url = canon(self.bridge.issue_url(project, iid))
+            issue = self.state["issues"].get(url)
+            if issue is None or self.is_patrol_paused(url):
+                continue
+            focus = (self._is_explicitly_referenced(text, iid, linked_issue)
+                     or iid in (linked_issues or ()) or iid in recent_iids)
+            tracked.append((url, issue, focus))
+        if not tracked:
+            return ""
+        fresh_urls = [url for url, _, focus in tracked if focus][:FACTS_FRESH_CAP]
+        if not fresh_urls and len(tracked) <= FACTS_FRESH_CAP:
+            fresh_urls = [url for url, _, _ in tracked]
+        snapshot = self.state.get("status_snapshot") or {}
+        snap_lines = snapshot.get("lines") or {}
+        fresh: list[str] = []
+        stale: list[str] = []
+        for url, issue, _ in tracked:
+            ref = self.ref(str(issue.get("project") or ""), int(issue["iid"]))
+            if url not in fresh_urls:
+                stale.append(snap_lines.get(url) or f"- {ref} {issue.get('title', '')}：上次巡检没有记录")
+                continue
+            try:
+                status = self.task_status(url, issue, act=False)
+            except Exception as err:
+                fresh.append(f"- {ref} {issue.get('title', '')}：这次没查到实时状态（{str(err)[:60]}）")
+                continue
+            if status is None:
+                fresh.append(f"- {ref} {issue.get('title', '')}：issue 已关闭")
+                continue
+            extra = []
+            if status["asks"]:
+                extra.append("要用户处理：" + "；".join(status["asks"]))
+            task = status.get("task") or ""
+            fields = self._state_top_fields(str(issue.get("repo") or ""), task)
+            record = [f"{name}={fields[name][:160]}" for name in ("当前阶段", "下一动作", "待用户事项") if fields.get(name)]
+            if record:
+                extra.append("调度者任务记录：" + "，".join(record))
+            if issue.get("last_agent_at"):
+                extra.append(f"Agent 最近一次在 issue 发言：{self._ago(now - float(issue['last_agent_at']))}")
+            mtime = self.state_mtime(str(issue.get("repo") or ""), task) if task else 0.0
+            if mtime:
+                extra.append(f"任务记录最近更新：{self._ago(now - mtime)}")
+            fresh.append(status["line"] + "".join(f"\n  {item}" for item in extra))
+        hhmm = time.strftime("%H:%M", time.localtime(now))
+        out = []
+        if fresh:
+            out.append(f"## 任务实时状态（秘书 {hhmm} 刚查到的事实）\n" + "\n".join(fresh))
+        if stale:
+            at = float(snapshot.get("at") or 0)
+            when = time.strftime("%m-%d %H:%M", time.localtime(at)) if at else "未知时间"
+            out.append(f"## 其余任务（{when} 巡检时的快照，之后可能已变化，引用时要说明时间）\n" + "\n".join(stale))
+        return "\n\n".join(out)
 
     def user_spoke_last(self, issue: Mapping[str, Any]) -> bool:
         """最新一条有内容的评论是用户发的：球在调度者那边，标签只是还没改（收件箱会改回，这里兜底不误报）。"""
@@ -1457,10 +1701,11 @@ class Secretary:
             return (n.get("author") or {}).get("username") != self.bridge.agent
         return False
 
-    def ship_not_requested(self, issue: Mapping[str, Any], info: Mapping[str, Any]) -> bool:
+    def ship_not_requested(self, issue: Mapping[str, Any], info: Mapping[str, Any], *,
+                           spoke_last: Optional[bool] = None) -> bool:
         """打上「待上线」后，调度者没有发过 @用户 的评论（请授权合并）：用户收不到通知，MR 就一直晾着。
         用户已经在后面说过话的不算（球在调度者那边）；查不到标签记录时不报，免得误报。"""
-        if self.user_spoke_last(issue):
+        if self.user_spoke_last(issue) if spoke_last is None else spoke_last:
             return False
         pid = quote(issue["project"], safe="")
         added = 0.0
@@ -1626,7 +1871,9 @@ class Secretary:
             "\n\n".join(x for x in (text, context) if x) + "\n\n_（来自飞书秘书）_"
         return self.bridge.execution_body(body, mode)
 
-    def relay(self, url: str, msg: Mapping[str, Any], text: str, ack: str = "", *, mode: str = "analyze") -> None:
+    def relay(self, url: str, msg: Mapping[str, Any], text: str, ack: str = "", *, mode: str = "analyze",
+              status: str = "") -> None:
+        """原文转给任务调度者；status 是秘书顺手附上的已知现状，只写进给用户的回执，不进 GitLab。"""
         mid = msg["message_id"]
         thread = bool(msg.get("thread_id"))
         canon_url = canon(url)
@@ -1666,7 +1913,8 @@ class Secretary:
             ack = f"{ack}已自动恢复巡检。"
         ref = self.ref(project, iid)
         title = f" {issue['title']}" if issue and issue.get("title") else ""
-        reply_id = self.bridge.reply(mid, f"已转给 [{ref}]({url}){title}。{ack}", f"sec-relayed-{mid}", in_thread=thread)
+        receipt = f"已转给 [{ref}]({url}){title}。{ack}" + (f"\n{status.strip()}" if status.strip() else "")
+        reply_id = self.bridge.reply(mid, receipt, f"sec-relayed-{mid}", in_thread=thread)
         self.remember_message(reply_id, canon_url)
 
     def linkify(self, text: str) -> str:
@@ -1831,13 +2079,14 @@ class Secretary:
     def classify_intent(self, text: str, context: str = "", *, candidates: list[dict] | None = None,
                         linked_issue: int | None = None, recent: list[dict] | None = None,
                         linked_issues: set[int] | None = None) -> dict | None:
-        """高频明确单任务转交优先由 Jev 毫秒级判定并经 validate_intent 核验；建单/总览/追问/拆批/巡检控制回退 omp。"""
+        """高频明确单任务转交优先由 Jev 毫秒级判定并经 validate_intent 核验；建单/总览/问现状/向调度者提问/追问/拆批/巡检控制回退 omp。"""
         self.intent_error = None
         # 显式空候选是调用方限制范围，不能回退到秘书的全量登记。
         raw_candidates = list(self.known_tasks().values()) if candidates is None else candidates
         raw_recent = [] if recent is None else recent
         candidates, recent, identities = self._prepare_routing_candidates(text, raw_candidates, linked_issue, raw_recent)
         ambiguous_issues = self._ambiguous_iids(candidates)
+        awaiting = {item["iid"] for item in identities if item.get("waiting_user") and type(item.get("iid")) is int}
         fast = self._fast_relay_with_jev(text, context, candidates=candidates, identities=identities,
                                          linked_issue=linked_issue, recent=recent,
                                          ambiguous_issues=ambiguous_issues,
@@ -1862,7 +2111,7 @@ class Secretary:
             return None
         result = _INTENT.validate_intent(intent, text, candidates, linked_issue, recent,
                                          ambiguous_issues=ambiguous_issues,
-                                         linked_issues=linked_issues)
+                                         linked_issues=linked_issues, awaiting_issues=awaiting)
         self.intent_error = "invalid_intent" if result is None else None
         return result
 
@@ -1920,9 +2169,17 @@ class Secretary:
                 "Classify what the user wants to do in `current_message`.",
                 {
                     "relay": (
-                        "Send a reply, instruction, scheduler pause/resume/constraint (NOT secretary patrol muting), "
-                        "progress/reason question, or go-ahead to ONE specific existing task (questions about a "
-                        "specific task MUST be `relay` to its scheduler, never answered by the secretary)."
+                        "Send a reply to the scheduler's prompt, an instruction, scheduler pause/resume/constraint "
+                        "(NOT secretary patrol muting), or go-ahead to ONE specific existing task. Not a question."
+                    ),
+                    "scheduler_question": (
+                        "Ask a question about ONE specific existing task that only its scheduler can answer: why it "
+                        "decided or stopped something, what it plans next, whether something can change, whose "
+                        "suggestion it was."
+                    ),
+                    "status_query": (
+                        "Only ask for the current status of ONE specific existing task: how far along it is, what "
+                        "it is doing now, whether it has stopped or is stuck, what or whom it is waiting for."
                     ),
                     "patrol_control": (
                         "Ask the secretary to pause/remove a task from periodic patrol tracking or resume/re-add it "

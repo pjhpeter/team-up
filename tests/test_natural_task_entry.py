@@ -258,12 +258,11 @@ class NaturalEntryTest(unittest.TestCase):
         self.state["secretary"]["issues"][url] = {"iid": 488, "project": self.b.project, "title": "进度任务"}
         self.model(action="answer", issue=488, reply="#488 仍在测试，尚未结束。")
         self.b.handle(msg("om_question_488", "488现在是什么进度？"))
+        # 秘书在跟进 #488：问进度由秘书直接答，不给调度者发评论；只登记机器人的答复，供用户点「回复」续聊。
         self.assertNotIn("om_question_488", self.state["secretary"]["msgs"])
-        self.assertEqual(len(self.w.writes), 1)
-        self.assertEqual(self.w.writes[0][1], "projects/frontend/web-v1/issues/488/notes")
-        self.assertIn("488现在是什么进度？", self.w.writes[0][2]["body"])
-        self.assertTrue(all("仍在测试" not in r["text"] for r in self.w.replies))
-        self.assertNotIn("/go", self.w.writes[0][2]["body"])
+        self.assertEqual(self.w.writes, [])
+        self.assertIn("仍在测试，尚未结束。", self.w.replies[-1]["text"])
+        self.assertEqual(self.state["secretary"]["msgs"][f"om_r{len(self.w.replies)}"], url)
 
     def test_bare_quoted_task_number_is_not_permission_to_create(self):
         self.model(mode="debug")
@@ -484,6 +483,46 @@ class NaturalEntryTest(unittest.TestCase):
 
         self.b.secretary.ask_model = answer
 
+    def test_issue_link_with_note_anchor_or_markdown_is_not_rejected(self):
+        # 2026-11-27 / 12-03：链接带 #note_ 锚点、或 Markdown 多链接连写，整条消息曾被当成「非法链接」拒收。
+        base = "https://git.example.com/frontend/web-v1/-/issues"
+        self.unified_decision("relay", issue=7, reference="explicit", evidence=f"{base}/7")
+        self.b.handle(msg("om_anchor", f"方案确认，按这个做 {base}/7#note_29827"))
+        self.assertNotIn("合法 issue 链接", self.w.replies[-1]["text"])
+        self.assertEqual(self.w.writes[-1][1], "projects/frontend/web-v1/issues/7/notes")
+        self.w.issues[9] = {"iid": 9, "title": "另一张单", "state": "opened", "notes": []}
+        self.unified_decision("answer", reply="好的。")
+        self.b.handle(msg("om_md", f"这两张什么关系 [7]({base}/7)、[9]({base}/9?x=1)，说说"))
+        self.assertEqual(self.w.replies[-1]["text"], "好的。")
+        payload = json.loads(self.decisions[-1])
+        self.assertEqual({c["iid"] for c in payload["candidates"]}, {7, 9})
+
+    def test_stale_pending_request_is_not_glued_to_later_messages(self):
+        # 2026-12-04：一条失败请求一直挂着，几天后的新消息还被拼成「同一次待澄清请求」而反复追问。
+        self.unified_decision("clarify", reply="要暂停哪张任务？")
+        self.b.handle(msg("om_old", "先暂停测试"))
+        self.assertEqual(len(self.state["pending_intents"]), 1)
+        self.b.now = lambda: 1_000_000.0 + FB.PENDING_INTENT_TTL_S + 1
+        self.unified_decision("answer", reply="现在没有在跑的需求。")
+        self.b.handle(msg("om_new", "现在有什么在跑"))
+        self.assertNotIn("先暂停测试", json.loads(self.decisions[-1])["current_message"])
+        self.assertEqual(self.state["pending_intents"], {})
+
+    def test_stale_pending_request_still_accepts_direct_reply_within_a_day(self):
+        self.unified_decision("clarify", reply="要暂停哪张任务？")
+        self.b.handle(msg("om_old", "先暂停测试"))
+        question_id = next(iter(self.state["pending_intents"].values()))["reply_ids"][-1]
+        self.b.now = lambda: 1_000_000.0 + FB.PENDING_INTENT_TTL_S + 1
+        self.unified_decision("relay", issue=7, reference="explicit", evidence="#7")
+        self.b.handle(msg("om_late", "#7", reply_to=question_id))
+        self.assertIn("先暂停测试", self.w.writes[-1][2]["body"])
+        self.unified_decision("clarify", reply="要暂停哪张任务？")
+        self.b.handle(msg("om_old2", "再暂停一次"))
+        question_id = next(iter(self.state["pending_intents"].values()))["reply_ids"][-1]
+        self.b.now = lambda: 1_000_000.0 + FB.PENDING_INTENT_TTL_S + FB.PENDING_INTENT_MAX_S + 2
+        self.unified_decision("answer", reply="请重新说明。")
+        self.b.handle(msg("om_too_late", "#7", reply_to=question_id))
+        self.assertEqual(self.state["pending_intents"], {})
     def test_mapped_private_progress_relays_with_one_decision(self):
         url = self.b.issue_url(self.b.project, 7)
         self.state["secretary"]["msgs"]["om_progress"] = url

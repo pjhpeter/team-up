@@ -45,6 +45,20 @@ class GitLabProjectsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             GP.parse_issue_url("git.example.com", "https://git.example.com/team/repo/-/issues/42#note_1")
 
+    def test_find_issue_urls_drops_anchor_query_markdown_and_punctuation(self) -> None:
+        base = "https://git.example.com/frontend/web-v1/-/issues"
+        text = (
+            f"确认，按这个做 {base}/485#note_29827\n"
+            f"停止巡查 [494]({base}/494)、[538]({base}/538?foo=1)，"
+            f"还有 https://git.example.com/a/b/-/work_items/255/。以及重复的 {base}/485"
+        )
+        self.assertEqual(
+            GP.find_issue_urls(text),
+            [f"{base}/485", f"{base}/494", f"{base}/538", "https://git.example.com/a/b/-/issues/255"],
+        )
+        for url in GP.find_issue_urls(text):
+            GP.parse_issue_url("git.example.com", url)
+        self.assertEqual(GP.find_issue_urls("看 https://git.example.com/a/b/-/merge_requests/3 和普通话"), [])
     def test_format_issue_ref_shortens_default_project_only(self) -> None:
         self.assertEqual(GP.format_issue_ref("frontend/web-v1", 7, "frontend/web-v1"), "#7")
         self.assertEqual(GP.format_issue_ref("backend/api-server", 7, "frontend/web-v1"), "backend/api-server#7")

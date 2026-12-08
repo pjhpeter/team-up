@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -38,8 +39,15 @@ class World(TFB.World):
         self.omp_out = ""
         self.omp_cmds: list[list[str]] = []
         self.label_events: list[dict] = []
+        self.nudges: list[tuple[str, str]] = []  # 秘书直接打进调度者终端的催办 (pane, 文本)
+        self.nudge_unreachable = False
 
     def __call__(self, cmd, input=None, env=None, cwd=None, **kw):
+        if cmd[:2] == ["hc", "send"]:
+            if self.nudge_unreachable:
+                return subprocess.CompletedProcess(cmd, 1, "", "terminal not found")
+            self.nudges.append((cmd[-2], cmd[-1]))
+            return ok({"sent": True})
         if cmd[0] == "glab" and "/resource_label_events" in cmd[cmd.index("-X") + 2]:
             return ok(self.label_events)
         if cmd[0] == sys.executable and cmd[1].endswith("find-scheduler.py"):
@@ -351,39 +359,269 @@ class SecretaryTest(unittest.TestCase):
         self.assertEqual(self.state["secretary"]["chat_id"], "oc_1")
         self.assertIn("尚未新建或启动", self.w.replies[-1]["text"])
 
-    def test_reply_to_forwarded_agent_question_goes_to_scheduler(self) -> None:
-        # 引用调度者的转发发言提问，是在和调度者说话；秘书不能抢答。
+    def test_question_only_scheduler_can_answer_is_relayed_with_known_status(self) -> None:
+        # 引用调度者的发言问「为什么」，只有调度者答得了：原话转过去，回执里顺带说秘书看到的现状，不替它解释。
         self.w.agent_note(7, "尚未交付，后端回退演练还缺一个确认")
         self.sec.poll()
         forwarded = next(reversed(self.sec.state["msgs"]))
-        replies = len(self.w.replies)
-        self.w.respond({"action": "answer", "mode": "analyze", "reply": "回滚需要锁定版本。", "issue": 7,
+        self.w.respond({"action": "relay", "mode": "analyze", "reply": "目前 #7 调度者正在干活。", "issue": 7,
                         "reference": "linked", "evidence": "为什么搞那么复杂"})
         self.b.handle(msg("om_why", "回滚不就是代码回滚重新部署吗？为什么搞那么复杂？", reply_to=forwarded))
         self.assertIn("为什么搞那么复杂", self.w.issues[7]["notes"][-1]["body"])
-        self.assertTrue(all("回滚需要锁定版本" not in r["text"] for r in self.w.replies[replies:]))
-        self.assertIn("已转给", self.w.replies[-1]["text"])
+        self.assertNotIn("调度者正在干活", self.w.issues[7]["notes"][-1]["body"])
+        receipt = self.w.replies[-1]["text"]
+        self.assertTrue(receipt.startswith("已转给"), receipt)
+        self.assertIn(f"目前 [#7]({URL7}) 调度者正在干活。", receipt)
 
-    def test_task_question_relays_even_if_model_answers(self) -> None:
-        # 已确定任务的提问交给调度者回答；秘书不凭材料代答。
-        self.w.respond({"action": "answer", "mode": "analyze", "reply": "#7 正在测试。", "issue": 7,
+    def test_task_status_question_is_answered_without_disturbing_scheduler(self) -> None:
+        # 2026-12-08 用户改口：进度、在干什么、卡在哪，秘书凭已掌握的状态直接答，不再原话转给调度者。
+        notes_before = len(self.w.issues[7]["notes"])
+        self.w.respond({"action": "answer", "mode": "analyze", "reply": "#7 正在开发，调度者在干活。", "issue": 7,
                         "reference": "explicit", "evidence": "7"})
         self.b.handle(msg("om_q1", "7进度怎么样？"))
-        self.assertEqual(self.w.writes[-1][1], "projects/frontend/web-v1/issues/7/notes")
-        self.assertIn("7进度怎么样？", self.w.writes[-1][2]["body"])
-        self.assertNotIn("/go", self.w.writes[-1][2]["body"])
-        self.assertTrue(all("正在测试" not in r["text"] for r in self.w.replies))
-        self.assertIn("已转给", self.w.replies[-1]["text"])
+        self.assertEqual(self.w.writes, [])
+        self.assertEqual(len(self.w.issues[7]["notes"]), notes_before)
+        answer = self.w.replies[-1]
+        self.assertIn("正在开发，调度者在干活。", answer["text"])
+        self.assertIn("回复这条消息可转给调度者", answer["text"])
+        material = json.loads(self.w.omp_cmds[-1][-1])
+        self.assertIn("## 任务实时状态", material["context"])
+        self.assertIn("状态:开发中；调度者正在干活", material["context"])
+        # 对这条答复点「回复」接着说，能直接落到 #7。
+        self.assertEqual(self.sec.state["msgs"][f"om_r{len(self.w.replies)}"], URL7)
 
-    def test_reply_to_any_task_message_relays_model_answer(self) -> None:
+    def test_status_answer_for_untracked_task_falls_back_to_relay(self) -> None:
+        # 秘书没在跟进的任务手里没有现状，模型就算想答也不放行。
+        self.w.issues[9] = {"iid": 9, "title": "没跟进的单", "state": "opened", "notes": []}
+        self.w.respond({"action": "answer", "mode": "analyze", "reply": "#9 应该快好了。", "issue": 9,
+                        "reference": "explicit", "evidence": "9"})
+        self.b.handle(msg("om_q9", "9现在什么情况"))
+        self.assertEqual(self.w.writes[-1][1], "projects/frontend/web-v1/issues/9/notes")
+        self.assertTrue(all("应该快好了" not in r["text"] for r in self.w.replies))
+
+    def test_reply_to_task_message_can_get_overall_answer(self) -> None:
         self.sec.state["msgs"]["om_old_forward"] = URL7
-        self.w.respond({"action": "answer", "mode": "analyze", "reply": "尚未确认。", "issue": None,
+        self.w.respond({"action": "answer", "mode": "analyze", "reply": "现在只有 #7 在跑。", "issue": None,
                         "reference": "none", "evidence": ""})
-        self.b.handle(msg("om_now", "现在什么情况？", reply_to="om_old_forward"))
-        self.assertEqual(self.w.writes[-1][1], "projects/frontend/web-v1/issues/7/notes")
-        self.assertIn("现在什么情况？", self.w.writes[-1][2]["body"])
-        self.assertTrue(all("尚未确认" not in r["text"] for r in self.w.replies))
+        self.b.handle(msg("om_now", "现在总共有什么在跑？", reply_to="om_old_forward"))
+        self.assertEqual(self.w.writes, [])
+        self.assertIn("在跑。", self.w.replies[-1]["text"])
+        self.assertNotIn("回复这条消息可转给调度者", self.w.replies[-1]["text"])
 
+    def test_numbered_status_question_is_answered_instead_of_bound(self) -> None:
+        # 2026-12-04：「#编号 + 问句」以前只回「已关联」，用户以为问题丢了又重发。
+        self.w.respond({"action": "answer", "mode": "analyze", "reply": "还在开发，调度者在干活。", "issue": 7,
+                        "reference": "explicit", "evidence": "#7"})
+        self.b.handle(msg("om_hash_q", "#7 现在什么情况？"))
+        self.assertEqual(self.w.writes, [])
+        self.assertIn("还在开发，调度者在干活。", self.w.replies[-1]["text"])
+        # 指令照旧关联并转交；回执说明话已转出，并附上秘书看到的现状。
+        self.w.respond({"action": "relay", "mode": "analyze", "reply": "目前调度者在干活。", "issue": 7,
+                        "reference": "explicit", "evidence": "#7"})
+        self.b.handle(msg("om_hash_cmd", "#7 为什么改了方案？"))
+        self.assertEqual(self.w.writes[-1][2]["body"], "@pjhagent 为什么改了方案？\n\n_（来自飞书）_")
+        receipt = self.w.replies[-1]["text"]
+        self.assertIn("你的话已转给调度者", receipt)
+        self.assertIn("目前调度者在干活。", receipt)
+        # 模型不可用时不能卡住：照旧关联转交。
+        self.w.omp_out = ""
+        self.b.handle(msg("om_hash_down", "#7 顺便看下日志"))
+        self.assertEqual(self.w.writes[-1][2]["body"], "@pjhagent 顺便看下日志\n\n_（来自飞书）_")
+
+    def idle_scheduler(self) -> Path:
+        """让 #7 的调度者从现在起空闲、没有成员在干活，任务记录也停在此刻。"""
+        state_file = self.home / "repo/.hwf/tmp/frontend-web-v1-7/STATE.md"
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(
+            "# #7\n\n<!-- hwf:top -->\n- 当前阶段：开发中\n- 下一动作：等待复核\n- 待用户事项：无\n<!-- /hwf:top -->\n",
+            encoding="utf-8")
+        os.utime(state_file, (self.now, self.now))
+        self.w.agent_status = "idle"
+        self.w.agents = [{"pane_id": "w1:p1", "name": "delivery-scheduler-w1-p1", "agent_status": "idle"}]
+        return state_file
+
+    def track_more(self, *iids: int) -> dict[int, str]:
+        urls = {iid: f"https://git.example.com/frontend/web-v1/-/issues/{iid}" for iid in (7, *iids)}
+        for iid in iids:
+            self.w.issues[iid] = {"iid": iid, "title": f"任务{iid}", "state": "opened",
+                                  "labels": ["状态:开发中"], "notes": [], "events": []}
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({"origins": {
+            url: {"project": "frontend/web-v1", "iid": iid, "repo": str(self.home / "repo")}
+            for iid, url in urls.items()}}))
+        self.sec.poll()
+        for url in urls.values():
+            self.sec.state["issues"][url]["last_agent_at"] = self.now
+        return urls
+
+    def test_stalled_scheduler_is_nudged_once_before_alerting_user(self) -> None:
+        self.idle_scheduler()
+        sent_before = len(self.w.sent)
+        # 停满 16 分钟：先把催办直接打进调度者终端，不打扰用户，也不在 GitLab 留评论。
+        self.now += 16 * 60
+        self.assertEqual(self.sec.check_idle_stalls(), [])
+        self.assertEqual(len(self.w.nudges), 1)
+        pane, nudge = self.w.nudges[0]
+        self.assertEqual(pane, "w1:p1")
+        self.assertIn("[秘书巡检催办] #7", nudge)
+        self.assertIn("空闲约 16 分钟", nudge)
+        self.assertIn("不构成任何开工、合并或上线授权", nudge)
+        self.assertEqual(len(self.w.sent), sent_before)
+        self.assertEqual(self.w.writes, [])
+        # 催完先等：不重复催、不告警，被问到时如实说已经催过。
+        self.now += 10 * 60
+        self.assertEqual(self.sec.check_idle_stalls(), [])
+        overview = "\n".join(self.sec.overview())
+        self.assertIn("停了超过 15 分钟，我 10:16 已催它一次", overview)
+        self.assertNotIn("⚠️", overview)
+        self.assertEqual(len(self.w.nudges), 1)
+        # 催后满 15 分钟仍没动静：这才告警用户，并说明已经催过。
+        self.now += 6 * 60
+        alerts = self.sec.check_idle_stalls()
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("调度者疑似空转", alerts[0])
+        self.assertIn("我已直接催过调度者：10:16 催过一次仍没恢复。", alerts[0])
+        self.assertEqual(len(self.w.sent), sent_before + 1)
+        self.assertEqual(len(self.w.nudges), 1)
+        self.now += 6 * 60
+        self.assertEqual(self.sec.check_idle_stalls(), [])  # 同一轮停工不重复告警
+        # 调度者动了一下又停：两小时内不再催，直接告警，避免催办和应答来回空转。
+        self.w.agent_status = "working"
+        self.now += 6 * 60
+        self.assertEqual(self.sec.check_idle_stalls(), [])
+        self.w.agent_status = "idle"
+        self.now += 16 * 60
+        again = self.sec.check_idle_stalls()
+        self.assertEqual(len(again), 1)
+        self.assertIn("10:16 催过一次，之后它动过又停了", again[0])
+        self.assertEqual(len(self.w.nudges), 1)
+        # 过了冷却期再停工，重新从催一次开始。
+        self.w.agent_status = "working"
+        self.now += 6 * 60
+        self.assertEqual(self.sec.check_idle_stalls(), [])
+        self.w.agent_status = "idle"
+        self.now += 2 * 3600
+        self.assertEqual(self.sec.check_idle_stalls(), [])
+        self.assertEqual(len(self.w.nudges), 2)
+        self.assertEqual(len(self.w.sent), sent_before + 2)
+
+    def test_half_hour_patrol_nudges_first_and_reports_only_after_grace(self) -> None:
+        self.idle_scheduler()
+        self.now += 30 * 60
+        first = self.sec.patrol()
+        self.assertEqual(len(self.w.nudges), 1)
+        self.assertIn("停了超过 15 分钟，我 10:30 已催它一次", first)
+        self.assertNotIn("⚠️", first)
+        self.now += 30 * 60
+        second = self.sec.patrol()
+        self.assertEqual(len(self.w.nudges), 1)
+        self.assertIn("⚠️ 进行中但调度者空闲且无活跃成员，已超过 15 分钟没有动静（10:30 催过一次仍没恢复）", second)
+
+    def test_no_nudge_overnight_or_when_only_answering_a_question(self) -> None:
+        self.idle_scheduler()
+        self.now += 16 * 60
+        # 用户问进度只读现状：不催调度者，也不把这轮停工记成「已告警」。
+        self.w.respond({"action": "answer", "mode": "analyze", "reply": "#7 停着，调度者空闲。", "issue": 7,
+                        "reference": "explicit", "evidence": "7"})
+        self.b.handle(msg("om_stall_q", "7进度怎么样？"))
+        self.assertEqual(self.w.nudges, [])
+        material = json.loads(self.w.omp_cmds[-1][-1])
+        self.assertIn("没有成员在干活，已超过 15 分钟没有动静", material["context"])
+        self.assertIn("调度者任务记录：当前阶段=开发中，下一动作=等待复核", material["context"])
+        self.assertNotIn("stall_alerted_activity", self.sec.state["issues"][URL7])
+        # 夜间静默：不催也不报。
+        self.now = datetime(2026, 11, 30, 23, 30, 0).timestamp()
+        self.assertEqual(self.sec.check_idle_stalls(), [])
+        self.assertIsNone(self.sec.patrol())
+        self.assertEqual(self.w.nudges, [])
+
+    def test_patrol_puts_user_todos_first_and_only_lists_changes(self) -> None:
+        urls = self.track_more(8, 9)
+        self.now += 30 * 60
+        first = self.sec.patrol()
+        self.assertIn("**有变化或异常 3 件**", first)  # 第一次没有可比的上一轮，全部列出
+        self.assertNotIn("等你处理", first)
+        snapshot = self.sec.state["status_snapshot"]
+        self.assertEqual(snapshot["at"], self.now)
+        self.assertEqual(set(snapshot["lines"]), {URL7, urls[8], urls[9]})
+        # #8 向用户提问并打上等你处理：置顶，并用一句话说清要他做什么。
+        self.w.issues[8]["labels"] = ["状态:等你处理"]
+        self.w.agent_note(8, "@pengjh **需要你决定**\n\n- 方案 A 还是方案 B？\n\n详细对比见下文。")
+        self.sec.poll()
+        self.now += 30 * 60
+        second = self.sec.patrol()
+        head, todo_title, todo_line, quiet = second.split("\n")
+        self.assertIn("半小时巡检", head)
+        self.assertEqual(todo_title, "**等你处理 1 件**")
+        self.assertEqual(todo_line, f"- [#8]({urls[8]}) 任务8：需要你决定：方案 A 还是方案 B？")
+        self.assertEqual(quiet, f"其余 2 个没有变化：[#7]({URL7})、[#9]({urls[9]})")
+        self.assertIn("要你处理：需要你决定：方案 A 还是方案 B？", self.sec.state["status_snapshot"]["lines"][urls[8]])
+        # 只有 #9 变了：只展开它，#7 仍合成一行。
+        self.w.issues[9]["labels"] = ["状态:测试中"]
+        self.now += 30 * 60
+        third = self.sec.patrol()
+        self.assertIn("**等你处理 1 件**", third)
+        self.assertIn(f"**有变化或异常 1 件**\n- [#9]({urls[9]}) 任务9：状态:测试中", third)
+        self.assertIn(f"其余 1 个没有变化：[#7]({URL7})", third)
+        # 用户主动要全量时不折叠。
+        forced = self.sec.patrol(force=True)
+        self.assertIn("**其他在跑 2 件**", forced)
+        self.assertNotIn("没有变化", forced)
+
+    def test_status_facts_checks_named_tasks_live_and_uses_snapshot_for_rest(self) -> None:
+        urls = self.track_more(8, 9, 10)
+        candidates = [{"iid": iid, "project": "frontend/web-v1"} for iid in (7, 8, 9, 10, 11)]
+        self.now += 30 * 60
+        self.sec.patrol()
+        snapshot_at = self.now
+        self.w.issues[8]["labels"] = ["状态:测试中"]
+        self.w.issues[9]["labels"] = ["状态:测试中"]
+        self.now += 10 * 60
+        # 点名 #8：只现查它；其余用巡检快照并标明时间；没在跟进的 #11 不出现。
+        facts = self.sec.status_facts("8现在怎么样", candidates)
+        live, rest = facts.split("\n\n")
+        self.assertTrue(live.startswith("## 任务实时状态（秘书 10:40 刚查到的事实）"), live)
+        self.assertIn("任务8：状态:测试中", live)
+        self.assertNotIn("任务9", live)
+        self.assertIn(datetime.fromtimestamp(snapshot_at).strftime("%m-%d %H:%M") + " 巡检时的快照", rest)
+        self.assertIn("任务9：状态:开发中", rest)
+        self.assertNotIn("#11", facts)
+        # 没点名且任务多：不逐个现查，全部用快照。
+        overall = self.sec.status_facts("现在都什么情况", candidates)
+        self.assertNotIn("## 任务实时状态", overall)
+        self.assertIn("任务8：状态:开发中", overall)
+        # 已暂停巡检的任务不当作现状材料；范围里没有跟进中的任务时不给材料。
+        self.sec.pause_patrol(urls[10])
+        self.assertNotIn("任务10", self.sec.status_facts("现在都什么情况", candidates))
+        self.assertEqual(self.sec.status_facts("11怎么样", [{"iid": 11, "project": "frontend/web-v1"}]), "")
+
+    def test_brief_and_user_todo_reduce_to_one_sentence(self) -> None:
+        self.assertEqual(self.sec.brief("@pengjh **需要你决定**\n\n- 方案 A 还是方案 B？\n更多说明"),
+                         "需要你决定：方案 A 还是方案 B？")
+        self.assertEqual(self.sec.brief("请确认验收清单后回复同意，我再派开发开工\n第二行"), "请确认验收清单后回复同意，我再派开发开工")
+        self.assertEqual(self.sec.brief("字" * 100), "字" * 80 + "…")
+        # 链接不进摘要：截断到链接中间会留下点不开的坏链接。
+        self.assertEqual(
+            self.sec.brief("体验测试包（https://git.example.com/frontend/web-v1/-/issues/7#note_34347），有反馈直接回复，"
+                           "详见 [验收清单](https://git.example.com/a/b/-/issues/7#note_1) 或 https://example.com/x"),
+            "体验测试包，有反馈直接回复，详见 验收清单 或")
+        self.assertEqual(self.sec.brief(" \n"), "")
+        issue = self.sec.state["issues"][URL7]
+        issue["last_question"] = "最近一次提问"
+        state_file = self.idle_scheduler()
+        self.assertEqual(self.sec.user_todo(issue), "最近一次提问")  # STATE 写「无」时退回最近提问
+        state_file.write_text("<!-- hwf:top -->\n- 待用户事项：请拍板方案 1 或 2\n<!-- /hwf:top -->\n", encoding="utf-8")
+        self.assertEqual(self.sec.user_todo(issue), "请拍板方案 1 或 2")
+
+    def test_unknown_issue_number_is_flagged_for_the_model(self) -> None:
+        self.w.respond({"action": "answer", "mode": "analyze", "reply": "这是新需求还是加在已有任务上？", "issue": None,
+                        "reference": "none", "evidence": ""})
+        self.b.handle(msg("om_qty", "请增加484个测试样本"))  # 数量不是编号
+        self.assertNotIn("未找到的编号", json.loads(self.w.omp_cmds[-1][-1])["context"])
+        self.w.respond({"action": "clarify", "mode": "analyze", "reply": "没找到 #999 这张任务，请贴完整链接。",
+                        "issue": None, "reference": "none", "evidence": ""})
+        self.b.handle(msg("om_999", "帮我查询999进度"))
+        self.assertIn("## 未找到的编号\n原话里的数字 999 ", json.loads(self.w.omp_cmds[-1][-1])["context"])
+        self.assertIn("没找到 #999 这张任务", self.w.replies[-1]["text"])
     def test_private_thread_and_secretary_send_each_note_once(self) -> None:
         self.b.handle(msg("om_bind", "#7"))
         self.b.handle(msg("om_bind_again", "#7"))
@@ -1076,6 +1314,7 @@ class SecretaryTest(unittest.TestCase):
         self.assertFalse(self.state["secretary"]["issues"][URL7]["standby"])
 
     def test_fast_idle_stall_alert_and_exemptions(self) -> None:
+        self.w.nudge_unreachable = True  # 本用例只看空转判定与告警；催办流程另有用例
         state_file = self.home / "repo/.hwf/tmp/frontend-web-v1-7/STATE.md"
         state_file.parent.mkdir(parents=True, exist_ok=True)
         state_file.write_text(
@@ -1232,6 +1471,7 @@ class SecretaryTest(unittest.TestCase):
         self.assertIn("backend/api 父#200 → 子#202", self.w.sent[-1]["text"])
 
     def test_patrol_and_idle_stall_are_silent_overnight_and_resume_at_9am(self) -> None:
+        self.w.nudge_unreachable = True  # 本用例只看夜间静默；催办流程另有用例
         # 1. 夜间静默窗口 [23:00, 09:00) 边界判定（按本机当地时间）
         for hour, minute, expected in (
             (22, 59, False),
@@ -1672,6 +1912,7 @@ class SecretaryTest(unittest.TestCase):
         self.assertFalse(self.sec.is_patrol_paused(URL7))
 
     def test_parent_waiting_on_subtasks_is_not_flagged_stalled_or_idle(self) -> None:
+        self.w.nudge_unreachable = True  # 本用例只看空转判定；催办流程另有用例
         import os
 
         task_dir = self.home / "repo/.hwf/tmp/frontend-web-v1-7"
@@ -1762,6 +2003,7 @@ class SecretaryTest(unittest.TestCase):
         self.assertIn("进行中但调度者空闲且无活跃成员", patrol_stalled)
 
     def test_parent_subtask_wait_escalation_fallback_and_non_split_guard(self) -> None:
+        self.w.nudge_unreachable = True  # 本用例只看空转判定；催办流程另有用例
         import os
 
         task_dir = self.home / "repo/.hwf/tmp/frontend-web-v1-7"
@@ -1926,6 +2168,7 @@ class SecretaryTest(unittest.TestCase):
         self.assertNotIn(work_item_url, self.state["secretary"]["followed"])
 
     def test_agy_background_task_and_wait_pipeline_lock_prevent_false_stall_alert(self) -> None:
+        self.w.nudge_unreachable = True  # 本用例只看空转判定；催办流程另有用例
         import os
 
         state_file = self.home / "repo/.hwf/tmp/frontend-web-v1-7/STATE.md"

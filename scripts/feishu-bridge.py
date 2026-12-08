@@ -96,6 +96,8 @@ IMAGE_KEY_RE = re.compile(r"\[Image: (img_[^\]\s]+)\]|!\[Image\]\((img_[^)\s]+)\
 FILE_TAG_RE = re.compile(r"<(?:file|video|audio)\b[^>]*?\bkey=\"([^\"]+)\"[^>]*?/?>")
 NAME_ATTR_RE = re.compile(r"\bname=\"([^\"]*)\"")
 FOLDER_TAG_RE = re.compile(r"</?folder\b[^>]*>")
+PENDING_INTENT_TTL_S = 30 * 60  # 待澄清/失败请求在这段时间内，后续消息才当作对它的补充
+PENDING_INTENT_MAX_S = 24 * 3600  # 超过这么久即使点「回复」也不再承接，直接清掉
 PENDING_IMAGE_S = 600  # 单独发的图片/文件在这段时间内会自动带进下一条「需求：」/「#编号」
 IMAGE_HINT = "收到附件。10 分钟内接着说要做什么，或发「#编号」关联已有 issue，我会把附件一起带上。"
 # 链接尾巴只吃 URL 里的 ASCII 字符，免得把紧跟的「，处理这个…」吞掉；同时支持 #123、group/repo#123 与完整 issue 链接
@@ -106,6 +108,8 @@ QUALIFIED_ISSUE_RE = re.compile(r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+(?:/[A-Za-
 # 中文可紧贴任务编号；数字只用于查候选，不代表已获转告授权。
 ISSUE_NUMBER_RE = re.compile(r"(?<![0-9A-Za-z_./])[1-9][0-9]*(?![0-9])")
 FAILED_TEXT = "这条没处理成功，请重发。"
+# 秘书自己答了某张任务的现状时附一句：答得不对或想听调度者亲口说，回复这条就能转过去。
+ANSWER_FOOTER = "\n_（秘书按现有记录作答；回复这条消息可转给调度者）_"
 # 白名单外的人找机器人时随机回一句（2026-11-09 用户指定前两句，其余为配套编写）
 DENY_TEXTS = (
     "给钱我主人，我帮你干活",
@@ -125,7 +129,7 @@ HELP_TEXT = (
     "2. 发「#123 <补充>」→ 关联已有 issue 并同步评论；私聊直接在秘书窗口跟进，群聊保留话题同步\n"
     "3. 引用任务消息或带编号说「开始修复」/「开工」即可交付，也支持 /go、/status 看进度、/new 重开会话\n"
     "4. 嫌消息多就回复 /免打扰（只在需要你处理、答复提问和交付完成时发），想看每一步就回复 /详尽\n"
-    "5. 私聊窗口就是秘书：各需求的进度都会转到这里，对消息点「回复」就能回给那个需求，发「进度」看总览；"
+    "5. 私聊窗口就是秘书：各需求的进度都会转到这里，对消息点「回复」就能回给那个需求，发「进度」看总览，问「#编号 现在什么情况」我直接答现状；"
     "已暂停的需求可发「/暂停巡检 #编号」或直接说「把 #编号 移出巡检」，发「/恢复巡检」查看或恢复，其他话直接问\n"
     "在群里每句话（包括话题里的回复）都要 @我，我才收得到"
 )
@@ -698,7 +702,7 @@ class Bridge:
         err_in_thread = bool(linked or msg.get("thread_id") or not private)
         if m:
             if m.group(4):
-                url = re.match(r"https?://[^\s,，。;；]+", candidate.strip()).group(0)
+                url = next(iter(GP.find_issue_urls(m.group(0))), m.group(0).strip())
                 try:
                     bind_project, bind_iid = GP.parse_issue_url(self.host, url)
                 except ValueError:
@@ -731,7 +735,11 @@ class Bridge:
                 self.follow_up(linked, msg, text)
                 self.remember_target(msg, self.state["threads"][linked])
             else:
-                self.bind(mid, chat, bind_iid, m.string[m.end():].strip(), user, msg, project=bind_project)
+                rest = m.string[m.end():].strip()
+                answered, status = (False, "") if c or not private else \
+                    self.answer_bound_question(msg, text, bind_project, bind_iid, rest)
+                if not answered:
+                    self.bind(mid, chat, bind_iid, rest, user, msg, project=bind_project, status=status)
             return
         if c and (command_text[c.end():].strip() or find_attachments(text)):
             self.create(mid, chat, command_text[c.end():].strip(), user, msg.get("sender_name") or user, msg)
@@ -774,6 +782,42 @@ class Bridge:
         if self.now() - last >= HELP_COOLDOWN_S:
             self.state["help_sent"][chat] = self.now()
             self.reply(mid, HELP_TEXT, f"help-{mid}")
+
+    def answer_bound_question(self, msg: dict[str, Any], text: str, project: Optional[str], iid: int,
+                              rest: str) -> tuple[bool, str]:
+        """私聊「#编号 + 一句话」：秘书正在跟进这张任务、且这句话只是问现状时，直接回答，不打扰调度者。
+        返回 (已回答, 现状)：没回答时由调用方照旧关联并转交，现状（可能为空）附在转交回执里。"""
+        rest = self.strip_images(rest)
+        if not rest or rest.startswith("/"):
+            return False, ""
+        if project is None:
+            tracked = sorted({str(item["project"]) for item in self.secretary.known_tasks().values()
+                              if item.get("iid") == iid and item.get("project")})
+            project = tracked[0] if len(tracked) == 1 else self.project
+        url = self.issue_url(project, iid)
+        if not self.secretary.is_tracking(url):
+            return False, ""
+        try:
+            candidates = self.intent_candidates(msg, text, None)
+            intent = self.classify_message(msg, text, candidates=candidates, recent=self.recent_targets(msg))
+        except BridgeError as e:
+            log(f"status answer for {project}#{iid} skipped: {e}")
+            return False, ""
+        if not intent or intent.get("issue") != iid or intent.get("action") not in ("answer", "relay") \
+                or self.resolve_relay_project(iid, intent, candidates, None, None) != project:
+            return False, ""
+        reply = self.secretary.linkify(str(intent.get("reply") or "").strip())
+        if intent["action"] == "relay":
+            return False, reply
+        mid = msg["message_id"]
+        reply_id = self.reply(mid, reply + ANSWER_FOOTER, f"intent-{mid}", in_thread=bool(msg.get("thread_id")))
+        self.secretary.remember_message(mid, url)
+        self.secretary.remember_message(reply_id, url)
+        self.remember_target(msg, next((c for c in candidates if c.get("iid") == iid
+                                        and str(c.get("project") or self.project) == project),
+                                       {"iid": iid, "project": project, "title": ""}))
+        log(f"answered status of {project}#{iid} for {mid}")
+        return True, ""
 
     @staticmethod
     def intent_scope(msg: dict[str, Any]) -> str:
@@ -882,9 +926,8 @@ class Bridge:
         if raw_args:
             # 依次解析完整 URL、项目路径#编号与裸编号；每类命中后剥离文本，剩余若有实质名称则交自然语言解析。
             remaining = raw_args
-            for url in re.findall(r"https?://[^\s<>()\[\]\"，。；！？]+", raw_args):
-                if "/-/issues/" not in url and "/-/work_items/" not in url:
-                    continue
+            for raw_url in GP.ISSUE_URL_IN_TEXT_RE.findall(raw_args):
+                url = GP.canon_issue_url(raw_url)
                 try:
                     proj, iid = GP.parse_issue_url(self.host, url)
                 except ValueError:
@@ -896,7 +939,7 @@ class Bridge:
                                f"patrol-bad-proj-{mid}", in_thread=in_thread)
                     return True
                 add_item(proj, iid)
-                remaining = remaining.replace(url, " ")
+                remaining = remaining.replace(raw_url, " ")
             for qm in QUALIFIED_ISSUE_RE.finditer(remaining):
                 proj, iid = qm.group(1), int(qm.group(2))
                 if not self.is_project_allowed(proj):
@@ -1110,14 +1153,13 @@ class Bridge:
                 continue
             if self.is_project_allowed(proj):
                 explicit_refs.add((proj, iid))
-        for url in re.findall(r"https?://[^\s<>，。；]+", text):
-            if "/-/issues/" in url or "/-/work_items/" in url:
-                try:
-                    proj, iid = GP.parse_issue_url(self.host, url)
-                except ValueError:
-                    continue
-                if self.is_project_allowed(proj):
-                    explicit_refs.add((proj, iid))
+        for url in GP.find_issue_urls(text):
+            try:
+                proj, iid = GP.parse_issue_url(self.host, url)
+            except ValueError:
+                continue
+            if self.is_project_allowed(proj):
+                explicit_refs.add((proj, iid))
         for m in QUALIFIED_ISSUE_RE.finditer(text):
             proj, iid = m.group(1), int(m.group(2))
             if self.is_project_allowed(proj):
@@ -1159,14 +1201,13 @@ class Bridge:
                 return linked_project
             if linked_projects_by_iid and iid in linked_projects_by_iid:
                 return linked_projects_by_iid[iid]
-        for url in re.findall(r"https?://[^\s<>()\[\]\"，。；！？]+", ev):
-            if "/-/issues/" in url or "/-/work_items/" in url:
-                try:
-                    proj, url_iid = GP.parse_issue_url(self.host, url)
-                    if url_iid == iid:
-                        return proj
-                except ValueError:
-                    pass
+        for url in GP.find_issue_urls(ev):
+            try:
+                proj, url_iid = GP.parse_issue_url(self.host, url)
+                if url_iid == iid:
+                    return proj
+            except ValueError:
+                pass
         for m in QUALIFIED_ISSUE_RE.finditer(ev):
             if int(m.group(2)) == iid:
                 return m.group(1)
@@ -1237,6 +1278,19 @@ class Bridge:
         paused_lines = self.secretary.paused_summary_lines(candidates=candidates)
         if paused_lines:
             context += "\n\n## 当前已暂停巡检的任务\n" + "\n".join(paused_lines)
+        known_iids = {item.get("iid") for item in candidates}
+        quantity = secretary_module()._INTENT._QUANTITY_SUFFIX_RE
+        plain = self.strip_images(text)
+        missing = list(dict.fromkeys(
+            int(m.group(0)) for m in ISSUE_NUMBER_RE.finditer(plain)
+            if int(m.group(0)) not in known_iids and not quantity.match(plain[m.end():])))[:5]
+        if missing:
+            context += ("\n\n## 未找到的编号\n原话里的数字 " + "、".join(map(str, missing))
+                        + " 如果是任务编号：默认项目和秘书跟进清单里都没有这张任务。")
+        facts = self.secretary.status_facts(text, candidates, linked_issue=linked_issue, recent=recent,
+                                            linked_issues=linked_issues)
+        if facts:
+            context += "\n\n" + facts
         context += "\n\n## 机器人用法\n" + HELP_TEXT
         context += "\n\n## 候选任务最近评论\n" + "\n".join(self.secretary.recent_notes(candidates=candidates))
         kwargs: dict[str, Any] = {"candidates": candidates, "linked_issue": linked_issue, "recent": recent}
@@ -1244,13 +1298,27 @@ class Bridge:
             kwargs["linked_issues"] = linked_issues
         return self.secretary.classify_intent(text, context, **kwargs)
 
+    @staticmethod
+    def _pending_ts(item: dict) -> float:
+        """待澄清请求最后一次更新的时间；升级前的旧记录没有 ts，退回最后一条用户消息的发送时间。"""
+        if item.get("ts"):
+            return float(item["ts"])
+        last = next((m for m in reversed(item.get("messages") or []) if isinstance(m, dict)), {})
+        return float(last.get("create_ms") or 0) / 1000
+
     def pending_keys(self, msg: dict[str, Any]) -> list[str]:
         """按存量记录的范围匹配，旧版引用 ID 作键也不影响重启后承接。"""
+        now = self.now()
+        pending = self.state["pending_intents"]
+        for key in [k for k, item in pending.items() if now - self._pending_ts(item) > PENDING_INTENT_MAX_S]:
+            del pending[key]
         scoped, direct = [], []
-        for key, item in self.state["pending_intents"].items():
+        for key, item in pending.items():
             if item["chat"] != msg.get("chat_id", "") or item["sender"] != msg.get("sender_id"):
                 continue
-            if (item.get("thread") or "") == (msg.get("thread_id") or ""):
+            # 没点「回复」的新消息只在短时间内算作补充：隔了很久的话不能再拼到旧请求上。
+            if (item.get("thread") or "") == (msg.get("thread_id") or "") \
+                    and now - self._pending_ts(item) <= PENDING_INTENT_TTL_S:
                 scoped.append(key)
             original_ids = {message["message_id"] for message in item["messages"]}
             if msg.get("reply_to") and msg["reply_to"] in item["reply_ids"] \
@@ -1265,7 +1333,7 @@ class Bridge:
         item = {**(previous or {}), "chat": msg.get("chat_id", ""), "sender": msg.get("sender_id"),
                 "thread": msg.get("thread_id") or "", "linked_issue": linked_issue,
                 "linked_project": linked_project or (previous.get("linked_project") if previous and linked_issue is not None else None),
-                "status": status, "question": question,
+                "status": status, "question": question, "ts": self.now(),
                 "messages": (previous["messages"] if previous else []) + [dict(msg)],
                 "reply_ids": list(previous["reply_ids"] if previous else [])}
         if rejected_closed_url:
@@ -1287,6 +1355,8 @@ class Bridge:
             return
         if matches:
             key = matches[0]
+        else:
+            pending.pop(key, None)  # 同一范围里剩下的只会是已过期的旧请求
         previous = pending.get(key)
         if previous and previous.get("rejected_closed_url"):
             reply_to = msg.get("reply_to") or ""
@@ -1330,16 +1400,15 @@ class Bridge:
             linked_issue = previous.get("linked_issue")
             linked_project = previous.get("linked_project")
         in_thread = bool(msg.get("thread_id"))
-        for url in re.findall(r"https?://[^\s<>，。；]+", text):
-            if "/-/issues/" in url or "/-/work_items/" in url:
-                try:
-                    u_proj, _ = GP.parse_issue_url(self.host, url)
-                except ValueError:
-                    self.reply(mid, "该链接不是当前 GitLab 实例的合法 issue 链接，这条消息未转发。", f"wrong-project-{mid}", in_thread=in_thread)
-                    return
-                if not self.is_project_allowed(u_proj):
-                    self.reply(mid, f"项目 {u_proj} 已归档或机器人没有权限，这条消息未转发。", f"wrong-project-{mid}", in_thread=in_thread)
-                    return
+        for url in GP.find_issue_urls(text):
+            try:
+                u_proj, _ = GP.parse_issue_url(self.host, url)
+            except ValueError:
+                self.reply(mid, "该链接不是当前 GitLab 实例的合法 issue 链接，这条消息未转发。", f"wrong-project-{mid}", in_thread=in_thread)
+                return
+            if not self.is_project_allowed(u_proj):
+                self.reply(mid, f"项目 {u_proj} 已归档或机器人没有权限，这条消息未转发。", f"wrong-project-{mid}", in_thread=in_thread)
+                return
         patrol_urls = self.secretary.patrol_targets(msg) if not linked else []
         parsed_patrol: list[tuple[str, int]] = []
         for u in patrol_urls:
@@ -1427,9 +1496,15 @@ class Bridge:
                                                 linked_project=linked_project, status="partial")
                 self.deliver_relay_plan(key, source, actions, item, prefix_lines=prefix_lines)
                 return
-            if intent["action"] == "answer" and (intent["issue"] or linked_issue):
-                # 已确定任务的提问由该任务调度者回答：秘书只原文转交，不凭材料代答。
-                intent = {**intent, "action": "relay", "issue": intent["issue"] or linked_issue, "mode": "analyze"}
+            answer_url = ""
+            if intent["action"] == "answer" and intent["issue"]:
+                answer_project = self.resolve_relay_project(
+                    intent["issue"], intent, candidates, linked_project, linked_issue,
+                    linked_projects_by_iid=linked_projects_by_iid)
+                answer_url = self.issue_url(answer_project, intent["issue"]) if answer_project else ""
+                if not answer_url or not self.secretary.is_tracking(answer_url):
+                    # 秘书没在跟进这张任务，手里没有可靠现状：不凭评论猜，照旧交给调度者回答。
+                    intent = {**intent, "action": "relay", "mode": "analyze", "reply": ""}
             action, mode, iid = intent["action"], intent["mode"], intent["issue"]
             if action in ("pause_patrol", "resume_patrol"):
                 target_project = self.resolve_relay_project(
@@ -1456,13 +1531,19 @@ class Bridge:
                     item = self.save_pending_intent(key, msg, previous, linked_issue=linked_issue,
                                                     linked_project=linked_project, status="clarify", question=intent["reply"])
                     self.persist()
-                reply_text = self.secretary.linkify(intent["reply"])
+                reply_text = self.secretary.linkify(intent["reply"]) + (ANSWER_FOOTER if answer_url else "")
                 reply_id = self.reply(mid, reply_text, f"intent-{mid}", in_thread=in_thread)
                 if action == "clarify":
                     if reply_id:
                         item["reply_ids"].append(reply_id)
                 else:
                     pending.pop(key, None)
+                    if answer_url:
+                        # 回答过哪张任务就记住：用户接着对这条答复点「回复」时，能直接转给那张任务。
+                        self.secretary.remember_message(reply_id, answer_url)
+                        self.remember_target(msg, next(
+                            (c for c in candidates if self.issue_url(str(c.get("project") or self.project), c["iid"]) == answer_url),
+                            {"iid": iid, "project": GP.parse_issue_url(self.host, answer_url)[0], "title": ""}))
                 return
             if action == "relay":
                 target_project = self.resolve_relay_project(
@@ -1507,7 +1588,8 @@ class Bridge:
                 if linked and (target_project, iid) == (self.state["threads"][linked]["project"], self.state["threads"][linked]["iid"]):
                     self.follow_up(linked, source, request, mode=mode)
                 else:
-                    self.secretary.relay(self.issue_url(target_project, iid), source, request, mode=mode)
+                    self.secretary.relay(self.issue_url(target_project, iid), source, request, mode=mode,
+                                         status=self.secretary.linkify(str(intent.get("reply") or "")))
             else:
                 # request 是给模型看的拼接稿；正文只放用户原话，source 已附带 intent_reply_ids 过滤机器人追问/报错回执。
                 self.create(mid, chat, text, user, msg.get("sender_name") or user, source, mode=mode,
@@ -1815,7 +1897,7 @@ class Bridge:
 
     def bind(self, mid: str, chat: str, iid: int, rest: str, user: str,
              msg: Optional[dict[str, Any]] = None, *, mode: str = "analyze",
-             project: Optional[str] = None) -> None:
+             project: Optional[str] = None, status: str = "") -> None:
         private = self.is_private_chat(chat, msg)
         in_thread = (not private) or bool(msg and msg.get("thread_id"))
         target_project = project or self.project
@@ -1883,8 +1965,11 @@ class Bridge:
             if issue.get("state") == "closed":
                 reply_text = f"已关联 [{ref}]({url})：{issue['title']}（该 issue 已关闭）。{resume_note}"
             else:
+                # 带着话来关联的，要明说这句话已经转出去了，否则用户以为只做了关联又重发一遍。
+                relayed = "你的话已转给调度者，它的回复会由秘书发到这里；" if posted_id is not None else "后续进展会由秘书发到这里，"
                 reply_text = (f"已关联 [{ref}]({url})：{issue['title']}\n"
-                              f"后续进展会由秘书发到这里，回复这条消息或带编号即可继续。{resume_note}")
+                              f"{relayed}回复这条消息或带编号即可继续。{resume_note}"
+                              + (f"\n{status.strip()}" if status.strip() and posted_id is not None else ""))
             reply_id = self.reply(mid, reply_text, f"bound-{mid}", in_thread=in_thread)
             self.secretary.remember_message(reply_id, url)
         else:

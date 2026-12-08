@@ -21,6 +21,8 @@ import poll_backoff as PB
 Runner = Callable[..., "subprocess.CompletedProcess[Any]"]
 
 ISSUE_PATH_RE = re.compile(r"^/(.+)/-/(?:issues|work_items)/([1-9]\d*)/?$")
+# 只取到编号为止：用户常贴「…/issues/485#note_1」或 Markdown「[485](…/issues/485)、」，尾巴不能算进链接。
+ISSUE_URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>()\[\]\"'，。；！？、]+?/-/(?:issues|work_items)/[1-9]\d*(?![0-9])")
 PROJECT_CACHE_TTL_S = 3600.0
 GITLAB_RETRY_DELAYS_S: tuple[float, ...] = (3.0, 8.0, 15.0)
 _IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "PUT", "DELETE"})
@@ -229,6 +231,11 @@ def canon_issue_url(url: str) -> str:
     """统一 GitLab 的 work_items 与 issues 链接形态，去掉查询参数、锚点与末尾斜杠，防止同一单算两份。"""
     cleaned = url.strip().split("#", 1)[0].split("?", 1)[0].rstrip("/")
     return cleaned.replace("/-/work_items/", "/-/issues/")
+
+
+def find_issue_urls(text: str) -> list[str]:
+    """从聊天原话里摘出 issue 链接并规范化：评论锚点、查询参数、Markdown 括号和紧跟的标点都不属于链接。"""
+    return list(dict.fromkeys(canon_issue_url(m.group(0)) for m in ISSUE_URL_IN_TEXT_RE.finditer(text or "")))
 
 
 def parse_issue_url(host: str, url: str) -> tuple[str, int]:

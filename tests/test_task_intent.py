@@ -455,6 +455,33 @@ class TaskIntentTest(unittest.TestCase):
         self.assertEqual(res, expected_create)
         self.assertEqual(len(self.model.calls), 1)
 
+    def test_short_answer_targets_only_the_single_task_awaiting_user(self) -> None:
+        validate = SEC._INTENT.validate_intent
+        cands = [{"iid": 592, "title": "拆分图层"}, {"iid": 576, "title": "浏览器登录"}]
+        decision = {"action": "relay", "issue": 592, "mode": "analyze", "reply": "",
+                    "reference": "awaiting", "evidence": "允许"}
+        self.assertEqual(validate(decision, "允许", cands, None, [], awaiting_issues={592}), decision)
+        # 没有任务在等、有两张在等、或指向的不是在等的那张：都不能凭一句「允许」选单。
+        for awaiting in (None, set(), {592, 576}, {576}):
+            self.assertIsNone(validate(decision, "允许", cands, None, [], awaiting_issues=awaiting))
+        # 候选之外的编号不行；回复对象已核实时，来源写成 awaiting 也成立。
+        self.assertIsNone(validate({**decision, "issue": 600}, "允许", cands, None, [], awaiting_issues={600}))
+        self.assertEqual(validate(decision, "允许", cands, 592, [], awaiting_issues={592, 576}), decision)
+        # 经秘书入口：等待状态取自候选身份资料。
+        self.model.respond(decision)
+        waiting = [{**cands[0], "waiting_user": True}, cands[1]]
+        self.assertEqual(self.sec.classify_intent("允许", candidates=waiting), decision)
+        self.assertIsNone(self.sec.classify_intent("允许", candidates=cands))
+
+    def test_status_answer_must_point_at_a_verified_task(self) -> None:
+        validate = SEC._INTENT.validate_intent
+        cands = [{"iid": 485, "title": "画布同步"}]
+        answer = {"action": "answer", "issue": 485, "mode": "analyze", "reply": "#485 在开发。",
+                  "reference": "explicit", "evidence": "485"}
+        self.assertEqual(validate(answer, "帮我查询485进度", cands, None, []), answer)
+        self.assertIsNone(validate({**answer, "issue": 999, "evidence": "999"}, "帮我查询999进度", cands, None, []))
+        self.assertIsNone(validate({**answer, "reply": " "}, "帮我查询485进度", cands, None, []))
+        self.assertIsNone(validate({**answer, "mode": "deliver"}, "帮我查询485进度", cands, None, []))
     def test_patrol_control_actions_validate_mode_linked_issues_and_bypass_jev(self) -> None:
         cands = [
             {"iid": 494, "title": "画布同步"},

@@ -1457,6 +1457,28 @@ class Inbox:
         log(f"{url}: {WAITING_LABEL} -> {stage} after user reply")
         return (f"\n[标签] 已改回「{stage}」；仍需要用户处理，改回「{WAITING_LABEL}」，根 issue 按实际阶段同步。")
 
+    def ensure_type_label(self, url: str, origin: Mapping[str, Any], labels: Sequence[str] | None) -> None:
+        """已进入交付的发起单带着进度标签却没有类型标签时补打「需求」，对话模式不动。
+
+        进度标签靠调度者手工维护，容易漏打类型标签（#588、#594 到关单都没有「需求」）；
+        收件箱每轮都拿得到最新标签，兜底补一次，失败只记日志，不影响转交。
+        """
+        current = [str(label) for label in (labels or [])]
+        if not any(label.startswith(STAGE_PREFIX) for label in current):
+            return
+        if any(label in (DEMAND_LABEL, SUBTASK_LABEL, MEMO_LABEL) for label in current):
+            return
+        if origin.get("mode", DELIVER) == CHAT:
+            return
+        base = f"projects/{origin['project_id']}/issues/{origin['iid']}"
+        try:
+            self.api(f"{base}?add_labels={quote(DEMAND_LABEL)}", "PUT")
+        except InboxError as exc:
+            log(f"ensure type label failed for {url}: {exc}")
+            return
+        self.labels_seen[url] = current + [DEMAND_LABEL]
+        log(f"{url}: added missing type label {DEMAND_LABEL}")
+
     def clear_stage_labels(self, url: str, where: Mapping[str, Any], labels: Sequence[str] | None = None) -> None:
         """已关闭的发起 issue 若仍残留 `状态:*` 标签，自动调用 PUT 移除，防止看板与巡检误判。"""
         stale = [label for label in (labels or []) if label.startswith(STAGE_PREFIX)]
@@ -2232,6 +2254,9 @@ class Inbox:
             batch_size=TRACKED_ISSUE_BATCH_SIZE if shared_refs else GP.ISSUE_BATCH_SIZE,
         )
         for url, origin in origins:
+            # 父单在本轮关单时会连带把 shared 子单移出 origins，快照里排在后面的子单不能再处理一遍。
+            if url not in self.state["origins"]:
+                continue
             self.poll_origin(url, origin, issues.get((str(origin["project_id"]), origin["iid"])))
         return {project: [issues[ref] for ref in sorted(refs) if ref in issues]
                 for project, refs in shared_refs.items()}
@@ -2329,6 +2354,7 @@ class Inbox:
             save_state(self.state)
             log(f"origin closed: {url}")
             return
+        self.ensure_type_label(url, origin, issue.get("labels"))
         self.watch_blocked(url, origin)
 
     def watch_blocked(self, url: str, origin: dict[str, Any]) -> None:

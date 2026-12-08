@@ -670,6 +670,44 @@ class WrapupTest(Case):
         self.assertIn("- 待用户事项：无", updated_state)
         self.assertIn(f"- 任务：`{TASK}`", updated_state)
 
+    def test_update_state_top_closed_migrates_handwritten_state_without_top_block(self) -> None:
+        # 2026-12-04 #574：调度者手写 STATE 没有 hwf:top 标记，收尾时顶栏更新被静默跳过，
+        # 关单后文件还写着「待上线、等待用户验收」。
+        state_md = Path(self.repo, f".hwf/tmp/{TASK}/STATE.md")
+        state_md.parent.mkdir(parents=True, exist_ok=True)
+        state_md.write_text(
+            f"# 任务状态：{TASK}\n\n"
+            f"- 任务标识：{TASK}\n"
+            "- 通知模式：免打扰（默认）\n"
+            "- 当前阶段：待上线 — 已完成真机验收，等用户验收\n"
+            "- 下一动作：等待用户验收并决定是否合并\n"
+            "- 待用户事项：请对照录屏验收并回复\n\n"
+            "## 摸底与分流结论\n- 常规单\n",
+            encoding="utf-8",
+        )
+        self.assertTrue(WR.update_state_top_closed(self.repo, TASK, "closed（用户已合并）"))
+        text = state_md.read_text(encoding="utf-8")
+        top = text.split("## 摸底与分流结论")[0]
+        self.assertIn("<!-- hwf:top", top)
+        self.assertIn("- 通知模式：免打扰（默认）", top)
+        self.assertIn("- 当前阶段：已收尾：closed（用户已合并）", top)
+        self.assertIn("- 下一动作：无", top)
+        self.assertIn("- 待用户事项：无", top)
+        self.assertIn("## 摸底与分流结论", text)
+        # 第二次收尾走既有区块分支，不重复插入
+        self.assertTrue(WR.update_state_top_closed(self.repo, TASK, "closed（二次确认）"))
+        self.assertEqual(state_md.read_text(encoding="utf-8").count("hwf:top 本段"), 1)
+
+    def test_update_state_top_closed_without_any_top_info_still_creates_block(self) -> None:
+        state_md = Path(self.repo, f".hwf/tmp/{TASK}/STATE.md")
+        state_md.parent.mkdir(parents=True, exist_ok=True)
+        state_md.write_text(f"# {TASK} 调度记录\n\n## 过程\n- 开发完成\n", encoding="utf-8")
+        self.assertTrue(WR.update_state_top_closed(self.repo, TASK, "done（已上线）"))
+        text = state_md.read_text(encoding="utf-8")
+        self.assertIn("- 通知模式：免打扰（默认）", text)
+        self.assertIn("- 当前阶段：已收尾：done（已上线）", text)
+        self.assertIn("## 过程", text)
+
     def test_wrapup_checks_explicit_port_even_when_no_worktrees(self) -> None:
         # 没有任何 task worktree 时，只传 --port 仍应调用 stop-test-services.py 检查端口
         code, out = self.run_wrapup(FakeHerdr([agent(SCHED, "w1:pS")]), "--port", "4199")

@@ -826,7 +826,23 @@ def post_note(issue: Issue, body: str) -> str:
 
 
 _TOP_BLOCK_RE = re.compile(r"(<!--\s*hwf:top[^>]*-->)\n?(.*?)\n?(<!--\s*/hwf:top\s*-->)", re.S)
+_TOP_OPEN = "<!-- hwf:top 本段只由 task-record.py 改 -->"
+_TOP_CLOSE = "<!-- /hwf:top -->"
 _TOP_FIELDS = ("通知模式", "当前阶段", "下一动作", "待用户事项", "最近用户通知")
+_BODY_TOP_LINE_RE = re.compile(r"^-\s*(通知模式|当前阶段|下一动作|待用户事项|最近用户通知)[：:](.*)$")
+
+
+def migrate_top_fields(text: str) -> dict[str, str]:
+    """从没有 hwf:top 标记的 STATE 正文开头项目符号里回收顶栏字段（调度者手写 STATE 时常见，2026-12-04 #574）。"""
+    fields: dict[str, str] = {}
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("## ") or "hwf:top" in stripped:
+            break
+        match = _BODY_TOP_LINE_RE.match(stripped)
+        if match and match.group(1) not in fields:
+            fields[match.group(1)] = match.group(2).strip()
+    return fields
 
 
 def append_state(repo: str, task: str, body: str, link: str) -> None:
@@ -843,11 +859,29 @@ def update_state_top_closed(repo: str, task: str, status: str) -> bool:
     if not path.is_file():
         return False
     text = path.read_text(encoding="utf-8")
+    flat_status = " ".join(status.split())
+    stage_val = f"已收尾：{flat_status}"
+    if len(stage_val) > 80:
+        stage_val = stage_val[:79] + "…"
     match = _TOP_BLOCK_RE.search(text)
     if not match:
-        return False
+        # 调度者手写的 STATE 没有顶栏标记（2026-12-04 #574）：从正文回收字段补建区块，不再静默跳过。
+        fields = migrate_top_fields(text)
+        fields.setdefault("通知模式", "免打扰（默认）")
+        fields["当前阶段"] = stage_val
+        fields["下一动作"] = "无"
+        fields["待用户事项"] = "无"
+        block = "\n".join([_TOP_OPEN, *(f"- {k}：{fields.get(k, '')}" for k in _TOP_FIELDS), _TOP_CLOSE])
+        lines = text.splitlines(keepends=True)
+        at = 1 if lines and lines[0].startswith("# ") else 0
+        lines[at:at] = ["\n", block + "\n", "\n"]
+        updated = "".join(lines)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(updated, encoding="utf-8")
+        tmp.replace(path)
+        return True
     open_tag, inner, close_tag = match.group(1), match.group(2), match.group(3)
-    fields: dict[str, str] = {}
+    fields = {}
     extra_keys: list[str] = []
     for line in inner.splitlines():
         m = re.match(r"-\s*([^：]+)：(.*)", line)
@@ -857,10 +891,6 @@ def update_state_top_closed(repo: str, task: str, status: str) -> bool:
         fields[key] = m.group(2).strip()
         if key not in _TOP_FIELDS:
             extra_keys.append(key)
-    flat_status = " ".join(status.split())
-    stage_val = f"已收尾：{flat_status}"
-    if len(stage_val) > 80:
-        stage_val = stage_val[:79] + "…"
     fields["当前阶段"] = stage_val
     fields["下一动作"] = "无"
     fields["待用户事项"] = "无"

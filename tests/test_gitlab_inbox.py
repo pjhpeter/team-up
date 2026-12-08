@@ -59,7 +59,7 @@ class FakeWorld:
         self.owners = owners if owners is not None else {URL: ("frontend-web-v1-7", "w1:p1")}
         self.prompt_rc = prompt_rc
         self.issue_state = "opened"
-        self.issue_labels = ["状态:开发中"]
+        self.issue_labels = ["需求", "状态:开发中"]
         self.issue_rc = 0
         self.issue_details: dict[str, dict[str, Any]] = {}
         self.detail_queries: list[str] = []
@@ -106,6 +106,13 @@ class FakeWorld:
             elif method == "PUT":
                 rc = self.label_update_rc
                 self.label_updates.append(unquote(path))
+                if rc == 0:
+                    # 让标签改动对后续轮询可见，贴近真实 GitLab（曾靠静态标签掩盖重复补打）。
+                    params = parse_qs(path.partition("?")[2])
+                    removed = {unquote(l) for part in params.get("remove_labels", []) for l in part.split(",")}
+                    added = [unquote(l) for part in params.get("add_labels", []) for l in part.split(",")]
+                    self.issue_labels = [l for l in self.issue_labels if l not in removed]
+                    self.issue_labels += [l for l in added if l not in self.issue_labels]
                 out = "{}" if rc == 0 else "403 Forbidden"
             elif "/resource_label_events" in path:
                 out = json.dumps(self.label_events)
@@ -280,6 +287,37 @@ class InboxTests(unittest.TestCase):
         inbox.poll()
         self.assertEqual(len(world.launched), 1)
         self.assertIn("todos/2/mark_as_done", world.done)
+
+    def test_delivery_origin_with_stage_label_but_no_type_label_gets_demand_label(self) -> None:
+        # 2026-12-06 #588 / 12-07 #594：进度标签靠调度者手工维护，到关单都没打「需求」。
+        state = {"origins": {URL: {"project": "frontend/web-v1", "project_id": 10, "iid": 7,
+                                   "repo": REPO, "last_note_id": 5, "mode": INBOX.DELIVER}}}
+        world = FakeWorld([])
+        world.issue_details["projects/10/issues/7"] = {
+            "state": "opened", "updated_at": "2026-12-03T01:00:00Z", "user_notes_count": 0,
+            "labels": ["状态:开发中"],
+        }
+        inbox = make(world, state)
+        inbox.poll_origins()
+        self.assertIn("projects/10/issues/7?add_labels=需求", world.label_updates)
+        self.assertIn("需求", inbox.labels_seen[URL])
+
+    def test_type_label_not_added_for_chat_mode_or_existing_type(self) -> None:
+        for name, labels, mode in (
+            ("chat mode", ["状态:开发中"], INBOX.CHAT),
+            ("already typed", ["需求", "状态:开发中"], INBOX.DELIVER),
+            ("no stage label", ["herdr-auto"], INBOX.DELIVER),
+        ):
+            with self.subTest(name):
+                state = {"origins": {URL: {"project": "frontend/web-v1", "project_id": 10, "iid": 7,
+                                           "repo": REPO, "last_note_id": 5, "mode": mode}}}
+                world = FakeWorld([])
+                world.issue_details["projects/10/issues/7"] = {
+                    "state": "opened", "updated_at": "2026-12-03T01:00:00Z", "user_notes_count": 0,
+                    "labels": labels,
+                }
+                make(world, state).poll_origins()
+                self.assertEqual(world.label_updates, [])
 
     def test_assignment_gates_leave_todo_untouched(self) -> None:
         cases = {"no label": todo(labels=()), "stranger": todo(author="someone"),
@@ -758,11 +796,11 @@ class InboxTests(unittest.TestCase):
     def test_status_closed_takes_priority_over_stale_labels(self) -> None:
         world = FakeWorld([todo("mentioned", url=f"{URL}#note_6")], notes=[note(6, body="/status")])
         world.issue_state = "closed"
-        world.issue_labels = ["状态:等你处理"]
+        world.issue_labels = ["需求", "状态:等你处理"]
         make(world).poll()
         self.assertEqual(len(world.comments), 1)
         self.assertIn("已关闭", world.comments[0])
-        self.assertNotIn(world.issue_labels[0], world.comments[0])
+        self.assertNotIn("状态:等你处理", world.comments[0])
         self.assertEqual(world.prompts, [])
 
     def test_status_query_failure_does_not_fall_back_to_old_progress(self) -> None:
@@ -779,7 +817,7 @@ class InboxTests(unittest.TestCase):
                 self.assertIn("查询失败", world.comments[0])
                 self.assertNotIn(world.index_status, world.comments[0])
                 self.assertNotIn("#99", world.comments[0])
-                self.assertNotIn(world.issue_labels[0], world.comments[0])
+                self.assertNotIn("状态:开发中", world.comments[0])
                 self.assertEqual((world.prompts, world.launched), ([], []))
 
     def test_status_uses_target_project_even_with_same_iid_and_shared_repo(self) -> None:
@@ -1300,7 +1338,7 @@ class WaitingLabelTests(unittest.TestCase):
 
     def test_waiting_since_creation_is_left_alone(self) -> None:
         world = FakeWorld([], notes=[note(6)])
-        world.issue_labels = ["状态:等你处理"]
+        world.issue_labels = ["需求", "状态:等你处理"]
         world.label_events = [label_event("add", "状态:等你处理", "2026-01-01")]
         make(world, self.origin_state()).poll()
         self.assertEqual(world.label_updates, [])
@@ -1315,7 +1353,7 @@ class WaitingLabelTests(unittest.TestCase):
 
     def test_label_update_failure_still_delivers(self) -> None:
         world = FakeWorld([], notes=[note(6)])
-        world.issue_labels = ["状态:等你处理"]
+        world.issue_labels = ["需求", "状态:等你处理"]
         world.label_events = EVENTS_481
         world.label_update_rc = 1
         make(world, self.origin_state()).poll()
@@ -1325,7 +1363,7 @@ class WaitingLabelTests(unittest.TestCase):
 
     def test_status_command_does_not_touch_label(self) -> None:
         world = FakeWorld([], notes=[note(6, body="/status")])
-        world.issue_labels = ["状态:等你处理"]
+        world.issue_labels = ["需求", "状态:等你处理"]
         world.label_events = EVENTS_481
         make(world, self.origin_state()).poll()
         self.assertEqual(world.label_updates, [])
@@ -3348,7 +3386,10 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         self.assertEqual(state["subtasks"][child2_url]["status"], "done")
 
         # 第二步：父单 #530 关闭 -> 联动清标签并关闭 #542/#543，移出 origins/subtasks，且从 split-plans.json 摘除 #530
-        inbox.poll_origin(parent_url, state["origins"][parent_url])
+        # 走完整一轮：快照里父单排在子单前面，子单被父单连带移出后不能再处理一遍
+        # （2026-12-04 #486/#568 现场：子单二次收口时 origins.pop 抛 KeyError，中断整轮轮询）。
+        with patch.object(INBOX.GP, "batch_issues", return_value={}):
+            inbox.poll_origins()
         self.assertEqual(issues_db[542]["state"], "closed")
         self.assertEqual(issues_db[543]["state"], "closed")
         self.assertTrue(any("issues/542?state_event=close" in ep for ep in put_calls))

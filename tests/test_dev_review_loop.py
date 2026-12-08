@@ -989,6 +989,59 @@ class DevReviewLoopFlowTests(unittest.TestCase):
         self.assertEqual(res_unclear.consecutive_rejects, 0)
         self.assertEqual(res_unclear.cumulative_review_rounds, 0)
 
+    def test_unclear_nudge_asks_same_reviewer_once_and_keeps_escalation_signal(self) -> None:
+        """回归 #583：复检后仍无结论行时向同一评审追问一次；后台命令未跑完的续挂（退出码 3）不打断复检。"""
+        self._commit_change("app.py", "def greet():\n    return '583-fix'\n", "feat: 583")
+
+        def make_runner(verdict_reply: str) -> FakeLoopRunner:
+            class MissingVerdictRunner(FakeLoopRunner):
+                def member_settle(self, target: str, outfile: Path, *, min_reply_ts: float | None = None) -> tuple[int, str]:
+                    outfile.parent.mkdir(parents=True, exist_ok=True)
+                    is_verdict = outfile.name.endswith("-verdict.md")
+                    outfile.write_text(verdict_reply if is_verdict else "## 评审\n逐项核对未发现问题。\n", encoding="utf-8")
+                    return 0, f"status: idle -> idle | screen stable: yes | finished: yes\nsaved: {outfile} (2 lines)\nformat: markdown\n"
+
+            return MissingVerdictRunner(
+                on_prompt=lambda *_a: None,
+                wait_results=[(0, "已到 idle"), (3, "后台命令仍在运行"), (0, "已到 idle")],
+            )
+
+        runner_ok = make_runner("常规评审通过\n是否需要升级架构师：否\n")
+        res_ok = LOOP.run_loop(
+            LOOP.LoopConfig(
+                repo=str(self.repo),
+                task="demo-583-nudge",
+                worktree=str(self.wt),
+                base="release-484",
+                acceptance_file=str(self.dispatch),
+                dev_member="i583-dev",
+                skip_initial_dev=True,
+            ),
+            runner=runner_ok,
+        )
+        self.assertEqual(res_ok.exit_code, LOOP.EXIT_OK)
+        nudges = [(target, text) for target, text in runner_ok.prompt_calls if text == LOOP.UNCLEAR_VERDICT_NUDGE]
+        self.assertEqual(len(nudges), 1)
+        review_target = next(target for target, text in runner_ok.prompt_calls if "独立代码评审" in text)
+        self.assertEqual(nudges[0][0], review_target)
+        summary = json.loads((Path(res_ok.run_dir) / "summary.json").read_text(encoding="utf-8"))
+        self.assertTrue(summary["artifacts"]["review_reports"][-1].endswith("review-r1-verdict.md"))
+
+        res_escalate = LOOP.run_loop(
+            LOOP.LoopConfig(
+                repo=str(self.repo),
+                task="demo-583-nudge-arch",
+                worktree=str(self.wt),
+                base="release-484",
+                acceptance_file=str(self.dispatch),
+                dev_member="i583-dev",
+                skip_initial_dev=True,
+            ),
+            runner=make_runner("常规评审通过\n是否需要升级架构师：是，改动越出派活范围\n"),
+        )
+        self.assertEqual(res_escalate.exit_code, LOOP.EXIT_ESCALATE)
+        self.assertEqual(res_escalate.reason, "review_requested_arch_escalation")
+
 
 if __name__ == "__main__":
     unittest.main()

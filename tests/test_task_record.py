@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import redirect_stdout
 import importlib.util
+import subprocess
 import io
 import json
 import os
@@ -100,6 +101,17 @@ class IndexTests(Case):
         with self.assertRaises(TR._WR.WrapupError):
             TR.index_set(self.repo, TASK, "blocked", "delivery-scheduler-w1-px")
 
+    def test_bare_issue_task_id_is_normalized_from_origin_remote(self) -> None:
+        # 2026-12-04 #579：任务目录建成 issue-579，收件箱按 frontend-web-v1-579 找任务目录找不到。
+        subprocess.run(["git", "init", "-b", "main", self.repo], check=True, capture_output=True)
+        subprocess.run(["git", "-C", self.repo, "remote", "add", "origin",
+                        "git@git.example.com:frontend/web-v1.git"], check=True, capture_output=True)
+        self.assertEqual(TR.normalize_task_id(self.repo, "issue-579"), "frontend-web-v1-579")
+        self.assertEqual(TR.normalize_task_id(self.repo, "frontend-web-v1-579"), "frontend-web-v1-579")
+        self.assertEqual(TR.main(["index-add", "--repo", self.repo, "--task", "issue-579",
+                                  "--input", "需求"]), 0)
+        self.assertEqual(TR._FS.read_index(self.repo)[-1].task, "frontend-web-v1-579")
+
     def test_queued_row_has_no_owner(self) -> None:
         TR.index_add(self.repo, TASK, "排队的需求", "queued", True, None)
         row = TR._FS.read_index(self.repo)[-1]
@@ -126,6 +138,28 @@ class StateTests(Case):
         self.assertEqual((top["通知模式"], top["当前阶段"], top["下一动作"]), ("详尽", "§7 代码评审", "派 test"))
         self.assertIn("- 历史：很长", self.state())
         self.assertEqual(self.state().count(TR.TOP_OPEN), 1)
+
+    def test_state_set_migrates_handwritten_top_fields_into_block(self) -> None:
+        # 2026-12-04 #574：调度者手写 STATE 没有 hwf:top 标记，脚本读顶栏三项全空。
+        path = TR.state_path(self.repo, TASK)
+        path.parent.mkdir(parents=True)
+        path.write_text(
+            f"# 任务状态：{TASK}\n\n"
+            "- 通知模式：免打扰（默认）\n"
+            "- 当前阶段：待上线 — 等用户验收\n"
+            "- 下一动作：等用户决定是否合并\n"
+            "- 待用户事项：请对照录屏验收\n\n"
+            "## 摸底与分流结论\n- 常规单\n",
+            encoding="utf-8",
+        )
+        TR.state_set(self.repo, TASK, "下一动作", "无")
+        top = TR.read_top(self.state())
+        self.assertEqual(top["通知模式"], "免打扰")
+        self.assertEqual(top["当前阶段"], "待上线 — 等用户验收")
+        self.assertEqual(top["待用户事项"], "请对照录屏验收")
+        self.assertEqual(top["下一动作"], "无")
+        self.assertEqual(self.state().count(TR.TOP_OPEN), 1)
+        self.assertIn("## 摸底与分流结论", self.state())
 
     def test_mode_must_be_one_of_two(self) -> None:
         with self.assertRaises(TR.RecordError):

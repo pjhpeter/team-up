@@ -85,6 +85,9 @@ _WR = _load("wrapup", "wrapup.py")
 _FS = _WR._FS
 _JC = _load("jev_client", "jev_client.py")
 _JG = _load("jev_gates", "jev_gates.py")
+_GP = _load("gitlab_projects", "gitlab_projects.py")
+
+_BARE_ISSUE_TASK_RE = re.compile(r"^issue-(\d+)$")
 
 SECRET_TOKEN_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
@@ -176,6 +179,28 @@ def index_set(repo: str, task: str, status: str, scheduler: Optional[str]) -> No
     with (Path(repo) / _FS.INDEX_RELATIVE.parent / "INDEX.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         _WR.write_index_status(repo, task, name, status)
+
+
+def normalize_task_id(repo: str, task: str) -> str:
+    """把裸 issue-<编号> 规范成 <项目路径横线化>-<编号>，与收件箱 default_task_id 保持一致。
+
+    2026-12-04 #579 被建成 issue-579：收件箱按 frontend-web-v1-579 找任务目录找不到，INDEX 还留下异名行。
+    项目前缀取 origin 远端解析，解析不出就报错让调度者自己写全，不静默放行。
+    """
+    match = _BARE_ISSUE_TASK_RE.fullmatch(task.strip())
+    if not match:
+        return task
+    res = subprocess.run(["git", "-C", repo, "remote", "get-url", "origin"],
+                         capture_output=True, text=True, timeout=30, check=False)
+    if res.returncode != 0:
+        raise RecordError(f"任务标识 {task} 缺项目前缀，且读不到 origin 远端来推断：{res.stderr.strip()}")
+    try:
+        _, project = _GP.parse_remote(res.stdout)
+    except ValueError as exc:
+        raise RecordError(f"任务标识 {task} 缺项目前缀，origin 远端解析失败：{exc}") from exc
+    normalized = f"{project.replace('/', '-')}-{match.group(1)}"
+    print(f"任务标识已规范化：{task} -> {normalized}", file=sys.stderr)
+    return normalized
 
 
 # ---------- STATE 顶部 ----------
@@ -285,7 +310,11 @@ def state_set(repo: str, task: str, name: str, value: str) -> None:
     text = path.read_text(encoding="utf-8") if path.exists() else f"# {task} 调度记录\n"
     fields = read_top(text)
     if not fields:
-        fields = {"通知模式": notify_mode(repo, task)}
+        # 调度者手写的 STATE 没有顶栏标记时（2026-12-04 #574），先从正文项目符号回收既有字段再补建区块。
+        fields = _WR.migrate_top_fields(text)
+        legacy_mode = fields.get("通知模式", "")
+        fields["通知模式"] = (VERBOSE if legacy_mode.startswith(VERBOSE)
+                              else QUIET if legacy_mode else notify_mode(repo, task))
     fields[name] = value
     block = "\n".join([TOP_OPEN, *(f"- {key}：{fields.get(key, '')}" for key in TOP_FIELDS), TOP_CLOSE])
     start, end = text.find(TOP_OPEN), text.find(TOP_CLOSE)
@@ -2950,6 +2979,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     brief.add_argument("--open", action="store_true", help="生成后用系统默认浏览器打开")
     opts = parser.parse_args(argv)
     try:
+        if getattr(opts, "task", None) and getattr(opts, "repo", None):
+            opts.task = normalize_task_id(opts.repo, opts.task)
         if opts.command == "index-add":
             print(index_add(opts.repo, opts.task, opts.input, opts.status, opts.queued, opts.scheduler))
         elif opts.command == "index-set":

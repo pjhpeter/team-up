@@ -12,6 +12,8 @@ herdr 仍报 working。调度者用 `herdr agent wait` 先等 40 分钟、又续
 - 屏幕末尾的断网/重连、模型服务报错、登录失效、额度用完等字样停留 5 分钟不变，或成员 working 但屏幕 15 分钟没变，
   就判卡住（短暂断网会自己重连，不算）。
   屏幕是否变化跨多次等待累计（记在 ~/.hwf/state/member-wait/），所以续挂不会把计时清零。
+- agy 成员回到输入框但底部托盘仍有后台命令在跑时不算到达目标状态，继续等到命令跑完
+  （2026-12-05 #583 评审启动后台校验后先交回合，过渡话被当成终稿收走，闭环两次误中断）。
 - 带 --repo/--task 时，卡住会自动写进 issue 正文顶部（经 task-record.py state-set）；
   需要用户处理（登录、代理、额度，或同一任务 60 分钟内第二次卡住）时写进「等你处理」并发 ntfy。
 
@@ -89,6 +91,15 @@ def screen_tail(target: str) -> str:
     cleaned = [re.sub(r"\(\d+[hms][\d hms]*•[^)]*\)|\d+h \d+m \d+s|\d+m \d+s|\d+s\b|[\u2800-\u28ff]", "", line)
                for line in body]
     return "\n".join(line for line in cleaned if line.strip())
+
+
+def agy_background_task(target: str) -> Optional[str]:
+    """agy 回到输入框即报 idle，哪怕底部托盘还有后台命令在跑；此时成员的结论尚未写出，不能当作完成。"""
+    try:
+        raw = HR.read_screen(target, lines=60, visible_only=True, binary=_hc_bin(), timeout=30)
+    except HR.HerdrRuntimeError as exc:
+        raise WaitError(str(exc)) from exc
+    return AL.detect_agy_background_task(raw)
 
 
 def diagnose(tail: str) -> tuple[str, str]:
@@ -240,10 +251,17 @@ def wait(target: str, until: set[str], repo: Optional[str], task: Optional[str],
             if info.get("state") == "finished" or status == "finished":
                 state_file(pane).unlink(missing_ok=True)
                 return EXIT_ERROR, f"{name} 进程已退出（state=finished），请用 STATE / hc ls --all 核对产物后处理"
-            if status in until:
+            background = agy_background_task(target) if status in until and status in ("idle", "done") else None
+            if status in until and not background:
                 state_file(pane).unlink(missing_ok=True)
                 return EXIT_OK, f"{name} 已到 {status}"
             now = clock()
+            if background:
+                if now - start >= MAX_WAIT_S:
+                    return EXIT_TIMEOUT, (f"{name} 已回到 {status}，但后台命令仍在运行（{background}），"
+                                          "结论还没写出；照常续挂，等它跑完再收稿")
+                sleep(POLL_S)
+                continue
             tail = screen_tail(target)
         except WaitError as error:
             if is_missing_agent(error):

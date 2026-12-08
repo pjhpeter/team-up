@@ -68,6 +68,11 @@ MIN_ARCH_RULING_NONSPACE_CHARS = 20
 DEFAULT_MAX_WAIT_CHUNKS = 6
 MAX_SETTLE_RETRIES = 2
 MAX_UNCLEAR_RECHECK_RETRIES = 1
+UNCLEAR_VERDICT_NUDGE = (
+    "上一条回复里没有识别到评审结论行。若校验仍在进行，等全部完成后再回复；"
+    "请单独一行输出最终结论：`常规评审通过` 或 `常规评审需修改`，"
+    "并另起一行写明「是否需要升级架构师（越界/违背决策/不可逆风险）：是/否 + 理由」。"
+)
 MAX_STUCK_RECOVERIES = 1
 _USER_RULING_URL_RE = re.compile(r"^https?://\S+/(?:issues|work_items|merge_requests)/\d+(?:#note_\d+)?/?$", re.IGNORECASE)
 _TASK_IID_TAIL_RE = re.compile(r"-(\d+)$")
@@ -1228,6 +1233,17 @@ def _call_member_settle(
     return runner.member_settle(target, outfile)
 
 
+def _wait_member_settled(runner: LoopRunner, target: str, cfg: LoopConfig) -> bool:
+    """续挂等待成员回到空闲（含 agy 后台命令跑完）；等满上限、卡住或需用户处理时返回 False。"""
+    for _ in range(max(cfg.max_wait_chunks, 1)):
+        wait_code, _ = runner.member_wait(target, repo=cfg.repo, task=cfg.task)
+        if wait_code == 0:
+            return True
+        if wait_code != 3:
+            return False
+    return False
+
+
 def _call_semantic_lint(
     runner: LoopRunner,
     worktree: str,
@@ -1735,19 +1751,15 @@ def run_loop(cfg: LoopConfig, runner: Optional[LoopRunner] = None) -> LoopResult
                     return finalize(code, outcome, "review_turn_failed", reason)
 
                 parsed_rev = parse_review_result(rev_text)
-                # 防 #552 过渡文本提前收稿：若评审未输出结论行且未标升级，先原地再等并重收一次
+                # 防 #552/#583 过渡文本提前收稿：若评审未输出结论行且未标升级，先原地再等（含后台命令跑完）并重收一次
                 if parsed_rev["verdict"] == "unclear" and not parsed_rev["escalate"]:
+                    reviewer_name = str(review_member["name"])
                     for _ in range(MAX_UNCLEAR_RECHECK_RETRIES):
-                        recheck_wait_code, _ = active_runner.member_wait(
-                            str(review_member["name"]),
-                            repo=cfg.repo,
-                            task=cfg.task,
-                        )
-                        if recheck_wait_code != 0:
+                        if not _wait_member_settled(active_runner, reviewer_name, cfg):
                             break
                         recheck_code, recheck_out = _call_member_settle(
                             active_runner,
-                            str(review_member["name"]),
+                            reviewer_name,
                             rev_out,
                             None,
                         )
@@ -1760,6 +1772,33 @@ def run_loop(cfg: LoopConfig, runner: Optional[LoopRunner] = None) -> LoopResult
                                 rev_text = new_text
                                 parsed_rev = parse_review_result(rev_text)
                                 break
+
+                # 复检后仍无结论行：向同一评审补发一次单行追问，免得为一句结论重跑整轮或叫醒调度者
+                if parsed_rev["verdict"] == "unclear" and not parsed_rev["escalate"]:
+                    reviewer_name = str(review_member["name"])
+                    nudge_out = run_dir / f"review-r{round_no}-verdict.md"
+                    nudge_sent_ts = time.time()
+                    try:
+                        active_runner.agent_prompt(reviewer_name, UNCLEAR_VERDICT_NUDGE)
+                        nudged = _wait_member_settled(active_runner, reviewer_name, cfg)
+                    except RuntimeError:
+                        nudged = False
+                    if nudged:
+                        nudge_code, nudge_stdout = _call_member_settle(
+                            active_runner,
+                            reviewer_name,
+                            nudge_out,
+                            nudge_sent_ts,
+                        )
+                        nudge_parsed = parse_settle_stdout(nudge_stdout) if nudge_code == 0 else None
+                        if nudge_parsed and nudge_parsed["finished"] and nudge_parsed["format"] != "screen":
+                            nudge_text = nudge_out.read_text(encoding="utf-8") if nudge_out.is_file() else ""
+                            # 追问回复只补结论，原评审正文留在 rev_out；合并解析以保留正文里的升级信号
+                            merged_rev = parse_review_result(f"{rev_text}\n{nudge_text}")
+                            if merged_rev["verdict"] != "unclear" or merged_rev["escalate"]:
+                                rev_text = f"{rev_text}\n{nudge_text}"
+                                parsed_rev = merged_rev
+                                artifacts["review_reports"].append(str(nudge_out))
 
                 reasons_text = "；".join(parsed_rev["escalation_reasons"]) or "评审要求升级架构师/澄清"
                 # 仅首轮消费本次裁定解锁，避免同一轮次内重复落账解锁记录
@@ -1813,7 +1852,7 @@ def run_loop(cfg: LoopConfig, runner: Optional[LoopRunner] = None) -> LoopResult
                         EXIT_ESCALATE,
                         "escalate",
                         "review_verdict_unclear",
-                        f"第 {round_no} 轮评审未输出明确结论行（已复检，本次未扣连续打回次数），请调度者核对 {rev_out}",
+                        f"第 {round_no} 轮评审未输出明确结论行（已复检并追问一次，本次未扣连续打回次数），请调度者核对 {rev_out}",
                     )
 
                 if round_no >= effective_max_review_rounds:

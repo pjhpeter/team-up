@@ -52,6 +52,40 @@ class World:
         return "\n".join(screen.split("\n") + FOOTER)
 
 
+_AGY_DIVIDER = "─" * 60
+AGY_BACKGROUND_SCREEN = "\n".join([
+    "● Ran 3 commands (+1 · pnpm type-check)",
+    "",
+    "  正在等待定向单测与 pnpm type-check 的后台校验完成，完成后输出正式评审结论。",
+    "",
+    _AGY_DIVIDER,
+    ">",
+    _AGY_DIVIDER,
+    "  ● [19:03:04] pnpm type-check running",
+    "  ● [19:02:39] pnpm test:vitest tests/scripts/checkGuard.vitest.... running",
+    _AGY_DIVIDER,
+    "? for shortcuts    accept-edits · Gemini 4 Neon · high · 2 task(s) · /tasks",
+])
+AGY_FINAL_SCREEN = "\n".join([
+    "  常规评审通过",
+    "  是否需要升级架构师（越界/违背决策/不可逆风险）：否",
+    "",
+    _AGY_DIVIDER,
+    ">",
+    _AGY_DIVIDER,
+    "? for shortcuts    accept-edits · Gemini 4 Neon · high · /tasks",
+])
+
+
+class RawWorld(World):
+    """屏幕原样返回，不追加 Codex 页脚，用于回放 agy 自带的输入框与任务托盘。"""
+
+    def read_screen(self, _target: str, **_kw: object) -> str:
+        screen = self.screens[min(self.reads, len(self.screens) - 1)]
+        self.reads += 1
+        return screen
+
+
 class Case(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -121,6 +155,23 @@ class WaitTests(Case):
         code, text = self.run_wait(World(["working", "done"], ["• 写结论", "常规评审通过"]))
         self.assertEqual((code, text), (MW.EXIT_OK, "i47-code-review 已到 done"))
 
+    def test_agy_idle_with_running_background_task_keeps_waiting_until_tray_clears(self) -> None:
+        # 2026-12-05 #583：评审启动后台校验后先交回合，agy 报 idle，过渡话被当成终稿收走，闭环两次误中断。
+        world = RawWorld(["idle"], [AGY_BACKGROUND_SCREEN] * 3 + [AGY_FINAL_SCREEN])
+        code, text = self.run_wait(world, repo=False)
+        self.assertEqual((code, text), (MW.EXIT_OK, "i47-code-review 已到 idle"))
+        self.assertEqual(self.clock.now - 1_000_000.0, 3 * MW.POLL_S)
+
+    def test_agy_background_task_still_running_after_ten_minutes_asks_to_rewait(self) -> None:
+        code, text = self.run_wait(RawWorld(["idle"], [AGY_BACKGROUND_SCREEN]), repo=False)
+        self.assertEqual(code, MW.EXIT_TIMEOUT)
+        self.assertIn("后台命令仍在运行（pnpm type-check）", text)
+        self.assertLessEqual(self.clock.now - 1_000_000.0, MW.MAX_WAIT_S + MW.POLL_S)
+
+    def test_blocked_member_returns_at_once_even_with_background_task(self) -> None:
+        code, text = self.run_wait(RawWorld(["blocked"], [AGY_BACKGROUND_SCREEN]), repo=False)
+        self.assertEqual((code, text), (MW.EXIT_OK, "i47-code-review 已到 blocked"))
+
     def test_changing_screen_waits_at_most_ten_minutes(self) -> None:
         code, _ = self.run_wait(World(["working"], [f"• 第 {n} 步" for n in range(100)]))
         self.assertEqual(code, MW.EXIT_TIMEOUT)
@@ -140,7 +191,8 @@ class WaitTests(Case):
         with patch.object(MW.HR, "get_terminal", fake_get), patch.object(MW.HR, "read_screen", fake_read):
             code, text = MW.wait("i494-dev-fe", {"idle", "done", "blocked"}, None, None, self.clock, self.clock.sleep)
         self.assertEqual((code, text), (MW.EXIT_OK, "i494-dev-fe 已到 done"))
-        self.assertEqual(seen_visible, [True])
+        # 干活时读一次；到达 done 时再读一次核对有无 agy 后台命令，两次都只读可见屏。
+        self.assertEqual(seen_visible, [True, True])
 
     def test_missing_agent_cleans_state_and_returns_clean_error(self) -> None:
         calls = 0

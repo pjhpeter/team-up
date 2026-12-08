@@ -96,7 +96,7 @@ flowchart TD
 - **脚本硬守住独立性与红线**：
   - `member-start.py` 每次领人自动落账 `role-ledger.jsonl`，`task-record.py` 在 `release-check` 与 `delivery-done` 自动校验「代码作者 ≠ 代码评审者 ≠ 真机验收者」（极简短路径与 `debug` 豁免评审但硬校验作者 ≠ 验收者；父子拆单跨全部子单联查，子单不因极简免审）。
   - 冻结 diff 放行前必跑 `scripts/semantic-lint.py` 扫描灰度开关、明文密钥、远端命令等红线，命中退出码 `2` 直接打回自修。
-  - **受控自动接力（`dev-review-loop.py`，可与单步评审自由切换）**：后台托管「开发 → `semantic-lint` 报红自修（≤2 次）→ 独立 `code-review` → 打回单趟返修与增量复审」；按「**连续打回 2 轮熔断**」记账（`approved` 立刻清零、`unclear` 自动复检一次不扣次），连续满 2 轮或触发架构师升级时熔断退出 `3`，须由 `arch` 落盘裁定（`--arch-ruling`，核验 `role-ledger.jsonl`）或你拍板（`--user-ruling <评论链接>`）解锁并清零计数。
+  - **受控自动接力（`dev-review-loop.py`，可与单步评审自由切换）**：后台托管「开发 → `semantic-lint` 报红自修（≤2 次）→ 独立 `code-review` → 打回单趟返修与增量复审」；按「**连续打回 2 轮熔断**」记账（`approved` 立刻清零、`unclear` 自动复检并追问一次不扣次），连续满 2 轮或触发架构师升级时熔断退出 `3`，须由 `arch` 落盘裁定（`--arch-ruling`，核验 `role-ledger.jsonl`）或你拍板（`--user-ruling <评论链接>`）解锁并清零计数。
 
 ## 单元测试边界与 `debug` 短路线
 

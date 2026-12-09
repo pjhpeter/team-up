@@ -2985,17 +2985,33 @@ class Inbox:
             f"subtask-{child_str}",
             f"child-{child_str}",
         )
+
+        def is_child_branch(src: str) -> bool:
+            if release_mode == "independent":
+                return src == f"release-{child_str}"
+            return any(tok in src for tok in child_branch_tokens)
+
         issue_ref_re = re.compile(rf"(?<!\d)#{re.escape(child_str)}(?!\d)")
         for mr in merged_mr_cache[cache_key]:
             src = str(mr.get("source_branch") or "")
             title = str(mr.get("title") or "")
             desc = str(mr.get("description") or "")
-            if release_mode == "independent":
-                if src == f"release-{child_str}" or issue_ref_re.search(title) or issue_ref_re.search(desc):
-                    return True
-            else:
-                if any(tok in src for tok in child_branch_tokens) or issue_ref_re.search(title) or issue_ref_re.search(desc):
-                    return True
+            if is_child_branch(src) or issue_ref_re.search(title) or issue_ref_re.search(desc):
+                return True
+
+        # 子单代码可能合在父单以外的项目（如后端仓），上面的本项目列表查不到，再查子单的跨项目关联 MR。
+        # 关联关系含评论里编号撞车的无关 MR，所以这里只认子单分支名，不认「提到过子单」。
+        try:
+            related = self.api(f"projects/{project_id}/issues/{child_iid}/related_merge_requests?per_page=100") or []
+        except InboxError:
+            related = []
+        for mr in related:
+            if not isinstance(mr, dict):
+                continue
+            if mr.get("state") != "merged" or str(mr.get("target_branch") or "") != target_branch:
+                continue
+            if is_child_branch(str(mr.get("source_branch") or "")):
+                return True
         return False
 
     def _subtask_occupies_slot(

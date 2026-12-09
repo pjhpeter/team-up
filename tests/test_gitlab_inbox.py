@@ -2850,7 +2850,7 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
                     web_url = f"https://git.example/frontend/web-v1/-/issues/{iid}"
                     issues_db[iid] = {"iid": iid, "state": "opened", "labels": ["子任务", "状态:待开始"], "web_url": web_url}
                     return subprocess.CompletedProcess(cmd, 0, json.dumps(issues_db[iid]), "")
-                if method == "GET" and endpoint.startswith("projects/10/issues/"):
+                if method == "GET" and re.fullmatch(r"projects/10/issues/\d+", endpoint):
                     iid = int(endpoint.split("/")[-1])
                     return subprocess.CompletedProcess(cmd, 0, json.dumps(issues_db.get(iid, {"iid": iid, "state": "opened", "labels": []})), "")
                 if method == "GET" and "merge_requests?state=merged" in endpoint:
@@ -2964,7 +2964,7 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
                         "web_url": f"https://git.example/frontend/web-v1/-/issues/{iid}",
                     }
                     return subprocess.CompletedProcess(cmd, 0, json.dumps(issues_db[iid]), "")
-                if method == "GET" and endpoint.startswith("projects/10/issues/"):
+                if method == "GET" and re.fullmatch(r"projects/10/issues/\d+", endpoint):
                     iid = int(endpoint.split("/")[-1])
                     return subprocess.CompletedProcess(cmd, 0, json.dumps(issues_db[iid]), "")
                 if method == "GET" and "merge_requests?state=merged" in endpoint and "target_branch=main" in endpoint:
@@ -3015,6 +3015,83 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         self.assertEqual(len(parent_wakeups), 1)
         self.assertIn("全部 3 个独立子单均已合入 main", parent_wakeups[0])
 
+    def test_independent_child_merged_in_other_project_wakes_parent(self) -> None:
+        """子单代码合在父单以外的项目（后端仓）时，按子单的跨项目关联 MR 判定已合入 main。"""
+        parent_url = "https://git.example/frontend/web-v1/-/issues/601"
+        task = "frontend-web-v1-601"
+        child_urls = {iid: f"https://git.example/frontend/web-v1/-/issues/{iid}" for iid in (602, 603)}
+        progress_path = self._write_plan(task, {
+            "issue": parent_url,
+            "repo": str(self.repo),
+            "task": task,
+            "release_mode": "independent",
+            "main_branch": "main",
+            "max_concurrency": 2,
+            "approved_by": f"{parent_url}#note_5",
+            "steps": [
+                {"title": "前端修复", "state": "running", "blocked_by": [], "child": 602, "child_url": child_urls[602]},
+                {"title": "后端修复", "state": "running", "blocked_by": [], "child": 603, "child_url": child_urls[603]},
+            ],
+        })
+
+        merged_main = [{"source_branch": "release-602", "title": "fix: 前端修复（关联 #602）"}]
+        backend_main_mr = {"iid": 130, "project_id": 160, "state": "opened", "source_branch": "release-603", "target_branch": "main"}
+        related_603: list[dict[str, Any]] = [
+            # 评论里的 !130 撞上本项目同号的无关 MR
+            {"iid": 130, "project_id": 10, "state": "merged", "source_branch": "feat-unrelated", "target_branch": "develop"},
+            {"iid": 129, "project_id": 160, "state": "merged", "source_branch": "feat/issue-603-x", "target_branch": "develop"},
+            backend_main_mr,
+        ]
+        parent_wakeups: list[str] = []
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["glab", "api"]:
+                endpoint = cmd[6]
+                if endpoint.startswith("projects/10/issues/603/related_merge_requests"):
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(related_603), "")
+                issue_match = re.fullmatch(r"projects/10/issues/(\d+)", endpoint)
+                if issue_match:
+                    iid = int(issue_match.group(1))
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"iid": iid, "state": "closed", "labels": ["子任务"]}), "")
+                if endpoint.startswith("projects/10/merge_requests?state=merged") and "target_branch=main" in endpoint:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(merged_main), "")
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        state: dict[str, Any] = {
+            "origins": {
+                parent_url: {
+                    "project": "frontend/web-v1", "project_id": 10, "iid": 601,
+                    "repo": str(self.repo), "initiator": "pengjh", "last_note_id": 5,
+                    "mode": INBOX.DELIVER, "notify": INBOX.QUIET,
+                }
+            }
+        }
+        inbox = INBOX.Inbox(CONFIG, state, run=fake_run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.deliver = lambda repo, url, text, mode=INBOX.CHAT: (parent_wakeups.append(text) or "sent")  # type: ignore[method-assign]
+
+        # 后端 main MR 还没合并：只有前端子单完成，不叫醒父单
+        inbox.orchestrate_split_plans()
+        plan1 = json.loads(progress_path.read_text(encoding="utf-8"))
+        self.assertEqual([s["state"] for s in plan1["steps"]], ["done", "running"])
+        self.assertEqual(parent_wakeups, [])
+
+        # 关联关系里出现已合入 main 的无关分支 MR：分支名不是 release-603，不算完成
+        related_603.append({"iid": 2590, "project_id": 10, "state": "merged", "source_branch": "release-590", "target_branch": "main"})
+        inbox.orchestrate_split_plans()
+        plan2 = json.loads(progress_path.read_text(encoding="utf-8"))
+        self.assertEqual([s["state"] for s in plan2["steps"]], ["done", "running"])
+        self.assertEqual(parent_wakeups, [])
+
+        # 后端仓 release-603 → main 合并：第 2 步完成并叫醒父单
+        backend_main_mr["state"] = "merged"
+        inbox.orchestrate_split_plans()
+        plan3 = json.loads(progress_path.read_text(encoding="utf-8"))
+        self.assertEqual([s["state"] for s in plan3["steps"]], ["done", "done"])
+        self.assertTrue(plan3["steps"][1]["merged_to_main"])
+        self.assertEqual(len(parent_wakeups), 1)
+        self.assertIn("全部 2 个独立子单均已合入 main", parent_wakeups[0])
     def test_agy_idle_rotation_and_safe_breakpoint_auto_clear(self) -> None:
         task = "frontend-web-v1-7"
         state_file = self.repo / ".hwf" / "tmp" / task / "STATE.md"

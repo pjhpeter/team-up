@@ -646,8 +646,8 @@ class Bridge:
             return
         private = self.is_private_chat(chat, msg)
         if not user:
-            self.reply(mid, random.choice(DENY_TEXTS), f"deny-{mid}",
-                       in_thread=(not private) or bool(msg.get("thread_id")))
+            # 白名单外的人不会有后续对话：本来就在话题里才留在话题内回，否则每次 @ 都会凭空开出一个话题
+            self.reply(mid, random.choice(DENY_TEXTS), f"deny-{mid}", in_thread=bool(msg.get("thread_id")))
             return
         self.recover_reply(msg)
         text = self.clean_text(msg)

@@ -521,6 +521,17 @@ class BridgeTest(unittest.TestCase):
         self.assertGreater(len(texts), 1)  # 不是固定一句
         self.assertEqual(self.w.writes, [])
 
+    def test_stranger_in_group_main_chat_is_refused_without_opening_topic(self) -> None:
+        # 群主聊天区里同事 @ 机器人：拒绝话术普通回复，不能凭空开出话题；本来就在话题里才留在话题内回
+        bot = [{"id": BOT}]
+        self.b.handle(msg("om_1", "在吗", sender="ou_other", chat="oc_g", chat_type="group", mentions=bot))
+        self.assertIn(self.w.replies[-1]["text"], FB.DENY_TEXTS)
+        self.assertFalse(self.w.replies[-1]["in_thread"])
+        self.b.handle(msg("om_2", "在吗", sender="ou_other", chat="oc_g", chat_type="group", mentions=bot,
+                          thread="omt_x", root="om_root"))
+        self.assertIn(self.w.replies[-1]["text"], FB.DENY_TEXTS)
+        self.assertTrue(self.w.replies[-1]["in_thread"])
+
     def test_group_model_unavailable_reports_each_unprocessed_message(self) -> None:
         bot = [{"id": BOT}]
         self.b.handle(msg("om_1", "你叫什么名字？", chat="oc_g", chat_type="group", mentions=bot))

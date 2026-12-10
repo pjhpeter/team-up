@@ -442,7 +442,7 @@ def prepare_agy_trusted_args(
     cwd: str,
     repo: Optional[Path] = None,
 ) -> list[str]:
-    """为 agy 注入会话级 trustedWorkspaces，避免新仓库或 worktree 卡在启动信任弹窗。"""
+    """为 agy 注入会话级 --settings（trustedWorkspaces 防信任弹窗 + queuedMessages=send-immediately 立即接收补充消息）。"""
     out = list(args)
     if kind != "agy":
         return out
@@ -457,13 +457,18 @@ def prepare_agy_trusted_args(
     ):
         if raw and raw not in candidates:
             candidates.append(raw)
+    settings: dict[str, Any] = {}
     if candidates:
-        out.extend(
-            [
-                "--settings",
-                json.dumps({"trustedWorkspaces": candidates}, ensure_ascii=False, separators=(",", ":")),
-            ]
-        )
+        settings["trustedWorkspaces"] = candidates
+    # 调度或用户中途发来补充消息时，agy 默认 queue 会等到整轮结束才读，白跑后续步骤浪费 token；
+    # 设为 send-immediately 让 agy 在当前步骤结束后立刻读入并调整方向。
+    settings["queuedMessages"] = "send-immediately"
+    out.extend(
+        [
+            "--settings",
+            json.dumps(settings, ensure_ascii=False, separators=(",", ":")),
+        ]
+    )
     return out
 
 

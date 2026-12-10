@@ -427,6 +427,7 @@ class ClaimTest(Case):
             self.assertIn("--settings", started_args)
             settings_val = json.loads(started_args[started_args.index("--settings") + 1])
             self.assertIn(os.path.realpath(self.dir), settings_val["trustedWorkspaces"])
+            self.assertEqual(settings_val["queuedMessages"], "send-immediately")
 
             # 同目录 --keep-session 时 running_args_match 命中已拼好 --settings 的命令行，直接复用
             out2 = self.run_claim(fake, "arch", keep_session=True)

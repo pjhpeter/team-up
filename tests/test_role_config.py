@@ -209,6 +209,15 @@ services: {}
             self.assertIn("--settings", trusted)
             settings_payload = json.loads(trusted[trusted.index("--settings") + 1])
             self.assertIn("/tmp/demo-repo", settings_payload["trustedWorkspaces"])
+            self.assertEqual(settings_payload["queuedMessages"], "send-immediately")
+
+            no_cwd = RC.prepare_agy_trusted_args("agy", p["arch"]["args"], "")
+            no_cwd_payload = json.loads(no_cwd[no_cwd.index("--settings") + 1])
+            self.assertEqual(no_cwd_payload, {"queuedMessages": "send-immediately"})
+
+            explicit = [*p["arch"]["args"], "--settings", '{"queuedMessages":"queue"}']
+            self.assertEqual(RC.prepare_agy_trusted_args("agy", explicit, "/tmp/demo-repo"), explicit)
+            self.assertEqual(RC.prepare_agy_trusted_args("codex", ["-m", "gpt-5.4"], "/tmp/demo-repo"), ["-m", "gpt-5.4"])
             self.assertEqual(
                 p["dev"],
                 {

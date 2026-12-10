@@ -65,7 +65,7 @@ flowchart LR
 | `test-first-evidence` | `dev` / `code-review` | `debug` 修 bug、不可逆高危核心切片及假单测定点反证的先红后绿留证与核验 |
 | `acceptance-test-cases` | 按需可选 | 复杂跨模块改造需要提前写测试矩阵时按需启用 |
 
-派活保持精简：单条 `hc send` 派活消息不超过 2500 字（较长背景或验收清单先写入 `.hwf/tmp/<任务标识>/dispatch-<角色>.md` 并传路径），只写本次独有的目标、范围、版本与交付位置。
+派活保持精简：单条 `hc send` 派活消息不超过 2500 字（较长背景或验收清单先写入 `.hwf/tmp/<任务标识>/dispatch-<角色>.md` 并传路径），只写本次独有的目标、范围、版本与交付位置。所有 `agy` 角色（调度者与 `arch` 等成员）启动时自动注入会话级 `--settings`（包含当前目录的 `trustedWorkspaces` 与 `queuedMessages: "send-immediately"`），中途收到调度或用户补充消息时会在当前步骤结束后立即读入，不再等到整轮结束白耗 token。
 
 ## 一个需求怎么交付（自由编排 + 四道交卷硬门槛）
 

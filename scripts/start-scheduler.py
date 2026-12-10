@@ -104,8 +104,7 @@ def resolve_scheduler_launch(
     )
     kind = str(compiled["kind"])
     launch_args = list(compiled["args"])
-    if repo:
-        launch_args = _RC.prepare_agy_trusted_args(kind, launch_args, repo, Path(repo))
+    launch_args = _RC.prepare_agy_trusted_args(kind, launch_args, repo or "", Path(repo) if repo else None)
     return kind, launch_args
 
 

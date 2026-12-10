@@ -291,6 +291,13 @@ class ResetAndStartSchedulerAgyTests(unittest.TestCase):
             self.assertIn("--settings", args)
             payload = json.loads(args[args.index("--settings") + 1])
             self.assertIn(str(repo), payload["trustedWorkspaces"])
+            self.assertEqual(payload["queuedMessages"], "send-immediately")
+
+            kind_no_repo, args_no_repo = START.resolve_scheduler_launch("", "", repo=None, hwf_home=HWF_ROOT)
+            self.assertEqual(kind_no_repo, "agy")
+            self.assertIn("--settings", args_no_repo)
+            payload_no_repo = json.loads(args_no_repo[args_no_repo.index("--settings") + 1])
+            self.assertEqual(payload_no_repo, {"queuedMessages": "send-immediately"})
 
     def test_start_scheduler_claims_pane_and_releases_claim_on_failure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -194,7 +194,7 @@ def override_model(args: Sequence[str], model: str) -> list[str]:
 
 
 def prepare_launch_args(kind: str, args: Sequence[str], cwd: str, repo: Optional[Path] = None) -> list[str]:
-    """按执行体补齐运行时启动参数（codex 补 --no-daemon，agy 注入 trustedWorkspaces）。"""
+    """按执行体补齐运行时启动参数（codex 补 --no-daemon，agy 注入 trustedWorkspaces 与 queuedMessages=send-immediately）。"""
     out = list(args)
     if kind == "codex" and "--no-daemon" not in out:
         out.insert(0, "--no-daemon")

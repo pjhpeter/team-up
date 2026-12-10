@@ -13,7 +13,7 @@
 状态 ~/.hwf/state/gitlab-inbox.json：已发起的 issue、每个发起 issue 已转交到的评论 id、已转交的评论 id。
 
 三类事件（只认 allowed_users 的操作；其他人的待办原样留着，不碰）：
-  1. 指派：白名单用户把带开关标签的 issue 指派给本账号 → start-scheduler.py --launch 开一个对话模式的调度者（按 ~/.hwf/PROTOCOL.md 第 0 节先只读轻读摸底、按需升级 arch），用户发 `/go` 或明确说开工才进入交付流程；`/go debug` 或单独的 debug、改bug、修bug、极简、minimal 模式指令进入 debug 流程：普通开发角色保留单测，develop 部署后自动化验收，再提交 release MR。
+  1. 指派：白名单用户把带开关标签的 issue 指派给本账号 → start-scheduler.py --launch 开一个对话模式的调度者（按 ~/.hwf/PROTOCOL.md 第 0 节先只读轻读摸底、按需升级 arch），用户发 `/go` 或明确说开工才进入交付流程（局部简单单进入极简短路径，免确认验收条件自动推进）；`/go debug` 或单独的 debug、改bug、修bug 进入 debug 短路径，`/go 极简` 或单独的 极简、极简模式、minimal 进入极简模式：均免等用户确认验收条件，直接自动推进开发、单测、develop 部署后独立自动化验收，再提交 release MR。
      issue 描述里可写 `/model <模型>`、`/thinking <强度>` 两行指定调度者参数。
      入口复用空闲调度者或新建一个，允许多个调度者并行，不必等在途交付结束。
      本账号自己指派（调度者拆出的子 issue）作者不在白名单，天然被忽略，不会重复发起。
@@ -142,9 +142,11 @@ QUIET, VERBOSE = "quiet", "verbose"
 NOTIFY_COMMANDS = {"/免打扰": QUIET, "/quiet": QUIET, "/详尽": VERBOSE, "/verbose": VERBOSE}
 NOTIFY_LABELS = {QUIET: ("免打扰", "之后私聊只在需要你决定、答复你问题和整项交付完成时发消息（步骤与过程记录留 GitLab）"),
                  VERBOSE: ("详尽", "之后每个小阶段都会发消息")}
-# `/go` 后的模式词或整条独立模式指令进入 debug 流程，见 ~/.hwf/PROTOCOL.md 门槛 2。
+# `/go` 后的模式词或整条独立模式指令直接进入免确认短路径，见 ~/.hwf/PROTOCOL.md 门槛 1–2。
 # 兼容两个词之间的空格，例如「debug 模式」「改 bug」「修 bug」「极简 模式」；普通正文交调度者判断。
-DEBUG_WORDS = frozenset({"debug", "debug模式", "改bug", "修bug", "极简", "极简模式", "minimal"})
+DEBUG_ONLY_WORDS = frozenset({"debug", "debug模式", "改bug", "修bug"})
+MINIMAL_WORDS = frozenset({"极简", "极简模式", "minimal"})
+DEBUG_WORDS = DEBUG_ONLY_WORDS | MINIMAL_WORDS
 # 发起 issue 的两种模式：对话 = 只读 + 评论答疑；交付 = 跑完整交付流程。指派后默认对话，/go 切到交付。
 CHAT, DELIVER = "chat", "deliver"
 CHAT_TAG = "【对话模式】"  # team-up 需求文本前缀，调度者据此只派人分析、不进入交付流程
@@ -1320,27 +1322,51 @@ class Inbox:
         """`/go [模式] [补充说明]`、独立模式指令或 Jev 高把握识别的自然开工指令：切到交付，必要时登记发起 issue。"""
         user = note["author"]["username"]
         words = self.words(note["body"])
-        if natural_flow in ("standard", "debug"):
-            debug = natural_flow == "debug"
+        if natural_flow in ("standard", "debug", "minimal"):
+            flow_mode = natural_flow
             rest = words
             extra = " ".join(words)
             trigger_label = "明确开工指令"
         else:
             rest = words[1:] if words[0].lower() in GO_COMMANDS else words
-            used = 2 if len(rest) >= 2 and "".join(rest[:2]).lower() in DEBUG_WORDS else int(bool(rest) and rest[0].lower() in DEBUG_WORDS)
-            debug = used > 0
+            if len(rest) >= 2 and "".join(rest[:2]).lower() in DEBUG_WORDS:
+                used = 2
+                mode_token = "".join(rest[:2]).lower()
+            elif rest and rest[0].lower() in DEBUG_WORDS:
+                used = 1
+                mode_token = rest[0].lower()
+            else:
+                used = 0
+                mode_token = ""
+            flow_mode = "minimal" if mode_token in MINIMAL_WORDS else ("debug" if used > 0 else "standard")
             extra = " ".join(rest[used:])
             trigger_label = "/go" if words[0].lower() in GO_COMMANDS else "独立模式指令"
         origin = self.state["origins"].get(url)
         if origin is not None and self.mode_of(url) == DELIVER:
-            forwarded = bool(rest) and self.deliver(repo, url, self.message(url, note, True), DELIVER) is not None
+            if flow_mode in ("debug", "minimal"):
+                mode_name = "极简模式" if flow_mode == "minimal" else "debug 模式"
+                mode_note = (
+                    f"\n[模式切换] 用户已显式切入{mode_name}："
+                    "按 ~/.hwf/PROTOCOL.md 免等用户确认验收条件，将验收清单与路径口径记入 STATE.md 后直接自动推进。"
+                )
+                forwarded = self.deliver(repo, url, self.message(url, note, True) + resumed + mode_note, DELIVER) is not None
+            else:
+                forwarded = bool(rest) and self.deliver(repo, url, self.message(url, note, True) + resumed, DELIVER) is not None
             self.comment(where, f"@{user} 这个 issue 已经在交付流程中了。" + ("补充说明已转给调度者。" if forwarded else ""))
             return True
-        flow = ("用户明确要求 debug 模式：按 ~/.hwf/PROTOCOL.md debug 短路径领取普通开发角色 dev/dev-fe/dev-be，"
-                "保留本地单元测试先红后绿留证；develop 部署后由独立 test 做真实自动化验收，通过后提交 MR 到 release-<根编号>。"
-                "免整项代码评审与 main 合并，按此流程"
-                if debug else
-                "按 ~/.hwf/PROTOCOL.md 进入自由交付（按门槛 1 轻读摸底分流、确认验收卡后推进）")
+        if flow_mode == "debug":
+            flow = ("用户明确要求 debug 模式：免等待用户确认验收条件与整项代码评审，直接自动推进——"
+                    "按 ~/.hwf/PROTOCOL.md debug 短路径领取普通开发角色 dev/dev-fe/dev-be，"
+                    "保留本地单元测试先红后绿留证；develop 部署后由独立 test 做真实自动化验收，"
+                    "通过后提交 MR 到 release-<根编号>（不自动合并 main），按此流程")
+        elif flow_mode == "minimal":
+            flow = ("用户明确要求极简模式：免等待用户确认验收条件与整项代码评审，直接把验收清单与路径口径记入 STATE.md 并自动推进——"
+                    "按 ~/.hwf/PROTOCOL.md 极简短路径领取普通开发角色 dev/dev-fe/dev-be，"
+                    "保留本地单元测试与 semantic-lint；develop 部署后由独立 test 做真实自动化验收，"
+                    "通过后提交 MR 到 release-<根编号>（不自动合并 main）；若动手发现超界或不可逆风险自动升级常规评审，按此流程")
+        else:
+            flow = ("按 ~/.hwf/PROTOCOL.md 进入自由交付（按门槛 1 轻读摸底分流："
+                    "局部简单单进入极简短路径，免等用户确认验收条件直接自动推进；常规/复杂单确认验收卡后推进）")
         go = (f"[GitLab 收件箱] 用户在 {url}#note_{note['id']} 发出 {trigger_label}：从对话模式切换到交付流程，"
               f"{flow}交付这个 issue（发起人 @{user}）。"
               + (f"\n用户补充：{extra}" if extra else ""))
@@ -1378,8 +1404,11 @@ class Inbox:
         self._promote_memo_issue(url, where)
         save_state(self.state)
         mode_hint = (
-            "（debug 模式：普通开发角色保留单测，develop 部署后自动化验收，通过后提交 release MR）"
-            if debug else ""
+            "（debug 模式：免确认验收条件，普通开发角色保留单测，develop 部署后自动化验收，通过后提交 release MR）"
+            if flow_mode == "debug"
+            else "（极简模式：免确认验收条件，自动推进开发与单测，develop 部署后自动化验收，通过后提交 release MR）"
+            if flow_mode == "minimal"
+            else ""
         )
         if resumed:
             stage_hint = self._resume_stage_hint(resumed)
@@ -1568,8 +1597,9 @@ class Inbox:
                     "flow": JC.Choice(
                         "If code changes are authorized, which workflow is requested?",
                         {
-                            "standard": "Normal feature or engineering delivery without mentioning debug/minimal mode.",
-                            "debug": "Explicitly mentions debug mode or minimal bug-fix mode.",
+                            "standard": "Normal feature or engineering delivery without explicitly requesting debug or minimal mode.",
+                            "debug": "Explicitly mentions debug mode or bug-fix fast-track mode.",
+                            "minimal": "Explicitly mentions minimal mode or fast-track delivery without confirmation (e.g. 极简/极简模式/minimal).",
                         },
                     ),
                 },
@@ -1586,7 +1616,12 @@ class Inbox:
                 )
                 return None
             flow, _, probs = res.choice("flow")
-            chosen = "debug" if flow == "debug" and probs.get("debug", 0.0) >= dbg_min else "standard"
+            if flow == "minimal" and probs.get("minimal", 0.0) >= dbg_min:
+                chosen = "minimal"
+            elif flow == "debug" and probs.get("debug", 0.0) >= dbg_min:
+                chosen = "debug"
+            else:
+                chosen = "standard"
             JG.record_gate_event(
                 "gate3_inbox_go",
                 f"go_{chosen}",

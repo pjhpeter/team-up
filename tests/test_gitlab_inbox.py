@@ -1021,6 +1021,32 @@ class InboxTests(unittest.TestCase):
         world = FakeWorld([], notes=[note(6) | {"body": "/go 这个不要走debug"}])
         make(world, state).poll()
         self.assertIn("按 ~/.hwf/PROTOCOL.md 进入自由交付", world.prompts[0])
+        self.assertIn("局部简单单进入极简短路径，免等用户确认验收条件直接自动推进", world.prompts[0])
+
+    def test_minimal_commands_skip_acceptance_confirmation_and_auto_advance(self) -> None:
+        for body in ("/go 极简", "极简模式", "minimal"):
+            with self.subTest(body=body):
+                state = self.origin_state()
+                state["origins"][URL]["mode"] = INBOX.CHAT
+                world = FakeWorld([], notes=[note(6, body=body)])
+                make(world, state).poll()
+                self.assertEqual(state["origins"][URL]["mode"], INBOX.DELIVER)
+                self.assertIn("用户明确要求极简模式", world.prompts[0])
+                self.assertIn("免等待用户确认验收条件与整项代码评审", world.prompts[0])
+                self.assertIn("自动推进", world.prompts[0])
+                self.assertIn("极简模式：免确认验收条件", " ".join(world.comments))
+
+    def test_minimal_mode_switch_when_already_in_delivery(self) -> None:
+        for body in ("极简模式", "/go 极简"):
+            with self.subTest(body=body):
+                state = self.origin_state()
+                state["origins"][URL]["mode"] = INBOX.DELIVER
+                world = FakeWorld([], notes=[note(6, body=body)])
+                make(world, state).poll()
+                self.assertEqual(len(world.prompts), 1)
+                self.assertIn("[模式切换] 用户已显式切入极简模式", world.prompts[0])
+                self.assertIn("免等用户确认验收条件", world.prompts[0])
+                self.assertIn("这个 issue 已经在交付流程中了", " ".join(world.comments))
 
     def test_go_without_live_scheduler_launches_delivery_not_chat(self) -> None:
         state = self.origin_state()
@@ -1961,7 +1987,12 @@ class FakeInboxJev:
         if self.fail:
             raise INBOX.JC.JevUnavailableError("offline")
         other = round(1.0 - self.flow_prob, 4)
-        probs = {"standard": self.flow_prob, "debug": other} if self.flow == "standard" else {"standard": other, "debug": self.flow_prob}
+        if self.flow == "standard":
+            probs = {"standard": self.flow_prob, "debug": other, "minimal": 0.0}
+        elif self.flow == "minimal":
+            probs = {"standard": other, "debug": 0.0, "minimal": self.flow_prob}
+        else:
+            probs = {"standard": other, "debug": self.flow_prob, "minimal": 0.0}
         return INBOX.JC.JevResult.from_payload({
             "model": "jev-1.14.0",
             "answers": {
@@ -2017,7 +2048,18 @@ class NaturalGoTest(unittest.TestCase):
         INBOX.Inbox(CONFIG, state, run=world, jev=jev).poll()
         self.assertEqual(state["origins"][URL]["mode"], INBOX.DELIVER)
         self.assertIn("用户明确要求 debug 模式", world.prompts[0])
+        self.assertIn("免等待用户确认验收条件", world.prompts[0])
         self.assertIn("用户补充：直接按 debug 模式把这个线上小 bug 修掉", world.prompts[0])
+
+    def test_natural_minimal_go_switches_to_minimal_flow(self) -> None:
+        state = self._chat_state()
+        world = FakeWorld([], notes=[note(5), note(6, body="按极简模式直接推进吧")])
+        jev = FakeInboxJev(go_prob=0.95, flow="minimal", flow_prob=0.92)
+        INBOX.Inbox(CONFIG, state, run=world, jev=jev).poll()
+        self.assertEqual(state["origins"][URL]["mode"], INBOX.DELIVER)
+        self.assertIn("用户明确要求极简模式", world.prompts[0])
+        self.assertIn("免等待用户确认验收条件", world.prompts[0])
+        self.assertIn("用户补充：按极简模式直接推进吧", world.prompts[0])
 
     def test_discussion_or_jev_unavailable_stays_in_chat_mode(self) -> None:
         for name, jev in (

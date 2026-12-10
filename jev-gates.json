@@ -49,7 +49,7 @@
       "min": 0.65,
       "max": 0.95,
       "protected": false,
-      "description": "关卡3：自然语言开工识别为 debug 模式的最低概率"
+      "description": "关卡3：自然语言开工识别为 debug/极简模式的最低概率"
     },
     "member_wait_stall_min": {
       "value": 0.8,

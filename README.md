@@ -2,7 +2,7 @@
 
 **这是什么**：一套运行在 **Herdr Desktop（`Herdr.app` + `herdr-core` / `hc`）** 上的多 AI Agent 团队交付系统，用「六条铁律红线 + 四道交卷硬门槛 + 角色资源菜单 + 脚本硬底座」把 GitLab 需求从摸底分析推进到真机验收与待上线 MR。
 
-每个 GitLab issue 占 1 个独立的调度者 Tab（默认 `agy` + `gemini-4-neon-medium`），领取的 `arch` / `dev` / `code-review` / `test` 等成员作为 `hc` **侧边栏子代理**折叠挂载在对应调度者下方；开头验收清单与结尾真机交付由你本人把关，中间的独立性、红线预检与防卡死全部由脚本与 Hook 自动兜底。本机目录 `~/.hwf` 即本仓库的工作副本。
+每个 GitLab issue 占 1 个独立的调度者 Tab（默认 `agy` + `gemini-4-neon-medium`），领取的 `arch` / `dev` / `code-review` / `test` 等成员作为 `hc` **侧边栏子代理**折叠挂载在对应调度者下方；常规/复杂需求的开头验收清单与全部需求的结尾真机交付由你本人把关，进入极简模式或 `debug` 模式后免等确认验收条件直接自动推进，中间的独立性、红线预检与防卡死全部由脚本与 Hook 自动兜底。本机目录 `~/.hwf` 即本仓库的工作副本。
 
 *(注：旧版终端 `herdr 0.9.5` + `hwf` 的最后一个稳定封版保留在 git tag `1.0.0`，当前 `main` 为 Herdr Desktop + `hc` 单轨架构。)*
 
@@ -62,7 +62,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 | `omp-extensions/` 与 `scripts/agy-scheduler-guard.py` | 调度者双工具硬守卫：`agy-scheduler-guard.py` 挂载至 `~/.gemini/config/hooks.json`（仅对 `delivery-scheduler-*` 生效），拦截手改 `INDEX.md`、直改业务代码/解冲突、裸发评论、裸等待、超 2500 字派活、终端弹框、内置子代理代干活与静默躺平；`omp-extensions/` 兼容 `omp` 调度者 |
 | `gitlab-inbox.config.json` / `jev-gates.json` / `proactive-rules.md` | 收件箱共用配置、Jev 五道决策关卡与红线清单（按 mtime 热加载）、GitLab 主动接活规则 |
 | `templates/project/` | `init-project.py` 写入目标业务仓库的配置与说明模板 |
-| `tests/` | 全量单元测试（812 项，CI 每次推送自动运行） |
+| `tests/` | 全量单元测试（849 项，CI 每次推送自动运行） |
 
 **本机私有文件（不入库）**：`state/`（运行状态与滚动日志）、`roles.local.yaml`（本机角色覆盖）、`herdr/config.local.yaml`、`gitlab-inbox.local.json`（项目路径与白名单覆盖）、`feishu-bridge.local.json`（飞书应用与用户映射）。
 

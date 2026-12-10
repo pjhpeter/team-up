@@ -1486,6 +1486,10 @@ class ContentGuardTests(Case):
     def test_tiny_mode_exemption_supports_natural_phrases_without_negative_false_positive(self) -> None:
         """M3 精准免审匹配：肯定表述放行，否定句（如不允许免评审/子单不因极简免审）与已升级回常规的声明绝不误豁免。"""
         self.assertTrue(TR._is_debug_or_tiny_exempt("- 交付路径：极简短路径（用户确认）"))
+        self.assertTrue(TR._is_debug_or_tiny_exempt("- 交付路径：极简短路径（摸底判简单局部，免确认自动推进）"))
+        self.assertTrue(TR._is_debug_or_tiny_exempt("- 交付路径：不需要用户再确认验收条件，直接走极简模式"))
+        self.assertTrue(TR._is_debug_or_tiny_exempt("- 交付路径：无需确认验收清单直接进极简短路径"))
+        self.assertTrue(TR._is_debug_or_tiny_exempt("- 交付路径：不用发验收卡直接走极简模式"))
         self.assertTrue(TR._is_debug_or_tiny_exempt("- 交付模式：简单单免审（已确认）"))
         self.assertTrue(TR._is_debug_or_tiny_exempt("- 验收卡口径：免代码评审，保留独立真机验收"))
         self.assertTrue(TR._is_debug_or_tiny_exempt("- 当前模式：debug 模式", allow_tiny=False))
@@ -1494,6 +1498,9 @@ class ContentGuardTests(Case):
         self.assertFalse(TR._is_debug_or_tiny_exempt("- 拆单约束：子单绝不因「极简」免审"))
         self.assertFalse(TR._is_debug_or_tiny_exempt("- 本项目不允许免评审，所有改动必须经独立 code-review"))
         self.assertFalse(TR._is_debug_or_tiny_exempt("- 风险高，非极简短路径，严禁免代码评审"))
+        self.assertFalse(TR._is_debug_or_tiny_exempt("- 不要直接走极简模式"))
+        self.assertFalse(TR._is_debug_or_tiny_exempt("- 禁止走极简短路径"))
+        self.assertFalse(TR._is_debug_or_tiny_exempt("- 无需确认验收卡，但不走极简模式"))
         # 中途从极简升级回常规后，旧的极简记录不再豁免
         self.assertFalse(
             TR._is_debug_or_tiny_exempt(

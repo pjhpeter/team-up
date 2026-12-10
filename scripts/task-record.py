@@ -780,9 +780,16 @@ _EXEMPT_NEG_SUFFIX_RE = re.compile(r"^\s*[」』\"'`）)]?\s*(?:不适用|无效
 _UPGRADED_TO_STANDARD_RE = re.compile(r"(?:已?升级为?常规(?:交付|路径|流程)|已?改走常规(?:交付|路径)|已?切换?为?常规(?:交付|路径))")
 
 
+# 剥离「无需/不用确认验收条件」类免确认子句，避免误把前面的「无需/不用」当成对后文「极简模式」的否定
+_NO_CONFIRM_CLAUSE_RE = re.compile(
+    r"(?:不|无需|不用|免|未)(?:再)?(?:需要?|用|必|要)?(?:等(?:待)?(?:用户)?|发)?(?:用户)?(?:再)?(?:确认|审批|验收卡|验收条件|验收清单)(?:验收(?:卡|条件|清单))?"
+)
+
+
 def _line_has_positive_match(line: str, pattern: re.Pattern[str]) -> bool:
     for m in pattern.finditer(line):
-        prefix = line[max(0, m.start() - 20):m.start()]
+        clean_before = _NO_CONFIRM_CLAUSE_RE.sub(" ", line[:m.start()])
+        prefix = clean_before[-20:]
         suffix = line[m.end():m.end() + 12]
         if _EXEMPT_NEG_PREFIX_RE.search(prefix):
             continue

@@ -4248,6 +4248,107 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         assert merged is not None
         self.assertEqual(merged["ignored_actors"], ["bot-a", "bot-b"])
 
+    def test_poll_isolates_poll_user_items_on_jitter_but_skips_on_server_overload(self) -> None:
+        """前面多项目轮询遇到 TLS/DNS 抖动时仍要补扫本人待办并落盘，但服务端 429/5xx 过载时不继续补发请求。"""
+        user_todo = {
+            "id": 951,
+            "action_name": "assigned",
+            "target_url": "https://git.example/frontend/app/-/work_items/42",
+            "project": {"path_with_namespace": "frontend/app"},
+            "author": {"username": "service-bot"},
+            "body": "新登记需求待处理",
+            "target": {
+                "iid": 42,
+                "project_id": 10,
+                "state": "opened",
+                "title": "新登记需求待处理",
+                "web_url": "https://git.example/frontend/app/-/work_items/42",
+            },
+        }
+        repo_dir = self.tmp / "app-iso"
+        repo_dir.mkdir()
+        cfg = {
+            "host": "git.example",
+            "allowed_users": ["owner"],
+            "label": "herdr-auto",
+            "projects": {"frontend/app": str(repo_dir)},
+            "dynamic_projects": True,
+            "code_root": str(self.tmp),
+            "local_config_path": str(self.tmp / "local_iso.json"),
+            "user_token": "tok-user",
+        }
+
+        def make_inbox(state: dict[str, Any], run_fn: Any) -> Any:
+            inbox = INBOX.Inbox(cfg, state, run=run_fn, jev=None)
+            inbox.me = "agent"
+            inbox.me_id = 71
+            inbox.sleep = lambda _s: None  # type: ignore[method-assign]
+            inbox.now = lambda: 2000.0  # type: ignore[method-assign]
+            inbox.notify_protocol_change = lambda: None  # type: ignore[method-assign]
+            inbox.track_reopened = lambda: None  # type: ignore[method-assign]
+            inbox.orchestrate_split_plans = lambda: None  # type: ignore[method-assign]
+            inbox.poll_followed = lambda _shared=None: None  # type: ignore[method-assign]
+            inbox.prune_closed_watched = lambda _now: []  # type: ignore[method-assign]
+            inbox.reap_idle_schedulers = lambda: None  # type: ignore[method-assign]
+            inbox.rotate_oversized_idle_schedulers = lambda: None  # type: ignore[method-assign]
+            inbox.auto_clear_long_schedulers = lambda: None  # type: ignore[method-assign]
+            inbox.maybe_clean_tmp = lambda _now: None  # type: ignore[method-assign]
+            return inbox
+
+        # 1. poll_origins 报 TLS 超时：poll_user_items 仍补扫并登记 #42，随后如实抛出原超时错给外层退避
+        def run_for_user(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["glab", "api"]:
+                path = cmd[-1]
+                env = kw.get("env") or {}
+                if path == "projects/frontend%2Fapp":
+                    return subprocess.CompletedProcess(
+                        cmd, 0, json.dumps({"id": 10, "path_with_namespace": "frontend/app", "archived": False}), ""
+                    )
+                if path.startswith("todos?") and env.get("GITLAB_TOKEN") == "tok-user":
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps([user_todo]), "")
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        state_jitter: dict[str, Any] = {
+            "user_todo_watermark": 949,
+            "user_assigned_since": "2026-12-10T14:25:29Z",
+            "user_assigned_checked_at": 1990.0,
+        }
+        inbox_jitter = make_inbox(state_jitter, run_for_user)
+        inbox_jitter.poll_origins = lambda: (_ for _ in ()).throw(  # type: ignore[method-assign]
+            INBOX.InboxError("glab api GET projects/10/issues failed: net/http: TLS handshake timeout")
+        )
+        with self.assertRaisesRegex(INBOX.InboxError, "TLS handshake timeout"):
+            inbox_jitter.poll()
+        self.assertEqual(state_jitter["user_todo_watermark"], 951)
+        self.assertIn("https://git.example/frontend/app/-/issues/42", state_jitter["watched_issues"])
+        self.assertEqual(
+            state_jitter["watched_issues"]["https://git.example/frontend/app/-/issues/42"]["event_key"],
+            "user-todo:951",
+        )
+
+        # 2. poll_origins 报服务端 429 过载：跳过 poll_user_items 不继续加压，直接抛出过载错
+        called_user_poll: list[bool] = []
+        state_overload: dict[str, Any] = {"user_todo_watermark": 949}
+        inbox_overload = make_inbox(state_overload, run_for_user)
+        inbox_overload.poll_origins = lambda: (_ for _ in ()).throw(  # type: ignore[method-assign]
+            INBOX.InboxError("glab api GET projects/10/issues failed: HTTP 429 Too Many Requests")
+        )
+        inbox_overload.poll_user_items = lambda: called_user_poll.append(True)  # type: ignore[method-assign]
+        with self.assertRaisesRegex(INBOX.InboxError, "HTTP 429"):
+            inbox_overload.poll()
+        self.assertEqual(called_user_poll, [])
+
+        # 3. 前面步骤正常、仅 poll_user_items 报瞬时网络错：原样抛出给外层退避
+        state_user_err: dict[str, Any] = {"user_todo_watermark": 949}
+        inbox_user_err = make_inbox(state_user_err, run_for_user)
+        inbox_user_err.poll_origins = lambda: {}  # type: ignore[method-assign]
+        inbox_user_err.poll_user_items = lambda: (_ for _ in ()).throw(  # type: ignore[method-assign]
+            INBOX.InboxError("glab api GET todos failed: net/http: TLS handshake timeout")
+        )
+        with self.assertRaisesRegex(INBOX.InboxError, "TLS handshake timeout"):
+            inbox_user_err.poll()
+
 
 
 

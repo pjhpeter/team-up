@@ -43,6 +43,11 @@ def is_transient_network_error(error: BaseException | str) -> bool:
     return transient_error_kind(error) is not None
 
 
+def is_server_overload_error(error: BaseException | str) -> bool:
+    """判断错误是否属于服务端限流或 5xx 过载，这类错误不应在轮询内短重试或补发请求。"""
+    return transient_error_kind(error) in ("rate-limit", "server-500", "gateway-5xx")
+
+
 def is_pre_connect_network_error(error: BaseException | str) -> bool:
     """判断错误是否发生在请求送达服务端之前（DNS 解析、TCP 建连、TLS 握手），非幂等写接口也可安全短重试。"""
     kind = transient_error_kind(error)

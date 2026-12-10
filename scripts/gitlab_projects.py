@@ -25,7 +25,9 @@ ISSUE_PATH_RE = re.compile(r"^/(.+)/-/(?:issues|work_items)/([1-9]\d*)/?$")
 ISSUE_URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>()\[\]\"'，。；！？、]+?/-/(?:issues|work_items)/[1-9]\d*(?![0-9])")
 PROJECT_CACHE_TTL_S = 3600.0
 GITLAB_RETRY_DELAYS_S: tuple[float, ...] = (3.0, 8.0, 15.0)
+POLLING_GET_RETRY_DELAYS_S: tuple[float, ...] = (2.0,)
 _IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "PUT", "DELETE"})
+_POLLING_RETRYABLE_ERROR_KINDS = frozenset({"conn-reset", "eof"})
 _GITLAB_NOT_FOUND_RE = re.compile(
     r"\bHTTP\s*404\b|\b404\s+(?:issue\s+|project\s+|merge request\s+)?not\s+found\b",
     re.I,
@@ -46,6 +48,17 @@ def is_retryable_gitlab_error(method: str, error: BaseException | str) -> bool:
     return False
 
 
+def is_polling_retryable_gitlab_error(method: str, error: BaseException | str) -> bool:
+    """常驻轮询 GET 只短重试连接层抖动（DNS/TLS/建连、对端断连、EOF），429/5xx 与进程超时交给外层退避。"""
+    if method.upper() != "GET" or isinstance(error, subprocess.TimeoutExpired):
+        return False
+    if PB.is_server_overload_error(error):
+        return False
+    if PB.is_pre_connect_network_error(error):
+        return True
+    return PB.transient_error_kind(error) in _POLLING_RETRYABLE_ERROR_KINDS
+
+
 def _decode_proc_error(result: subprocess.CompletedProcess[Any]) -> str:
     raw = result.stderr if result.stderr else result.stdout
     if isinstance(raw, bytes):
@@ -63,6 +76,7 @@ def run_glab_api(
     cwd: Optional[str | Path] = None,
     text: bool = True,
     retry_delays: Sequence[float] = GITLAB_RETRY_DELAYS_S,
+    polling_retry_delays: Sequence[float] = POLLING_GET_RETRY_DELAYS_S,
     sleep_fn: Callable[[float], None] = time.sleep,
     polling: bool = False,
     log_fn: Optional[Callable[[str], None]] = None,
@@ -76,14 +90,16 @@ def run_glab_api(
         kw["env"] = dict(env)
     if cwd is not None:
         kw["cwd"] = str(cwd)
-    # 常驻读取交给外层退避，写入和关键读取沿用原来的重试。
-    delays = () if polling and method.upper() == "GET" else tuple(retry_delays)
+    polling_get = polling and method.upper() == "GET"
+    # 常驻轮询 GET 允许 1 次短重试吸收偶发连接抖动（DNS/TLS/EOF），429/5xx 与进程超时仍交给外层退避。
+    delays = (tuple(polling_retry_delays) if retry_delays else ()) if polling_get else tuple(retry_delays)
+    can_retry = is_polling_retryable_gitlab_error if polling_get else is_retryable_gitlab_error
     max_attempts = len(delays) + 1
     for attempt in range(1, max_attempts + 1):
         try:
             result = run(cmd, **kw)
         except subprocess.TimeoutExpired as exc:
-            if attempt >= max_attempts or not is_retryable_gitlab_error(method, exc):
+            if attempt >= max_attempts or not can_retry(method, exc):
                 raise
             delay = delays[attempt - 1]
             if log_fn:
@@ -95,7 +111,7 @@ def run_glab_api(
         if result.returncode == 0:
             return result
         detail = _decode_proc_error(result)
-        if attempt >= max_attempts or not is_retryable_gitlab_error(method, detail):
+        if attempt >= max_attempts or not can_retry(method, detail):
             return result
         delay = delays[attempt - 1]
         kind = PB.transient_error_kind(detail) or "network"

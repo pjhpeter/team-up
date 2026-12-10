@@ -137,7 +137,7 @@ class GitLabProjectsTest(unittest.TestCase):
             self.assertEqual(persisted["team-b/service"], str(code_root / "team-b-service"))
 
     def test_polling_calls_glab_once_and_leaves_500_429_502_to_outer_backoff(self) -> None:
-        for failure in ("HTTP 500", "HTTP 429", "Too Many Requests", "HTTP 502", "TLS handshake timeout"):
+        for failure in ("HTTP 500", "HTTP 429", "Too Many Requests", "HTTP 502", "HTTP 503", "HTTP 504"):
             with self.subTest(failure=failure):
                 calls, delays = [], []
 
@@ -151,6 +151,7 @@ class GitLabProjectsTest(unittest.TestCase):
                 self.assertEqual(len(calls), 1)
                 self.assertEqual(delays, [])
                 self.assertTrue(GP.PB.is_transient_network_error(result.stderr))
+                self.assertTrue(GP.PB.is_server_overload_error(result.stderr))
                 tracker = GP.PB.PollFailureTracker()
                 waits = []
                 for _ in range(3):
@@ -158,6 +159,66 @@ class GitLabProjectsTest(unittest.TestCase):
                     waits.append(GP.PB.compute_step_backoff(30, tracker.consecutive_failures))
                 self.assertEqual(waits, [30, 60, 180])
                 self.assertIsNotNone(tracker.record_success())
+
+        # 进程超时已耗满单次窗口，轮询读取不再叠加重试，直接交给外层退避
+        timeout_calls, timeout_delays = [], []
+
+        def run_timeout(cmd, **kwargs):
+            timeout_calls.append(cmd)
+            raise subprocess.TimeoutExpired(cmd, 30)
+
+        with self.assertRaises(subprocess.TimeoutExpired):
+            GP.run_glab_api(["glab", "api", "todos"], run=run_timeout,
+                            sleep_fn=timeout_delays.append, polling=True)
+        self.assertEqual(len(timeout_calls), 1)
+        self.assertEqual(timeout_delays, [])
+
+    def test_polling_retries_once_on_connection_jitter_and_recovers(self) -> None:
+        jitter_errors = (
+            "net/http: TLS handshake timeout",
+            "dial tcp: lookup git.example.com: i/o timeout",
+            "unexpected EOF",
+            "read tcp: connection reset by peer",
+        )
+        for failure in jitter_errors:
+            with self.subTest(mode="recover", failure=failure):
+                calls, delays, logs = [], [], []
+
+                def run_recover(cmd, **kwargs):
+                    calls.append(cmd)
+                    if len(calls) == 1:
+                        return subprocess.CompletedProcess(cmd, 1, "", failure)
+                    return subprocess.CompletedProcess(cmd, 0, "[]", "")
+
+                result = GP.run_glab_api(
+                    ["glab", "api", "todos"],
+                    run=run_recover,
+                    sleep_fn=delays.append,
+                    log_fn=logs.append,
+                    polling=True,
+                )
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(delays, [2.0])
+                self.assertEqual(len(logs), 1)
+
+            with self.subTest(mode="persist", failure=failure):
+                calls, delays = [], []
+
+                def run_persist(cmd, **kwargs):
+                    calls.append(cmd)
+                    return subprocess.CompletedProcess(cmd, 1, "", failure)
+
+                result = GP.run_glab_api(
+                    ["glab", "api", "todos"],
+                    run=run_persist,
+                    sleep_fn=delays.append,
+                    polling=True,
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(delays, [2.0])
+                self.assertFalse(GP.PB.is_server_overload_error(result.stderr))
 
     def test_run_glab_api_retries_transient_errors_and_guards_post_idempotency(self) -> None:
         sleeps: list[float] = []

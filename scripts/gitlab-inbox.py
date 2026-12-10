@@ -3551,33 +3551,46 @@ class Inbox:
             if isinstance(user_info.get("id"), int):
                 self.me_id = user_info["id"]
         self.notify_protocol_change()
-        # 先接回重开的发起 issue：同一轮里的 @ 待办（如 `/new @本账号`）才会按发起 issue 处理。
-        self.track_reopened()
-        todos = self.poll_api("todos?state=pending&type=Issue&per_page=100")
-        for todo in todos:
-            author = todo.get("author") if isinstance(todo.get("author"), Mapping) else {}
-            actor = str(author.get("username") or "")
-            project = todo["project"]["path_with_namespace"]
-            if self.is_ignored_actor(author):
-                continue  # 跳过自动化机器人触发的待办，避免被动登记单误拉调度。
-            if self.dynamic_projects:
-                # 全项目模式：任何非机器人同事指派/@机器人都允许自动拉起只读分析，但权限敏感指令仍在 handle_note 限制仅本人。
-                relevant = actor != self.me and self.is_project_allowed(project)
-            else:
-                relevant = actor in self.allowed and project in self.projects
-            if not relevant:
-                continue  # 非范围项目或自指派：不处理也不标记，留给人看。
-            action = todo["action_name"]
-            if (todo.get("target") or {}).get("state") == "opened":
-                self.restore_reopened_origin(GP.canon_issue_url(todo["target_url"]))
-            if action == "assigned":
-                self.handle_assignment(todo)
-            elif action in ("mentioned", "directly_addressed"):
-                self.handle_mention(todo)
-        shared = self.poll_origins()
-        self.orchestrate_split_plans()
-        self.poll_followed(shared)
-        self.poll_user_items()
+        first_error: Exception | None = None
+        try:
+            # 先接回重开的发起 issue：同一轮里的 @ 待办（如 `/new @本账号`）才会按发起 issue 处理。
+            self.track_reopened()
+            todos = self.poll_api("todos?state=pending&type=Issue&per_page=100")
+            for todo in todos:
+                author = todo.get("author") if isinstance(todo.get("author"), Mapping) else {}
+                actor = str(author.get("username") or "")
+                project = todo["project"]["path_with_namespace"]
+                if self.is_ignored_actor(author):
+                    continue  # 跳过自动化机器人触发的待办，避免被动登记单误拉调度。
+                if self.dynamic_projects:
+                    # 全项目模式：任何非机器人同事指派/@机器人都允许自动拉起只读分析，但权限敏感指令仍在 handle_note 限制仅本人。
+                    relevant = actor != self.me and self.is_project_allowed(project)
+                else:
+                    relevant = actor in self.allowed and project in self.projects
+                if not relevant:
+                    continue  # 非范围项目或自指派：不处理也不标记，留给人看。
+                action = todo["action_name"]
+                if (todo.get("target") or {}).get("state") == "opened":
+                    self.restore_reopened_origin(GP.canon_issue_url(todo["target_url"]))
+                if action == "assigned":
+                    self.handle_assignment(todo)
+                elif action in ("mentioned", "directly_addressed"):
+                    self.handle_mention(todo)
+            shared = self.poll_origins()
+            self.orchestrate_split_plans()
+            self.poll_followed(shared)
+        except (InboxError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+            first_error = exc
+        # 本人待办与指派单扫描不依赖前面的多项目查询结果：偶发网络抖动或单项目失败时仍补扫登记，
+        # 避免新登记待处理单被连带跳过；仅在服务端 429/5xx 过载时跳过，避免继续加压。
+        if first_error is None or not PB.is_server_overload_error(first_error):
+            try:
+                self.poll_user_items()
+            except (InboxError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
         self.prune_closed_watched(time.time())
         self.reap_idle_schedulers()
         # 默认不留空闲调度者（keep=0）时，启动宽限期内暂缓轮转，避免马上要关闭的空闲 tab 被白白 /clear。

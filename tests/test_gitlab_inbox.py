@@ -4161,6 +4161,94 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         self.assertNotIn(deleted_url, state["watched_issues"])
         self.assertNotIn(deleted_url, state["subtasks"])
 
+    def test_poll_ignores_bot_and_configured_ignored_actors_in_dynamic_mode(self) -> None:
+        launched: list[str] = []
+        todos_payload = [
+            {
+                "id": 901,
+                "action_name": "mentioned",
+                "target_url": "https://git.example/frontend/design-spec/-/issues/4",
+                "project": {"path_with_namespace": "frontend/design-spec"},
+                "author": {"username": "ci-helper", "bot": False},
+                "target": {"iid": 4, "project_id": 204, "state": "opened", "title": "[例外] 自动登记", "description": "提出人：@agent"},
+            },
+            {
+                "id": 902,
+                "action_name": "mentioned",
+                "target_url": "https://git.example/frontend/design-spec/-/issues/5",
+                "project": {"path_with_namespace": "frontend/design-spec"},
+                "author": {"username": "project_204_bot", "bot": True},
+                "target": {"iid": 5, "project_id": 204, "state": "opened", "title": "bot 自动建单", "description": "提及 @agent"},
+            },
+            {
+                "id": 903,
+                "action_name": "mentioned",
+                "target_url": "https://git.example/frontend/design-spec/-/issues/6",
+                "project": {"path_with_namespace": "frontend/design-spec"},
+                "author": {"username": "colleague", "bot": False},
+                "target": {"iid": 6, "project_id": 204, "state": "opened", "title": "真人同事提需求", "description": "@agent 帮我看下"},
+            },
+        ]
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["glab", "api"]:
+                path = cmd[-1]
+                if path == "user":
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"username": "agent", "id": 71}), "")
+                if path == "projects/frontend%2Fdesign-spec":
+                    return subprocess.CompletedProcess(
+                        cmd, 0, json.dumps({"id": 204, "path_with_namespace": "frontend/design-spec", "archived": False}), ""
+                    )
+                if path.startswith("todos?"):
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(todos_payload), "")
+                if "/notes?" in path:
+                    return subprocess.CompletedProcess(cmd, 0, "[]", "")
+                if path.endswith("/mark_as_done"):
+                    return subprocess.CompletedProcess(cmd, 0, "{}", "")
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        repo_dir = self.tmp / "design-spec"
+        repo_dir.mkdir()
+        cfg = {
+            "host": "git.example",
+            "allowed_users": ["owner"],
+            "ignored_actors": ["CI-Helper"],
+            "label": "herdr-auto",
+            "projects": {"frontend/design-spec": str(repo_dir)},
+            "dynamic_projects": True,
+            "code_root": str(self.tmp),
+            "local_config_path": str(self.tmp / "local.json"),
+        }
+        state: dict[str, Any] = {}
+        inbox = INBOX.Inbox(cfg, state, run=fake_run, jev=None)
+        inbox.notify_protocol_change = lambda: None  # type: ignore[method-assign]
+        inbox.track_reopened = lambda: None  # type: ignore[method-assign]
+        inbox.poll_origins = lambda: {}  # type: ignore[method-assign]
+        inbox.orchestrate_split_plans = lambda: None  # type: ignore[method-assign]
+        inbox.poll_followed = lambda _shared=None: None  # type: ignore[method-assign]
+        inbox.poll_user_items = lambda: None  # type: ignore[method-assign]
+        inbox.prune_closed_watched = lambda _now: []  # type: ignore[method-assign]
+        inbox.reap_idle_schedulers = lambda: None  # type: ignore[method-assign]
+        inbox.rotate_oversized_idle_schedulers = lambda: None  # type: ignore[method-assign]
+        inbox.auto_clear_long_schedulers = lambda: None  # type: ignore[method-assign]
+        inbox.maybe_clean_tmp = lambda _now: None  # type: ignore[method-assign]
+        inbox.launch = lambda _repo, _task, url, _origin: (launched.append(url) or True)  # type: ignore[method-assign]
+
+        inbox.poll()
+        self.assertEqual(launched, ["https://git.example/frontend/design-spec/-/issues/6"])
+        self.assertEqual(list(state["origins"]), ["https://git.example/frontend/design-spec/-/issues/6"])
+
+        # load_config 合并 shared 与 local 中的 ignored_actors 并集
+        shared_p = self.tmp / "shared.json"
+        local_p = self.tmp / "local_merge.json"
+        shared_p.write_text(json.dumps({"host": "git.example", "allowed_users": ["owner"], "ignored_actors": ["bot-a"]}))
+        local_p.write_text(json.dumps({"projects": {}, "ignored_actors": ["bot-b", "bot-a"]}))
+        merged = INBOX.load_config(shared_p, local_p)
+        assert merged is not None
+        self.assertEqual(merged["ignored_actors"], ["bot-a", "bot-b"])
+
+
 
 
 

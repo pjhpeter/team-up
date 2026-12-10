@@ -287,6 +287,9 @@ class Inbox:
                  *, jev: Optional[JC.JevClient] = None):
         self.host: str = config["host"]
         self.allowed = set(config["allowed_users"])
+        self.ignored_actors: set[str] = {
+            str(u).strip().lower() for u in (config.get("ignored_actors") or []) if str(u).strip()
+        }
         self.label: str = config.get("label", "herdr-auto")
         self.projects: dict[str, str] = dict(config.get("projects") or {})
         self.dynamic_projects: bool = (
@@ -335,6 +338,15 @@ class Inbox:
         self.jev = jev if jev is not None else JC.JevClient(
             config.get("typesafe") if "typesafe" in config else None
         )
+
+    def is_ignored_actor(self, author: Mapping[str, Any] | None) -> bool:
+        """跳过其他自动化机器人发起的待办（GitLab 原生 bot 或配置的 ignored_actors），防止被动登记单误拉调度。"""
+        if not isinstance(author, Mapping):
+            return False
+        if bool(author.get("bot")):
+            return True
+        username = str(author.get("username") or "").strip().lower()
+        return bool(username and username in self.ignored_actors)
 
     # ---- 外部命令 ----
 
@@ -3543,8 +3555,11 @@ class Inbox:
         self.track_reopened()
         todos = self.poll_api("todos?state=pending&type=Issue&per_page=100")
         for todo in todos:
-            actor = todo["author"]["username"]
+            author = todo.get("author") if isinstance(todo.get("author"), Mapping) else {}
+            actor = str(author.get("username") or "")
             project = todo["project"]["path_with_namespace"]
+            if self.is_ignored_actor(author):
+                continue  # 跳过自动化机器人触发的待办，避免被动登记单误拉调度。
             if self.dynamic_projects:
                 # 全项目模式：任何非机器人同事指派/@机器人都允许自动拉起只读分析，但权限敏感指令仍在 handle_note 限制仅本人。
                 relevant = actor != self.me and self.is_project_allowed(project)
@@ -3664,6 +3679,16 @@ def load_config(shared_path: Path = CONFIG_PATH, local_path: Path = LOCAL_CONFIG
     local = load_json(local_path, {})
     paths = dict(local.get("projects", {}))
     merged = {**shared, **{k: v for k, v in local.items() if k != "projects"}}
+    if "ignored_actors" in shared or "ignored_actors" in local:
+        merged["ignored_actors"] = sorted(
+            {
+                str(u).strip()
+                for src in (shared.get("ignored_actors") or [], local.get("ignored_actors") or [])
+                if isinstance(src, list)
+                for u in src
+                if str(u).strip()
+            }
+        )
     merged["local_projects"] = dict(paths)
     if "projects" not in shared or shared.get("projects") in (None, []):
         merged["dynamic_projects"] = True

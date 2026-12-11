@@ -454,6 +454,20 @@ class OwnerTests(CleanRepo):
         ]
         self.assertEqual(self.owner(574, agents), {"task": "frontend-web-v1-500", "pane": "w18:p2"})
 
+    def test_bare_issue_iid_and_same_issue_task_matching(self) -> None:
+        self.assertEqual(DISCOVERY.bare_issue_iid("637"), "637")
+        self.assertEqual(DISCOVERY.bare_issue_iid("#637"), "637")
+        self.assertEqual(DISCOVERY.bare_issue_iid("issue-637"), "637")
+        self.assertEqual(DISCOVERY.bare_issue_iid("ISSUE-637"), "637")
+        self.assertIsNone(DISCOVERY.bare_issue_iid("frontend-web-v1-637"))
+        self.assertIsNone(DISCOVERY.bare_issue_iid("req-20261211-abc"))
+        self.assertTrue(DISCOVERY.is_same_issue_task("frontend-web-v1-637", "frontend-web-v1-637"))
+        self.assertTrue(DISCOVERY.is_same_issue_task("637", "frontend-web-v1-637"))
+        self.assertTrue(DISCOVERY.is_same_issue_task("issue-637", "frontend-web-v1-637"))
+        self.assertFalse(DISCOVERY.is_same_issue_task("309", "frontend-web-v1-637"))
+        self.assertFalse(DISCOVERY.is_same_issue_task("frontend-web-v1-309", "frontend-web-v1-637"))
+        self.assertFalse(DISCOVERY.is_same_issue_task("37", "frontend-web-v1-637"))
+
 class FailClosedTests(CleanRepo):
     def assert_failed(self, rc: int, out: str) -> None:
         self.assertEqual(rc, 1)

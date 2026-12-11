@@ -755,6 +755,25 @@ class WrapupTest(Case):
         self.assertEqual(code3, 0, out3)
         self.assertNotIn("w1:pS", json.loads(claims_file.read_text(encoding="utf-8")))
 
+    def test_resolve_task_id_maps_bare_id_to_canonical_and_preserves_legacy_row(self) -> None:
+        index_path = Path(self.repo, ".hwf/tmp/INDEX.md")
+        issue_637 = "https://git.example.com/frontend/web-v1/-/issues/637"
+        index_path.write_text(
+            INDEX + f"| `frontend-web-v1-637` | 子单 | `{SCHED}` / `w1:pS` | in-progress |\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(WR.resolve_task_id(self.repo, "637", issue_637), "frontend-web-v1-637")
+        self.assertEqual(WR.resolve_task_id(self.repo, "#637", issue_637), "frontend-web-v1-637")
+        self.assertEqual(WR.resolve_task_id(self.repo, "issue-637", issue_637), "frontend-web-v1-637")
+        # 编号与 issue URL 不匹配时不胡乱映射
+        self.assertEqual(WR.resolve_task_id(self.repo, "638", issue_637), "638")
+        # 若 INDEX 本身已有历史纯数字行，优先保留原行
+        index_path.write_text(
+            INDEX + f"| `637` | 历史纯数字子单 | `{SCHED}` / `w1:pS` | in-progress |\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(WR.resolve_task_id(self.repo, "637", issue_637), "637")
+
 
 if __name__ == "__main__":
     unittest.main()

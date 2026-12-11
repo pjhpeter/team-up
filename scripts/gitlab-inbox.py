@@ -1230,7 +1230,13 @@ class Inbox:
         """
         task, pane = self.owner(repo, url)
         expected_task = self._expected_task_id(url)
-        borrowed_owner = bool(task and expected_task and task != expected_task)
+        same_task_fn = getattr(find_scheduler_module(), "is_same_issue_task", None)
+        same_task = (
+            bool(same_task_fn(task, expected_task))
+            if (task and expected_task and callable(same_task_fn))
+            else (task == expected_task)
+        )
+        borrowed_owner = bool(task and expected_task and not same_task)
         if borrowed_owner and url in self.state["origins"]:
             task, pane = None, None
             borrowed_owner = False
@@ -3192,9 +3198,11 @@ class Inbox:
                 f"release-check），开 release-{child_iid} → {main_branch} MR 并用 --kind delivery-done 交卷。"
             )
 
+        child_task = default_task_id({"project": parent_origin.get("project"), "iid": child_iid}) or f"{child_iid}"
         return (
             f"[子任务自动派单] 源 issue：{child_url}（父单 {parent_url} #{parent_iid} 的第 {step_idx} 号子单，"
             f"父单已获用户批准：{plan.get('approved_by')}，免重复走门槛 1 验收卡确认，直接进入开发交付）。\n"
+            f"任务标识：{child_task}（登记 INDEX.md、STATE.md 与收尾时 --task 固定传此值）\n"
             f"子单目标：{step.get('title')}\n"
             f"可写文件边界：{files}\n"
             f"验收条目：{acc}\n"

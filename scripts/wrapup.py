@@ -153,6 +153,19 @@ def current_scheduler(explicit: Optional[str]) -> str:
     return name
 
 
+def resolve_task_id(repo: str, task: str, issue_url: str) -> str:
+    """优先保留 INDEX 已有行（兼容历史裸编号）；未命中且为裸编号时按 issue URL 映射到规范标识。"""
+    rows = _FS.read_index(repo)
+    if any(row.task == task for row in rows):
+        return task
+    iid = _FS.bare_issue_iid(task)
+    expected = _FS.task_id_for(issue_url) if iid else None
+    if iid and expected and expected.endswith(f"-{iid}") and any(row.task == expected for row in rows):
+        print(f"任务标识已规范化：{task} -> {expected}", file=sys.stderr)
+        return expected
+    return task
+
+
 def owner_row(repo: str, task: str) -> Any:
     rows = [row for row in _FS.read_index(repo) if row.task == task]
     if not rows:
@@ -936,6 +949,7 @@ def wrapup(opts: argparse.Namespace) -> int:
     if not opts.status.strip().lower().startswith(_FS.TERMINAL_STATUS):
         raise WrapupError(f"--status 必须以 {'/'.join(_FS.TERMINAL_STATUS)} 开头：{opts.status}")
     scheduler = current_scheduler(opts.scheduler)
+    opts.task = resolve_task_id(repo, opts.task, opts.issue)
     row = owner_row(repo, opts.task)
     if row.scheduler != scheduler:
         raise WrapupError(f"INDEX 里 {opts.task} 的调度者是 {row.scheduler or '（空）'}，不是 {scheduler}；只能收尾自己的任务")

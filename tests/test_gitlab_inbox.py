@@ -1151,6 +1151,35 @@ class InboxTests(unittest.TestCase):
         self.assertEqual(world.launched, [])
         self.assertEqual(inbox.state["origins"][other]["mode"], INBOX.DELIVER)
 
+    def test_origin_deliver_with_bare_numeric_task_prompts_live_scheduler_instead_of_relaunching(self) -> None:
+        # 回归 2026-12-11 #637：若历史/手写 INDEX 记成纯数字 637，发起单回复仍应投给在线原调度者而非重开双调度；
+        # 但其他无关任务（如 309 或 frontend-web-v1-309）顺带提及 #637 时仍须拦截为 borrowed_owner。
+        u637 = "https://git.example/frontend/web-v1/-/issues/637"
+        origin_state = {
+            "origins": {
+                u637: {
+                    "project": "frontend/web-v1", "project_id": 10, "iid": 637,
+                    "repo": "/repo", "initiator": "pengjh", "last_note_id": 1, "mode": INBOX.DELIVER,
+                }
+            }
+        }
+        for legacy_task in ("637", "issue-637"):
+            with self.subTest(legacy_task=legacy_task):
+                world = FakeWorld([], notes=[note(2, body="已合并，关闭")], owners={u637: (legacy_task, "t13k")})
+                inbox = make(world, json.loads(json.dumps(origin_state)))
+                inbox.poll()
+                self.assertEqual(world.prompt_panes, ["t13k"])
+                self.assertEqual(world.launched, [])
+                self.assertIn("已转交目标 issue", world.comments[0])
+
+        # 无关任务 309 顺带提到 #637：仍视为 borrowed_owner，不误投给 t99
+        world_other = FakeWorld([], notes=[note(2, body="已合并，关闭")], owners={u637: ("309", "t99")})
+        inbox_other = make(world_other, json.loads(json.dumps(origin_state)))
+        inbox_other.poll()
+        self.assertEqual(world_other.prompt_panes, [])
+        self.assertEqual(len(world_other.launched), 1)
+        self.assertIn("目前没有在线负责人", world_other.comments[0])
+
     def test_go_while_already_delivering_only_forwards_extra(self) -> None:
         world = FakeWorld([], notes=[note(6) | {"body": "/go"}])
         state = self.origin_state()  # 旧记录没有 mode：按交付处理
@@ -3409,6 +3438,7 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         self.assertIn("`src/utils/image.ts`、`src/types/canvas.ts`", desc1)
 
         prompt1 = launched_prompts[0]
+        self.assertIn("任务标识：frontend-web-v1-542（登记 INDEX.md、STATE.md 与收尾时 --task 固定传此值）", prompt1)
         self.assertIn("验收条目：1. 文件均 <= 1000 行; 2. 显式 any 清零", prompt1)
         self.assertNotIn("1; .;", prompt1)
         self.assertNotIn("role-set", prompt1)

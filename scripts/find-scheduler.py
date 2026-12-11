@@ -71,6 +71,8 @@ LIST_TIMEOUT_S = 10
 CELL_SPLIT = re.compile(r"(?<!\\)\|")  # INDEX 输入原文里的 | 写作 \|。
 # 调度者有时漏写反引号（2026-11-15 #483：整行没加，收件箱找不到负责人），所以任务标识与登记名都不依赖反引号。
 TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # 表头「任务标识」和分隔行 `---` 都不匹配。
+# 调度者手写时可能把任务标识简写成 637、#637 或 issue-637（2026-12-04 #579、2026-12-11 #634/#637）。
+BARE_ISSUE_TASK_RE = re.compile(r"^(?:issue-|#)?(\d+)$", re.IGNORECASE)
 SCHEDULER_NAME = re.compile(rf"{re.escape(NAME_PREFIX)}[A-Za-z0-9_-]+")
 ISSUE_URL = re.compile(r"https?://[^/]+/(?P<project>.+?)/-/(?:issues|work_items)/(?P<iid>\d+)")
 
@@ -290,6 +292,22 @@ def task_id_for(url: str) -> str | None:
     if not match:
         return None
     return f"{match.group('project').replace('/', '-')}-{match.group('iid')}"
+
+
+def bare_issue_iid(task: str) -> str | None:
+    """提取裸编号任务标识（637 / #637 / issue-637）中的纯数字编号，标准标识返回 None。"""
+    match = BARE_ISSUE_TASK_RE.fullmatch(task.strip())
+    return match.group(1) if match else None
+
+
+def is_same_issue_task(task: str, expected_task: str) -> bool:
+    """判断 task 与标准期望标识（<项目>-<编号>）是否指向同一 issue（兼容遗留裸编号）。"""
+    if not task or not expected_task:
+        return False
+    if task == expected_task:
+        return True
+    iid = bare_issue_iid(task)
+    return bool(iid and expected_task.endswith(f"-{iid}"))
 
 
 def state_mentions(repo: str, row: IndexRow, url: str) -> bool:

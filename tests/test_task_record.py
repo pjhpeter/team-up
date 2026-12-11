@@ -102,15 +102,27 @@ class IndexTests(Case):
             TR.index_set(self.repo, TASK, "blocked", "delivery-scheduler-w1-px")
 
     def test_bare_issue_task_id_is_normalized_from_origin_remote(self) -> None:
-        # 2026-12-04 #579：任务目录建成 issue-579，收件箱按 frontend-web-v1-579 找任务目录找不到。
+        # 2026-12-04 #579（issue-579）与 2026-12-11 #634/#637（纯数字 637）：
+        # 裸编号未规范化时收件箱按 frontend-web-v1-<编号> 查负责人失配，会误判离线并双开调度。
+        with self.assertRaises(TR.RecordError):
+            TR.normalize_task_id(self.repo, "637")
         subprocess.run(["git", "init", "-b", "main", self.repo], check=True, capture_output=True)
         subprocess.run(["git", "-C", self.repo, "remote", "add", "origin",
                         "git@git.example.com:frontend/web-v1.git"], check=True, capture_output=True)
         self.assertEqual(TR.normalize_task_id(self.repo, "issue-579"), "frontend-web-v1-579")
+        self.assertEqual(TR.normalize_task_id(self.repo, "ISSUE-637"), "frontend-web-v1-637")
+        self.assertEqual(TR.normalize_task_id(self.repo, "637"), "frontend-web-v1-637")
+        self.assertEqual(TR.normalize_task_id(self.repo, "#637"), "frontend-web-v1-637")
         self.assertEqual(TR.normalize_task_id(self.repo, "frontend-web-v1-579"), "frontend-web-v1-579")
         self.assertEqual(TR.main(["index-add", "--repo", self.repo, "--task", "issue-579",
                                   "--input", "需求"]), 0)
         self.assertEqual(TR._FS.read_index(self.repo)[-1].task, "frontend-web-v1-579")
+        self.assertEqual(TR.main(["index-add", "--repo", self.repo, "--task", "637",
+                                  "--input", "子单需求"]), 0)
+        self.assertEqual(TR._FS.read_index(self.repo)[-1].task, "frontend-web-v1-637")
+        self.assertEqual(TR.main(["state-set", "--repo", self.repo, "--task", "#637",
+                                  "--field", "当前阶段", "--value", "开发中"]), 0)
+        self.assertTrue(TR.state_path(self.repo, "frontend-web-v1-637").is_file())
 
     def test_queued_row_has_no_owner(self) -> None:
         TR.index_add(self.repo, TASK, "排队的需求", "queued", True, None)

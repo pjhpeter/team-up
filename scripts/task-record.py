@@ -87,8 +87,6 @@ _JC = _load("jev_client", "jev_client.py")
 _JG = _load("jev_gates", "jev_gates.py")
 _GP = _load("gitlab_projects", "gitlab_projects.py")
 
-_BARE_ISSUE_TASK_RE = re.compile(r"^issue-(\d+)$")
-
 SECRET_TOKEN_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
     r"|\bglpat-[A-Za-z0-9_-]{20,}\b"
@@ -182,13 +180,14 @@ def index_set(repo: str, task: str, status: str, scheduler: Optional[str]) -> No
 
 
 def normalize_task_id(repo: str, task: str) -> str:
-    """把裸 issue-<编号> 规范成 <项目路径横线化>-<编号>，与收件箱 default_task_id 保持一致。
+    """把裸编号（637 / #637 / issue-637）规范成 <项目路径横线化>-<编号>，与收件箱 default_task_id 保持一致。
 
-    2026-12-04 #579 被建成 issue-579：收件箱按 frontend-web-v1-579 找任务目录找不到，INDEX 还留下异名行。
+    2026-12-04 #579 被建成 issue-579、2026-12-11 #634/#637 被建成纯数字 634/637：
+    收件箱按 frontend-web-v1-<编号> 找任务目录与负责人失配，导致误判无负责人并双开调度。
     项目前缀取 origin 远端解析，解析不出就报错让调度者自己写全，不静默放行。
     """
-    match = _BARE_ISSUE_TASK_RE.fullmatch(task.strip())
-    if not match:
+    iid = _FS.bare_issue_iid(task)
+    if not iid:
         return task
     res = subprocess.run(["git", "-C", repo, "remote", "get-url", "origin"],
                          capture_output=True, text=True, timeout=30, check=False)
@@ -198,7 +197,7 @@ def normalize_task_id(repo: str, task: str) -> str:
         _, project = _GP.parse_remote(res.stdout)
     except ValueError as exc:
         raise RecordError(f"任务标识 {task} 缺项目前缀，origin 远端解析失败：{exc}") from exc
-    normalized = f"{project.replace('/', '-')}-{match.group(1)}"
+    normalized = f"{project.replace('/', '-')}-{iid}"
     print(f"任务标识已规范化：{task} -> {normalized}", file=sys.stderr)
     return normalized
 

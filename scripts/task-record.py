@@ -1421,6 +1421,28 @@ def unregister_split_plan(issue_url: str) -> bool:
     return removed
 
 
+def _step_child_iid(step: Mapping[str, Any]) -> Optional[int]:
+    """从步骤的 child 或 child_url 解析正整数子 issue 编号。"""
+    raw_child = step.get("child")
+    if raw_child is not None and not isinstance(raw_child, bool):
+        try:
+            cid = int(raw_child)
+            if cid > 0:
+                return cid
+        except (TypeError, ValueError):
+            pass
+    raw_url = str(step.get("child_url") or "").strip()
+    if raw_url:
+        m = ISSUE_IID_RE.search(raw_url)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _step_title_key(step: Mapping[str, Any]) -> str:
+    return " ".join(str(step.get("title") or "").split())
+
+
 def split_plan(
     repo: str,
     task: str,
@@ -1440,17 +1462,61 @@ def split_plan(
         except ValueError:
             existing = {}
 
-    # 保留运行中已分配的子单号、提交号与完成态，避免刷新计划时冲掉收件箱进度
-    old_steps = existing.get("steps") if isinstance(existing.get("steps"), list) else []
-    preserved_keys = ("child", "child_url", "commits", "state", "merged_to_release", "merged_to_main", "mr_iid")
-    for idx, step in enumerate(normalized["steps"]):
-        if idx < len(old_steps) and isinstance(old_steps[idx], Mapping):
-            prev = old_steps[idx]
-            for key in preserved_keys:
-                if key not in step and key in prev:
-                    step[key] = prev[key]
-            if prev.get("state") in ("running", "done") and step.get("state") == "pending":
-                step["state"] = prev["state"]
+    raw_old_steps = existing.get("steps") if isinstance(existing.get("steps"), list) else []
+    old_steps = [s for s in raw_old_steps if isinstance(s, Mapping)]
+    existing_approved_by = str(existing.get("approved_by") or "").strip()
+    new_approved_by = str(normalized.get("approved_by") or "").strip()
+    existing_completed = bool(old_steps) and all(str(s.get("state") or "") == "done" for s in old_steps)
+    # 上一批已全部完结且换了新的批准凭据时视为开启新一轮批次，不按标题隐式继承上一批进度
+    is_new_batch = existing_completed and bool(existing_approved_by) and new_approved_by != existing_approved_by
+
+    # 按子单号或规范化标题精准匹配旧步骤（不再按数组下标盲目继承），避免新批次或重排步骤错带已完成态
+    matched_old: dict[int, int] = {}
+    used_old: set[int] = set()
+    for new_idx, step in enumerate(normalized["steps"]):
+        cid = _step_child_iid(step)
+        if cid is None:
+            continue
+        for old_idx, prev in enumerate(old_steps):
+            if old_idx in used_old:
+                continue
+            if _step_child_iid(prev) == cid:
+                matched_old[new_idx] = old_idx
+                used_old.add(old_idx)
+                break
+
+    if not is_new_batch:
+        for new_idx, step in enumerate(normalized["steps"]):
+            if new_idx in matched_old:
+                continue
+            title_key = _step_title_key(step)
+            if not title_key:
+                continue
+            for old_idx, prev in enumerate(old_steps):
+                if old_idx in used_old:
+                    continue
+                if _step_title_key(prev) == title_key:
+                    matched_old[new_idx] = old_idx
+                    used_old.add(old_idx)
+                    break
+
+    preserved_keys = ("child", "child_url", "commits", "merged_to_release", "merged_to_main", "mr_iid")
+    for new_idx, old_idx in matched_old.items():
+        step = normalized["steps"][new_idx]
+        prev = old_steps[old_idx]
+        for key in preserved_keys:
+            if key not in step and key in prev:
+                step[key] = prev[key]
+        if prev.get("state") in ("running", "done") and step.get("state") == "pending":
+            step["state"] = prev["state"]
+        if step.get("state") in ("running", "done") and step.get("status") == "未开始":
+            prev_status = str(prev.get("status") or "").strip()
+            if prev_status and prev_status != "未开始":
+                step["status"] = prev_status
+            elif step["state"] == "done":
+                step["status"] = "已完成"
+            elif step["state"] == "running":
+                step["status"] = "进行中"
 
     record: dict[str, Any] = {
         **existing,
@@ -1458,6 +1524,9 @@ def split_plan(
         "issue": clean_issue,
         "steps": normalized["steps"],
     }
+    all_done = bool(record["steps"]) and all(str(s.get("state") or "") == "done" for s in record["steps"])
+    if is_new_batch or not all_done:
+        record.pop("parent_notified_at", None)
     saved.parent.mkdir(parents=True, exist_ok=True)
     tmp = saved.with_suffix(".tmp")
     tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -1980,16 +2049,8 @@ def _load_related_child_issue_tags(repo: Optional[str], task: Optional[str]) -> 
     for step in data.get("steps") or []:
         if not isinstance(step, Mapping):
             continue
-        tag = ""
-        if step.get("child"):
-            try:
-                tag = f"#{int(step['child'])}"
-            except (TypeError, ValueError):
-                tag = ""
-        if not tag and step.get("child_url"):
-            m = ISSUE_IID_RE.search(str(step["child_url"]))
-            if m:
-                tag = f"#{m.group(1)}"
+        cid = _step_child_iid(step)
+        tag = f"#{cid}" if cid is not None else ""
         if tag and tag not in seen:
             seen.add(tag)
             tags.append(tag)

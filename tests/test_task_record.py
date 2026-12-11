@@ -1191,6 +1191,216 @@ class ContentGuardTests(Case):
             reg_after = json.loads((state_dir / "split-plans.json").read_text(encoding="utf-8"))
             self.assertNotIn(ISSUE, reg_after)
 
+    def test_split_plan_new_batch_resets_step_state_and_clears_parent_notified_at(self) -> None:
+        """回归 #634：同一父单重开新批次时绝不按数组下标继承上一批完成态，并清理旧 parent_notified_at。"""
+        state_dir = Path(self.repo) / ".test-hwf-state-batch"
+        with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir)}):
+            pf = TR.progress_path(self.repo, TASK)
+            pf.parent.mkdir(parents=True, exist_ok=True)
+            batch1 = {
+                "issue": ISSUE,
+                "release_mode": "independent",
+                "approved_by": f"{ISSUE}#note_10",
+                "max_concurrency": 2,
+                "main_branch": "main",
+                "parent_notified_at": "2026-12-10T16:18:01Z",
+                "steps": [
+                    {
+                        "id": 1,
+                        "title": "底座令牌对齐",
+                        "blocked_by": [],
+                        "status": "已完成",
+                        "state": "done",
+                        "child": 608,
+                        "child_url": "https://git.example.com/frontend/web-v1/-/issues/608",
+                        "merged_to_main": True,
+                        "mr_iid": 2601,
+                    },
+                    {
+                        "id": 2,
+                        "title": "接入守卫并全仓复扫",
+                        "blocked_by": [1],
+                        "status": "已完成",
+                        "state": "done",
+                        "child": 630,
+                        "child_url": "https://git.example.com/frontend/web-v1/-/issues/630",
+                        "merged_to_main": True,
+                        "mr_iid": 2695,
+                    },
+                ],
+            }
+            pf.write_text(json.dumps(batch1, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            # 1. 新批次换了 approved_by：即使包含与第一批同名的步骤也不继承旧进度，且清除 parent_notified_at
+            saved_batch2 = TR.split_plan(self.repo, TASK, ISSUE, {
+                "release_mode": "independent",
+                "approved_by": f"{ISSUE}#note_20",
+                "max_concurrency": 2,
+                "steps": [
+                    {"title": "[第二批 P1-B1] 公共 UI 原语"},
+                    {"title": "接入守卫并全仓复扫", "blocked_by": [1]},
+                    {"title": "[第二批 P1-B10] 下线旧 Spinner", "blocked_by": [1, 2]},
+                ],
+            }, sync_issue=False)
+            self.assertNotIn("parent_notified_at", saved_batch2)
+            for step in saved_batch2["steps"]:
+                self.assertEqual(step["state"], "pending")
+                self.assertEqual(step["status"], "未开始")
+                for leaked in ("child", "child_url", "merged_to_main", "merged_to_release", "commits", "mr_iid"):
+                    self.assertNotIn(leaked, step)
+
+            # 2. 即使调度者忘了换 approved_by，只要步骤标题不同也绝不按数组下标错继承旧完成态
+            pf.write_text(json.dumps(batch1, ensure_ascii=False, indent=2), encoding="utf-8")
+            saved_same_approval = TR.split_plan(self.repo, TASK, ISSUE, {
+                "release_mode": "independent",
+                "approved_by": f"{ISSUE}#note_10",
+                "steps": [
+                    {"title": "[第二批 P1-B1] 全新步骤一"},
+                    {"title": "[第二批 P1-B2] 全新步骤二", "blocked_by": [1]},
+                ],
+            }, sync_issue=False)
+            self.assertNotIn("parent_notified_at", saved_same_approval)
+            for step in saved_same_approval["steps"]:
+                self.assertEqual(step["state"], "pending")
+                self.assertNotIn("child", step)
+                self.assertNotIn("merged_to_main", step)
+
+    def test_split_plan_same_batch_matches_by_title_and_child_preserves_status(self) -> None:
+        """同批次插入/重排步骤时按 child 或标题精准继承状态并同步 status；全完成幂等重跑保留 parent_notified_at。"""
+        state_dir = Path(self.repo) / ".test-hwf-state-preserve"
+        with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir)}):
+            pf = TR.progress_path(self.repo, TASK)
+            pf.parent.mkdir(parents=True, exist_ok=True)
+            commit_a = "a" * 40
+            running_plan = {
+                "issue": ISSUE,
+                "release_mode": "shared",
+                "approved_by": f"{ISSUE}#note_10",
+                "max_concurrency": 2,
+                "main_branch": "main",
+                "steps": [
+                    {
+                        "id": 1,
+                        "title": "后端接口",
+                        "blocked_by": [],
+                        "status": "已完成",
+                        "state": "done",
+                        "child": 701,
+                        "child_url": "https://git.example.com/frontend/web-v1/-/issues/701",
+                        "merged_to_release": True,
+                        "commits": [{"project": "frontend/web-v1", "sha": commit_a}],
+                    },
+                    {
+                        "id": 2,
+                        "title": "旧前端方案",
+                        "blocked_by": [1],
+                        "status": "未开始",
+                        "state": "pending",
+                    },
+                    {
+                        "id": 3,
+                        "title": "联调收尾",
+                        "blocked_by": [1, 2],
+                        "status": "进行中",
+                        "state": "running",
+                        "child": 703,
+                        "child_url": "https://git.example.com/frontend/web-v1/-/issues/703",
+                    },
+                ],
+            }
+            pf.write_text(json.dumps(running_plan, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            # 1. 运行中修订计划（拆开第 2 步导致原第 3 步顺延到第 4 步，且换了补充批准评论）
+            revised = TR.split_plan(self.repo, TASK, ISSUE, {
+                "release_mode": "shared",
+                "approved_by": f"{ISSUE}#note_99",
+                "steps": [
+                    {"title": "后端接口"},
+                    {"title": "前端页面 A", "blocked_by": [1]},
+                    {"title": "前端页面 B", "blocked_by": [1]},
+                    {"title": "联调收尾", "blocked_by": [1, 2, 3]},
+                ],
+            }, sync_issue=False)
+            s1, s2, s3, s4 = revised["steps"]
+            self.assertEqual(s1["child"], 701)
+            self.assertEqual(s1["state"], "done")
+            self.assertEqual(s1["status"], "已完成")
+            self.assertTrue(s1["merged_to_release"])
+            self.assertEqual(s1["commits"], [{"project": "frontend/web-v1", "sha": commit_a}])
+            # 原下标 2 是 running 的 #703，绝不能张冠李戴套给新插入的「前端页面 B」
+            self.assertEqual(s2["state"], "pending")
+            self.assertNotIn("child", s2)
+            self.assertEqual(s3["state"], "pending")
+            self.assertNotIn("child", s3)
+            # 顺延到第 4 位的「联调收尾」精准跟上 #703 与进行中状态
+            self.assertEqual(s4["child"], 703)
+            self.assertEqual(s4["state"], "running")
+            self.assertEqual(s4["status"], "进行中")
+
+            # 2. 旧批次全完成且已有 parent_notified_at：
+            #    2a) 同批次原样幂等重跑 -> 保持 done 且保留 parent_notified_at（不重复唤醒父单）
+            done_plan = {
+                "issue": ISSUE,
+                "release_mode": "independent",
+                "approved_by": f"{ISSUE}#note_10",
+                "max_concurrency": 2,
+                "main_branch": "main",
+                "parent_notified_at": "2026-12-10T16:18:01Z",
+                "steps": [
+                    {
+                        "id": 1,
+                        "title": "子单甲",
+                        "blocked_by": [],
+                        "status": "已完成",
+                        "state": "done",
+                        "child": 801,
+                        "child_url": "https://git.example.com/frontend/web-v1/-/issues/801",
+                        "merged_to_main": True,
+                        "mr_iid": 3001,
+                    },
+                    {
+                        "id": 2,
+                        "title": "子单乙",
+                        "blocked_by": [1],
+                        "status": "已完成",
+                        "state": "done",
+                        "child": 802,
+                        "child_url": "https://git.example.com/frontend/web-v1/-/issues/802",
+                        "merged_to_main": True,
+                        "mr_iid": 3002,
+                    },
+                ],
+            }
+            pf.write_text(json.dumps(done_plan, ensure_ascii=False, indent=2), encoding="utf-8")
+            idempotent = TR.split_plan(self.repo, TASK, ISSUE, {
+                "release_mode": "independent",
+                "approved_by": f"{ISSUE}#note_10",
+                "steps": [
+                    {"title": "子单甲"},
+                    {"title": "子单乙", "blocked_by": [1]},
+                ],
+            }, sync_issue=False)
+            self.assertEqual(idempotent.get("parent_notified_at"), "2026-12-10T16:18:01Z")
+            self.assertEqual([s["child"] for s in idempotent["steps"]], [801, 802])
+            self.assertEqual([s["status"] for s in idempotent["steps"]], ["已完成", "已完成"])
+
+            #    2b) 新批次显式携带旧 child（例如手工合并两批步骤时）-> 按 child 续接元数据，且清除 parent_notified_at
+            merged_batches = TR.split_plan(self.repo, TASK, ISSUE, {
+                "release_mode": "independent",
+                "approved_by": f"{ISSUE}#note_20",
+                "steps": [
+                    {"title": "子单甲（历史归档）", "child": 801},
+                    {"title": "新批次第一步", "blocked_by": [1]},
+                ],
+            }, sync_issue=False)
+            self.assertNotIn("parent_notified_at", merged_batches)
+            self.assertEqual(merged_batches["steps"][0]["state"], "done")
+            self.assertEqual(merged_batches["steps"][0]["status"], "已完成")
+            self.assertEqual(merged_batches["steps"][0]["mr_iid"], 3001)
+            self.assertTrue(merged_batches["steps"][0]["merged_to_main"])
+            self.assertEqual(merged_batches["steps"][1]["state"], "pending")
+            self.assertNotIn("child", merged_batches["steps"][1])
+
     def test_card_check_enforces_explicit_release_mode_when_split_present(self) -> None:
         base_card = (
             "## 现状\n- 参考 src/app.ts:12\n\n"

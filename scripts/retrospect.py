@@ -717,9 +717,7 @@ def _collect_workflow_health(
             pass
     proto_warn = proto_bytes > PROTOCOL_SIZE_WARN_BYTES
 
-    # 2) 低使用脚本观测（当前重点跟踪静默留存的 member-ask.py）
-    peer_chat_total = 0
-    peer_chat_window = 0
+    # 2) 评审闭环统计与低使用脚本观测（保留通用列表结构供后续接入观察项）
     budget_tasks = 0
     pass_rounds = 0
     reject_rounds = 0
@@ -740,23 +738,6 @@ def _collect_workflow_health(
         for child in tmp_root.iterdir():
             if not child.is_dir():
                 continue
-            pc_path = child / "peer-chat.jsonl"
-            if pc_path.is_file():
-                try:
-                    for ln in pc_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                        ln = ln.strip()
-                        if not ln:
-                            continue
-                        peer_chat_total += 1
-                        try:
-                            row = json.loads(ln)
-                            ts = parse_any_ts(str(row.get("at") or ""))
-                            if ts is not None and ts >= since_ts:
-                                peer_chat_window += 1
-                        except ValueError:
-                            pass
-                except OSError:
-                    pass
             rb_path = child / "review-budget.json"
             if rb_path.is_file():
                 try:
@@ -794,15 +775,7 @@ def _collect_workflow_health(
                     if touched_task:
                         budget_tasks += 1
 
-    member_ask_exists = (hwf_home / "scripts" / "member-ask.py").is_file()
     low_usage_scripts: list[dict[str, Any]] = []
-    if member_ask_exists:
-        low_usage_scripts.append({
-            "script": "scripts/member-ask.py",
-            "total_uses": peer_chat_total,
-            "window_uses": peer_chat_window,
-            "warn": peer_chat_total == 0,
-        })
 
     # 3) 自动清脑与空闲轮转统计（本周期 inbox 日志）
     ac_total = 0

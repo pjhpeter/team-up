@@ -339,6 +339,99 @@ class ExpiredWorktreesTest(unittest.TestCase):
             self.assertIn("frontend-web-v1-100-old-branch", patches[0].name)
             self.assertIn("diff --git a/x b/x", patches[0].read_text(encoding="utf-8"))
 
+    def test_unnumbered_ancient_unpushed_worktree_over_30_days_exports_patch_and_reclaims(self) -> None:
+        ancient_unnumbered = self._make_wt("feat-legacy-blob-20261015", age_days=35)
+        recent_unnumbered = self._make_wt("feat-recent-experiment", age_days=20)
+        ancient_dirty = self._make_wt("feat-recovery-pg-tests", age_days=40)
+        all_wts = [ancient_unnumbered, recent_unnumbered, ancient_dirty]
+
+        def fake_list_wts(_path: str):
+            return [(str(self.repo), "h", "main", False)] + [(str(p), "b" * 40, "feat/old", False) for p in all_wts]
+
+        def fake_git(_path: str, *args: str):
+            if args == ("rev-parse", "HEAD"):
+                return subprocess.CompletedProcess([], 0, "b" * 40 + "\n", "")
+            if args == ("merge-base", "HEAD", "origin/develop"):
+                return subprocess.CompletedProcess([], 0, "c" * 40 + "\n", "")
+            if args[0] == "format-patch":
+                return subprocess.CompletedProcess([], 0, "From bbb Mon Sep 17 00:00:00 2001\ndiff --git a/y b/y\n", "")
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        def fake_unsaved(path: str):
+            return "有未提交改动" if path == str(ancient_dirty) else None
+
+        with (
+            patch.object(CLEAN.DISCOVERY, "open_origin_tasks", return_value=frozenset()),
+            patch.object(CLEAN._WR, "list_worktrees", side_effect=fake_list_wts),
+            patch.object(CLEAN._WR, "list_terminals", return_value=[]),
+            patch.object(CLEAN._WR, "git", side_effect=fake_git),
+            patch.object(CLEAN._WR, "unsaved_reason", side_effect=fake_unsaved),
+            patch.object(CLEAN._WR, "saved_ref", return_value=None),
+        ):
+            real_rm, real_skip = CLEAN.inspect_worktrees(str(self.repo), 10, self.now, strip_caches=True)
+            self.assertEqual([p for p, _ in real_rm], [ancient_unnumbered])
+            self.assertEqual(
+                {p: reason for p, reason, _ in real_skip},
+                {recent_unnumbered: "head_not_in_remote", ancient_dirty: "unsaved"},
+            )
+            patch_dir = self.repo / ".hwf/tmp/archive/worktree-patches"
+            patches = list(patch_dir.glob("*feat-legacy-blob-20261015*.patch"))
+            self.assertEqual(len(patches), 1)
+
+    def test_latest_mtime_stops_walking_subtrees_once_max_files_reached(self) -> None:
+        root = Path(self.repo) / ".hwf/tmp/huge-tree"
+        root.mkdir(parents=True)
+        old_stamp = self.now - 20 * DAY
+        fresh_stamp = self.now - DAY
+        for i in range(6):
+            f = root / f"f{i}.txt"
+            f.write_text("x", encoding="utf-8")
+            os.utime(f, (old_stamp, old_stamp))
+        deep = root / "sub_a" / "sub_b" / "sub_c"
+        deep.mkdir(parents=True)
+        deep_file = deep / "later.txt"
+        deep_file.write_text("y", encoding="utf-8")
+        os.utime(deep_file, (fresh_stamp, fresh_stamp))
+        for d in (deep, root / "sub_a" / "sub_b", root / "sub_a", root):
+            os.utime(d, (old_stamp, old_stamp))
+
+        # 顶层已有 6 个文件，max_files=3 应在顶层即停止，不再下钻 sub_a/sub_b/sub_c。
+        self.assertAlmostEqual(CLEAN.latest_mtime(root, max_files=3), old_stamp, delta=1.0)
+
+    def test_directory_cache_entry_with_trailing_slash_is_stripped_without_following_symlink(self) -> None:
+        wt = self._make_wt("frontend-web-v1-109-dir-cache", age_days=20)
+        outside = Path(self.repo).parent / "outside-keep"
+        outside.mkdir(parents=True)
+        secret = outside / "keep.txt"
+        secret.write_text("important", encoding="utf-8")
+        (wt / ".cache").symlink_to(outside)
+        (wt / ".vite").mkdir()
+        (wt / ".vite" / "dep.js").write_text("x", encoding="utf-8")
+
+        with patch.object(CLEAN._WR, "unsaved_reason", return_value=None):
+            ok = CLEAN._strip_known_cache_paths(str(wt), [".cache/", ".vite/"])
+        self.assertTrue(ok)
+        self.assertFalse((wt / ".cache").exists() or (wt / ".cache").is_symlink())
+        self.assertFalse((wt / ".vite").exists())
+        # 软链目标目录及文件必须毫发无损。
+        self.assertTrue(secret.is_file())
+
+    def test_orphan_node_modules_temp_dirs_reclaimed_only_when_expired_and_idle(self) -> None:
+        expired_orphan = self._make_wt(".node-modules-631-pretest.old", age_days=15)
+        recent_orphan = self._make_wt(".node-modules-632-pretest.new", age_days=2)
+        busy_orphan = self._make_wt(".node-modules-633-pretest.busy", age_days=15)
+        other_non_git = self._make_wt("random-non-git-shell", age_days=25)
+
+        panes = [{"pane_id": "w1:p2", "cwd": str(busy_orphan)}]
+        rm, skipped = CLEAN.inspect_orphan_temp_dirs(10, self.now, panes=panes)
+        self.assertEqual(rm, [expired_orphan])
+        self.assertEqual(
+            {p: cat for p, cat, _ in skipped},
+            {recent_orphan: "recent", busy_orphan: "pane_busy"},
+        )
+        self.assertNotIn(other_non_git, rm)
+        self.assertNotIn(other_non_git, [p for p, _, _ in skipped])
+
 
 if __name__ == "__main__":
     unittest.main()

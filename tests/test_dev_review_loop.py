@@ -820,9 +820,6 @@ class DevReviewLoopFlowTests(unittest.TestCase):
         self.assertEqual(res1.exit_code, LOOP.EXIT_OK)
         self.assertEqual(res1.cumulative_review_rounds, 2)
         self.assertEqual(res1.consecutive_rejects, 0)
-        # 确认 M4 已从开发派活提示词撤掉 member-ask 占位文本
-        dev_prompt_txt = (Path(res1.run_dir) / "prompt-dev-r1.md").read_text(encoding="utf-8")
-        self.assertNotIn("member-ask.py", dev_prompt_txt)
 
         # 真机测试后二次小修：虽然历史已用 2 轮，但因上次已 pass 清零，可直接跑完整新闭环
         def on_prompt_fix(target: str, _text: str, turn: int) -> None:

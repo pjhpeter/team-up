@@ -38,7 +38,9 @@ _WR_SPEC.loader.exec_module(_WR)
 
 DEFAULT_DAYS = 10
 ARCHIVE_BACKUP_DAYS = 14
+UNTRACKED_ARCHIVE_DAYS = 30
 PROTECTED_TMP_DIRS = frozenset({"archive"})
+ORPHAN_TEMP_DIR_PREFIXES = (".node-modules-",)
 MAX_MTIME_SCAN_FILES = 2000
 _ISSUE_TOKEN_RE = re.compile(r"(?:^|[-_])(?:issue-|i)?(\d{1,6})(?:$|[-_])", re.I)
 # 遍历任务证据与 worktree 修改时间时跳过重型依赖、构建缓存及解包大目录，并限制逐文件 stat 上限。
@@ -70,7 +72,10 @@ def _is_known_cache_relpath(rel_path: str) -> bool:
 
 
 def _untracked_relpaths(wt_p: str) -> Optional[list[str]]:
-    res = _WR.git(wt_p, "ls-files", "--others", "--exclude-standard", "-z")
+    # 使用 --directory 避免深入数万文件的未跟踪目录（如临时依赖/构建备份）引发扫描超时。
+    res = _WR.git(
+        wt_p, "ls-files", "--others", "--exclude-standard", "--directory", "--no-empty-directory", "-z"
+    )
     if res.returncode != 0:
         return None
     return [item for item in res.stdout.split("\0") if item]
@@ -92,7 +97,10 @@ def _strip_known_cache_paths(wt_p: str, relpaths: list[str]) -> bool:
     root = Path(wt_p).resolve()
     removed_parents: set[Path] = set()
     for rel in relpaths:
-        target = root / rel
+        clean = rel.strip().strip("/")
+        if not clean:
+            continue
+        target = root / clean
         try:
             parent_real = target.parent.resolve()
             if parent_real != root and root not in parent_real.parents:
@@ -132,6 +140,9 @@ def latest_mtime(path: Path, max_files: int = MAX_MTIME_SCAN_FILES) -> float:
     latest = path.stat().st_mtime
     scanned = 0
     for root, dirs, files in os.walk(path):
+        if scanned >= max_files:
+            dirs[:] = []
+            break
         kept_dirs: list[str] = []
         for d in dirs:
             if _should_skip_walk_dir(d):
@@ -142,8 +153,6 @@ def latest_mtime(path: Path, max_files: int = MAX_MTIME_SCAN_FILES) -> float:
             except FileNotFoundError:
                 continue
         dirs[:] = kept_dirs
-        if scanned >= max_files:
-            continue
         for name in files:
             try:
                 latest = max(latest, (Path(root) / name).lstat().st_mtime)
@@ -151,6 +160,7 @@ def latest_mtime(path: Path, max_files: int = MAX_MTIME_SCAN_FILES) -> float:
             except FileNotFoundError:
                 continue
             if scanned >= max_files:
+                dirs[:] = []
                 break
     return latest
 
@@ -288,6 +298,50 @@ def _export_unpushed_patch(wt_p: str, wt_main_repo: str) -> Optional[Path]:
     return patch_path
 
 
+def _is_orphan_temp_dir(path: Path) -> bool:
+    """判断是否为 worktree 仓库父目录下遗留的非 git 临时依赖备份目录（如 .node-modules-*）。"""
+    return (
+        path.is_dir()
+        and not path.is_symlink()
+        and path.name.startswith(ORPHAN_TEMP_DIR_PREFIXES)
+        and not (path / ".git").exists()
+    )
+
+
+def inspect_orphan_temp_dirs(
+    days: int,
+    now: float,
+    *,
+    panes: Optional[list[dict]] = None,
+) -> tuple[list[Path], list[tuple[Path, str, str]]]:
+    """筛选 `~/.herdr/worktrees/<repo>/` 下超过 N 天未改动且无窗格占用的非 git 临时备份孤儿目录。"""
+    root = _WR.worktree_root()
+    if not root.is_dir():
+        return [], []
+    if panes is None:
+        try:
+            panes = _WR.list_terminals(all_states=False)
+        except Exception as exc:
+            return [], [(root, "pane_list_failed", str(exc))]
+    cutoff = now - days * 86400
+    removable: list[Path] = []
+    skipped: list[tuple[Path, str, str]] = []
+    for repo_dir in sorted(root.iterdir()):
+        if not repo_dir.is_dir() or repo_dir.is_symlink():
+            continue
+        for sub in sorted(repo_dir.iterdir()):
+            if not _is_orphan_temp_dir(sub):
+                continue
+            if latest_mtime(sub) >= cutoff:
+                skipped.append((sub, "recent", f"未满 {days} 天"))
+                continue
+            if _pane_uses_path(panes, os.path.realpath(sub)):
+                skipped.append((sub, "pane_busy", "仍有窗格位于该目录"))
+                continue
+            removable.append(sub)
+    return removable, skipped
+
+
 def inspect_worktrees(
     repo: str,
     days: int,
@@ -320,6 +374,7 @@ def inspect_worktrees(
     fetched_repos: dict[str, bool] = {}
     cutoff = now - days * 86400
     archive_cutoff = now - max(days, ARCHIVE_BACKUP_DAYS) * 86400
+    untracked_archive_cutoff = now - max(days, UNTRACKED_ARCHIVE_DAYS) * 86400
     removable: dict[Path, str] = {}
     skipped: list[tuple[Path, str, str]] = []
 
@@ -328,6 +383,8 @@ def inspect_worktrees(
             continue
         for sub in sorted(repo_dir.iterdir()):
             if not sub.is_dir() or sub.is_symlink():
+                continue
+            if _is_orphan_temp_dir(sub):
                 continue
             if _matches_active_task(sub.name, primary_tasks, primary_iids):
                 skipped.append((sub, "active_task", "INDEX 仍登记为在途任务"))
@@ -380,9 +437,10 @@ def inspect_worktrees(
             if not fetched_repos[wt_main_repo]:
                 skipped.append((sub, "fetch_failed", f"fetch origin 失败 ({wt_main_repo})"))
                 continue
+            # 超过 14 天且匹配已关单，或超过 30 天且无在途登记的远古干净 worktree，均允许导 patch 备份后回收。
             is_closed_archived_candidate = (
-                sub_mtime < archive_cutoff
-                and _matches_closed_issue(sub.name, repo_ctasks, repo_ciids)
+                (sub_mtime < archive_cutoff and _matches_closed_issue(sub.name, repo_ctasks, repo_ciids))
+                or sub_mtime < untracked_archive_cutoff
             )
             blocker: Optional[tuple[str, str]] = None
             cache_targets: list[tuple[str, list[str]]] = []
@@ -488,6 +546,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if not args.no_worktrees:
         wts, skipped = inspect_worktrees(args.repo, args.days, now, strip_caches=not args.dry_run)
+        orphan_dirs, orphan_skipped = inspect_orphan_temp_dirs(args.days, now)
+        skipped.extend(orphan_skipped)
         pruned_repos: set[str] = set()
         for wt_path, wt_repo in wts:
             if args.dry_run:
@@ -502,6 +562,16 @@ def main(argv: Optional[list[str]] = None) -> int:
                 print(f"failed worktree {wt_path}: {res.stderr.strip()}", file=sys.stderr)
         for wt_repo in sorted(pruned_repos):
             _WR.git(wt_repo, "worktree", "prune")
+        for orphan_path in orphan_dirs:
+            if args.dry_run:
+                print(f"would remove orphan dir {orphan_path}")
+                continue
+            try:
+                shutil.rmtree(orphan_path)
+                print(f"removed orphan dir {orphan_path}")
+            except OSError as error:
+                failed = True
+                print(f"failed orphan dir {orphan_path}: {error}", file=sys.stderr)
         for line in format_skipped_summary(skipped):
             print(line)
 

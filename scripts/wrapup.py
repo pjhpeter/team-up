@@ -723,7 +723,7 @@ def unsaved_reason(path: str) -> Optional[str]:
         return "有未提交改动"
     if tracked.returncode != 0:
         return f"git diff 失败：{tracked.stderr.strip()}"
-    if git(path, "ls-files", "--others", "--exclude-standard").stdout.strip():
+    if git(path, "ls-files", "--others", "--exclude-standard", "--directory", "--no-empty-directory").stdout.strip():
         return "有未跟踪文件"
     # 只有暂存区和 HEAD 不同（例如把旧版本 checkout 进暂存区后工作区又改回）时，暂存的版本若在该文件历史里就不是独有内容
     for line in git(path, "diff", "--cached", "--raw", "--no-abbrev").stdout.splitlines():

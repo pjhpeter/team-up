@@ -70,7 +70,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 
 | 类别 | 主要脚本 |
 | --- | --- |
-| 调度与成员编排 | `herdr_runtime.py`、`start-scheduler.py`、`find-scheduler.py`、`name-tab.py`、`reset-session.py`、`role_config.py`、`member-start.py`、`member-wait.py`、`member-settle.py`、`member-release.py`、`member-ask.py`、`dev-review-loop.py`、`active_locks.py` |
+| 调度与成员编排 | `herdr_runtime.py`、`start-scheduler.py`、`find-scheduler.py`、`name-tab.py`、`reset-session.py`、`role_config.py`、`member-start.py`、`member-wait.py`、`member-settle.py`、`member-release.py`、`dev-review-loop.py`、`active_locks.py` |
 | 常驻服务与智能体 | `gitlab-inbox.py`、`gitlab_projects.py`、`feishu-bridge.py`、`secretary.py`、`proactive.py`、`retrospect.py`、`poll_backoff.py` |
 | 门禁、记录与收尾 | `task-record.py`、`semantic-lint.py`、`jev_client.py`、`jev_gates.py`、`wait-pipeline.py`、`wrapup.py`、`clean-tmp.py`、`stop-test-services.py`、`init-project.py` |
 | 测试与证据上传 | `test-account.py`、`test-browser.py`、`test-evidence.py`、`test-record.py`、`upload-media.py`、`upload-html.py`、`upload-snippet.py` |
@@ -115,7 +115,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 
 ## 怎么改与验证
 
-1. 按 `PROTOCOL.md`「规则维护方式」修改对应条款或脚本，不追加事故流水账，同步核对 `README.md` 与 `docs/`。
+1. 按 `AGENTS.md`「规则维护方式」修改对应条款或脚本，不追加事故流水账，同步核对 `README.md` 与 `docs/`。
 2. 调整本机个人模型/工具直接改不入库的 `~/.hwf/roles.local.yaml`（免重启热生效）；调整团队默认才改 `roles.yaml` 并跑 `python3 ~/.hwf/scripts/role_config.py sync` 将 `herdr/config.yaml` 一同提交。
 3. 提交前跑通校验与单元测试：
    ```sh

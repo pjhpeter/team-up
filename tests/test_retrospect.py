@@ -464,11 +464,10 @@ class RetrospectTests(unittest.TestCase):
         self.assertTrue(any("page=2" in q for q in note_queries))
 
     def test_workflow_health_telemetry_and_html_render(self) -> None:
-        """M6：周期复盘客观采集协议体积（>20KB 标黄）、0 使用脚本、评审/清脑分布与软规则代谢，并写入 HTML 与飞书摘要。"""
+        """M6：周期复盘客观采集协议体积（>20KB 标黄）、低使用脚本列表、评审/清脑分布与软规则代谢，并写入 HTML 与飞书摘要。"""
         fake_hwf = self.root / "hwf"
         (fake_hwf / "scripts").mkdir(parents=True, exist_ok=True)
         (fake_hwf / "PROTOCOL.md").write_bytes(b"a" * (21 * 1024))
-        (fake_hwf / "scripts" / "member-ask.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
 
         tdir = self.repo_dir / ".hwf" / "tmp" / "frontend-web-v1-705"
         tdir.mkdir(parents=True, exist_ok=True)
@@ -512,8 +511,7 @@ class RetrospectTests(unittest.TestCase):
             jev_summary,
         )
         self.assertTrue(health["protocol"]["warn"])
-        self.assertEqual(health["low_usage_scripts"][0]["total_uses"], 0)
-        self.assertTrue(health["low_usage_scripts"][0]["warn"])
+        self.assertEqual(health["low_usage_scripts"], [])
         self.assertEqual(health["review_budget"]["pass_rounds"], 1)
         self.assertEqual(health["review_budget"]["needs_fix_rounds"], 1)
         self.assertEqual(health["review_budget"]["unlock_count"], 1)
@@ -524,7 +522,6 @@ class RetrospectTests(unittest.TestCase):
         self.assertEqual(health["soft_rules"]["non_protected_total"], 1)
         self.assertEqual(health["soft_rules"]["retirement_candidates"], 1)
         self.assertTrue(any("20 KB" in w for w in health["warnings"]))
-        self.assertTrue(any("member-ask.py" in w for w in health["warnings"]))
 
         digest = {
             "window": {"since_label": "11-24 00:00", "until_label": "11-24 12:00"},
@@ -565,7 +562,7 @@ class RetrospectTests(unittest.TestCase):
         }
         html = retro_mod.render_html_report(digest, analysis, generated_at=since_ts + 3600)
         self.assertIn("流程健康度体检", html)
-        self.assertIn("member-ask.py=0次", html)
+        self.assertIn("低用脚本：无", html)
         md = retro_mod.format_feishu_markdown(digest, analysis, self.root / "r.html")
         self.assertIn("流程健康度提醒", md)
 

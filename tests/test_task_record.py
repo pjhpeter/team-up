@@ -43,6 +43,10 @@ class FakeGlab:
         self.protected_tags: Any = []
         self.posted: list[str] = []
         self.issue_notes: list[dict[str, Any]] = []
+        self.issue_labels: Any = None
+        self.issue_state: str = "opened"
+        self.label_updates: list[tuple[str, ...]] = []
+        self.label_update_error: Any = None
 
     def __call__(self, host: str, method: str, path: str, *fields: str) -> Any:
         if path == "user":
@@ -62,6 +66,22 @@ class FakeGlab:
             if isinstance(self.protected_tags, Exception):
                 raise self.protected_tags
             return self.protected_tags
+        if "/issues/" in path and method == "GET" and self.issue_labels is not None:
+            return {"state": self.issue_state, "labels": list(self.issue_labels)}
+        if "/issues/" in path and method == "PUT" and self.issue_labels is not None:
+            if isinstance(self.label_update_error, Exception):
+                raise self.label_update_error
+            self.label_updates.append(tuple(fields))
+            for item in fields:
+                k, _, v = item.partition("=")
+                names = [x for x in v.split(",") if x]
+                if k == "remove_labels":
+                    self.issue_labels = [lb for lb in self.issue_labels if lb not in names]
+                elif k == "add_labels":
+                    for lb in names:
+                        if lb not in self.issue_labels:
+                            self.issue_labels.append(lb)
+            return {"state": self.issue_state, "labels": list(self.issue_labels)}
         return {"permissions": {"project_access": None, "group_access": {"access_level": self.level}}}
 
 
@@ -1731,6 +1751,79 @@ class ContentGuardTests(Case):
         )
         # 拆单父单（allow_tiny=False）禁止因极简/免评审豁免
         self.assertFalse(TR._is_debug_or_tiny_exempt("- 交付路径：极简短路径（简单单免审）", allow_tiny=False))
+
+
+class StageLabelSyncTests(Case):
+    def test_note_todo_and_delivery_done_auto_sync_labels(self) -> None:
+        self.glab.issue_labels = []
+        # 1) 对话模式下发 todo：只贴「状态:等你处理」，不提前补「需求」
+        code, _ = self.note("todo", "请确认验收清单后回复同意开工", "none")
+        self.assertEqual(code, TR.EXIT_OK)
+        self.assertEqual(self.glab.issue_labels, ["状态:等你处理"])
+
+        # 2) 进入交付模式后再发 todo：自动补「需求」并保持单「状态:等你处理」
+        state_file = TR.state_path(self.repo, TASK)
+        state_file.write_text(
+            state_file.read_text(encoding="utf-8") + "\n## 交付模式登记\n- 发起 issue：" + ISSUE + "\n",
+            encoding="utf-8",
+        )
+        self.glab.issue_labels = ["状态:开发中"]
+        code, _ = self.note("todo", "第 2 条阻塞请拍板", "none")
+        self.assertEqual(code, TR.EXIT_OK)
+        self.assertEqual(self.glab.issue_labels, ["需求", "状态:等你处理"])
+
+        # 3) 发 delivery-done：自动切「状态:待上线」，清旧状态与「备忘」，补「需求」
+        self.glab.issue_labels = ["备忘", "状态:测试中"]
+        body = (
+            "整项交付完成，MR：https://git.example.com/group/proj/-/merge_requests/9\n\n"
+            "| 验收项 | 结果 | 录屏与时间段（或免录说明） |\n"
+            "| --- | --- | --- |\n"
+            "| 1. 核心功能 | 通过 | 纯单测：`pytest` 通过 |\n"
+        )
+        with patch.object(TR, "independence_problems", return_value=[]), \
+             patch.object(TR, "delivery_review_approval_problems", return_value=[]):
+            code, _ = self.note("delivery-done", body)
+        self.assertEqual(code, TR.EXIT_OK)
+        self.assertEqual(self.glab.issue_labels, ["需求", "状态:待上线"])
+
+    def test_state_set_delivery_stage_syncs_and_skips_chat_or_closed(self) -> None:
+        TR.index_add(self.repo, TASK, f"{ISSUE} 测试同步", "in-progress", False, None)
+        self.glab.issue_labels = []
+
+        # 对话模式改阶段：绝不误打交付标签
+        TR.state_set(self.repo, TASK, "当前阶段", "对话模式-arch 只读分析中")
+        self.assertEqual(self.glab.issue_labels, [])
+
+        # 切入交付并清掉历史错打的「状态:进行中」
+        self.glab.issue_labels = ["子任务", "状态:进行中"]
+        TR.state_set(self.repo, TASK, "当前阶段", "交付模式-集成分支解冲突准备部署 develop 冒烟")
+        self.assertEqual(self.glab.issue_labels, ["子任务", "状态:开发中"])
+
+        # 进入测试阶段
+        TR.state_set(self.repo, TASK, "当前阶段", "已合入 develop，正在等待部署流水线")
+        self.assertEqual(self.glab.issue_labels, ["子任务", "状态:测试中"])
+
+        # 设待用户事项自动切等你处理；清空待用户事项后自动恢复为当前阶段
+        TR.state_set(self.repo, TASK, "待用户事项", "请确认测试账号")
+        self.assertEqual(self.glab.issue_labels, ["子任务", "状态:等你处理"])
+        TR.state_set(self.repo, TASK, "待用户事项", "无")
+        self.assertEqual(self.glab.issue_labels, ["子任务", "状态:测试中"])
+
+        # 已关闭 issue 绝不重打状态标签
+        self.glab.issue_state = "closed"
+        self.glab.issue_labels = ["子任务"]
+        TR.state_set(self.repo, TASK, "当前阶段", "开发中")
+        self.assertEqual(self.glab.issue_labels, ["子任务"])
+
+    def test_label_sync_failure_never_blocks_note_or_state_set(self) -> None:
+        TR.index_add(self.repo, TASK, f"{ISSUE} 容错", "in-progress", False, None)
+        self.glab.issue_labels = []
+        self.glab.label_update_error = TR._WR.WrapupError("403 Forbidden")
+        code, link = self.note("todo", "请确认方案", "none")
+        self.assertEqual(code, TR.EXIT_OK)
+        self.assertIn("#note_", link)
+        TR.state_set(self.repo, TASK, "当前阶段", "交付模式-开发中")
+        self.assertIn("交付模式-开发中", self.state())
 
 
 if __name__ == "__main__":

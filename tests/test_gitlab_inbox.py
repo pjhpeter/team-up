@@ -305,8 +305,9 @@ class InboxTests(unittest.TestCase):
     def test_type_label_not_added_for_chat_mode_or_existing_type(self) -> None:
         for name, labels, mode in (
             ("chat mode", ["状态:开发中"], INBOX.CHAT),
+            ("chat mode unlabeled", [], INBOX.CHAT),
             ("already typed", ["需求", "状态:开发中"], INBOX.DELIVER),
-            ("no stage label", ["herdr-auto"], INBOX.DELIVER),
+            ("already subtask", ["子任务", "状态:开发中"], INBOX.DELIVER),
         ):
             with self.subTest(name):
                 state = {"origins": {URL: {"project": "frontend/web-v1", "project_id": 10, "iid": 7,
@@ -318,6 +319,35 @@ class InboxTests(unittest.TestCase):
                 }
                 make(world, state).poll_origins()
                 self.assertEqual(world.label_updates, [])
+
+    def test_delivery_origin_missing_or_nonstandard_stage_label_is_auto_repaired(self) -> None:
+        # 交付发起单缺进度标签或被误打非标「状态:进行中」时自动修复，优先读取 STATE.md 阶段。
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / ".hwf/tmp/frontend-web-v1-7"
+            state_dir.mkdir(parents=True)
+            (state_dir / "STATE.md").write_text(
+                "# frontend-web-v1-7\n\n<!-- hwf:top 本段只由 task-record.py 改 -->\n"
+                "- 通知模式：免打扰\n"
+                "- 当前阶段：dev-review 闭环：开发中（i7-dev）\n"
+                "- 下一动作：等待评审\n- 待用户事项：无\n- 最近用户通知：\n<!-- /hwf:top -->\n",
+                encoding="utf-8",
+            )
+            cases = [
+                ("unlabeled_uses_state", [], ["projects/10/issues/7?add_labels=需求,状态:开发中"], tmp),
+                ("nonstandard_subtask", ["子任务", "状态:进行中"], ["projects/10/issues/7?remove_labels=状态:进行中&add_labels=状态:开发中"], tmp),
+                ("no_state_fallback_todo", ["herdr-auto"], ["projects/10/issues/7?add_labels=需求,状态:待开始"], REPO),
+            ]
+            for name, labels, expected, repo_path in cases:
+                with self.subTest(name):
+                    state = {"origins": {URL: {"project": "frontend/web-v1", "project_id": 10, "iid": 7,
+                                               "repo": repo_path, "last_note_id": 5, "mode": INBOX.DELIVER}}}
+                    world = FakeWorld([])
+                    world.issue_details["projects/10/issues/7"] = {
+                        "state": "opened", "updated_at": "2026-12-03T01:00:00Z", "user_notes_count": 0,
+                        "labels": list(labels),
+                    }
+                    make(world, state).poll_origins()
+                    self.assertEqual(world.label_updates, expected)
 
     def test_assignment_gates_leave_todo_untouched(self) -> None:
         cases = {"no label": todo(labels=()), "stranger": todo(author="someone"),
@@ -1071,12 +1101,34 @@ class InboxTests(unittest.TestCase):
         t = todo("mentioned", labels=("备忘",), url=f"{memo_url}#note_6")
         t["target"]["iid"] = 98
         world = FakeWorld([t], notes=[note(6, body="@pjhagent /go")], owners={})
+        world.issue_labels = ["备忘"]
         inbox = make(world)
         inbox.poll()
         self.assertEqual(inbox.state["origins"][memo_url]["mode"], INBOX.DELIVER)
         self.assertEqual(
             world.label_updates,
             ["projects/10/issues/98?remove_labels=备忘&add_labels=需求,状态:待开始"],
+        )
+
+    def test_go_on_unlabeled_and_waiting_issue_syncs_demand_and_todo_stage(self) -> None:
+        # 普通无标签单与仅带「状态:等你处理」的单收到 /go 后均自动补齐标准交付标签。
+        plain_url = "https://git.example/frontend/web-v1/-/issues/97"
+        t1 = todo("mentioned", labels=(), url=f"{plain_url}#note_6")
+        t1["target"]["iid"] = 97
+        w1 = FakeWorld([t1], notes=[note(6, body="@pjhagent /go")], owners={})
+        w1.issue_labels = []
+        make(w1).poll()
+        self.assertEqual(w1.label_updates, ["projects/10/issues/97?add_labels=需求,状态:待开始"])
+
+        wait_url = "https://git.example/frontend/web-v1/-/issues/96"
+        t2 = todo("mentioned", labels=("状态:等你处理",), url=f"{wait_url}#note_7")
+        t2["target"]["iid"] = 96
+        w2 = FakeWorld([t2], notes=[note(7, body="@pjhagent /go")], owners={})
+        w2.issue_labels = ["状态:等你处理"]
+        make(w2).poll()
+        self.assertEqual(
+            w2.label_updates,
+            ["projects/10/issues/96?remove_labels=状态:等你处理&add_labels=需求,状态:待开始"],
         )
 
     def test_concurrent_go_on_sibling_issues_mentioned_in_source_state_launch_independently(self) -> None:
@@ -2010,9 +2062,11 @@ class FakeInboxJev:
         self.flow_prob = flow_prob
         self.fail = fail
         self.calls = 0
+        self.last_state: Any = None
 
     def decide(self, *, state: Any = None, questions: Any = None, **_: Any) -> Any:
         self.calls += 1
+        self.last_state = state
         if self.fail:
             raise INBOX.JC.JevUnavailableError("offline")
         other = round(1.0 - self.flow_prob, 4)
@@ -2110,6 +2164,83 @@ class NaturalGoTest(unittest.TestCase):
         jev = FakeInboxJev(go_prob=0.99)
         INBOX.Inbox(CONFIG, state, run=world, jev=jev).poll()
         self.assertEqual(jev.calls, 0)
+
+    def test_natural_go_passes_previous_agent_message_for_approval_reply(self) -> None:
+        # #640 回归：用户对验收卡确认请求仅回复「同意」时，透传上一条机器人实质留言给 Jev（跳过纯收件回执）。
+        followed_url = "https://git.example/frontend/web-v1/-/issues/640"
+        state = {
+            "follow_since": SINCE,
+            "followed": {followed_url: {"project": "frontend/web-v1", "iid": 640}},
+        }
+        notes = [
+            note(10, author="pjhagent", body="@pengjh 需要你决定：确认选项 B 验收清单并授权开工（回复「同意」即可开始改代码）\n\n<!-- hwf-kind:todo -->"),
+            note(11, author="pjhagent", body="已收到，已转交目标 issue https://git.example/frontend/web-v1/-/issues/640 的消息，等待调度者回复。"),
+            note(12, author="pengjh", body="同意"),
+        ]
+        world = FakeWorld([], notes=notes, owners={followed_url: ("frontend-web-v1-640", "w1:p1")})
+        world.issue_labels = []
+        world.by_iid = [{
+            "project_id": 10, "iid": 640, "web_url": followed_url,
+            "state": "opened", "updated_at": "2099-01-01T00:00:05.000Z",
+            "user_notes_count": 3, "labels": [],
+        }]
+        jev = FakeInboxJev(go_prob=0.95, flow="standard")
+        INBOX.Inbox(CONFIG, state, run=world, jev=jev).poll()
+        self.assertEqual(jev.calls, 1)
+        self.assertEqual(jev.last_state["comment_body"], "同意")
+        self.assertIn("确认选项 B 验收清单并授权开工", jev.last_state.get("previous_agent_message", ""))
+        self.assertNotIn("hwf-kind", jev.last_state.get("previous_agent_message", ""))
+        self.assertEqual(state["origins"][followed_url]["mode"], INBOX.DELIVER)
+        self.assertIn("projects/10/issues/640?add_labels=需求,状态:待开始", world.label_updates)
+
+    def test_promote_followed_delivery_issue_to_origin_and_sync_labels(self) -> None:
+        # #640 兜底回归：即便曾绕过 handle_go（如 Jev 离线），只要本地 STATE.md 已切入交付且未收尾，
+        # poll_followed 自动将其补登为 origins（mode=deliver）并按 STATE.md 补齐标签。
+        with tempfile.TemporaryDirectory() as tmp_repo:
+            t640 = Path(tmp_repo) / ".hwf/tmp/frontend-web-v1-640"
+            t640.mkdir(parents=True)
+            (t640 / "STATE.md").write_text(
+                "# frontend-web-v1-640 调度记录\n\n"
+                "<!-- hwf:top 本段只由 task-record.py 改 -->\n"
+                "- 通知模式：免打扰\n"
+                "- 当前阶段：第 2 轮独立代码评审已通过，正在 integrate/640-develop 解冲突准备部署 develop 冒烟\n"
+                "- 下一动作：等待解冲突完成\n- 待用户事项：无\n- 最近用户通知：\n"
+                "<!-- /hwf:top -->\n\n## 交付模式登记\n- 模式：交付模式\n",
+                encoding="utf-8",
+            )
+            # 已收尾的旧 followed 单绝不被误补登
+            t641 = Path(tmp_repo) / ".hwf/tmp/frontend-web-v1-641"
+            t641.mkdir(parents=True)
+            (t641 / "STATE.md").write_text("## 交付模式登记\n- 模式：交付模式\n", encoding="utf-8")
+            (Path(tmp_repo) / ".hwf/tmp/INDEX.md").write_text(
+                "# 任务索引\n\n| 任务标识 | 输入原文 | 调度者 | 状态 |\n|---|---|---|---|\n"
+                "| `frontend-web-v1-640` | #640 | `delivery-scheduler-a` / `t1` | in-progress |\n"
+                "| `frontend-web-v1-641` | #641 | `delivery-scheduler-b` / `t2` | closed（已上线） |\n",
+                encoding="utf-8",
+            )
+            u640 = "https://git.example/frontend/web-v1/-/issues/640"
+            u641 = "https://git.example/frontend/web-v1/-/issues/641"
+            cfg = {"host": "git.example", "allowed_users": ["pengjh"], "label": "herdr-auto",
+                   "projects": {"frontend/web-v1": tmp_repo}}
+            state = {
+                "follow_since": SINCE,
+                "followed": {
+                    u640: {"project": "frontend/web-v1", "iid": 640},
+                    u641: {"project": "frontend/web-v1", "iid": 641},
+                },
+            }
+            world = FakeWorld([], notes=[note(36714, body="已收到")], owners={})
+            world.issue_details["projects/frontend%2Fweb-v1/issues/640"] = {
+                "project_id": 10, "iid": 640, "web_url": u640,
+                "state": "opened", "updated_at": "2099-01-01T00:00:00Z",
+                "user_notes_count": 9, "labels": [],
+            }
+            INBOX.Inbox(cfg, state, run=world).poll_followed()
+            self.assertIn(u640, state["origins"])
+            self.assertEqual(state["origins"][u640]["mode"], INBOX.DELIVER)
+            self.assertEqual(state["origins"][u640]["last_note_id"], 36714)
+            self.assertNotIn(u641, state["origins"])
+            self.assertEqual(world.label_updates, ["projects/10/issues/640?add_labels=需求,状态:开发中"])
 
 
 class FollowedPruneAndSessionRotationTest(unittest.TestCase):

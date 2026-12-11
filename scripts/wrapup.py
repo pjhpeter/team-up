@@ -320,9 +320,52 @@ def close_issue(issue: Issue) -> None:
     state = detail.get("state")
     if state != "closed":
         raise WrapupError(f"关闭 {issue.url} 后回读状态是 {state}")
-    stale = [str(lb) for lb in (detail.get("labels") or []) if str(lb).startswith("状态:")]
+    stale = [str(lb) for lb in (detail.get("labels") or []) if str(lb).startswith(_GP.STAGE_PREFIX)]
     if stale:
         glab_api(issue.host, "PUT", path, f"remove_labels={','.join(stale)}")
+
+
+def sync_stage_label(
+    issue: Issue,
+    target_stage: Optional[str],
+    *,
+    ensure_type: bool = True,
+    remove_memo: bool = False,
+    keep_existing_stage: bool = False,
+    keep_waiting_stage: bool = True,
+) -> Optional[list[str]]:
+    """按标准 10 标签体系同步 GitLab issue 进度与类型标签；已关闭或网络失败时安全跳过，不阻塞主流程。"""
+    path = f"projects/{quote(issue.project, safe='')}/issues/{issue.iid}"
+    try:
+        detail = glab_api(issue.host, "GET", path)
+    except WrapupError as exc:
+        print(f"[标签同步警告] 读取 {issue.url} 失败：{exc}", file=sys.stderr)
+        return None
+    if not isinstance(detail, dict) or not isinstance(detail.get("labels"), list):
+        return None
+    if detail.get("state") == "closed":
+        return None
+    add, remove, next_labels = _GP.plan_stage_label_update(
+        detail.get("labels"),
+        target_stage,
+        ensure_type=ensure_type,
+        remove_memo=remove_memo,
+        keep_existing_stage=keep_existing_stage,
+        keep_waiting_stage=keep_waiting_stage,
+    )
+    if not add and not remove:
+        return next_labels
+    fields: list[str] = []
+    if remove:
+        fields.append(f"remove_labels={','.join(remove)}")
+    if add:
+        fields.append(f"add_labels={','.join(add)}")
+    try:
+        glab_api(issue.host, "PUT", path, *fields)
+    except WrapupError as exc:
+        print(f"[标签同步警告] 更新 {issue.url} 标签失败：{exc}", file=sys.stderr)
+        return None
+    return next_labels
 
 
 # ---------- 第 1 步：测试服务 ----------

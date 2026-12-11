@@ -237,6 +237,24 @@ def notify_mode(repo: str, task: str) -> str:
 
 _WAITING_STAGE_KEYWORDS = ("待上线", "等待用户", "等你处理")
 _ISSUE_URL_IN_TEXT = re.compile(r"https?://[^\s)`'\"]+/-/(?:issues|work_items)/\d+")
+_ORIGIN_ISSUE_LINE_RE = re.compile(
+    r"(?im)^\s*(?:[-*]\s*)?(?:\*\*)?(?:发起\s*issue|根\s*issue)(?:\*\*)?[：:].*?(https?://[^\s)`'\"]+/-/(?:issues|work_items)/\d+)"
+)
+_TASK_IID_SUFFIX_RE = re.compile(r"-(\d+)$")
+_EMPTY_WAIT_VALUES = frozenset({"", "无", "无。"})
+
+
+def _pick_issue_url_for_task(urls: Sequence[str], task: str) -> Optional[str]:
+    cleaned = [u.split("#", 1)[0] for u in urls if u]
+    if not cleaned:
+        return None
+    m = _TASK_IID_SUFFIX_RE.search(task or "")
+    if m:
+        tail = f"/{m.group(1)}"
+        for u in cleaned:
+            if u.endswith(tail):
+                return u
+    return cleaned[0]
 
 
 def _task_origin_issue_url(repo: str, task: str) -> Optional[str]:
@@ -251,22 +269,112 @@ def _task_origin_issue_url(repo: str, task: str) -> Optional[str]:
     notes_log = state_path(repo, task).with_name("notes.jsonl")
     if notes_log.is_file():
         try:
+            note_urls: list[str] = []
             for line in reversed(notes_log.read_text(encoding="utf-8").splitlines()):
                 if line.strip():
                     url = str(json.loads(line).get("issue") or "")
                     if url:
-                        return url.split("#", 1)[0]
+                        note_urls.append(url)
+            picked = _pick_issue_url_for_task(note_urls, task)
+            if picked:
+                return picked
         except (OSError, ValueError):
             pass
     st = state_path(repo, task)
     if st.is_file():
         try:
-            m = _ISSUE_URL_IN_TEXT.search(st.read_text(encoding="utf-8"))
+            text = st.read_text(encoding="utf-8")
+            m = _ORIGIN_ISSUE_LINE_RE.search(text)
             if m:
-                return m.group(0)
+                return m.group(1).split("#", 1)[0]
+            picked = _pick_issue_url_for_task(_ISSUE_URL_IN_TEXT.findall(text), task)
+            if picked:
+                return picked
+        except OSError:
+            pass
+    idx_path = Path(repo) / _FS.INDEX_RELATIVE
+    if idx_path.is_file():
+        try:
+            prefix = f"| `{task}` |"
+            matched_line = ""
+            for line in idx_path.read_text(encoding="utf-8").splitlines():
+                if line.strip().startswith(prefix):
+                    matched_line = line
+            if matched_line:
+                picked = _pick_issue_url_for_task(_ISSUE_URL_IN_TEXT.findall(matched_line), task)
+                if picked:
+                    return picked
         except OSError:
             pass
     return None
+
+
+def _sync_issue_stage_best_effort(
+    issue_url: Optional[str],
+    target_stage: Optional[str],
+    *,
+    ensure_type: bool = True,
+    remove_memo: bool = False,
+    keep_existing_stage: bool = False,
+    keep_waiting_stage: bool = True,
+) -> Optional[list[str]]:
+    if not issue_url or not target_stage:
+        return None
+    try:
+        issue = _WR.parse_issue(issue_url)
+    except _WR.WrapupError:
+        return None
+    return _WR.sync_stage_label(
+        issue,
+        target_stage,
+        ensure_type=ensure_type,
+        remove_memo=remove_memo,
+        keep_existing_stage=keep_existing_stage,
+        keep_waiting_stage=keep_waiting_stage,
+    )
+
+
+def _sync_stage_after_state_set(repo: str, task: str, field: str, fields: dict[str, str]) -> None:
+    if field not in ("当前阶段", "待用户事项"):
+        return
+    in_delivery = _GP.task_in_delivery_mode(repo, task)
+    stage_text = fields.get("当前阶段", "")
+    wait_text = " ".join(fields.get("待用户事项", "").split())
+    inferred_stage = _GP.infer_delivery_stage_from_text(stage_text)
+
+    target: Optional[str] = None
+    ensure_type = in_delivery
+    remove_memo = in_delivery
+    if field == "待用户事项":
+        if wait_text not in _EMPTY_WAIT_VALUES:
+            # 已进入待上线或终态/对话态时，不把待上线覆写成等你处理，也不误标纯对话单。
+            if inferred_stage == _GP.READY_TO_SHIP_LABEL or (
+                stage_text and _GP._NON_STAGE_SYNC_RE.search(stage_text)
+            ):
+                return
+            if in_delivery:
+                target = _GP.WAITING_LABEL
+        elif in_delivery and inferred_stage:
+            target = inferred_stage
+    elif field == "当前阶段":
+        if not in_delivery or not inferred_stage:
+            return
+        # 仍有待用户事项时保留等你处理，除非阶段已明确进入待上线或等你处理本身。
+        if wait_text not in _EMPTY_WAIT_VALUES and inferred_stage not in (
+            _GP.READY_TO_SHIP_LABEL,
+            _GP.WAITING_LABEL,
+        ):
+            return
+        target = inferred_stage
+
+    if target is None:
+        return
+    _sync_issue_stage_best_effort(
+        _task_origin_issue_url(repo, task),
+        target,
+        ensure_type=ensure_type,
+        remove_memo=remove_memo,
+    )
 
 
 def check_waiting_unanswered_note(repo: str, task: str, field: str, value: str) -> Optional[str]:
@@ -329,6 +437,7 @@ def state_set(repo: str, task: str, name: str, value: str) -> None:
         state_compact(repo, task)
     if name in PROGRESS_FIELDS and progress_path(repo, task).exists():
         progress(repo, task)
+    _sync_stage_after_state_set(repo, task, name, fields)
 
 
 def _is_fence_line(line: str) -> Optional[str]:
@@ -2603,6 +2712,20 @@ def note(repo: str, task: str, issue_url: str, kind: str, body: str, wills: Sequ
     # 免打扰下 step-done 与 record 仅留 GitLab 存档，不更新「最近用户通知」，以免冲掉上一条真正发给用户的待办或答复记录。
     if kind != "record" and (mode == VERBOSE or kind in QUIET_NOTIFY_KINDS):
         state_set(repo, task, "最近用户通知", f"{link} 类别={KINDS[kind]}")
+    if kind == "todo":
+        _sync_issue_stage_best_effort(
+            issue_url,
+            _GP.WAITING_LABEL,
+            ensure_type=_GP.task_in_delivery_mode(repo, task),
+            remove_memo=False,
+        )
+    elif kind == "delivery-done":
+        _sync_issue_stage_best_effort(
+            issue_url,
+            _GP.READY_TO_SHIP_LABEL,
+            ensure_type=True,
+            remove_memo=True,
+        )
     return EXIT_OK, link
 
 

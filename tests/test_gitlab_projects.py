@@ -332,6 +332,95 @@ class GitLabProjectsTest(unittest.TestCase):
         self.assertFalse(GP.is_gitlab_not_found_error("TLS handshake timeout"))
         self.assertFalse(GP.is_gitlab_not_found_error("issue #404 failed to parse"))
 
+    def test_plan_stage_label_update_standard_and_cleanup(self) -> None:
+        # 普通无标签单进入交付：补「需求」+「状态:待开始」
+        self.assertEqual(
+            GP.plan_stage_label_update([], GP.TODO_STAGE_LABEL, ensure_type=True, remove_memo=True, keep_existing_stage=True),
+            (["需求", "状态:待开始"], [], ["需求", "状态:待开始"]),
+        )
+        # 备忘轻单转正：删「备忘」，补「需求」+「状态:待开始」
+        self.assertEqual(
+            GP.plan_stage_label_update(["备忘"], GP.TODO_STAGE_LABEL, ensure_type=True, remove_memo=True, keep_existing_stage=True),
+            (["需求", "状态:待开始"], ["备忘"], ["需求", "状态:待开始"]),
+        )
+        # 子任务错打非标「状态:进行中」：清掉非标标签并切到标准阶段，不重复补「需求」
+        self.assertEqual(
+            GP.plan_stage_label_update(
+                ["子任务", "状态:进行中"], GP.DEV_STAGE_LABEL, ensure_type=True, keep_existing_stage=True
+            ),
+            (["状态:开发中"], ["状态:进行中"], ["子任务", "状态:开发中"]),
+        )
+        # 开工时已有标准推进阶段保留不倒退；若仍停在「状态:等你处理」且 keep_waiting_stage=False 则切「状态:待开始」
+        self.assertEqual(
+            GP.plan_stage_label_update(
+                ["需求", "状态:开发中"], GP.TODO_STAGE_LABEL, ensure_type=True, keep_existing_stage=True, keep_waiting_stage=False
+            ),
+            ([], [], ["需求", "状态:开发中"]),
+        )
+        self.assertEqual(
+            GP.plan_stage_label_update(
+                ["状态:等你处理"], GP.TODO_STAGE_LABEL, ensure_type=True, keep_existing_stage=True, keep_waiting_stage=False
+            ),
+            (["需求", "状态:待开始"], ["状态:等你处理"], ["需求", "状态:待开始"]),
+        )
+        # 对话模式发 todo：只贴「状态:等你处理」，不提前加「需求」
+        self.assertEqual(
+            GP.plan_stage_label_update([], GP.WAITING_LABEL, ensure_type=False, remove_memo=False),
+            (["状态:等你处理"], [], ["状态:等你处理"]),
+        )
+        # 禁止脚本写入非标进度标签
+        with self.assertRaises(ValueError):
+            GP.plan_stage_label_update([], "状态:进行中")
+
+    def test_infer_delivery_stage_from_text_real_cases(self) -> None:
+        # 未来计划尾巴（准备部署 develop 冒烟）不抢占当前解冲突阶段
+        self.assertEqual(
+            GP.infer_delivery_stage_from_text(
+                "第 2 轮独立代码评审已通过（908f9946），正在 integrate/640-develop 解 2 处 cherry-pick 冲突准备部署 develop 冒烟"
+            ),
+            GP.DEV_STAGE_LABEL,
+        )
+        self.assertEqual(
+            GP.infer_delivery_stage_from_text("交付模式-集成分支解冲突（integrate/643-develop，成员 i643-dev / t15d）"),
+            GP.DEV_STAGE_LABEL,
+        )
+        self.assertEqual(
+            GP.infer_delivery_stage_from_text("dev-review 闭环：开发中（i644-dev）"),
+            GP.DEV_STAGE_LABEL,
+        )
+        self.assertEqual(
+            GP.infer_delivery_stage_from_text("dev-review 闭环：代码评审中（第 1/2 轮，i640-code-review）"),
+            GP.DEV_STAGE_LABEL,
+        )
+        self.assertEqual(
+            GP.infer_delivery_stage_from_text("已合入 develop，正在等待部署流水线，随后派独立 test 真机验收"),
+            GP.TEST_STAGE_LABEL,
+        )
+        self.assertEqual(
+            GP.infer_delivery_stage_from_text("develop 已部署，独立 test 真机录屏验收中"),
+            GP.TEST_STAGE_LABEL,
+        )
+        self.assertEqual(
+            GP.infer_delivery_stage_from_text("已交卷，等待用户验收并合入 main（状态:待上线）"),
+            GP.READY_TO_SHIP_LABEL,
+        )
+        self.assertEqual(
+            GP.infer_delivery_stage_from_text("arch 起草验收卡与技术方案"),
+            GP.PLANNING_STAGE_LABEL,
+        )
+        self.assertEqual(
+            GP.infer_delivery_stage_from_text("验收卡已发出，等待用户确认开工"),
+            GP.WAITING_LABEL,
+        )
+        # 对话态与终态绝不推断为交付进度标签
+        for skip in (
+            "对话模式-arch 只读分析中",
+            "只读分析已完成，等决定是否开工",
+            "已收尾：closed（用户已合并 main MR）",
+            "cancelled（对话模式未开工）",
+        ):
+            self.assertIsNone(GP.infer_delivery_stage_from_text(skip), skip)
+
 
 if __name__ == "__main__":
     unittest.main()

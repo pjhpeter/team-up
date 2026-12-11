@@ -102,7 +102,7 @@
 - **身份与目录**：登记名 `delivery-scheduler-<terminal_handle>`（已以此名启动时仅 `hc get --json $HC_TERMINAL_ID` 回读核对，不改名）→ `name-tab.py <编号|-> <短标题>` → `clean-tmp.py <主仓库>`；worktree 放 `~/.herdr/worktrees/<仓库>/<任务>-<用途>/`，任务记录与临时证据放 `<主仓库>/.hwf/tmp/<任务>/`（大包拆检放 `/tmp/hwf-inspect-<编号>/` 用完即删）。
 - **状态、标签与评论（禁手改 `INDEX.md`）**：
   - `task-record.py index-add / index-set / state-set / state-compact / split-plan / progress` 维护 `INDEX.md`、`STATE.md`（写清身份、验收清单、分支/SHA、活跃成员与待用户事项，确保压缩或 `/clear` 后可完整恢复）及拆单进度。
-  - 根 issue 沿用仓库既有 10 标签体系（单 `状态:` 标签，不自造新标签）；与本单无关的独立小问题按 `~/.agents/rules/topics/09-issue-writing.md` 建仅带 `备忘` 的轻单。
+  - 根 issue 沿用仓库 10 标签体系（类型：`需求`/`子任务`/`备忘`；进度仅用 6 个标准标签 `状态:待开始`/`状态:方案中`/`状态:开发中`/`状态:测试中`/`状态:待上线`/`状态:等你处理`，单 `状态:` 且禁自造非标标签；开关：`herdr-auto`）；开工、`note`（`todo`/`delivery-done`）与交付期 `state-set` 自动同步。无关小问题按 `~/.agents/rules/topics/09-issue-writing.md` 建仅带 `备忘` 轻单。
   - `task-record.py note --kind <todo|risk|answer|delivery-done|step-done|record>` 发 GitLab 评论（Agent 代执行加 `--will ...`，用户自办加 `--will none`）；大改动交接可生成 `task-record.py brief-html`。
 - **派活、自动闭环与收稿（禁裸 `hc wait` / `hc send --wait`，单条 prompt ≤2500 字，禁终端弹 `ask_question` 或私开内置子代理）**：
   - **常规开发+评审闭环**：`dev-review-loop.py`（后台挂起：`agy` 设 `WaitMsBeforeAsync: 500, IsDaemon: false`，`omp` 设 `bash async: true`），允许与单步评审自由切换。连续打回满 2 轮或触发升级即熔断退出 `3`，须凭 `--arch-ruling <裁定文件>`（核验 `role-ledger` 含 `arch` 记录）或 `--user-ruling <评论链接>` 解锁；成员阻塞/鉴权问题退出 `5` 交用户。

@@ -86,11 +86,11 @@ REAP_LAUNCH_GRACE_S = 120
 SCHEDULER_MAX_TURNS = 12
 SCHEDULER_MAX_DISPATCHES = 8
 SCHEDULER_MAX_AGE_S = 4 * 3600  # 保留配置字段兼容；自动清脑改按真实轮次/派活量/会话体积，不再用过夜墙钟误清
-READY_TO_SHIP_LABEL = "状态:待上线"
-TODO_STAGE_LABEL = "状态:待开始"
-DEMAND_LABEL = "需求"
-SUBTASK_LABEL = "子任务"
-MEMO_LABEL = "备忘"
+READY_TO_SHIP_LABEL = GP.READY_TO_SHIP_LABEL
+TODO_STAGE_LABEL = GP.TODO_STAGE_LABEL
+DEMAND_LABEL = GP.DEMAND_LABEL
+SUBTASK_LABEL = GP.SUBTASK_LABEL
+MEMO_LABEL = GP.MEMO_LABEL
 
 
 def _split_plans_path() -> Path:
@@ -152,11 +152,7 @@ CHAT, DELIVER = "chat", "deliver"
 CHAT_TAG = "【对话模式】"  # team-up 需求文本前缀，调度者据此只派人分析、不进入交付流程
 # 与 find-scheduler.py TERMINAL_STATUS 保持一致：INDEX 状态已达终态即说明 wrapup.py 已收尾，无需因关单事件重复唤醒调度者。
 TERMINAL_INDEX_STATUS = ("done", "delivered", "closed", "cancelled")
-_STATE_TOP_RE = re.compile(r"<!--\s*hwf:top[^>]*-->(.*?)<!--\s*/hwf:top\s*-->", re.S)
-_STATE_STAGE_LINE_RE = re.compile(r"^-\s*当前阶段：(.*)$", re.M)
-_DELIVERY_STAGE_KEYWORDS = ("开发", "评审", "测试", "冒烟", "待上线", "汇总", "上线", "交付", "已合", "已收尾")
-_CHAT_ONLY_STAGE_KEYWORDS = ("只读", "对话", "未开工", "待开始")
-_DELIVERY_STATE_MARKER_RE = re.compile(r"(?m)^##\s*交付模式|^\s*-\s*\*\*授权进入交付\*\*")
+task_in_delivery_mode = GP.task_in_delivery_mode
 
 
 def is_terminal_status(status: str | None) -> bool:
@@ -173,44 +169,6 @@ def default_task_id(origin: Mapping[str, Any]) -> str | None:
     if not project or iid is None:
         return None
     return f"{project.replace('/', '-')}-{iid}"
-
-
-def task_in_delivery_mode(repo: str, task: str | None) -> bool:
-    """根据本仓库任务记录（notes.jsonl / STATE.md）判断调度者是否已切入交付流程，同步滞后的 CHAT 模式。"""
-    if not repo or not task:
-        return False
-    task_dir = Path(repo) / ".hwf/tmp" / task
-    if not task_dir.is_dir():
-        return False
-    notes_file = task_dir / "notes.jsonl"
-    if notes_file.is_file():
-        try:
-            for line in notes_file.read_text(encoding="utf-8").splitlines():
-                if not line.strip():
-                    continue
-                item = json.loads(line)
-                if isinstance(item, dict) and item.get("kind") in ("step-done", "delivery-done"):
-                    return True
-        except (OSError, ValueError):
-            pass
-    state_file = task_dir / "STATE.md"
-    if state_file.is_file():
-        try:
-            text = state_file.read_text(encoding="utf-8")
-        except OSError:
-            return False
-        if _DELIVERY_STATE_MARKER_RE.search(text):
-            return True
-        top_match = _STATE_TOP_RE.search(text)
-        if top_match:
-            stage_match = _STATE_STAGE_LINE_RE.search(top_match.group(1))
-            if stage_match:
-                stage = stage_match.group(1).strip()
-                if stage and any(k in stage for k in _DELIVERY_STAGE_KEYWORDS) and not any(
-                    k in stage for k in _CHAT_ONLY_STAGE_KEYWORDS
-                ):
-                    return True
-    return False
 STATUS_WORDS = {"working": "正在干活", "idle": "空闲", "done": "空闲",
                 "blocked": "卡在确认界面（需要到电脑上处理）", "unknown": "状态无法判断"}
 # 参与 issue 按 updated_after 增量查询；往回多看一段，抵消本机与 GitLab 的时钟差，重复的评论靠 forwarded 去重。
@@ -240,8 +198,20 @@ CHOICE_REPLY = re.compile(r"^(?:选(?:择)?\s*)?(?:第\s*)?(\d{1,2})\s*(?:项|�
 FEISHU_SUFFIX = "_（来自飞书）_"
 FEISHU_SUFFIXES = frozenset({FEISHU_SUFFIX, "_（来自飞书秘书）_"})
 CHOICE_SETTLE_S = 3  # 按键后等界面刷新再读屏核对
-STAGE_PREFIX = "状态:"
-WAITING_LABEL = "状态:等你处理"
+STAGE_PREFIX = GP.STAGE_PREFIX
+WAITING_LABEL = GP.WAITING_LABEL
+_KIND_TAG_RE = re.compile(r"\s*<!--\s*hwf-kind:([a-z-]+)\s*-->\s*")
+_AUTO_RECEIPT_SNIPPETS = (
+    "已收到，已转交目标 issue",
+    "已收到目标 issue",
+    "开始跑交付流程",
+    "已切到免打扰模式",
+    "已切到详尽模式",
+    "已清空调度者上下文",
+    "这个 issue 已经在交付流程中了",
+    "现在没有对应的交付",
+    "**收尾回执**",
+)
 THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max", "auto")  # omp --thinking 可选值
 # 每次投递都把通知规则放回上下文，避免调度者只在首次启动时读过、续跑后忘记。
 # 成员 skill 与角色配置（roles.yaml / herdr/）同样决定在途交付行为，改动一并提醒在途调度者。
@@ -1370,6 +1340,7 @@ class Inbox:
                 forwarded = self.deliver(repo, url, self.message(url, note, True) + resumed + mode_note, DELIVER) is not None
             else:
                 forwarded = bool(rest) and self.deliver(repo, url, self.message(url, note, True) + resumed, DELIVER) is not None
+            self._ensure_delivery_labels(url, where, repo=repo, keep_waiting_stage=False)
             self.comment(where, f"@{user} 这个 issue 已经在交付流程中了。" + ("补充说明已转给调度者。" if forwarded else ""))
             return True
         if flow_mode == "debug":
@@ -1419,7 +1390,7 @@ class Inbox:
             return False
         origin["mode"] = DELIVER
         self.promote_watched_active(url)
-        self._promote_memo_issue(url, where)
+        self._ensure_delivery_labels(url, where, repo=repo, keep_waiting_stage=False)
         save_state(self.state)
         mode_hint = (
             "（debug 模式：免确认验收条件，普通开发角色保留单测，develop 部署后自动化验收，通过后提交 release MR）"
@@ -1438,29 +1409,67 @@ class Inbox:
             self.comment(where, f"@{user} 开始跑交付流程{mode_hint}。{receipt}")
         return True
 
-    def _promote_memo_issue(self, url: str, where: Mapping[str, Any]) -> None:
-        """备忘轻单收到 /go 开工后，自动移除「备忘」、补上「需求」（无进度标签时补「状态:待开始」），进入需求看板。"""
-        labels = where.get("labels")
-        if labels is None:
-            labels = self.labels_seen.get(url)
-        if not labels or MEMO_LABEL not in labels:
-            return
-        add: list[str] = []
-        if DEMAND_LABEL not in labels and SUBTASK_LABEL not in labels:
-            add.append(DEMAND_LABEL)
-        if not any(str(label).startswith(STAGE_PREFIX) for label in labels):
-            add.append(TODO_STAGE_LABEL)
+    def _ensure_delivery_labels(
+        self,
+        url: str,
+        where: Mapping[str, Any],
+        *,
+        repo: str = "",
+        labels: Sequence[str] | None = None,
+        keep_waiting_stage: bool = True,
+    ) -> None:
+        """进入或推进交付流程时统一补齐标准类型标签（需求/子任务）与单进度标签，并清掉备忘或非标状态标签。"""
         base = f"projects/{where['project_id']}/issues/{where['iid']}"
-        params = [f"remove_labels={quote(MEMO_LABEL)}"]
+        current: Sequence[str] | None = labels
+        if current is None:
+            current = where.get("labels")
+        if current is None:
+            current = self.labels_seen.get(url)
+        if current is None:
+            try:
+                detail = self.api(base) or {}
+            except InboxError as exc:
+                log(f"read labels failed for {url}: {exc}")
+                return
+            if isinstance(detail, Mapping) and detail.get("state") == "closed":
+                return
+            raw = detail.get("labels") if isinstance(detail, Mapping) else None
+            if not isinstance(raw, list):
+                return
+            current = raw
+        if where.get("state") == "closed":
+            return
+        task_id = self._expected_task_id(url) or default_task_id(where)
+        fallback_stage = (
+            GP.infer_delivery_stage_from_task(repo, task_id) if repo and task_id else None
+        ) or TODO_STAGE_LABEL
+        add, remove, next_labels = GP.plan_stage_label_update(
+            current,
+            fallback_stage,
+            ensure_type=True,
+            remove_memo=True,
+            keep_existing_stage=True,
+            keep_waiting_stage=keep_waiting_stage,
+        )
+        if not add and not remove:
+            self.labels_seen[url] = list(next_labels)
+            return
+        params: list[str] = []
+        if remove:
+            params.append(f"remove_labels={quote(','.join(remove))}")
         if add:
             params.append(f"add_labels={quote(','.join(add))}")
         try:
             self.api(f"{base}?{'&'.join(params)}", "PUT")
         except InboxError as exc:
-            log(f"promote memo issue failed for {url}: {exc}")
+            log(f"sync delivery labels failed for {url}: {exc}")
             return
-        self.labels_seen[url] = [label for label in labels if label != MEMO_LABEL] + add
-        log(f"{url}: promoted memo issue ({MEMO_LABEL} -> {', '.join(add) or 'kept'})")
+        self.labels_seen[url] = list(next_labels)
+        log(f"{url}: synced delivery labels (remove={','.join(remove) or '-'}, add={','.join(add) or '-'})")
+
+    def _promote_memo_issue(self, url: str, where: Mapping[str, Any]) -> None:
+        """兼容入口：备忘轻单与普通交付单统一走 _ensure_delivery_labels。"""
+        self._ensure_delivery_labels(url, where, keep_waiting_stage=False)
 
     def _should_trigger_memo_note(self, note: Mapping[str, Any]) -> bool:
         """备忘轻单平时免打扰：仅当评论显式 @本账号，或发出 /go、debug 模式、/status 指令时才触发。"""
@@ -1505,26 +1514,16 @@ class Inbox:
         return (f"\n[标签] 已改回「{stage}」；仍需要用户处理，改回「{WAITING_LABEL}」，根 issue 按实际阶段同步。")
 
     def ensure_type_label(self, url: str, origin: Mapping[str, Any], labels: Sequence[str] | None) -> None:
-        """已进入交付的发起单带着进度标签却没有类型标签时补打「需求」，对话模式不动。
-
-        进度标签靠调度者手工维护，容易漏打类型标签（#588、#594 到关单都没有「需求」）；
-        收件箱每轮都拿得到最新标签，兜底补一次，失败只记日志，不影响转交。
-        """
-        current = [str(label) for label in (labels or [])]
-        if not any(label.startswith(STAGE_PREFIX) for label in current):
-            return
-        if any(label in (DEMAND_LABEL, SUBTASK_LABEL, MEMO_LABEL) for label in current):
-            return
+        """打开中的交付发起单缺类型标签或标准进度标签时自动兜底补齐（对话模式不动）。"""
         if origin.get("mode", DELIVER) == CHAT:
             return
-        base = f"projects/{origin['project_id']}/issues/{origin['iid']}"
-        try:
-            self.api(f"{base}?add_labels={quote(DEMAND_LABEL)}", "PUT")
-        except InboxError as exc:
-            log(f"ensure type label failed for {url}: {exc}")
-            return
-        self.labels_seen[url] = current + [DEMAND_LABEL]
-        log(f"{url}: added missing type label {DEMAND_LABEL}")
+        self._ensure_delivery_labels(
+            url,
+            origin,
+            repo=str(origin.get("repo") or ""),
+            labels=list(labels or ()),
+            keep_waiting_stage=True,
+        )
 
     def clear_stage_labels(self, url: str, where: Mapping[str, Any], labels: Sequence[str] | None = None) -> None:
         """已关闭的发起 issue 若仍残留 `状态:*` 标签，自动调用 PUT 移除，防止看板与巡检误判。"""
@@ -1539,7 +1538,15 @@ class Inbox:
             return
         self.labels_seen[url] = [label for label in (labels or []) if not label.startswith(STAGE_PREFIX)]
         log(f"{url}: cleared stale stage labels on closed issue: {', '.join(stale)}")
-    def handle_note(self, url: str, repo: str, note: Mapping[str, Any], where: Mapping[str, Any]) -> bool:
+    def handle_note(
+        self,
+        url: str,
+        repo: str,
+        note: Mapping[str, Any],
+        where: Mapping[str, Any],
+        *,
+        recent_notes: Sequence[Mapping[str, Any]] | None = None,
+    ) -> bool:
         """评论统一入口。返回 False 表示下一轮重试。
 
         `/status` 允许任何人查询；`/go`、自然语言开工、`/new`、`/quiet`、拍板选项仅限白名单用户（本人）。
@@ -1572,7 +1579,12 @@ class Inbox:
             if self.is_command(note["body"], frozenset(NOTIFY_COMMANDS)):
                 return self.handle_notify(url, repo, note, where)
             if words and not words[0].startswith("/") and self.mode_of(url) == CHAT:
-                natural_flow = self._detect_natural_go_flow(" ".join(words))
+                prev_agent = (
+                    self._previous_agent_note_body(where, int(note.get("id") or 0), recent_notes=recent_notes)
+                    if self.jev is not None
+                    else ""
+                )
+                natural_flow = self._detect_natural_go_flow(" ".join(words), previous_agent_note=prev_agent)
                 if natural_flow is not None:
                     resumed = self.resume_stage(url, where)
                     return self.handle_go(url, repo, note, where, natural_flow=natural_flow, resumed=resumed)
@@ -1592,24 +1604,73 @@ class Inbox:
             self.comment(where, receipt)
         return True
 
-    def _detect_natural_go_flow(self, clean_body: str) -> str | None:
+    def _previous_agent_note_body(
+        self,
+        where: Mapping[str, Any],
+        before_note_id: int,
+        *,
+        recent_notes: Sequence[Mapping[str, Any]] | None = None,
+    ) -> str:
+        """找出当前评论之前最近一条机器人实质回复，供自然开工判定识别「同意」等承接答复。"""
+        notes: Sequence[Mapping[str, Any]] | None = recent_notes
+        if notes is None and where.get("project_id") is not None and where.get("iid") is not None:
+            try:
+                raw = self.poll_api(
+                    f"projects/{where['project_id']}/issues/{where['iid']}/notes?sort=desc&per_page=10"
+                )
+                notes = raw if isinstance(raw, list) else []
+            except InboxError:
+                return ""
+        if not notes:
+            return ""
+        candidates = sorted(
+            (n for n in notes if isinstance(n, Mapping) and int(n.get("id") or 0) < before_note_id),
+            key=lambda n: int(n.get("id") or 0),
+            reverse=True,
+        )
+        for item in candidates:
+            if item.get("system"):
+                continue
+            author = str((item.get("author") or {}).get("username") or "")
+            if not self.me or author != self.me:
+                continue
+            body = str(item.get("body") or "").strip()
+            if not body:
+                continue
+            tag = _KIND_TAG_RE.search(body)
+            if tag and tag.group(1) in ("record", "stage"):
+                continue
+            if any(snippet in body for snippet in _AUTO_RECEIPT_SNIPPETS):
+                continue
+            return _KIND_TAG_RE.sub("", body).strip()
+        return ""
+
+    def _detect_natural_go_flow(self, clean_body: str, *, previous_agent_note: str = "") -> str | None:
         """仅在对话模式下判断评论是否明确下达开工指令（noul >= 0.90）；拿不准或不可用时一律保持对话模式。"""
         if self.jev is None or not clean_body.strip():
             return None
+        state_payload: dict[str, Any] = {"comment_body": clean_body[:2000]}
+        if previous_agent_note.strip():
+            state_payload["previous_agent_message"] = previous_agent_note.strip()[:2000]
         try:
             res = self.jev.decide(
-                state={"comment_body": clean_body[:2000]},
+                state=state_payload,
                 questions={
                     "go_authorized": JC.Noul(
                         instructions=(
                             "On a GitLab issue currently in read-only discussion (CHAT) mode, does `comment_body` "
                             "explicitly tell the coding team to start implementing code or fixing the bug NOW "
-                            "(including instructions like 'fix it in debug mode', 'go ahead with option A', 'start coding'), "
-                            "rather than asking questions, requesting read-only investigation, or hesitating?"
+                            "(including instructions like 'fix it in debug mode', 'go ahead with option A', 'start coding', "
+                            "OR replying '同意' / '确认' / '可以' directly approving an acceptance checklist / go-ahead request "
+                            "just posted in `previous_agent_message`), "
+                            "rather than asking questions, requesting read-only investigation, casual acknowledgement without a go-ahead prompt, or hesitating?"
                         ),
                         criteria={
-                            "true": "Direct go-ahead to implement code or fix the bug now (standard or debug mode).",
-                            "false": "Questions, discussion, read-only analysis request, hesitation, or no clear instruction to modify code now.",
+                            "true": (
+                                "Direct go-ahead to implement code or fix the bug now (standard/debug/minimal mode), "
+                                "or explicit approval (e.g. '同意'/'可以') directly answering a start-implementation / acceptance-card confirmation request in `previous_agent_message`."
+                            ),
+                            "false": "Questions, discussion, read-only analysis request, casual agreement to a pure analysis note without an explicit start-coding confirmation prompt, hesitation, or no clear instruction to modify code now.",
                         },
                     ),
                     "flow": JC.Choice(
@@ -1914,8 +1975,82 @@ class Inbox:
                     self.state["watched_issues"].pop(GP.canon_issue_url(url), None)
                     log(f"evicted closed followed issue: {url}")
         self.prune_closed_followed(now)
+        self.promote_followed_deliveries()
         self.state["follow_since"] = now
         save_state(self.state)
+
+    def _known_local_repo(self, project: str) -> str:
+        """仅解析本机已有仓库路径，不触发新 clone，供跟进单交付态本地巡检使用。"""
+        repo = self.projects.get(project, "")
+        if repo and Path(repo).exists():
+            return repo
+        if self.dynamic_projects:
+            existing = self.repo_resolver.find_existing(project)
+            if existing:
+                self.projects[project] = existing
+                return existing
+        return repo if repo and Path(repo).exists() else ""
+
+    @staticmethod
+    def _index_task_is_terminal(repo: str, task_id: str) -> bool:
+        try:
+            rows = [row for row in find_scheduler_module().read_index(repo) if row.task == task_id]
+        except Exception:
+            return False
+        return bool(rows and not rows[-1].open)
+
+    def promote_followed_deliveries(self) -> int:
+        """兜底补登：跟进单若已被调度者自行切入交付模式（如回复「同意」绕过 /go），自动升格为交付发起单并补齐标签。"""
+        promoted = 0
+        for raw_url, meta in list(self.state["followed"].items()):
+            url = GP.canon_issue_url(raw_url)
+            if url in self.state["origins"] or not isinstance(meta, Mapping):
+                continue
+            project = str(meta.get("project") or GP.extract_project_from_web_url(url) or "")
+            iid = meta.get("iid")
+            if not project or iid is None or not self.is_project_allowed(project):
+                continue
+            repo = self._known_local_repo(project)
+            if not repo:
+                continue
+            task_id = f"{project.replace('/', '-')}-{iid}"
+            if not task_in_delivery_mode(repo, task_id) or self._index_task_is_terminal(repo, task_id):
+                continue
+            try:
+                issue = self.poll_api(f"projects/{quote(project, safe='')}/issues/{iid}")
+            except InboxError as exc:
+                log(f"inspect followed delivery issue failed for {url}: {exc}")
+                continue
+            if not isinstance(issue, Mapping) or issue.get("state") != "opened":
+                continue
+            project_id = issue.get("project_id")
+            if project_id is None:
+                continue
+            try:
+                latest = self.poll_api(f"projects/{project_id}/issues/{iid}/notes?sort=desc&per_page=1") or []
+            except InboxError:
+                latest = []
+            last_note_id = int(latest[0]["id"]) if latest and isinstance(latest[0], Mapping) else 0
+            origin = {
+                "project": project,
+                "project_id": project_id,
+                "iid": int(iid),
+                "repo": repo,
+                "initiator": self.primary_allowed_user(),
+                "last_note_id": last_note_id,
+                "model": "",
+                "thinking": "",
+                "mode": DELIVER,
+                "note_stamp": GP.issue_stamp(issue, with_state=False),
+            }
+            self.state["origins"][url] = origin
+            self.promote_watched_active(url)
+            self.ensure_type_label(url, origin, issue.get("labels"))
+            promoted += 1
+            log(f"promoted followed delivery issue to origin from local STATE: {url}")
+        if promoted:
+            save_state(self.state)
+        return promoted
 
     def _should_evict_followed_issue(self, url: str, issue: Mapping[str, Any], now: float) -> bool:
         """已关闭满 7 天的跟进单移出 followed；刚关闭不足 7 天的保留以承接尾随评论。"""
@@ -2135,7 +2270,7 @@ class Inbox:
         if project:
             where.setdefault("project", project)
         for note in fresh:
-            if not self.handle_note(url, repo, note, where):
+            if not self.handle_note(url, repo, note, where, recent_notes=notes):
                 return False
             self.remember(note["id"])
             save_state(self.state)
@@ -2352,7 +2487,7 @@ class Inbox:
                       and note["id"] not in self.state["forwarded"])
             if wanted:
                 origin["note_retry"] = True
-                if not self.handle_note(url, origin["repo"], note, origin):
+                if not self.handle_note(url, origin["repo"], note, origin, recent_notes=notes):
                     return  # 水位停在这里，下一轮从这条继续。
                 self.remember(note["id"])
             origin["last_note_id"] = note["id"]

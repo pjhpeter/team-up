@@ -500,3 +500,196 @@ class RepoResolver:
             tmp.replace(self.local_config_path)
         except OSError as exc:
             self.log_fn(f"persist local repo mapping for {project} failed: {exc}")
+
+
+# ---------- 标准 10 标签体系与交付阶段映射（单一出处） ----------
+
+STAGE_PREFIX = "状态:"
+WAITING_LABEL = "状态:等你处理"
+TODO_STAGE_LABEL = "状态:待开始"
+PLANNING_STAGE_LABEL = "状态:方案中"
+DEV_STAGE_LABEL = "状态:开发中"
+TEST_STAGE_LABEL = "状态:测试中"
+READY_TO_SHIP_LABEL = "状态:待上线"
+STAGE_LABELS: tuple[str, ...] = (
+    WAITING_LABEL,
+    TODO_STAGE_LABEL,
+    PLANNING_STAGE_LABEL,
+    DEV_STAGE_LABEL,
+    TEST_STAGE_LABEL,
+    READY_TO_SHIP_LABEL,
+)
+DEMAND_LABEL = "需求"
+SUBTASK_LABEL = "子任务"
+MEMO_LABEL = "备忘"
+TYPE_LABELS: frozenset[str] = frozenset({DEMAND_LABEL, SUBTASK_LABEL, MEMO_LABEL})
+
+_STATE_TOP_RE = re.compile(r"<!--\s*hwf:top[^>]*-->(.*?)<!--\s*/hwf:top\s*-->", re.S)
+_STATE_STAGE_LINE_RE = re.compile(r"^-\s*当前阶段：(.*)$", re.M)
+_DELIVERY_STAGE_KEYWORDS = ("开发", "评审", "测试", "冒烟", "待上线", "汇总", "上线", "交付", "已合", "已收尾")
+_CHAT_ONLY_STAGE_KEYWORDS = ("只读", "对话", "未开工", "待开始")
+_DELIVERY_STATE_MARKER_RE = re.compile(
+    r"(?m)^##\s*交付模式"
+    r"|^\s*-\s*(?:\*\*)?(?:授权进入交付|开工授权|开工授权来源|开工指令|确认开工授权)(?:\*\*)?[：:]"
+    r"|^\s*-\s*(?:\*\*)?(?:模式|交付路径|路径口径)(?:\*\*)?[：:]\s*(?:交付模式|常规|极简|debug)"
+)
+_NON_STAGE_SYNC_RE = re.compile(r"已收尾|已关闭|已取消|\bcancelled\b|\bclosed\b|对话模式|只读|未开工", re.I)
+_FUTURE_PLAN_CUT_RE = re.compile(r"(?:准备|即将|随后|之后再|以便|完成后再|解完[^，。,；;]*后)")
+_EXPLICIT_STAGE_RE = re.compile("|".join(re.escape(label) for label in STAGE_LABELS))
+_ACTIVE_DEV_RE = re.compile(r"正在[^，。,；;]{0,40}(?:开发|修复|实现|解[^，。,；;]{0,12}冲突|cherry-pick|评审|回改)", re.I)
+_SHIP_STAGE_RE = re.compile(r"待上线|等待上线|待合\s*main|等合\s*main|等待合并\s*main|已交卷|delivery-done", re.I)
+_WAIT_STAGE_RE = re.compile(r"等你处理|等待用户|待用户|等待确认|待确认|待拍板|阻塞")
+_TEST_STAGE_RE = re.compile(
+    r"测试中|冒烟中|验收中|真机|录屏|自动化验收|浏览器验收|部署中|等待部署|等部署|部署流水线|deploy_web|\bdeploy\b|已部署",
+    re.I,
+)
+_DEV_STAGE_RE = re.compile(
+    r"开发中|开发|代码评审|评审中|dev-review|code-review|解[^，。,；;]{0,12}冲突|cherry-pick|回改|修复中|实现中|单测|semantic-lint|集成分支",
+    re.I,
+)
+_PLAN_STAGE_RE = re.compile(r"方案中|方案|验收卡|拆单|拆解|用例评审|摸底")
+_TODO_STAGE_RE = re.compile(r"待开始|已排好|排队")
+
+
+def plan_stage_label_update(
+    current_labels: Sequence[str] | None,
+    target_stage: str | None,
+    *,
+    ensure_type: bool = True,
+    remove_memo: bool = False,
+    keep_existing_stage: bool = False,
+    keep_waiting_stage: bool = True,
+) -> tuple[list[str], list[str], list[str]]:
+    """计算标准 10 标签体系的最小增量（add_labels, remove_labels, next_labels），保证单状态且清理非标状态。"""
+    if target_stage is not None and target_stage not in STAGE_LABELS:
+        raise ValueError(f"非标准进度标签：{target_stage}")
+    current: list[str] = []
+    for raw in current_labels or ():
+        item = str(raw).strip()
+        if item and item not in current:
+            current.append(item)
+
+    valid_existing = [label for label in current if label in STAGE_LABELS]
+    if keep_existing_stage:
+        keepable = valid_existing if keep_waiting_stage else [l for l in valid_existing if l != WAITING_LABEL]
+        desired_stage = keepable[-1] if keepable else target_stage
+    else:
+        desired_stage = target_stage
+
+    remove: list[str] = []
+    add: list[str] = []
+    if remove_memo and MEMO_LABEL in current:
+        remove.append(MEMO_LABEL)
+    if desired_stage is not None:
+        for label in current:
+            if label.startswith(STAGE_PREFIX) and label != desired_stage and label not in remove:
+                remove.append(label)
+
+    remaining_types = {label for label in current if label not in remove and label in TYPE_LABELS}
+    if ensure_type and not remaining_types:
+        add.append(DEMAND_LABEL)
+    if desired_stage is not None and desired_stage not in current:
+        add.append(desired_stage)
+
+    next_labels = [label for label in current if label not in remove]
+    for label in add:
+        if label not in next_labels:
+            next_labels.append(label)
+    return add, remove, next_labels
+
+
+def read_state_top_stage(text: str) -> str:
+    """读取 STATE.md 顶栏的「当前阶段」文本；无顶栏时返回空串。"""
+    top_match = _STATE_TOP_RE.search(text or "")
+    if not top_match:
+        return ""
+    stage_match = _STATE_STAGE_LINE_RE.search(top_match.group(1))
+    return stage_match.group(1).strip() if stage_match else ""
+
+
+def is_delivery_state_text(text: str) -> bool:
+    """根据 STATE.md 全文判断是否已切入交付模式（排除只读/对话阶段）。"""
+    if not text:
+        return False
+    if _DELIVERY_STATE_MARKER_RE.search(text):
+        return True
+    stage = read_state_top_stage(text)
+    if stage and any(k in stage for k in _DELIVERY_STAGE_KEYWORDS) and not any(
+        k in stage for k in _CHAT_ONLY_STAGE_KEYWORDS
+    ):
+        return True
+    return False
+
+
+def task_in_delivery_mode(repo: str, task: str | None) -> bool:
+    """根据本仓库任务记录（notes.jsonl / STATE.md）判断任务是否已切入交付流程。"""
+    if not repo or not task:
+        return False
+    task_dir = Path(repo) / ".hwf/tmp" / task
+    if not task_dir.is_dir():
+        return False
+    notes_file = task_dir / "notes.jsonl"
+    if notes_file.is_file():
+        try:
+            for line in notes_file.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                item = json.loads(line)
+                if isinstance(item, dict) and item.get("kind") in ("step-done", "delivery-done"):
+                    return True
+        except (OSError, ValueError):
+            pass
+    state_file = task_dir / "STATE.md"
+    if state_file.is_file():
+        try:
+            return is_delivery_state_text(state_file.read_text(encoding="utf-8"))
+        except OSError:
+            return False
+    return False
+
+
+def infer_delivery_stage_from_text(stage_text: str) -> Optional[str]:
+    """从交付中的「当前阶段」描述推断 6 个标准进度标签之一；终态、对话态或无明确信号返回 None。"""
+    clean = " ".join((stage_text or "").split())
+    if not clean or _NON_STAGE_SYNC_RE.search(clean):
+        return None
+    explicit = _EXPLICIT_STAGE_RE.findall(clean)
+    if explicit:
+        return explicit[-1]
+
+    # 截掉「准备部署」「随后验收」等未来计划尾巴，避免未进入下阶段前提前跳标。
+    cut = _FUTURE_PLAN_CUT_RE.search(clean)
+    active = clean[:cut.start()].strip(" ，,。；;（(") if cut and cut.start() >= 4 else clean
+    if not active:
+        active = clean
+
+    if _SHIP_STAGE_RE.search(active):
+        return READY_TO_SHIP_LABEL
+    if _WAIT_STAGE_RE.search(active):
+        return WAITING_LABEL
+    if _ACTIVE_DEV_RE.search(active):
+        return DEV_STAGE_LABEL
+    if _TEST_STAGE_RE.search(active):
+        return TEST_STAGE_LABEL
+    if _DEV_STAGE_RE.search(active):
+        return DEV_STAGE_LABEL
+    if _PLAN_STAGE_RE.search(active):
+        return PLANNING_STAGE_LABEL
+    if _TODO_STAGE_RE.search(active):
+        return TODO_STAGE_LABEL
+    return None
+
+
+def infer_delivery_stage_from_task(repo: str, task: str | None) -> Optional[str]:
+    """结合本任务 STATE.md 当前阶段推断标准进度标签，用于交付单漏标时的兜底补齐。"""
+    if not repo or not task:
+        return None
+    state_file = Path(repo) / ".hwf/tmp" / task / "STATE.md"
+    if not state_file.is_file():
+        return None
+    try:
+        text = state_file.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    return infer_delivery_stage_from_text(read_state_top_stage(text))
+

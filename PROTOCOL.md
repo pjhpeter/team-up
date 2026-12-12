@@ -82,7 +82,7 @@
 | `arch-lite` | `claude-opus-5-5-medium` | 编写详细技术方案、逐文件改造蓝图与回滚表 | 仅当做法不唯一、或跨模块/数据结构大改时自主启用，普通需求不用叫 |
 | `dev` / `dev-fe` / `dev-be` | `gpt-6.2-sol (medium)` | 实现代码、修 bug、编写并跑通单测/lint/type-check | 按端领取，前后端可并行开发（后端先部署再测前端） |
 | `code-review` | `gpt-6.2-astra (medium)` | 独立审冻结 diff、严查单测是否造假、核对回归与边界 | 常规/复杂需求一棒终审放行；极简/`debug` 免审；越界或不可逆风险升级 `arch` |
-| `test` | `gpt-6.2-sol (medium)` | 真实浏览器（Ego Lite）/ Electron 验收、造数、UI 走查、录屏上传 | 代码部署 `develop` 后独立真机取证（含极简/`debug`） |
+| `test` / `test-desktop` | `gpt-6.2-sol (medium)`（`test-desktop` 按本机覆盖） | 真实浏览器（Ego Lite）/ Electron 验收、造数、UI 走查、录屏上传 | 部署 `develop` 后独立真机取证（含极简/`debug`）；本机配了 `test-desktop` 时纯 Web 派 `test`、Electron/需 Computer Use 派 `test-desktop` |
 | `test-writer` / `precheck` | `gpt-6.2-sol (high)` / `gpt-6.2-astra (low)` | 提前编写复杂用例矩阵 / 超大 diff 机械预审 | **纯可选**：仅超大改动、多步骤复杂测试矩阵时按需召唤，日常需求默认不叫 |
 | `test-herdr` | `gpt-6.2-sol (low)` | 需访问 Herdr socket 的验证任务 | 仅涉及 Herdr 自身工具/工作流改动时使用 |
 

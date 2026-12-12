@@ -2109,7 +2109,7 @@ def acceptance_table_problems(
 
 DEV_ROLES = frozenset({"dev", "dev-fe", "dev-be"})
 REVIEW_ROLES = frozenset({"code-review", "arch"})
-TEST_ROLES = frozenset({"test", "test-herdr"})
+TEST_ROLES = frozenset({"test", "test-desktop", "test-herdr"})
 SELF_VERIFY_CLAIM_RE = re.compile(
     r"(?:dev|dev-fe|dev-be|开发(?:者|成员|本人)?)\s*(?:自审|自行(?:代码)?评审|自测通过|自行(?:真机|浏览器|端到端)验收)"
 )
@@ -2348,7 +2348,7 @@ def independence_problems(
         dev_names = sorted({str(r.get("name") or r.get("profile")) for r in dev_rows})
         problems.append(
             f"本单包含真机/界面验收证据，但缺少独立测试角色记录（本单仅有开发角色 {', '.join(dev_names)}）："
-            "请通过 member-start.py 派独立 test（或 test-herdr）完成真机录屏验收，不得由 dev 自测代替"
+            "请通过 member-start.py 派独立 test（或 test-desktop / test-herdr）完成真机录屏验收，不得由 dev 自测代替"
         )
 
     return problems

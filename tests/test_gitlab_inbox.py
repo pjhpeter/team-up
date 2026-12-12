@@ -3999,6 +3999,8 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
             if cmd[:2] == ["glab", "api"]:
                 method, endpoint = cmd[5], cmd[6]
+                if method == "GET":
+                    return subprocess.CompletedProcess(cmd, 0, "[]", "")
                 self.assertNotIn("?", endpoint)
                 payload = FakeWorld._read_json_input(cmd)
                 input_file = Path(cmd[cmd.index("--input") + 1])
@@ -4228,6 +4230,304 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         self.assertEqual(create_calls, 1)
         self.assertNotIn(fail_key, state["split_step_failures"])
         self.assertEqual(json.loads(progress_path.read_text(encoding="utf-8"))["steps"][0]["state"], "running")
+
+    def test_ensure_child_issue_blocks_duplicate_existing_subtask_and_escalates_once(self) -> None:
+        """回归 #607/#650/#651：父单下已存在同标题历史子单时，收件箱立即拦截并首次告警父调度者，支持显式退路或回填恢复。"""
+        parent_url = "https://git.example/frontend/web-v1/-/issues/607"
+        task = "frontend-web-v1-607"
+        progress_path = self._write_plan(task, {
+            "issue": parent_url,
+            "repo": str(self.repo),
+            "task": task,
+            "release_mode": "independent",
+            "main_branch": "main",
+            "max_concurrency": 2,
+            "approved_by": f"{parent_url}#note_37090",
+            "steps": [
+                {"title": "底座令牌对齐、领域色补齐与画布选区蓝迁移", "state": "pending", "blocked_by": []},
+                {"title": "[第三批 P2-C1] 底座样式收口", "state": "pending", "blocked_by": []},
+            ],
+        })
+        created_titles: list[str] = []
+        parent_wakeups: list[str] = []
+        launched: list[str] = []
+        next_iid = 651
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal next_iid
+            if cmd[:2] == ["glab", "api"]:
+                method, endpoint = cmd[5], cmd[6]
+                if method == "GET" and endpoint.startswith("projects/10/issues?state=all"):
+                    return subprocess.CompletedProcess(
+                        cmd, 0, json.dumps([{
+                            "iid": 608,
+                            "state": "closed",
+                            "title": "[父#607 · 子1] 底座令牌对齐、领域色补齐与画布选区蓝迁移",
+                            "web_url": "https://git.example/frontend/web-v1/-/issues/608",
+                        }]), ""
+                    )
+                if method == "POST" and endpoint == "projects/10/issues":
+                    payload = FakeWorld._read_json_input(cmd)
+                    created_titles.append(str(payload.get("title") or ""))
+                    next_iid += 1
+                    return subprocess.CompletedProcess(
+                        cmd, 0, json.dumps({
+                            "iid": next_iid, "state": "opened", "labels": ["子任务", "状态:待开始"],
+                            "web_url": f"https://git.example/frontend/web-v1/-/issues/{next_iid}",
+                        }), ""
+                    )
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        state: dict[str, Any] = {
+            "origins": {
+                parent_url: {
+                    "project": "frontend/web-v1", "project_id": 10, "iid": 607,
+                    "repo": str(self.repo), "initiator": "pengjh", "last_note_id": 37090,
+                    "mode": INBOX.DELIVER, "notify": INBOX.QUIET,
+                }
+            }
+        }
+        inbox = INBOX.Inbox(CONFIG, state, run=fake_run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.now = lambda: 3000.0
+        inbox.deliver = lambda repo, url, text, mode=INBOX.CHAT: (parent_wakeups.append(text) or "sent")  # type: ignore[method-assign]
+        inbox.launch = lambda repo, prompt, key, url=None: (launched.append(url or "") or True)  # type: ignore[method-assign]
+
+        # 第 1 轮：step 1 命中历史已关闭子单 #608 被拦截并立即告警父调度者一次；step 2 不重名正常建单 #652
+        inbox.orchestrate_split_plans()
+        self.assertEqual(created_titles, ["[父#607 · 子2] [第三批 P2-C1] 底座样式收口"])
+        self.assertEqual(launched, ["https://git.example/frontend/web-v1/-/issues/652"])
+        self.assertEqual(len(parent_wakeups), 1)
+        self.assertIn("命中已有同标题子单", parent_wakeups[0])
+        self.assertIn("#608", parent_wakeups[0])
+        self.assertIn("allow_duplicate=true", parent_wakeups[0])
+        self.assertEqual(state["split_step_failures"][f"{parent_url}#1"]["stage"], "duplicate")
+
+        # 第 2 轮：仍被拦截但绝不重复刷屏告警
+        inbox.orchestrate_split_plans()
+        self.assertEqual(len(created_titles), 1)
+        self.assertEqual(len(parent_wakeups), 1)
+
+        # 第 3 轮：显式退路 allow_duplicate=True 放行建单并自动清除失败记录
+        cur = json.loads(progress_path.read_text(encoding="utf-8"))
+        cur["steps"][0]["allow_duplicate"] = True
+        progress_path.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+        inbox.orchestrate_split_plans()
+        self.assertEqual(len(created_titles), 2)
+        self.assertNotIn(f"{parent_url}#1", state["split_step_failures"])
+
+    def test_orchestrate_split_plans_merges_concurrent_progress_json_update_without_clobbering(self) -> None:
+        """收件箱建单期间外部更新了 progress.json 时，写回仅增量合并而不把外部新计划/已锁正的 done 步骤冲回旧快照。"""
+        parent_url = "https://git.example/frontend/web-v1/-/issues/608"
+        task = "frontend-web-v1-608"
+        progress_path = self._write_plan(task, {
+            "issue": parent_url,
+            "repo": str(self.repo),
+            "task": task,
+            "release_mode": "independent",
+            "main_branch": "main",
+            "max_concurrency": 2,
+            "approved_by": f"{parent_url}#note_1",
+            "steps": [
+                {"id": 1, "title": "旧步A", "state": "pending", "blocked_by": []},
+                {"id": 2, "title": "新步B", "state": "pending", "blocked_by": []},
+            ],
+        })
+        next_iid = 700
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal next_iid
+            if cmd[:2] == ["glab", "api"]:
+                method, endpoint = cmd[5], cmd[6]
+                if method == "POST" and endpoint == "projects/10/issues":
+                    next_iid += 1
+                    iid = next_iid
+                    if iid == 701:
+                        # 模拟收件箱刚建出 #701 期间，父调度者已把 step 1 恢复为历史 #501 done 并追加 step 3
+                        extern = json.loads(progress_path.read_text(encoding="utf-8"))
+                        extern["steps"][0].update({"state": "done", "status": "已完成", "child": 501, "merged_to_main": True})
+                        extern["steps"].append({"id": 3, "title": "外部追加步C", "state": "pending", "blocked_by": [2]})
+                        progress_path.write_text(json.dumps(extern, ensure_ascii=False, indent=2), encoding="utf-8")
+                    return subprocess.CompletedProcess(
+                        cmd, 0, json.dumps({
+                            "iid": iid, "state": "opened", "labels": ["子任务", "状态:待开始"],
+                            "web_url": f"https://git.example/frontend/web-v1/-/issues/{iid}",
+                        }), ""
+                    )
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        state: dict[str, Any] = {
+            "origins": {
+                parent_url: {
+                    "project": "frontend/web-v1", "project_id": 10, "iid": 608,
+                    "repo": str(self.repo), "initiator": "pengjh", "last_note_id": 1,
+                    "mode": INBOX.DELIVER, "notify": INBOX.QUIET,
+                }
+            }
+        }
+        inbox = INBOX.Inbox(CONFIG, state, run=fake_run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.launch = lambda repo, prompt, key, url=None: True  # type: ignore[method-assign]
+
+        inbox.orchestrate_split_plans()
+        saved = json.loads(progress_path.read_text(encoding="utf-8"))
+        # 外部追加的 step 3 完整保留，step 1 的 done + #501 未被冲掉，step 2 正常合入新拉起的 #702
+        self.assertEqual(len(saved["steps"]), 3)
+        self.assertEqual(saved["steps"][0]["state"], "done")
+        self.assertEqual(saved["steps"][0]["child"], 501)
+        self.assertEqual(saved["steps"][1]["state"], "running")
+        self.assertEqual(saved["steps"][1]["child"], 702)
+        self.assertEqual(saved["steps"][2]["title"], "外部追加步C")
+
+    def test_closed_subtask_comment_not_resurrected_by_handle_mention_or_poll_followed(self) -> None:
+        """回归 #651：已关闭子单收到 @ 提及或非 /status 评论时，handle_mention 写入 forwarded 且 poll_followed 同步拦截不复活调度者。"""
+        closed_url = "https://git.example/frontend/web-v1/-/issues/651"
+        now = 1_800_000_000.0
+        note_ts = INBOX.time.strftime("%Y-%m-%dT%H:%M:%SZ", INBOX.time.gmtime(now - 5))
+        launched: list[str] = []
+        posted_comments: list[str] = []
+        done_todos: list[int] = []
+
+        notes_by_iid = [
+            {"id": 37121, "author": {"username": "pengjh"}, "body": "@pjhagent 怎么重复派单了？", "system": False, "created_at": note_ts},
+            {"id": 37122, "author": {"username": "pengjh"}, "body": "追问一句，不用重启", "system": False, "created_at": note_ts},
+        ]
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["glab", "api"]:
+                method = cmd[cmd.index("-X") + 1] if "-X" in cmd else "GET"
+                endpoint = cmd[-1]
+                if method == "POST" and endpoint.endswith("/mark_as_done"):
+                    done_todos.append(int(endpoint.split("/")[1]))
+                    return subprocess.CompletedProcess(cmd, 0, "{}", "")
+                if method == "POST" and "/notes" in endpoint:
+                    posted_comments.append(endpoint)
+                    return subprocess.CompletedProcess(cmd, 0, "{}", "")
+                if method == "GET" and endpoint == "projects/frontend%2Fweb-v1":
+                    return subprocess.CompletedProcess(
+                        cmd, 0, json.dumps({"id": 10, "path_with_namespace": "frontend/web-v1", "archived": False}), ""
+                    )
+                if method == "GET" and endpoint.startswith("issues?scope=all") and "author_username=pjhagent" in endpoint:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps([{
+                        "iid": 651, "project_id": 10, "web_url": closed_url,
+                        "state": "closed", "labels": ["子任务"], "updated_at": note_ts,
+                    }]), "")
+                if method == "GET" and endpoint.startswith("projects/10/issues/651/notes?"):
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(notes_by_iid), "")
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+        cfg = {
+            **CONFIG,
+            "projects": {},
+            "code_root": str(self.tmp / "code"),
+            "local_config_path": str(self.tmp / "local.json"),
+        }
+        state: dict[str, Any] = {
+            "origins": {},
+            "closed_origins": {closed_url: {"project": "frontend/web-v1", "project_id": 10, "iid": 651, "repo": str(self.repo), "is_subtask": True}},
+            "follow_since": now - 60,
+            "followed_pruned_at": now,
+        }
+        inbox = INBOX.Inbox(cfg, state, run=fake_run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.launch = lambda repo, prompt, key, url=None: (launched.append(key) or True)  # type: ignore[method-assign]
+
+        # 1. handle_mention 跳过已关闭 #651 的 #37121 并同步记入 forwarded
+        inbox.handle_mention({
+            "id": 9001,
+            "action_name": "mentioned",
+            "target_type": "Issue",
+            "target_url": f"{closed_url}#note_37121",
+            "body": "@pjhagent 怎么重复派单了？",
+            "author": {"username": "pengjh"},
+            "project": {"id": 10, "path_with_namespace": "frontend/web-v1"},
+            "target": {"iid": 651, "project_id": 10, "title": "[父#607 · 子9]", "state": "closed", "labels": ["子任务"], "web_url": closed_url},
+        })
+        self.assertEqual(done_todos, [9001])
+        self.assertIn(37121, state["forwarded"])
+
+        # 2. poll_followed 即使按 author_username=机器人捞回已关闭子单 #651，也不会拉起调度者或回复评论
+        with patch.object(INBOX.time, "time", return_value=now):
+            inbox.poll_followed()
+        self.assertEqual(launched, [])
+        self.assertEqual(posted_comments, [])
+        self.assertIn(37122, state["forwarded"])
+
+    def test_idle_rotation_clears_stale_task_binding_and_auto_clear_heals_from_index(self) -> None:
+        """回归 #651/#652：空闲轮转必须清空旧任务绑定；历史残留脏绑定在 auto_clear_long_schedulers 中按 INDEX.md 自动自愈。"""
+        task_652 = "frontend-web-v1-652"
+        url_652 = "https://git.example/frontend/web-v1/-/issues/652"
+        index_file = self.repo / ".hwf" / "tmp" / "INDEX.md"
+        index_file.parent.mkdir(parents=True, exist_ok=True)
+        index_file.write_text(
+            "# 交付索引\n\n"
+            "| 任务标识 | 需求 | 调度者 | 状态 |\n"
+            "| --- | --- | --- | --- |\n"
+            f"| `{task_652}` | [父#607 · 子19] C1 | `delivery-scheduler-dacdde` / `t16w` | in-progress |\n",
+            encoding="utf-8",
+        )
+        state_652 = self.repo / ".hwf" / "tmp" / task_652 / "STATE.md"
+        state_652.parent.mkdir(parents=True, exist_ok=True)
+        state_652.write_text("# STATE\n- 当前阶段：开发中\n", encoding="utf-8")
+
+        agents_payload = [
+            {"name": "delivery-scheduler-idle1", "pane_id": "t16a", "agent_status": "idle", "agent_session": None},
+            {"name": "delivery-scheduler-dacdde", "pane_id": "t16w", "agent_status": "working", "agent_session": None},
+        ]
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            hc_res = _hc_list_get_reply(cmd, agents_payload)
+            if hc_res is not None:
+                return hc_res
+            if len(cmd) >= 2 and cmd[1].endswith("reset-session.py"):
+                return subprocess.CompletedProcess(cmd, 0, "cleared-agy\n", "")
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+        now = 1_800_000_000.0
+        state: dict[str, Any] = {
+            "origins": {
+                url_652: {
+                    "project": "frontend/web-v1", "project_id": 10, "iid": 652,
+                    "repo": str(self.repo), "initiator": "pengjh", "last_note_id": 1,
+                    "mode": INBOX.DELIVER,
+                }
+            },
+            "scheduler_sessions": {
+                "t16a": {
+                    "started_at": now - 600, "turns": 2, "last_activity_at": now - 60,
+                    "name": "delivery-scheduler-idle1",
+                    "task": "frontend-web-v1-650", "repo": str(self.repo),
+                    "url": "https://git.example/frontend/web-v1/-/issues/650",
+                },
+                "t16w": {
+                    "started_at": now - 60, "turns": 1, "last_activity_at": now - 60,
+                    "name": "delivery-scheduler-dacdde",
+                    "task": "frontend-web-v1-651", "repo": str(self.repo),
+                    "url": "https://git.example/frontend/web-v1/-/issues/651",
+                },
+            },
+        }
+        inbox = INBOX.Inbox(
+            {**CONFIG, "projects": {"frontend/web-v1": str(self.repo)}},
+            state, run=fake_run, jev=None,
+        )
+        inbox.now = lambda: now  # type: ignore[method-assign]
+
+        # 1. 空闲轮转 t16a 后，旧任务的 task/repo/url 必须全部清空，只保留 name 与清零计数
+        rotated = inbox.rotate_oversized_idle_schedulers()
+        self.assertEqual(rotated, ["delivery-scheduler-idle1"])
+        self.assertEqual(state["scheduler_sessions"]["t16a"]["turns"], 0)
+        self.assertEqual(state["scheduler_sessions"]["t16a"].get("name"), "delivery-scheduler-idle1")
+        for stale in ("task", "repo", "url"):
+            self.assertNotIn(stale, state["scheduler_sessions"]["t16a"])
+
+        # 2. auto_clear_long_schedulers 即使 t16w 正在 working，也按 INDEX.md 自动把残留的 #651 纠偏为 #652
+        inbox.auto_clear_long_schedulers()
+        self.assertEqual(state["scheduler_sessions"]["t16w"]["task"], task_652)
+        self.assertEqual(state["scheduler_sessions"]["t16w"]["url"], url_652)
 
     def test_prune_closed_watched_evicts_deleted_issue_404_and_keeps_unconfirmed(self) -> None:
         open_url = "https://git.example/frontend/web-v1/-/issues/556"

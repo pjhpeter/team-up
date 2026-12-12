@@ -53,6 +53,7 @@ release-484 就打了勾，单项里塞满分支、流水线和验收细节，�
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import fcntl
 from fnmatch import fnmatch
 import hashlib
@@ -66,7 +67,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Iterator, Mapping, Optional, Sequence
 from urllib.parse import quote
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -1366,6 +1367,18 @@ def progress_path(repo: str, task: str) -> Path:
     return state_path(repo, task).with_name("progress.json")
 
 
+@contextmanager
+def _progress_file_lock(path: Path) -> Iterator[None]:
+    """与 gitlab-inbox.py 共用 <任务目录>/progress.lock 互斥锁，避免并发读写 progress.json 互相覆盖。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix(".lock").open("a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
 def split_plans_registry_path() -> Path:
     return Path(os.environ.get("HWF_STATE_DIR") or Path.home() / ".hwf/state") / "split-plans.json"
 
@@ -1558,87 +1571,115 @@ def split_plan(
     plan: Mapping[str, Any],
     *,
     sync_issue: bool = True,
+    allow_reset_completed: bool = False,
 ) -> dict[str, Any]:
     """落盘已批准的大任务拆解计划至 progress.json、登记收件箱编排索引，并按需刷新根 issue 进度区。"""
     normalized = validate_split_plan(plan)
     clean_issue = issue_url.split("#", 1)[0]
     saved = progress_path(repo, task)
-    existing: dict[str, Any] = {}
-    if saved.is_file():
-        try:
-            existing = json.loads(saved.read_text(encoding="utf-8"))
-        except ValueError:
-            existing = {}
+    with _progress_file_lock(saved):
+        existing: dict[str, Any] = {}
+        if saved.is_file():
+            try:
+                existing = json.loads(saved.read_text(encoding="utf-8"))
+            except ValueError:
+                existing = {}
 
-    raw_old_steps = existing.get("steps") if isinstance(existing.get("steps"), list) else []
-    old_steps = [s for s in raw_old_steps if isinstance(s, Mapping)]
-    existing_approved_by = str(existing.get("approved_by") or "").strip()
-    new_approved_by = str(normalized.get("approved_by") or "").strip()
-    existing_completed = bool(old_steps) and all(str(s.get("state") or "") == "done" for s in old_steps)
-    # 上一批已全部完结且换了新的批准凭据时视为开启新一轮批次，不按标题隐式继承上一批进度
-    is_new_batch = existing_completed and bool(existing_approved_by) and new_approved_by != existing_approved_by
+        raw_old_steps = existing.get("steps") if isinstance(existing.get("steps"), list) else []
+        old_steps = [s for s in raw_old_steps if isinstance(s, Mapping)]
+        existing_approved_by = str(existing.get("approved_by") or "").strip()
+        new_approved_by = str(normalized.get("approved_by") or "").strip()
+        existing_completed = bool(old_steps) and all(str(s.get("state") or "") == "done" for s in old_steps)
+        # 上一批已全部完结且换了新的批准凭据时视为开启新一轮批次，不按标题隐式继承上一批进度
+        is_new_batch = existing_completed and bool(existing_approved_by) and new_approved_by != existing_approved_by
 
-    # 按子单号或规范化标题精准匹配旧步骤（不再按数组下标盲目继承），避免新批次或重排步骤错带已完成态
-    matched_old: dict[int, int] = {}
-    used_old: set[int] = set()
-    for new_idx, step in enumerate(normalized["steps"]):
-        cid = _step_child_iid(step)
-        if cid is None:
-            continue
-        for old_idx, prev in enumerate(old_steps):
-            if old_idx in used_old:
-                continue
-            if _step_child_iid(prev) == cid:
-                matched_old[new_idx] = old_idx
-                used_old.add(old_idx)
-                break
-
-    if not is_new_batch:
+        # 按子单号或规范化标题精准匹配旧步骤（不再按数组下标盲目继承），避免新批次或重排步骤错带已完成态
+        matched_old: dict[int, int] = {}
+        used_old: set[int] = set()
         for new_idx, step in enumerate(normalized["steps"]):
-            if new_idx in matched_old:
-                continue
-            title_key = _step_title_key(step)
-            if not title_key:
+            cid = _step_child_iid(step)
+            if cid is None:
                 continue
             for old_idx, prev in enumerate(old_steps):
                 if old_idx in used_old:
                     continue
-                if _step_title_key(prev) == title_key:
+                if _step_child_iid(prev) == cid:
                     matched_old[new_idx] = old_idx
                     used_old.add(old_idx)
                     break
 
-    preserved_keys = ("child", "child_url", "commits", "merged_to_release", "merged_to_main", "mr_iid")
-    for new_idx, old_idx in matched_old.items():
-        step = normalized["steps"][new_idx]
-        prev = old_steps[old_idx]
-        for key in preserved_keys:
-            if key not in step and key in prev:
-                step[key] = prev[key]
-        if prev.get("state") in ("running", "done") and step.get("state") == "pending":
-            step["state"] = prev["state"]
-        if step.get("state") in ("running", "done") and step.get("status") == "未开始":
-            prev_status = str(prev.get("status") or "").strip()
-            if prev_status and prev_status != "未开始":
-                step["status"] = prev_status
-            elif step["state"] == "done":
-                step["status"] = "已完成"
-            elif step["state"] == "running":
-                step["status"] = "进行中"
+        if not is_new_batch:
+            for new_idx, step in enumerate(normalized["steps"]):
+                if new_idx in matched_old:
+                    continue
+                title_key = _step_title_key(step)
+                if not title_key:
+                    continue
+                for old_idx, prev in enumerate(old_steps):
+                    if old_idx in used_old:
+                        continue
+                    if _step_title_key(prev) == title_key:
+                        matched_old[new_idx] = old_idx
+                        used_old.add(old_idx)
+                        break
+        elif not allow_reset_completed:
+            # 防止新批次误把历史已完成步骤重新塞入计划却漏带 child，导致静默重置为 pending 并被收件箱抢跑重复派单
+            completed_old_by_title = {
+                _step_title_key(prev): prev
+                for prev in old_steps
+                if str(prev.get("state") or "") in ("done", "running") and _step_title_key(prev)
+            }
+            conflicts: list[str] = []
+            for new_idx, step in enumerate(normalized["steps"]):
+                if new_idx in matched_old:
+                    continue
+                tkey = _step_title_key(step)
+                if tkey and tkey in completed_old_by_title:
+                    prev = completed_old_by_title[tkey]
+                    prev_cid = _step_child_iid(prev)
+                    ref = f"原 #{prev_cid}" if prev_cid is not None else "原已完成步骤"
+                    conflicts.append(f"第 {new_idx + 1} 步「{step['title']}」（与{ref}同名且缺少 child）")
+            if conflicts:
+                sample = "；".join(conflicts[:5])
+                more = f" 等共 {len(conflicts)} 项" if len(conflicts) > 5 else ""
+                raise RecordError(
+                    f"检测到新批次计划包含与上一批已完成步骤同名且未带 child 的条目，已阻止写盘以防重复派单：{sample}{more}。"
+                    "如仅执行新批次，请移除历史已完成步骤并给新步骤加上批次前缀；"
+                    "如要在 progress.json 中保留历史步骤并追加新批次，请为历史步骤保留原 child/child_url 字段；"
+                    "如确需复用原步骤标题重新派单，请显式追加 --allow-reset-completed。"
+                )
 
-    record: dict[str, Any] = {
-        **existing,
-        **normalized,
-        "issue": clean_issue,
-        "steps": normalized["steps"],
-    }
-    all_done = bool(record["steps"]) and all(str(s.get("state") or "") == "done" for s in record["steps"])
-    if is_new_batch or not all_done:
-        record.pop("parent_notified_at", None)
-    saved.parent.mkdir(parents=True, exist_ok=True)
-    tmp = saved.with_suffix(".tmp")
-    tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(saved)
+        preserved_keys = ("child", "child_url", "commits", "merged_to_release", "merged_to_main", "mr_iid")
+        for new_idx, old_idx in matched_old.items():
+            step = normalized["steps"][new_idx]
+            prev = old_steps[old_idx]
+            for key in preserved_keys:
+                if key not in step and key in prev:
+                    step[key] = prev[key]
+            if prev.get("state") in ("running", "done") and step.get("state") == "pending":
+                step["state"] = prev["state"]
+            if step.get("state") in ("running", "done") and step.get("status") == "未开始":
+                prev_status = str(prev.get("status") or "").strip()
+                if prev_status and prev_status != "未开始":
+                    step["status"] = prev_status
+                elif step["state"] == "done":
+                    step["status"] = "已完成"
+                elif step["state"] == "running":
+                    step["status"] = "进行中"
+
+        record: dict[str, Any] = {
+            **existing,
+            **normalized,
+            "issue": clean_issue,
+            "steps": normalized["steps"],
+        }
+        all_done = bool(record["steps"]) and all(str(s.get("state") or "") == "done" for s in record["steps"])
+        if is_new_batch or not all_done:
+            record.pop("parent_notified_at", None)
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        tmp = saved.with_suffix(".tmp")
+        tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(saved)
     register_split_plan(repo, task, clean_issue, record)
     if sync_issue:
         progress(repo, task)
@@ -1710,9 +1751,13 @@ def render_steps(
 def progress(repo: str, task: str, issue_url: Optional[str] = None, steps: Optional[dict[str, Any]] = None) -> str:
     """按 STATE 顶部和步骤重写根 issue 描述顶部的维护区，回读确认；返回 issue 链接。"""
     saved = progress_path(repo, task)
-    record = json.loads(saved.read_text(encoding="utf-8")) if saved.exists() else {}
-    if issue_url:
-        record["issue"] = issue_url.split("#", 1)[0]
+    with _progress_file_lock(saved):
+        existed = saved.exists()
+        record = json.loads(saved.read_text(encoding="utf-8")) if existed else {}
+    existing_issue = str(record.get("issue") or "")
+    clean_issue = issue_url.split("#", 1)[0] if issue_url else ""
+    if clean_issue:
+        record["issue"] = clean_issue
     if steps is not None:
         record["steps"] = steps.get("steps") or []
         for meta_key in ("release_mode", "approved_by", "max_concurrency", "main_branch"):
@@ -1753,8 +1798,22 @@ def progress(repo: str, task: str, issue_url: Optional[str] = None, steps: Optio
         back = str(_WR.glab_api(issue.host, "GET", api).get("description") or "")
         if back.strip() != new.strip():
             raise RecordError(f"进度区回读不一致：{issue.url}")
-    saved.parent.mkdir(parents=True, exist_ok=True)
-    saved.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    need_write = (not existed) or (steps is not None) or (bool(clean_issue) and clean_issue != existing_issue)
+    if need_write:
+        with _progress_file_lock(saved):
+            to_save = record
+            if steps is None and saved.is_file():
+                try:
+                    latest = json.loads(saved.read_text(encoding="utf-8"))
+                    if isinstance(latest, dict):
+                        latest["issue"] = record["issue"]
+                        to_save = latest
+                except ValueError:
+                    pass
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            tmp = saved.with_suffix(".tmp")
+            tmp.write_text(json.dumps(to_save, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(saved)
     return issue.url
 
 
@@ -3161,6 +3220,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     splan.add_argument("--issue", required=True, help="父单（根 issue）URL")
     splan.add_argument("--plan-file", required=True, help="拆解计划 JSON（含 release_mode、approved_by、steps）")
     splan.add_argument("--no-sync", action="store_true", help="只落盘 progress.json 与拆解索引，不立刻回写 GitLab 描述")
+    splan.add_argument(
+        "--allow-reset-completed",
+        action="store_true",
+        help="显式允许新批次复用与上一批已完成步骤完全相同的标题并重置为 pending（默认阻止以防重复派单）",
+    )
     brief = sub.add_parser("brief-html", help="从 STATE.md 生成单文件「30 秒恢复现场」交互 HTML")
     brief.add_argument("--repo", help="主仓库路径（与 --task 同传）")
     brief.add_argument("--task", help="任务标识（与 --repo 同传）")
@@ -3200,7 +3264,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"进度区已更新并回读：{progress(opts.repo, opts.task, opts.issue, steps)}")
         elif opts.command == "split-plan":
             plan_data = json.loads(Path(opts.plan_file).read_text(encoding="utf-8"))
-            saved_plan = split_plan(opts.repo, opts.task, opts.issue, plan_data, sync_issue=not opts.no_sync)
+            saved_plan = split_plan(
+                opts.repo,
+                opts.task,
+                opts.issue,
+                plan_data,
+                sync_issue=not opts.no_sync,
+                allow_reset_completed=bool(opts.allow_reset_completed),
+            )
             mode_label = "分开上线（独立 release）" if saved_plan["release_mode"] == "independent" else "一起上线（共用根 release）"
             print(
                 f"拆解计划已落盘（{mode_label}，共 {len(saved_plan['steps'])} 个子单，"

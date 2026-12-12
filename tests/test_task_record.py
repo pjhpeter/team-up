@@ -1263,15 +1263,34 @@ class ContentGuardTests(Case):
             }
             pf.write_text(json.dumps(batch1, ensure_ascii=False, indent=2), encoding="utf-8")
 
-            # 1. 新批次换了 approved_by：即使包含与第一批同名的步骤也不继承旧进度，且清除 parent_notified_at
+            # 1a. 回归 #607/#650/#651：新批次换了 approved_by，若把上一批已完成步骤重新塞入且未带 child，
+            #     默认直接阻止写盘以防静默重置为 pending 并被收件箱抢跑重复派单
+            with self.assertRaises(TR.RecordError) as ctx:
+                TR.split_plan(self.repo, TASK, ISSUE, {
+                    "release_mode": "independent",
+                    "approved_by": f"{ISSUE}#note_20",
+                    "max_concurrency": 2,
+                    "steps": [
+                        {"title": "[第二批 P1-B1] 公共 UI 原语"},
+                        {"title": "接入守卫并全仓复扫", "blocked_by": [1]},
+                        {"title": "[第二批 P1-B10] 下线旧 Spinner", "blocked_by": [1, 2]},
+                    ],
+                }, sync_issue=False)
+            self.assertIn("已阻止写盘", str(ctx.exception))
+            self.assertIn("原 #630", str(ctx.exception))
+            # 确认磁盘上的 progress.json 未被污染或降级
+            untouched = json.loads(pf.read_text(encoding="utf-8"))
+            self.assertEqual([s["state"] for s in untouched["steps"]], ["done", "done"])
+            self.assertEqual([s["child"] for s in untouched["steps"]], [608, 630])
+
+            # 1b. 新批次使用带批次前缀的新标题（不与上一批已完成步骤重名）-> 正常放行并清除 parent_notified_at
             saved_batch2 = TR.split_plan(self.repo, TASK, ISSUE, {
                 "release_mode": "independent",
                 "approved_by": f"{ISSUE}#note_20",
                 "max_concurrency": 2,
                 "steps": [
                     {"title": "[第二批 P1-B1] 公共 UI 原语"},
-                    {"title": "接入守卫并全仓复扫", "blocked_by": [1]},
-                    {"title": "[第二批 P1-B10] 下线旧 Spinner", "blocked_by": [1, 2]},
+                    {"title": "[第二批 P1-B10] 接入守卫并全仓复扫", "blocked_by": [1]},
                 ],
             }, sync_issue=False)
             self.assertNotIn("parent_notified_at", saved_batch2)
@@ -1280,6 +1299,21 @@ class ContentGuardTests(Case):
                 self.assertEqual(step["status"], "未开始")
                 for leaked in ("child", "child_url", "merged_to_main", "merged_to_release", "commits", "mr_iid"):
                     self.assertNotIn(leaked, step)
+
+            # 1c. 显式退路：确需复用完全相同标题重派时，传 allow_reset_completed=True 放行并清除 parent_notified_at
+            pf.write_text(json.dumps(batch1, ensure_ascii=False, indent=2), encoding="utf-8")
+            saved_forced = TR.split_plan(self.repo, TASK, ISSUE, {
+                "release_mode": "independent",
+                "approved_by": f"{ISSUE}#note_20",
+                "max_concurrency": 2,
+                "steps": [
+                    {"title": "[第二批 P1-B1] 公共 UI 原语"},
+                    {"title": "接入守卫并全仓复扫", "blocked_by": [1]},
+                ],
+            }, sync_issue=False, allow_reset_completed=True)
+            self.assertNotIn("parent_notified_at", saved_forced)
+            self.assertEqual([s["state"] for s in saved_forced["steps"]], ["pending", "pending"])
+            self.assertNotIn("child", saved_forced["steps"][1])
 
             # 2. 即使调度者忘了换 approved_by，只要步骤标题不同也绝不按数组下标错继承旧完成态
             pf.write_text(json.dumps(batch1, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1432,6 +1466,48 @@ class ContentGuardTests(Case):
             self.assertTrue(merged_batches["steps"][0]["merged_to_main"])
             self.assertEqual(merged_batches["steps"][1]["state"], "pending")
             self.assertNotIn("child", merged_batches["steps"][1])
+
+    def test_progress_readonly_sync_does_not_clobber_concurrent_progress_json_updates(self) -> None:
+        """只读刷新根 issue 描述（不传 steps）时，不在网络请求结束后用旧快照覆写 progress.json。"""
+        pf = TR.progress_path(self.repo, TASK)
+        pf.parent.mkdir(parents=True, exist_ok=True)
+        initial = {
+            "issue": ISSUE,
+            "release_mode": "independent",
+            "approved_by": f"{ISSUE}#note_10",
+            "max_concurrency": 2,
+            "main_branch": "main",
+            "steps": [
+                {"id": 1, "title": "步骤一", "state": "pending", "status": "未开始", "blocked_by": []},
+                {"id": 2, "title": "步骤二", "state": "pending", "status": "未开始", "blocked_by": [1]},
+            ],
+        }
+        pf.write_text(json.dumps(initial, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        stored_desc = {"value": "原始需求描述"}
+
+        def fake_glab_api(host: str, method: str, path: str, *fields: str) -> dict[str, Any]:
+            if method == "GET":
+                # 模拟收件箱在 progress() 调 GitLab API 期间并发往 progress.json 写入新子单 #652
+                updated = json.loads(pf.read_text(encoding="utf-8"))
+                updated["steps"][0]["child"] = 652
+                updated["steps"][0]["state"] = "running"
+                updated["steps"][0]["status"] = "进行中"
+                pf.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding="utf-8")
+                return {"description": stored_desc["value"]}
+            if method == "PUT":
+                for f in fields:
+                    if f.startswith("description="):
+                        stored_desc["value"] = f.split("=", 1)[1]
+                return {}
+            return {}
+
+        with patch.object(TR._WR, "glab_api", side_effect=fake_glab_api):
+            TR.progress(self.repo, TASK)
+
+        after = json.loads(pf.read_text(encoding="utf-8"))
+        self.assertEqual(after["steps"][0]["child"], 652)
+        self.assertEqual(after["steps"][0]["state"], "running")
 
     def test_card_check_enforces_explicit_release_mode_when_split_present(self) -> None:
         base_card = (

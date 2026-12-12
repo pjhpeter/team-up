@@ -41,6 +41,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -51,7 +52,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 from urllib.parse import quote
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
@@ -223,6 +224,11 @@ NOTIFY_REMINDER = (
 
 
 class InboxError(RuntimeError):
+    pass
+
+
+class DuplicateSubtaskError(InboxError):
+    """父单下已存在同标题子单，阻止重复建单。"""
     pass
 
 
@@ -586,17 +592,28 @@ class Inbox:
             entry["kind"] = kind
         return entry
 
-    def _reset_scheduler_session_counter(self, pane: str, *, needs_real_activity: bool = False) -> None:
+    def _reset_scheduler_session_counter(
+        self,
+        pane: str,
+        *,
+        needs_real_activity: bool = False,
+        clear_task: bool = False,
+    ) -> None:
         sessions: dict[str, Any] = self.state.setdefault("scheduler_sessions", {})
         now = float(self.now())
         entry = sessions.get(pane) if isinstance(sessions.get(pane), dict) else {}
-        sessions[pane] = {
+        next_entry: dict[str, Any] = {
             **entry,
             "started_at": now,
             "turns": 0,
             "last_activity_at": now,
             "needs_real_activity": bool(needs_real_activity),
         }
+        if clear_task:
+            # 空闲轮转后该窗格将承接新任务，清空上一个已结束任务的绑定避免后续自动清脑串台
+            for stale_key in ("task", "repo", "url", "kind"):
+                next_entry.pop(stale_key, None)
+        sessions[pane] = next_entry
 
     def _count_scheduler_dispatches_since(
         self,
@@ -976,7 +993,7 @@ class Inbox:
             res = self._exec([sys.executable, str(RESET_SESSION), pane])
             if res.returncode == 0:
                 rotated.append(name)
-                self._reset_scheduler_session_counter(pane)
+                self._reset_scheduler_session_counter(pane, clear_task=True)
                 save_state(self.state)
                 log(f"rotated oversized idle scheduler {name} ({pane}, {reason}) -> {res.stdout.strip()}")
             else:
@@ -1001,13 +1018,24 @@ class Inbox:
         repo_paths = set(self.projects.values()) | {
             str(origin.get("repo")) for origin in self.state["origins"].values() if origin.get("repo")
         }
-        active_by_sched: dict[str, tuple[str, str]] = {}
+        origin_url_by_repo_task: dict[tuple[str, str], str] = {}
+        for o_url, origin in self.state["origins"].items():
+            if not isinstance(origin, Mapping):
+                continue
+            o_repo = str(origin.get("repo") or "")
+            o_task = default_task_id(origin) or ""
+            if o_repo and o_task:
+                origin_url_by_repo_task[(os.path.realpath(o_repo), o_task)] = str(o_url)
+
+        active_by_sched: dict[str, tuple[str, str, str]] = {}
         for repo_path in repo_paths:
+            real_repo = os.path.realpath(repo_path)
             for row in fs.active_rows(repo_path):
                 row_sched = str(getattr(row, "scheduler", "") or "")
                 row_task = str(getattr(row, "task", "") or "")
                 if row_sched and row_task:
-                    active_by_sched[row_sched] = (repo_path, row_task)
+                    row_url = origin_url_by_repo_task.get((real_repo, row_task), "")
+                    active_by_sched[row_sched] = (repo_path, row_task, row_url)
 
         over_limit: dict[str, tuple[dict[str, Any], dict[str, Any], str, str, str]] = {}
         state_dirty = False
@@ -1019,13 +1047,26 @@ class Inbox:
                 continue
             name = str(agent.get("name") or "")
             status = str(agent.get("agent_status") or "")
-            if not name.startswith("delivery-scheduler-") or status not in ("idle", "done"):
+            if not name.startswith("delivery-scheduler-"):
                 continue
 
             repo = str(meta.get("repo") or "")
             task = str(meta.get("task") or "")
-            if (not repo or not task) and name in active_by_sched:
-                repo, task = active_by_sched[name]
+            if name in active_by_sched:
+                active_repo, active_task, active_url = active_by_sched[name]
+                # 以 INDEX.md 中真实活跃归属为准，自动纠正复用窗格残留的旧任务绑定
+                if repo != active_repo or task != active_task or (active_url and str(meta.get("url") or "") != active_url):
+                    meta["repo"] = active_repo
+                    meta["task"] = active_task
+                    if active_url:
+                        meta["url"] = active_url
+                    elif task != active_task:
+                        meta.pop("url", None)
+                    state_dirty = True
+                repo, task = active_repo, active_task
+
+            if status not in ("idle", "done"):
+                continue
 
             turns = int(meta.get("turns") or 0)
             started_at = float(meta.get("started_at") or now)
@@ -1090,6 +1131,8 @@ class Inbox:
             cleared.append(name)
             save_state(self.state)
             log(f"auto-cleared long scheduler {name} ({pane}, {reason}) -> {reset_res.stdout.strip()}")
+        if state_dirty and not cleared:
+            save_state(self.state)
         return cleared
 
     def launch(self, repo: str, task: str, key: str, url: str | None = None) -> bool:
@@ -1852,9 +1895,11 @@ class Inbox:
         is_closed = issue.get("state") == "closed"
         is_status_query = self.is_command(str(todo.get("body") or ""), STATUS_COMMANDS)
         if is_closed and url not in self.state["origins"] and not is_status_query:
-            # 已关闭的历史旧单不再拉仓库、不在旧单留言，也不写入 watched_issues 误发飞书「已自动接手」提醒。
-            if self.state["watched_issues"].pop(url, None) is not None:
-                save_state(self.state)
+            # 已关闭的历史旧单不再拉仓库、不在旧单留言，也不写入 watched_issues 误发飞书「已自动接手」提醒；
+            # 同步写入 forwarded，防止同一条评论随后被 poll_followed 按 author_username 再次捡起复活。
+            self.state["watched_issues"].pop(url, None)
+            self.remember(note_id)
+            save_state(self.state)
             log(f"skip mention on closed issue: {url}#note_{note_id}")
             self.api(f"todos/{todo['id']}/mark_as_done", "POST")
             return
@@ -1863,8 +1908,9 @@ class Inbox:
             note_body = str(note.get("body") or "")
             note_is_status = self.is_command(note_body, STATUS_COMMANDS)
             if is_closed and url not in self.state["origins"] and not note_is_status:
-                if self.state["watched_issues"].pop(url, None) is not None:
-                    save_state(self.state)
+                self.state["watched_issues"].pop(url, None)
+                self.remember(note_id)
+                save_state(self.state)
                 log(f"skip mention on closed issue: {url}#note_{note_id}")
                 self.api(f"todos/{todo['id']}/mark_as_done", "POST")
                 return
@@ -2251,6 +2297,19 @@ class Inbox:
                         if not n.get("system") and n["author"]["username"] in self.allowed
                         and n["id"] not in self.state["forwarded"] and parse_time(n["created_at"]) >= floor),
                        key=lambda n: n["id"])
+        if issue.get("state") == "closed" and url not in self.state["origins"] and fresh:
+            # 与 handle_mention 保持同一口径：已关闭且非在途发起单的 issue 只允许 /status 查询，
+            # 其余评论一律跳过并记入 forwarded，防止已关闭子单（author=机器人）被误拉起新调度者。
+            kept_closed = []
+            for note in fresh:
+                if self.is_command(str(note.get("body") or ""), STATUS_COMMANDS):
+                    kept_closed.append(note)
+                else:
+                    self.remember(note["id"])
+                    log(f"skip comment on closed issue: {url}#note_{note['id']}")
+            if len(kept_closed) != len(fresh):
+                save_state(self.state)
+            fresh = kept_closed
         if MEMO_LABEL in (issue.get("labels") or []) and fresh:
             kept = []
             for note in fresh:
@@ -2868,11 +2927,111 @@ class Inbox:
     # ---- 父子单受控拆解与自动编排 ----
 
     @staticmethod
+    @contextmanager
+    def _progress_file_lock(path: Path) -> Iterator[None]:
+        """与 task-record.py 共用 <任务目录>/progress.lock 互斥锁，避免并发读写 progress.json 互相覆盖。"""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.with_suffix(".lock").open("a+", encoding="utf-8") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+    @staticmethod
     def _atomic_write_json(path: Path, data: Any) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp, path)
+
+    @staticmethod
+    def _norm_step_title(title: Any) -> str:
+        return " ".join(str(title or "").split())
+
+    @classmethod
+    def _extract_subtask_step_title(cls, issue_title: Any, parent_iid: int) -> str:
+        """从子单标题 `[父#<parent_iid> · 子<N>] <标题>` 中提取规范化步骤标题。"""
+        raw = cls._norm_step_title(issue_title)
+        m = re.match(rf"^\[父#{parent_iid}\s*[·・\-]\s*子\d+\]\s*(.+)$", raw)
+        return cls._norm_step_title(m.group(1)) if m else ""
+
+    def _save_progress_plan(
+        self,
+        progress_path: Path,
+        plan: Mapping[str, Any],
+        *,
+        orig_raw: str | None,
+        step_updates: Sequence[dict[str, Any]],
+        set_parent_notified_at: str | None = None,
+    ) -> dict[str, Any]:
+        """持锁写回 progress.json；若期间被 task-record.py 外部更新，则在最新文件上增量合并而不整体覆盖。"""
+        with self._progress_file_lock(progress_path):
+            latest_raw: str | None = None
+            latest: Any = None
+            if progress_path.is_file():
+                try:
+                    latest_raw = progress_path.read_text(encoding="utf-8")
+                    latest = json.loads(latest_raw)
+                except (OSError, ValueError):
+                    latest = None
+            if orig_raw is None or latest_raw == orig_raw or not isinstance(latest, dict) or not isinstance(latest.get("steps"), list):
+                self._atomic_write_json(progress_path, plan)
+                return dict(plan)
+
+            # 文件在本轮网络调用期间已被外部修改：保留最新结构，仅安全合入本轮收件箱产生的增量状态
+            latest_steps = latest["steps"]
+            for upd in step_updates:
+                kind = str(upd.get("kind") or "")
+                target_step: dict[str, Any] | None = None
+                upd_child = upd.get("child")
+                upd_title = self._norm_step_title(upd.get("title"))
+                upd_idx = int(upd.get("step_index") or 0)
+
+                if kind == "mark_done" and upd_child:
+                    for s in latest_steps:
+                        if isinstance(s, dict) and s.get("child") == upd_child:
+                            target_step = s
+                            break
+                if target_step is None and upd_title:
+                    for s in latest_steps:
+                        if isinstance(s, dict) and self._norm_step_title(s.get("title")) == upd_title:
+                            target_step = s
+                            break
+                if target_step is None and 1 <= upd_idx <= len(latest_steps) and isinstance(latest_steps[upd_idx - 1], dict):
+                    cand = latest_steps[upd_idx - 1]
+                    if not upd_title or self._norm_step_title(cand.get("title")) == upd_title:
+                        target_step = cand
+                if target_step is None:
+                    continue
+
+                if kind == "mark_done":
+                    target_step["state"] = "done"
+                    target_step["status"] = "已完成"
+                    for flag_key in ("merged_to_release", "merged_to_main"):
+                        if flag_key in upd:
+                            target_step[flag_key] = upd[flag_key]
+                elif kind in ("created", "launched"):
+                    # 若外部已将该步锁为 done 或绑定到其他历史 child，绝不覆盖
+                    cur_state = str(target_step.get("state") or "pending")
+                    cur_child = target_step.get("child")
+                    if cur_state == "done" or (cur_child and upd_child and cur_child != upd_child):
+                        continue
+                    if upd_child:
+                        target_step["child"] = upd_child
+                    if upd.get("child_url"):
+                        target_step["child_url"] = upd["child_url"]
+                    if kind == "launched":
+                        target_step["state"] = "running"
+                        target_step["status"] = "进行中"
+
+            if set_parent_notified_at and latest_steps and all(
+                isinstance(s, Mapping) and str(s.get("state") or "") == "done" for s in latest_steps
+            ):
+                latest["parent_notified_at"] = set_parent_notified_at
+
+            self._atomic_write_json(progress_path, latest)
+            return latest
 
     @staticmethod
     def _as_str_list(raw: Any) -> list[str]:
@@ -3072,13 +3231,17 @@ class Inbox:
 
         collected: list[tuple[Path, dict[str, Any], dict[str, Any]]] = []
         closed_plans: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+        raw_snapshots: dict[Path, str] = {}
         for path, parent_url, repo, task in candidates:
             try:
-                plan = json.loads(path.read_text(encoding="utf-8"))
+                with self._progress_file_lock(path):
+                    raw_text = path.read_text(encoding="utf-8")
+                plan = json.loads(raw_text)
             except (OSError, ValueError):
                 continue
             if not isinstance(plan, dict):
                 continue
+            raw_snapshots[path] = raw_text
             release_mode = str(plan.get("release_mode") or "").strip().lower()
             steps = plan.get("steps")
             approved_by = str(plan.get("approved_by") or "").strip()
@@ -3114,6 +3277,7 @@ class Inbox:
             plan.setdefault("repo", repo or str(origin.get("repo") or ""))
             plan.setdefault("task", task or default_task_id(origin) or "")
             collected.append((path, plan, origin))
+        self._last_split_plan_raws = raw_snapshots
         return collected, closed_plans
 
     def _gitlab_commit_in_branch(self, project_id: Any, commit: str, branch: str) -> bool:
@@ -3230,12 +3394,45 @@ class Inbox:
             return False
         return True
 
+    def _find_existing_subtask_issue(
+        self,
+        parent_origin: Mapping[str, Any],
+        step: Mapping[str, Any],
+        existing_cache: dict[tuple[Any, int], list[dict[str, Any]]] | None = None,
+    ) -> dict[str, Any] | None:
+        """建子单前核查同一父单下是否已存在同目标标题的子单（含已关闭历史子单），防 progress 丢 child 时重复建单。"""
+        target_title = self._norm_step_title(step.get("title"))
+        if not target_title:
+            return None
+        project = str(parent_origin["project"])
+        project_id = parent_origin.get("project_id") or quote(project, safe="")
+        parent_iid = int(parent_origin["iid"])
+        cache_key = (project_id, parent_iid)
+        rows: list[dict[str, Any]] | None = existing_cache.get(cache_key) if existing_cache is not None else None
+        if rows is None:
+            query = (
+                f"projects/{project_id}/issues?state=all"
+                f"&labels={quote(SUBTASK_LABEL, safe='')}"
+                f"&search={quote(f'[父#{parent_iid}', safe='')}"
+                f"&in=title&per_page=100"
+            )
+            fetched = self.api(query)
+            rows = [item for item in fetched if isinstance(item, dict)] if isinstance(fetched, list) else []
+            if existing_cache is not None:
+                existing_cache[cache_key] = rows
+        for item in rows:
+            item_title = self._extract_subtask_step_title(item.get("title"), parent_iid)
+            if item_title and item_title == target_title:
+                return item
+        return None
+
     def _ensure_child_issue(
         self,
         parent_origin: Mapping[str, Any],
         plan: Mapping[str, Any],
         step: dict[str, Any],
         step_idx: int,
+        existing_subtasks_cache: dict[tuple[Any, int], list[dict[str, Any]]] | None = None,
     ) -> tuple[int, str]:
         """确保步骤对应的 GitLab 子 issue 存在，返回 (child_iid, canon_child_url)；建单失败抛 InboxError。"""
         project = str(parent_origin["project"])
@@ -3252,6 +3449,22 @@ class Inbox:
                 existing_url = f"{base}/-/issues/{existing_iid}"
                 step["child_url"] = GP.canon_issue_url(existing_url)
             return int(existing_iid), GP.canon_issue_url(step["child_url"])
+
+        if not step.get("allow_duplicate"):
+            dup = self._find_existing_subtask_issue(parent_origin, step, existing_subtasks_cache)
+            if dup is not None and dup.get("iid"):
+                dup_iid = int(dup["iid"])
+                dup_state = str(dup.get("state") or "unknown")
+                dup_url = GP.canon_issue_url(
+                    str(dup.get("web_url") or f"https://{self.host}/{project}/-/issues/{dup_iid}")
+                )
+                msg = (
+                    f"父单 #{parent_iid} 已存在同标题子单 #{dup_iid}（state={dup_state}，{dup_url}），"
+                    "已阻止重复建单；请核查 progress.json 回填原 child 并校准状态，或调整标题；"
+                    "如确需重跑请在步骤设置 allow_duplicate=true。"
+                )
+                log(f"blocked duplicate child issue for parent #{parent_iid} step {step_idx}: existing #{dup_iid} ({dup_state})")
+                raise DuplicateSubtaskError(msg)
 
         mode_cn = "分开上线（独立 release 分支）" if release_mode == "independent" else f"一起上线（合入根 release-{parent_iid}）"
         title = f"[父#{parent_iid} · 子{step_idx}] {step.get('title') or f'子任务 {step_idx}'}"
@@ -3293,6 +3506,13 @@ class Inbox:
         )
         step["child"] = child_iid
         step["child_url"] = child_url
+        if existing_subtasks_cache is not None:
+            existing_subtasks_cache.setdefault((project_id, int(parent_iid)), []).append({
+                "iid": child_iid,
+                "state": str(created.get("state") or "opened"),
+                "title": str(created.get("title") or title),
+                "web_url": child_url,
+            })
         log(f"created child issue #{child_iid} for parent #{parent_iid} step {step_idx} ({release_mode})")
         return child_iid, child_url
 
@@ -3435,18 +3655,28 @@ class Inbox:
             "escalated_at": escalated_at,
         }
         failures[key] = entry
-        if count < SUBTASK_FAIL_ESCALATE_THRESHOLD or escalated_at:
+        threshold = 1 if stage == "duplicate" else SUBTASK_FAIL_ESCALATE_THRESHOLD
+        if count < threshold or escalated_at:
             return False
         if not parent_repo or not parent_url:
             return False
         child_iid = step.get("child")
         child_url = str(step.get("child_url") or "")
-        stage_cn = "创建子单 issue" if stage == "create" else f"拉起子单 #{child_iid} 独立调度者"
         child_hint = f"（子单 #{child_iid} {child_url}）".strip() if child_iid else ""
         step_title = str(step.get("title") or f"子任务 {step_idx}")
+        if stage == "duplicate":
+            headline = (
+                f"[子任务编排阻塞] 父单 #{parent_iid} 第 {step_idx} 号子单「{step_title}」{child_hint}"
+                "命中已有同标题子单，已阻止自动重复建单，请立即核查并修正："
+            )
+        else:
+            stage_cn = "创建子单 issue" if stage == "create" else f"拉起子单 #{child_iid} 独立调度者"
+            headline = (
+                f"[子任务编排阻塞] 父单 #{parent_iid} 第 {step_idx} 号子单「{step_title}」{child_hint}"
+                f"连续 {count} 次{stage_cn}失败，请立即排查并接手推进："
+            )
         escalation = (
-            f"[子任务编排阻塞] 父单 #{parent_iid} 第 {step_idx} 号子单「{step_title}」{child_hint}"
-            f"连续 {count} 次{stage_cn}失败，请立即排查并接手推进：\n"
+            f"{headline}\n"
             f"- 失败阶段：{stage}\n"
             f"- 最近错误：{brief_err}\n"
             f"- 父单进度文件：{progress_path}\n"
@@ -3493,11 +3723,15 @@ class Inbox:
 
         merged_mr_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
         issue_cache: dict[str, dict[str, Any] | None] = {}
+        existing_subtasks_cache: dict[tuple[Any, int], list[dict[str, Any]]] = {}
+        raw_snapshots: dict[Path, str] = getattr(self, "_last_split_plan_raws", {})
 
         # 第一遍：先刷新所有计划中 done/running 步骤的真实完成态，避免已完结子单滞留 running 占槽或空打 API
         plan_dirty: dict[Path, bool] = {}
+        plan_updates: dict[Path, list[dict[str, Any]]] = {}
         for progress_path, plan, parent_origin in plans:
             dirty = False
+            updates = plan_updates.setdefault(progress_path, [])
             parent_url = str(plan.get("issue") or "")
             steps: list[dict[str, Any]] = plan["steps"]
             for idx, step in enumerate(steps, 1):
@@ -3519,10 +3753,19 @@ class Inbox:
                 if st == "running" and self._step_merged_in_gitlab(parent_origin, plan, step, merged_mr_cache):
                     step["state"] = "done"
                     step["status"] = "已完成"
+                    done_patch: dict[str, Any] = {
+                        "kind": "mark_done",
+                        "step_index": idx,
+                        "title": step.get("title"),
+                        "child": step.get("child"),
+                    }
                     if plan.get("release_mode") == "shared":
                         step["merged_to_release"] = True
+                        done_patch["merged_to_release"] = True
                     else:
                         step["merged_to_main"] = True
+                        done_patch["merged_to_main"] = True
+                    updates.append(done_patch)
                     if sub_key and isinstance(self.state["subtasks"].get(sub_key), dict):
                         self.state["subtasks"][sub_key]["status"] = "done"
                         state_changed = True
@@ -3543,6 +3786,8 @@ class Inbox:
         # 第二遍：按依赖解锁待办子单（受并发上限保护）或在全部完成后唤醒父调度者
         for progress_path, plan, parent_origin in plans:
             dirty = plan_dirty.get(progress_path, False)
+            updates = plan_updates.setdefault(progress_path, [])
+            set_parent_notified_at: str | None = None
             steps = plan["steps"]
             plan_cap = min(self.max_active_subtasks, max(1, int(plan.get("max_concurrency") or self.max_active_subtasks)))
             done_indices = {idx for idx, s in enumerate(steps, 1) if str(s.get("state") or "") == "done"}
@@ -3560,7 +3805,22 @@ class Inbox:
                     )
                     break
                 try:
-                    child_iid, child_url = self._ensure_child_issue(parent_origin, plan, step, idx)
+                    child_iid, child_url = self._ensure_child_issue(
+                        parent_origin, plan, step, idx, existing_subtasks_cache=existing_subtasks_cache
+                    )
+                except DuplicateSubtaskError as exc:
+                    if self._record_split_step_failure(
+                        parent_origin,
+                        plan,
+                        progress_path,
+                        step,
+                        idx,
+                        stage="duplicate",
+                        error=str(exc),
+                    ):
+                        actions += 1
+                    state_changed = True
+                    continue
                 except InboxError as exc:
                     if self._record_split_step_failure(
                         parent_origin,
@@ -3609,6 +3869,13 @@ class Inbox:
                 if launched:
                     step["state"] = "running"
                     step["status"] = "进行中"
+                    updates.append({
+                        "kind": "launched",
+                        "step_index": idx,
+                        "title": step.get("title"),
+                        "child": child_iid,
+                        "child_url": child_url,
+                    })
                     self.state["subtasks"][child_url] = {
                         "parent_url": parent_url,
                         "parent_iid": parent_origin["iid"],
@@ -3629,6 +3896,13 @@ class Inbox:
                     )
                 else:
                     # 仍先落盘已创建的 child issue 编号，避免下一轮重复建单
+                    updates.append({
+                        "kind": "created",
+                        "step_index": idx,
+                        "title": step.get("title"),
+                        "child": child_iid,
+                        "child_url": child_url,
+                    })
                     dirty = True
                     state_changed = True
                     if self._record_split_step_failure(
@@ -3672,14 +3946,21 @@ class Inbox:
                     log(f"wake parent #{parent_iid} failed: {exc}")
                     delivered = None
                 if delivered is not None:
-                    plan["parent_notified_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now()))
+                    set_parent_notified_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now()))
+                    plan["parent_notified_at"] = set_parent_notified_at
                     dirty = True
                     actions += 1
                     log(f"woke parent scheduler for #{parent_iid} ({release_mode}): all {len(steps)} subtasks done")
 
             if dirty:
-                self._atomic_write_json(progress_path, plan)
-                self._sync_parent_progress_issue(plan)
+                saved_plan = self._save_progress_plan(
+                    progress_path,
+                    plan,
+                    orig_raw=raw_snapshots.get(progress_path),
+                    step_updates=updates,
+                    set_parent_notified_at=set_parent_notified_at,
+                )
+                self._sync_parent_progress_issue(saved_plan)
 
         if state_changed:
             save_state(self.state)

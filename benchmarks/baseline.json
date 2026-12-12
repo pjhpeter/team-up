@@ -1,0 +1,1865 @@
+{
+  "meta": {
+    "mode": "full",
+    "seed": 20260417,
+    "python": "3.9.6",
+    "platform": "Darwin arm64",
+    "cpu_count": 10,
+    "timestamp": "2026-12-12T07:09:44.862833+00:00",
+    "suite_wall_ms": 65921.94,
+    "sum_median_ms": 10422.87
+  },
+  "benchmarks": [
+    {
+      "bench_id": "B01_index_batch_rw",
+      "category": "storage_index",
+      "iterations": 5,
+      "unit_ops": 180,
+      "unit_label": "index_ops",
+      "median_ms": 285.324,
+      "p95_ms": 300.305,
+      "mean_ms": 284.871,
+      "min_ms": 273.129,
+      "max_ms": 303.656,
+      "total_ms": 1424.356,
+      "ops_per_sec": 630.9,
+      "digest": "f4e8ba56d42df140",
+      "summary": {
+        "total_rows": 470,
+        "in_progress": 90,
+        "reviewing": 30,
+        "waiting": 30,
+        "read_sum": 24600,
+        "last_task": "proj-web-1119"
+      },
+      "profile_top": []
+    },
+    {
+      "bench_id": "B02_owner_of_routing",
+      "category": "routing_index",
+      "iterations": 5,
+      "unit_ops": 80,
+      "unit_label": "lookups",
+      "median_ms": 837.759,
+      "p95_ms": 851.65,
+      "mean_ms": 841.301,
+      "min_ms": 833.111,
+      "max_ms": 852.419,
+      "total_ms": 4206.503,
+      "ops_per_sec": 95.5,
+      "digest": "bb22dec37074b645",
+      "summary": {
+        "queries": 80,
+        "matched": 80,
+        "before_195_pane": "w1:p4",
+        "after_195_pane": "w2:p2",
+        "results": [
+          [
+            "web#170",
+            "frontend-web-170",
+            "w1:p3"
+          ],
+          [
+            "web#171",
+            "frontend-web-171",
+            "w2:p4"
+          ],
+          [
+            "web#172",
+            "frontend-web-172",
+            "w3:p1"
+          ],
+          [
+            "web#173",
+            "frontend-web-173",
+            "w4:p2"
+          ],
+          [
+            "web#174",
+            "frontend-web-174",
+            "w5:p3"
+          ],
+          [
+            "web#175",
+            "frontend-web-175",
+            "w1:p4"
+          ],
+          [
+            "web#176",
+            "frontend-web-176",
+            "w2:p1"
+          ],
+          [
+            "web#177",
+            "frontend-web-177",
+            "w3:p2"
+          ],
+          [
+            "web#178",
+            "frontend-web-178",
+            "w4:p3"
+          ],
+          [
+            "web#179",
+            "frontend-web-179",
+            "w5:p4"
+          ],
+          [
+            "web#195",
+            "frontend-web-195",
+            "w1:p4"
+          ],
+          [
+            "web#181",
+            "frontend-web-181",
+            "w2:p2"
+          ],
+          [
+            "web#182",
+            "frontend-web-182",
+            "w3:p3"
+          ],
+          [
+            "web#183",
+            "frontend-web-183",
+            "w4:p4"
+          ],
+          [
+            "web#184",
+            "frontend-web-184",
+            "w5:p1"
+          ],
+          [
+            "web#185",
+            "frontend-web-185",
+            "w1:p2"
+          ],
+          [
+            "web#186",
+            "frontend-web-186",
+            "w2:p3"
+          ],
+          [
+            "web#187",
+            "frontend-web-187",
+            "w3:p4"
+          ],
+          [
+            "web#188",
+            "frontend-web-188",
+            "w4:p1"
+          ],
+          [
+            "web#189",
+            "frontend-web-189",
+            "w5:p2"
+          ],
+          [
+            "web#190",
+            "frontend-web-190",
+            "w1:p3"
+          ],
+          [
+            "web#191",
+            "frontend-web-191",
+            "w2:p4"
+          ],
+          [
+            "web#192",
+            "frontend-web-192",
+            "w3:p1"
+          ],
+          [
+            "web#193",
+            "frontend-web-193",
+            "w4:p2"
+          ],
+          [
+            "web#194",
+            "frontend-web-194",
+            "w5:p3"
+          ],
+          [
+            "web#195",
+            "frontend-web-195",
+            "w1:p4"
+          ],
+          [
+            "web#196",
+            "frontend-web-196",
+            "w2:p1"
+          ],
+          [
+            "web#197",
+            "frontend-web-197",
+            "w3:p2"
+          ],
+          [
+            "web#198",
+            "frontend-web-198",
+            "w4:p3"
+          ],
+          [
+            "web#199",
+            "frontend-web-199",
+            "w5:p4"
+          ],
+          [
+            "web#200",
+            "frontend-web-200",
+            "w1:p1"
+          ],
+          [
+            "api#170",
+            "backend-api-170",
+            "w1:p3"
+          ],
+          [
+            "api#171",
+            "backend-api-171",
+            "w2:p4"
+          ],
+          [
+            "api#172",
+            "backend-api-172",
+            "w3:p1"
+          ],
+          [
+            "api#173",
+            "backend-api-173",
+            "w4:p2"
+          ],
+          [
+            "api#174",
+            "backend-api-174",
+            "w5:p3"
+          ],
+          [
+            "api#175",
+            "backend-api-175",
+            "w1:p4"
+          ],
+          [
+            "api#176",
+            "backend-api-176",
+            "w2:p1"
+          ],
+          [
+            "api#177",
+            "backend-api-177",
+            "w3:p2"
+          ],
+          [
+            "api#178",
+            "backend-api-178",
+            "w4:p3"
+          ],
+          [
+            "api#179",
+            "backend-api-179",
+            "w5:p4"
+          ],
+          [
+            "api#180",
+            "backend-api-180",
+            "w1:p1"
+          ],
+          [
+            "api#181",
+            "backend-api-181",
+            "w2:p2"
+          ],
+          [
+            "api#182",
+            "backend-api-182",
+            "w3:p3"
+          ],
+          [
+            "api#183",
+            "backend-api-183",
+            "w4:p4"
+          ],
+          [
+            "api#184",
+            "backend-api-184",
+            "w5:p1"
+          ],
+          [
+            "api#185",
+            "backend-api-185",
+            "w1:p2"
+          ],
+          [
+            "api#186",
+            "backend-api-186",
+            "w2:p3"
+          ],
+          [
+            "api#187",
+            "backend-api-187",
+            "w3:p4"
+          ],
+          [
+            "api#188",
+            "backend-api-188",
+            "w4:p1"
+          ],
+          [
+            "web#195",
+            "frontend-web-195",
+            "w2:p2"
+          ],
+          [
+            "api#190",
+            "backend-api-190",
+            "w1:p3"
+          ],
+          [
+            "api#191",
+            "backend-api-191",
+            "w2:p4"
+          ],
+          [
+            "api#192",
+            "backend-api-192",
+            "w3:p1"
+          ],
+          [
+            "api#193",
+            "backend-api-193",
+            "w4:p2"
+          ],
+          [
+            "api#194",
+            "backend-api-194",
+            "w5:p3"
+          ],
+          [
+            "api#195",
+            "backend-api-195",
+            "w1:p4"
+          ],
+          [
+            "api#196",
+            "backend-api-196",
+            "w2:p1"
+          ],
+          [
+            "api#197",
+            "backend-api-197",
+            "w3:p2"
+          ],
+          [
+            "api#198",
+            "backend-api-198",
+            "w4:p3"
+          ],
+          [
+            "api#199",
+            "backend-api-199",
+            "w5:p4"
+          ],
+          [
+            "api#200",
+            "backend-api-200",
+            "w1:p1"
+          ],
+          [
+            "web#170",
+            "frontend-web-170",
+            "w1:p3"
+          ],
+          [
+            "web#171",
+            "frontend-web-171",
+            "w2:p4"
+          ],
+          [
+            "web#172",
+            "frontend-web-172",
+            "w3:p1"
+          ],
+          [
+            "web#173",
+            "frontend-web-173",
+            "w4:p2"
+          ],
+          [
+            "web#174",
+            "frontend-web-174",
+            "w5:p3"
+          ],
+          [
+            "web#175",
+            "frontend-web-175",
+            "w1:p4"
+          ],
+          [
+            "web#176",
+            "frontend-web-176",
+            "w2:p1"
+          ],
+          [
+            "web#177",
+            "frontend-web-177",
+            "w3:p2"
+          ],
+          [
+            "web#178",
+            "frontend-web-178",
+            "w4:p3"
+          ],
+          [
+            "web#179",
+            "frontend-web-179",
+            "w5:p4"
+          ],
+          [
+            "web#180",
+            "frontend-web-180",
+            "w1:p1"
+          ],
+          [
+            "web#181",
+            "frontend-web-181",
+            "w2:p2"
+          ],
+          [
+            "web#182",
+            "frontend-web-182",
+            "w3:p3"
+          ],
+          [
+            "web#183",
+            "frontend-web-183",
+            "w4:p4"
+          ],
+          [
+            "web#184",
+            "frontend-web-184",
+            "w5:p1"
+          ],
+          [
+            "web#185",
+            "frontend-web-185",
+            "w1:p2"
+          ],
+          [
+            "web#186",
+            "frontend-web-186",
+            "w2:p3"
+          ],
+          [
+            "web#187",
+            "frontend-web-187",
+            "w3:p4"
+          ]
+        ]
+      },
+      "profile_top": []
+    },
+    {
+      "bench_id": "B03_state_compact_growth",
+      "category": "storage_state",
+      "iterations": 5,
+      "unit_ops": 25,
+      "unit_label": "compacts",
+      "median_ms": 39.673,
+      "p95_ms": 41.288,
+      "mean_ms": 39.843,
+      "min_ms": 38.659,
+      "max_ms": 41.653,
+      "total_ms": 199.213,
+      "ops_per_sec": 630.1,
+      "digest": "2a8be764a1d52043",
+      "summary": {
+        "rounds": 25,
+        "archived_total": 9375,
+        "history_lines": 10078,
+        "final_state_lines": 86
+      },
+      "profile_top": []
+    },
+    {
+      "bench_id": "B04_role_ledger_multi_query",
+      "category": "jsonl_scan",
+      "iterations": 5,
+      "unit_ops": 38,
+      "unit_label": "cold+queries+append",
+      "median_ms": 1399.735,
+      "p95_ms": 1416.703,
+      "mean_ms": 1397.337,
+      "min_ms": 1373.181,
+      "max_ms": 1419.828,
+      "total_ms": 6986.685,
+      "ops_per_sec": 27.1,
+      "digest": "9cc0a048e3032b0e",
+      "summary": {
+        "problems_count": 2,
+        "problem_tags": [
+          "#809",
+          "#810"
+        ],
+        "dispatch_counts": [
+          104,
+          104,
+          104,
+          104,
+          104,
+          104,
+          104,
+          104,
+          104,
+          104,
+          104,
+          104,
+          104,
+          104,
+          104
+        ],
+        "arch_checks": [
+          false,
+          false,
+          false,
+          true,
+          true,
+          false,
+          false,
+          false,
+          false,
+          true
+        ],
+        "delta_w1": 11,
+        "arch_999_after": true
+      },
+      "profile_top": []
+    },
+    {
+      "bench_id": "B05_session_tail_extract",
+      "category": "tail_parse",
+      "iterations": 5,
+      "unit_ops": 5,
+      "unit_label": "sessions(7.5MB+db)",
+      "median_ms": 265.737,
+      "p95_ms": 272.513,
+      "mean_ms": 266.179,
+      "min_ms": 260.407,
+      "max_ms": 272.946,
+      "total_ms": 1330.895,
+      "ops_per_sec": 18.8,
+      "digest": "6bb0d4d736eaf96e",
+      "summary": {
+        "jsonl_replies": [
+          [
+            "## 主汇报\n已完成全部改动并通过 868 项单测（sha=abc12345）。",
+            true
+          ],
+          [
+            "补充汇报 #1 完成",
+            true
+          ],
+          [
+            "补充汇报 #2 完成",
+            true
+          ]
+        ],
+        "db_reply": "## 评审结论：通过\n无阻塞缺陷，核心断言完备。",
+        "db_after_user": true
+      },
+      "profile_top": []
+    },
+    {
+      "bench_id": "B06_jev_telemetry_and_config",
+      "category": "telemetry_cfg",
+      "iterations": 5,
+      "unit_ops": 501,
+      "unit_label": "cold_summary+500cfg",
+      "median_ms": 251.556,
+      "p95_ms": 281.625,
+      "mean_ms": 261.184,
+      "min_ms": 247.391,
+      "max_ms": 284.198,
+      "total_ms": 1305.92,
+      "ops_per_sec": 1991.6,
+      "digest": "4afc446ad7df13c0",
+      "summary": {
+        "window_gates": {
+          "gate2_intent": 362,
+          "gate4_semantic_lint": 362,
+          "gate5_media_guard": 363,
+          "gate5_note_guard": 362
+        },
+        "retired_candidates": 0,
+        "thr_sum": 375.0,
+        "rule_total": 1200
+      },
+      "profile_top": []
+    },
+    {
+      "bench_id": "B07_semantic_lint_diff_prep",
+      "category": "lint_engine",
+      "iterations": 5,
+      "unit_ops": 180,
+      "unit_label": "file_passes",
+      "median_ms": 48.942,
+      "p95_ms": 133.139,
+      "mean_ms": 71.958,
+      "min_ms": 43.195,
+      "max_ms": 147.539,
+      "total_ms": 359.789,
+      "ops_per_sec": 3677.8,
+      "digest": "9ef076c0b76dbf68",
+      "summary": {
+        "files_checked": 60,
+        "cold_status": "clean",
+        "warm_cache_hits": 660,
+        "jev_calls": 4
+      },
+      "profile_top": []
+    },
+    {
+      "bench_id": "B08_secretary_intent_routing",
+      "category": "routing_nlp",
+      "iterations": 5,
+      "unit_ops": 60,
+      "unit_label": "messages",
+      "median_ms": 3008.373,
+      "p95_ms": 4026.329,
+      "mean_ms": 3374.781,
+      "min_ms": 2983.998,
+      "max_ms": 4081.486,
+      "total_ms": 16873.904,
+      "ops_per_sec": 19.9,
+      "digest": "80b638300160aebe",
+      "summary": {
+        "prep_total": 22320,
+        "val_hits": 60,
+        "matched_rows": [
+          [
+            20,
+            20,
+            "explicit",
+            20,
+            180
+          ],
+          [
+            21,
+            21,
+            "explicit",
+            21,
+            180
+          ],
+          [
+            22,
+            22,
+            "explicit",
+            22,
+            180
+          ],
+          [
+            23,
+            23,
+            "explicit",
+            23,
+            180
+          ],
+          [
+            24,
+            24,
+            "explicit",
+            24,
+            180
+          ],
+          [
+            25,
+            25,
+            "explicit",
+            25,
+            180
+          ],
+          [
+            26,
+            26,
+            "explicit",
+            26,
+            180
+          ],
+          [
+            27,
+            27,
+            "explicit",
+            27,
+            180
+          ],
+          [
+            28,
+            28,
+            "explicit",
+            28,
+            180
+          ],
+          [
+            29,
+            29,
+            "explicit",
+            29,
+            180
+          ],
+          [
+            30,
+            30,
+            "explicit",
+            30,
+            180
+          ],
+          [
+            31,
+            31,
+            "explicit",
+            31,
+            180
+          ],
+          [
+            32,
+            32,
+            "explicit",
+            32,
+            180
+          ],
+          [
+            33,
+            33,
+            "explicit",
+            33,
+            180
+          ],
+          [
+            34,
+            34,
+            "explicit",
+            34,
+            180
+          ],
+          [
+            35,
+            35,
+            "explicit",
+            35,
+            180
+          ],
+          [
+            36,
+            36,
+            "explicit",
+            36,
+            180
+          ],
+          [
+            37,
+            37,
+            "explicit",
+            37,
+            180
+          ],
+          [
+            38,
+            38,
+            "explicit",
+            38,
+            180
+          ],
+          [
+            39,
+            39,
+            "explicit",
+            39,
+            180
+          ],
+          [
+            40,
+            40,
+            "explicit",
+            40,
+            180
+          ],
+          [
+            41,
+            41,
+            "explicit",
+            41,
+            180
+          ],
+          [
+            42,
+            42,
+            "explicit",
+            42,
+            180
+          ],
+          [
+            43,
+            43,
+            "explicit",
+            43,
+            180
+          ],
+          [
+            44,
+            44,
+            "explicit",
+            44,
+            180
+          ],
+          [
+            45,
+            45,
+            "explicit",
+            45,
+            180
+          ],
+          [
+            46,
+            46,
+            "explicit",
+            46,
+            180
+          ],
+          [
+            47,
+            47,
+            "explicit",
+            47,
+            180
+          ],
+          [
+            48,
+            48,
+            "explicit",
+            48,
+            180
+          ],
+          [
+            49,
+            49,
+            "explicit",
+            49,
+            180
+          ],
+          [
+            50,
+            50,
+            "explicit",
+            50,
+            180
+          ],
+          [
+            51,
+            51,
+            "explicit",
+            51,
+            180
+          ],
+          [
+            52,
+            52,
+            "explicit",
+            52,
+            180
+          ],
+          [
+            53,
+            53,
+            "explicit",
+            53,
+            180
+          ],
+          [
+            54,
+            54,
+            "explicit",
+            54,
+            180
+          ],
+          [
+            55,
+            55,
+            "explicit",
+            55,
+            180
+          ],
+          [
+            56,
+            56,
+            "explicit",
+            56,
+            180
+          ],
+          [
+            57,
+            57,
+            "explicit",
+            57,
+            180
+          ],
+          [
+            58,
+            58,
+            "explicit",
+            58,
+            180
+          ],
+          [
+            59,
+            59,
+            "explicit",
+            59,
+            180
+          ],
+          [
+            60,
+            60,
+            "explicit",
+            60,
+            180
+          ],
+          [
+            61,
+            61,
+            "explicit",
+            61,
+            180
+          ],
+          [
+            62,
+            62,
+            "explicit",
+            62,
+            180
+          ],
+          [
+            63,
+            63,
+            "explicit",
+            63,
+            180
+          ],
+          [
+            64,
+            64,
+            "explicit",
+            64,
+            180
+          ],
+          [
+            65,
+            65,
+            "explicit",
+            65,
+            180
+          ],
+          [
+            66,
+            66,
+            "explicit",
+            66,
+            180
+          ],
+          [
+            67,
+            67,
+            "explicit",
+            67,
+            180
+          ],
+          [
+            68,
+            68,
+            "explicit",
+            68,
+            180
+          ],
+          [
+            69,
+            69,
+            "explicit",
+            69,
+            180
+          ],
+          [
+            70,
+            70,
+            "explicit",
+            70,
+            180
+          ],
+          [
+            71,
+            71,
+            "explicit",
+            71,
+            180
+          ],
+          [
+            72,
+            72,
+            "explicit",
+            72,
+            180
+          ],
+          [
+            73,
+            73,
+            "explicit",
+            73,
+            180
+          ],
+          [
+            74,
+            74,
+            "explicit",
+            74,
+            180
+          ],
+          [
+            75,
+            75,
+            "explicit",
+            75,
+            180
+          ],
+          [
+            76,
+            76,
+            "explicit",
+            76,
+            180
+          ],
+          [
+            77,
+            77,
+            "explicit",
+            77,
+            180
+          ],
+          [
+            78,
+            78,
+            "explicit",
+            78,
+            180
+          ],
+          [
+            79,
+            79,
+            "explicit",
+            79,
+            180
+          ]
+        ]
+      },
+      "profile_top": []
+    },
+    {
+      "bench_id": "B09_feishu_proactive_dedup",
+      "category": "dedup_report",
+      "iterations": 5,
+      "unit_ops": 4500,
+      "unit_label": "events+records",
+      "median_ms": 169.663,
+      "p95_ms": 175.039,
+      "mean_ms": 169.964,
+      "min_ms": 164.977,
+      "max_ms": 175.67,
+      "total_ms": 849.822,
+      "ops_per_sec": 26523.2,
+      "digest": "d3afa6efcb6b8234",
+      "summary": {
+        "norm_ok": 2000,
+        "seen_len": 2000,
+        "seen_edges": [
+          "om_hist_0",
+          "om_hist_1",
+          "om_hist_2",
+          "om_hist_3",
+          "om_hist_4",
+          "om_hist_1995",
+          "om_hist_1996",
+          "om_hist_1997",
+          "om_hist_1998",
+          "om_hist_1999"
+        ],
+        "cards": [
+          [
+            "R1",
+            "observe",
+            67,
+            0,
+            0,
+            0,
+            125,
+            15,
+            1.0,
+            true
+          ],
+          [
+            "R2",
+            "observe",
+            10,
+            2,
+            0,
+            0,
+            18,
+            15,
+            0.8333,
+            false
+          ],
+          [
+            "R3",
+            "auto",
+            10,
+            0,
+            0,
+            14,
+            18,
+            15,
+            1.0,
+            true
+          ],
+          [
+            "R4",
+            "observe",
+            10,
+            2,
+            0,
+            0,
+            18,
+            15,
+            0.8333,
+            false
+          ],
+          [
+            "R5",
+            "observe",
+            67,
+            0,
+            0,
+            0,
+            125,
+            15,
+            1.0,
+            true
+          ],
+          [
+            "R6",
+            "auto",
+            9,
+            2,
+            0,
+            0,
+            18,
+            15,
+            0.8182,
+            true
+          ],
+          [
+            "R7",
+            "observe",
+            0,
+            0,
+            0,
+            17,
+            0,
+            15,
+            null,
+            false
+          ],
+          [
+            "R8",
+            "observe",
+            0,
+            0,
+            0,
+            0,
+            0,
+            15,
+            null,
+            false
+          ],
+          [
+            "R9",
+            "auto",
+            0,
+            0,
+            0,
+            17,
+            0,
+            15,
+            null,
+            true
+          ],
+          [
+            "R10",
+            "observe",
+            0,
+            0,
+            0,
+            0,
+            0,
+            15,
+            null,
+            false
+          ],
+          [
+            "R11",
+            "observe",
+            0,
+            0,
+            0,
+            17,
+            0,
+            15,
+            null,
+            false
+          ],
+          [
+            "R12",
+            "auto",
+            0,
+            0,
+            0,
+            0,
+            0,
+            15,
+            null,
+            true
+          ]
+        ],
+        "html_rules_in_doc": 12,
+        "html_samples_ok": true,
+        "_html_len": 1236620
+      },
+      "profile_top": []
+    },
+    {
+      "bench_id": "B10_retrospect_log_and_omp",
+      "category": "log_analysis",
+      "iterations": 5,
+      "unit_ops": 35000,
+      "unit_label": "lines+tasks",
+      "median_ms": 52.516,
+      "p95_ms": 55.404,
+      "mean_ms": 52.905,
+      "min_ms": 50.972,
+      "max_ms": 56.116,
+      "total_ms": 264.527,
+      "ops_per_sec": 666457.2,
+      "digest": "aae41694ff8097f8",
+      "summary": {
+        "omp_files": 6,
+        "omp_gaps": 294,
+        "filtered_logs": 10000,
+        "tasks_collected": 30
+      },
+      "profile_top": []
+    },
+    {
+      "bench_id": "B11_locks_and_inbox_housekeeping",
+      "category": "housekeeping",
+      "iterations": 5,
+      "unit_ops": 55,
+      "unit_label": "checks",
+      "median_ms": 52.525,
+      "p95_ms": 52.629,
+      "mean_ms": 52.16,
+      "min_ms": 51.216,
+      "max_ms": 52.636,
+      "total_ms": 260.801,
+      "ops_per_sec": 1047.1,
+      "digest": "5ea57f3974e44673",
+      "summary": {
+        "reasons_non_none": 14,
+        "busy_names": [
+          "delivery-scheduler-w1-p1",
+          "delivery-scheduler-w10-p1",
+          "delivery-scheduler-w11-p1",
+          "delivery-scheduler-w12-p1",
+          "delivery-scheduler-w13-p1",
+          "delivery-scheduler-w14-p1",
+          "delivery-scheduler-w15-p1",
+          "delivery-scheduler-w2-p1",
+          "delivery-scheduler-w3-p1",
+          "delivery-scheduler-w4-p1",
+          "delivery-scheduler-w5-p1",
+          "delivery-scheduler-w6-p1",
+          "delivery-scheduler-w7-p1",
+          "delivery-scheduler-w8-p1",
+          "delivery-scheduler-w9-p1"
+        ],
+        "active_scheds": 5,
+        "active_flags": [
+          true,
+          false,
+          true,
+          false,
+          true,
+          false,
+          true,
+          false,
+          true,
+          false,
+          false,
+          false,
+          false,
+          false,
+          false
+        ],
+        "_hc_calls": 41
+      },
+      "profile_top": []
+    },
+    {
+      "bench_id": "B12_role_config_compile",
+      "category": "yaml_compile",
+      "iterations": 5,
+      "unit_ops": 30,
+      "unit_label": "compiles",
+      "median_ms": 165.599,
+      "p95_ms": 176.727,
+      "mean_ms": 167.282,
+      "min_ms": 161.321,
+      "max_ms": 179.161,
+      "total_ms": 836.41,
+      "ops_per_sec": 181.2,
+      "digest": "d90a16f34f5a9e15",
+      "summary": {
+        "iterations": 30,
+        "role_counts": 330,
+        "default_profile": "scheduler",
+        "compiled_semantic": {
+          "profiles": {
+            "scheduler": {
+              "kind": "agy",
+              "args": [
+                "--model",
+                "gemini-4-neon-medium",
+                "--effort",
+                "medium",
+                "--dangerously-skip-permissions"
+              ]
+            },
+            "arch": {
+              "kind": "agy",
+              "args": [
+                "--model",
+                "gemini-4-neon-xhigh",
+                "--effort",
+                "xhigh",
+                "--dangerously-skip-permissions"
+              ]
+            },
+            "arch-lite": {
+              "kind": "agy",
+              "args": [
+                "--model",
+                "claude-opus-5-5-medium",
+                "--effort",
+                "medium",
+                "--dangerously-skip-permissions"
+              ]
+            },
+            "dev": {
+              "kind": "codex",
+              "args": [
+                "--no-daemon",
+                "-m",
+                "gpt-6.2-sol",
+                "-c",
+                "model_reasoning_effort=medium",
+                "-c",
+                "model_auto_compact_token_limit=200000",
+                "--dangerously-bypass-approvals-and-sandbox"
+              ]
+            },
+            "dev-fe": {
+              "kind": "codex",
+              "args": [
+                "--no-daemon",
+                "-m",
+                "gpt-6.2-sol",
+                "-c",
+                "model_reasoning_effort=medium",
+                "-c",
+                "model_auto_compact_token_limit=200000",
+                "--dangerously-bypass-approvals-and-sandbox"
+              ]
+            },
+            "dev-be": {
+              "kind": "codex",
+              "args": [
+                "--no-daemon",
+                "-m",
+                "gpt-6.2-sol",
+                "-c",
+                "model_reasoning_effort=medium",
+                "-c",
+                "model_auto_compact_token_limit=200000",
+                "--dangerously-bypass-approvals-and-sandbox"
+              ]
+            },
+            "test-writer": {
+              "kind": "codex",
+              "args": [
+                "--no-daemon",
+                "-m",
+                "gpt-6.2-sol",
+                "-c",
+                "model_reasoning_effort=high",
+                "-c",
+                "model_auto_compact_token_limit=200000",
+                "--dangerously-bypass-approvals-and-sandbox"
+              ]
+            },
+            "test": {
+              "kind": "codex",
+              "args": [
+                "--no-daemon",
+                "-m",
+                "gpt-6.2-sol",
+                "-c",
+                "model_reasoning_effort=medium",
+                "-c",
+                "model_auto_compact_token_limit=200000",
+                "--dangerously-bypass-approvals-and-sandbox"
+              ]
+            },
+            "test-herdr": {
+              "kind": "codex",
+              "args": [
+                "--no-daemon",
+                "-m",
+                "gpt-6.2-sol",
+                "-c",
+                "model_reasoning_effort=low",
+                "-c",
+                "model_auto_compact_token_limit=200000",
+                "--dangerously-bypass-approvals-and-sandbox"
+              ]
+            },
+            "precheck": {
+              "kind": "codex",
+              "args": [
+                "--no-daemon",
+                "-m",
+                "gpt-6.2-astra",
+                "-c",
+                "model_reasoning_effort=low",
+                "-c",
+                "model_auto_compact_token_limit=200000",
+                "--dangerously-bypass-approvals-and-sandbox"
+              ]
+            },
+            "code-review": {
+              "kind": "codex",
+              "args": [
+                "--no-daemon",
+                "-m",
+                "gpt-6.2-astra",
+                "-c",
+                "model_reasoning_effort=medium",
+                "-c",
+                "model_auto_compact_token_limit=200000",
+                "--dangerously-bypass-approvals-and-sandbox"
+              ]
+            }
+          },
+          "default_profile": "scheduler"
+        },
+        "_yaml_lens": 66000
+      },
+      "profile_top": []
+    },
+    {
+      "bench_id": "B13_markdown_review_parsers",
+      "category": "text_parse",
+      "iterations": 5,
+      "unit_ops": 50,
+      "unit_label": "docs",
+      "median_ms": 32.761,
+      "p95_ms": 32.88,
+      "mean_ms": 32.644,
+      "min_ms": 32.314,
+      "max_ms": 32.903,
+      "total_ms": 163.222,
+      "ops_per_sec": 1526.2,
+      "digest": "abdde302d497e572",
+      "summary": {
+        "stripped_len": 133950,
+        "acc_probs": 3000,
+        "card_probs": 0,
+        "pass_cnt": 50
+      },
+      "profile_top": []
+    },
+    {
+      "bench_id": "B14_herdr_and_git_n_plus_1",
+      "category": "n_plus_1_proc",
+      "iterations": 3,
+      "unit_ops": 51,
+      "unit_label": "subprocesses",
+      "median_ms": 1423.87,
+      "p95_ms": 1442.418,
+      "mean_ms": 1402.54,
+      "min_ms": 1339.271,
+      "max_ms": 1444.479,
+      "total_ms": 4207.62,
+      "ops_per_sec": 35.8,
+      "digest": "4abc25b95d9f052d",
+      "summary": {
+        "agents": [
+          [
+            "delivery-scheduler-w1-p1",
+            "w1:p1",
+            "agy",
+            "idle",
+            "scheduler"
+          ],
+          [
+            "delivery-scheduler-w10-p1",
+            "w10:p1",
+            "agy",
+            "idle",
+            "scheduler"
+          ],
+          [
+            "delivery-scheduler-w11-p1",
+            "w11:p1",
+            "agy",
+            "idle",
+            "scheduler"
+          ],
+          [
+            "delivery-scheduler-w12-p1",
+            "w12:p1",
+            "agy",
+            "idle",
+            "scheduler"
+          ],
+          [
+            "delivery-scheduler-w13-p1",
+            "w13:p1",
+            "agy",
+            "idle",
+            "scheduler"
+          ],
+          [
+            "delivery-scheduler-w14-p1",
+            "w14:p1",
+            "agy",
+            "idle",
+            "scheduler"
+          ],
+          [
+            "delivery-scheduler-w15-p1",
+            "w15:p1",
+            "agy",
+            "idle",
+            "scheduler"
+          ],
+          [
+            "delivery-scheduler-w16-p1",
+            "w16:p1",
+            "agy",
+            "idle",
+            "scheduler"
+          ],
+          [
+            "delivery-scheduler-w17-p1",
+            "w17:p1",
+            "agy",
+            "idle",
+            "scheduler"
+          ],
+          [
+            "delivery-scheduler-w18-p1",
+            "w18:p1",
+            "agy",
+            "idle",
+            "scheduler"
+          ],
+          [
+            "delivery-scheduler-w19-p1",
+            "w19:p1",
+            "agy",
+            "idle",
+            "scheduler"
+          ],
+          [
+            "delivery-scheduler-w2-p1",
+            "w2:p1",
+            "agy",
+            "idle",
+            "scheduler"
+          ],
+          [
+            "delivery-scheduler-w20-p1",
+            "w20:p1",
+            "agy",
+            "idle",
+            "scheduler"
+          ],
+          [
+            "delivery-scheduler-w3-p1",
+            "w3:p1",
+            "agy",
+            "idle",
+            "scheduler"
+          ],
+          [
+            "delivery-scheduler-w4-p1",
+            "w4:p1",
+            "agy",
+            "idle",
+            "scheduler"
+          ],
+          [
+            "delivery-scheduler-w5-p1",
+            "w5:p1",
+            "agy",
+            "idle",
+            "scheduler"
+          ],
+          [
+            "delivery-scheduler-w6-p1",
+            "w6:p1",
+            "agy",
+            "idle",
+            "scheduler"
+          ],
+          [
+            "delivery-scheduler-w7-p1",
+            "w7:p1",
+            "agy",
+            "idle",
+            "scheduler"
+          ],
+          [
+            "delivery-scheduler-w8-p1",
+            "w8:p1",
+            "agy",
+            "idle",
+            "scheduler"
+          ],
+          [
+            "delivery-scheduler-w9-p1",
+            "w9:p1",
+            "agy",
+            "idle",
+            "scheduler"
+          ]
+        ],
+        "clones": [
+          [
+            "team/service-0",
+            "service-0"
+          ],
+          [
+            "team/service-1",
+            "service-1"
+          ],
+          [
+            "team/service-10",
+            "service-10"
+          ],
+          [
+            "team/service-11",
+            "service-11"
+          ],
+          [
+            "team/service-12",
+            "service-12"
+          ],
+          [
+            "team/service-13",
+            "service-13"
+          ],
+          [
+            "team/service-14",
+            "service-14"
+          ],
+          [
+            "team/service-15",
+            "service-15"
+          ],
+          [
+            "team/service-16",
+            "service-16"
+          ],
+          [
+            "team/service-17",
+            "service-17"
+          ],
+          [
+            "team/service-18",
+            "service-18"
+          ],
+          [
+            "team/service-19",
+            "service-19"
+          ],
+          [
+            "team/service-2",
+            "service-2"
+          ],
+          [
+            "team/service-20",
+            "service-20"
+          ],
+          [
+            "team/service-21",
+            "service-21"
+          ],
+          [
+            "team/service-22",
+            "service-22"
+          ],
+          [
+            "team/service-23",
+            "service-23"
+          ],
+          [
+            "team/service-24",
+            "service-24"
+          ],
+          [
+            "team/service-25",
+            "service-25"
+          ],
+          [
+            "team/service-26",
+            "service-26"
+          ],
+          [
+            "team/service-27",
+            "service-27"
+          ],
+          [
+            "team/service-28",
+            "service-28"
+          ],
+          [
+            "team/service-29",
+            "service-29"
+          ],
+          [
+            "team/service-3",
+            "service-3"
+          ],
+          [
+            "team/service-4",
+            "service-4"
+          ],
+          [
+            "team/service-5",
+            "service-5"
+          ],
+          [
+            "team/service-6",
+            "service-6"
+          ],
+          [
+            "team/service-7",
+            "service-7"
+          ],
+          [
+            "team/service-8",
+            "service-8"
+          ],
+          [
+            "team/service-9",
+            "service-9"
+          ]
+        ]
+      },
+      "profile_top": []
+    },
+    {
+      "bench_id": "B15_cli_cold_start",
+      "category": "e2e_cli",
+      "iterations": 3,
+      "unit_ops": 3,
+      "unit_label": "cli_invocations",
+      "median_ms": 1254.577,
+      "p95_ms": 1261.605,
+      "mean_ms": 1247.77,
+      "min_ms": 1226.347,
+      "max_ms": 1262.386,
+      "total_ms": 3743.309,
+      "ops_per_sec": 2.4,
+      "digest": "a056a8a45626a663",
+      "summary": {
+        "cli_rcs": [
+          0,
+          0,
+          0
+        ],
+        "owner_out": "{\"task\": \"team-service-1-42\", \"pane\": \"w5:p1\", \"live_pane\": "
+      },
+      "profile_top": []
+    },
+    {
+      "bench_id": "B16_daemon_steady_state_incremental",
+      "category": "steady_incremental",
+      "iterations": 5,
+      "unit_ops": 526,
+      "unit_label": "append+queries+500cfg",
+      "median_ms": 1134.259,
+      "p95_ms": 1157.576,
+      "mean_ms": 1139.689,
+      "min_ms": 1122.002,
+      "max_ms": 1159.144,
+      "total_ms": 5698.445,
+      "ops_per_sec": 463.7,
+      "digest": "72d471f93cd9bba3",
+      "summary": {
+        "dispatch_counts": [
+          129,
+          104,
+          104,
+          104,
+          104,
+          104,
+          104,
+          104,
+          104,
+          104,
+          104,
+          104,
+          104,
+          104,
+          104
+        ],
+        "arch_checks": [
+          false,
+          false,
+          false,
+          true,
+          true,
+          false,
+          false,
+          false,
+          false
+        ],
+        "arch_new": true,
+        "window_gates": {
+          "gate2_intent": 362,
+          "gate4_semantic_lint": 412,
+          "gate5_media_guard": 363,
+          "gate5_note_guard": 362
+        },
+        "thr_sum": 375.0,
+        "rule_total": 1200
+      },
+      "profile_top": []
+    }
+  ]
+}

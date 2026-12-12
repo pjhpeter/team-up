@@ -211,7 +211,7 @@ class BridgeTest(unittest.TestCase):
         self.w = World()
         self.state: dict = {}
         cfg = {"gitlab_host": "git.example.com", "default_project": "frontend/web-v1",
-               "users": {ME: "pengjh"}, "bot_open_id": BOT}
+               "users": {ME: "pengjh"}, "bot_open_id": BOT, "bot_app_id": "cli_abc"}
         self.uploads: list[tuple] = []
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -1073,6 +1073,15 @@ class BridgeTest(unittest.TestCase):
         self.addCleanup(lock.close)
         with self.assertRaises(FB.BridgeError):
             FB.lock_bridge(lock_state)
+
+    def test_is_bot_mention_rejects_other_cli_bots(self) -> None:
+        self.assertTrue(self.b.is_bot_mention({"id": BOT}))
+        self.assertTrue(self.b.is_bot_mention({"id": "cli_abc"}))
+        self.assertFalse(self.b.is_bot_mention({"id": "cli_other_bot"}))
+        self.b.handle(msg("om_other_bot_at", "帮我看看", chat="oc_group", chat_type="group",
+                          mentions=[{"key": "@_user_1", "id": "cli_other_bot", "name": "别的机器人"}]))
+        self.assertEqual(self.w.replies, [])
+        self.assertEqual(self.w.writes, [])
 
 
 if __name__ == "__main__":

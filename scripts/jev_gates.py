@@ -1,72 +1,55 @@
 #!/usr/bin/env python3
-"""Jev 五道关卡规则库、滚动遥测账本与受保护自动演进引擎。
-
-提供三项核心能力：
-1. 动态读取 `~/.hwf/jev-gates.json`（按 mtime 缓存，修改后免重启即时生效）；
-2. 将五道关卡每次判定结果写入 `state/jev-gates.jsonl`（滚动截断，单测自动隔离）；
-3. 供每周二/周五 `retrospect.py` 汇总 30 天规则命中率/擦边率/僵尸规则，并在锁死安全红线的前提下自动执行新增、调优与淘汰。
-"""
+"""Jev 五道关卡规则库、增量遥测账本与受保护自动演进引擎。"""
 
 from __future__ import annotations
 
-import argparse
-import copy
-from datetime import datetime
-import json
-import os
+import argparse, json, os, re
+from datetime import datetime, timezone
 from pathlib import Path
-import re
-import subprocess
-import sys
-import time
-from typing import Any, Callable, Mapping, Optional, Sequence
+import subprocess, sys, time
+from typing import Any, Mapping, Sequence
+
+if (p := str(Path(__file__).resolve().parent)) not in sys.path:
+    sys.path.insert(0, p)
+
+from hwf_core.io import (
+    IncrementalJsonlIndex, append_jsonl, atomic_write_text, clone_plain,
+    iso_local, parse_iso_ts, read_jsonl, register_cache_clearer,
+)
+from hwf_core.proc import git as run_git
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
-DEFAULT_GATES_FILENAME = "jev-gates.json"
-TELEMETRY_FILENAME = "jev-gates.jsonl"
-CHANGELOG_FILENAME = "jev-gates-changelog.jsonl"
-MAX_TELEMETRY_BYTES = 4 * 1024 * 1024
-
+DEFAULT_GATES_FILENAME, TELEMETRY_FILENAME = "jev-gates.json", "jev-gates.jsonl"
+CHANGELOG_FILENAME, MAX_TELEMETRY_BYTES = "jev-gates-changelog.jsonl", 4 * 1024 * 1024
 RULE_TABLES = ("gate4_semantic_lint", "gate5_media_guard", "gate5_note_guard")
-MAX_ACTIVE_RULES = {
-    "gate4_semantic_lint": 20,
-    "gate5_media_guard": 8,
-    "gate5_note_guard": 8,
-}
-MAX_ADDS_PER_RUN = 2
-MAX_THRESHOLD_STEP = 0.08
-MIN_THRESHOLD_STEP = 0.02
+MAX_ACTIVE_RULES = {"gate4_semantic_lint": 20, "gate5_media_guard": 8, "gate5_note_guard": 8}
+MAX_ADDS_PER_RUN, MAX_THRESHOLD_STEP, MIN_THRESHOLD_STEP = 2, 0.08, 0.02
 RULE_ID_RE = re.compile(r"^[a-z][a-z0-9_]{2,40}$")
+_AT_PREFIX_RE = re.compile(r'"at"\s*:\s*"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})')
+_REQ_FIELDS = ("title_zh", "instructions_en", "true_en", "false_en")
 
-_CONFIG_CACHE: dict[Path, tuple[int, dict[str, Any]]] = {}
+_CONFIG_CACHE: dict[Path, Any] = {}
+_TELEMETRY_IDX = IncrementalJsonlIndex()
+_TELEMETRY_ROWS: dict[Path, Any] = {}
 
 
 class JevGatesError(RuntimeError):
     """规则库格式非法或校验失败。"""
 
 
-def _running_under_unittest() -> bool:
-    return "unittest" in sys.modules
+def clear_cache() -> None:
+    _CONFIG_CACHE.clear()
+    _TELEMETRY_IDX.clear()
+    _TELEMETRY_ROWS.clear()
 
 
-def _iso_now(now_ts: Optional[float] = None) -> str:
-    ts = time.time() if now_ts is None else now_ts
-    return datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+register_cache_clearer(clear_cache)
 
 
-def _parse_ts(value: str) -> Optional[float]:
-    text = (value or "").strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    for candidate in (text, text[:19], text[:10]):
-        try:
-            return datetime.fromisoformat(candidate).timestamp()
-        except ValueError:
-            continue
-    return None
+def _req(cond: bool, msg: str) -> None:
+    if not cond:
+        raise JevGatesError(msg)
 
 
 def gates_config_path(hwf_home: Path = HWF_HOME) -> Path:
@@ -74,75 +57,55 @@ def gates_config_path(hwf_home: Path = HWF_HOME) -> Path:
 
 
 def validate_gates_schema(data: Mapping[str, Any]) -> None:
-    if not isinstance(data, Mapping):
-        raise JevGatesError("jev-gates.json top-level must be an object")
-    thresholds = data.get("thresholds")
-    if not isinstance(thresholds, Mapping):
-        raise JevGatesError("jev-gates.json missing 'thresholds' object")
-    for key, spec in thresholds.items():
-        if not isinstance(spec, Mapping):
-            raise JevGatesError(f"threshold {key!r} must be an object")
-        val = spec.get("value")
-        lo = spec.get("min")
-        hi = spec.get("max")
-        if not all(isinstance(x, (int, float)) for x in (val, lo, hi)):
-            raise JevGatesError(f"threshold {key!r} missing numeric value/min/max")
-        if not (0.0 < float(lo) <= float(val) <= float(hi) < 1.0):
-            raise JevGatesError(f"threshold {key!r} value={val} out of bounds [{lo}, {hi}]")
-
+    _req(isinstance(data, Mapping) and isinstance(data.get("thresholds"), Mapping), "missing 'thresholds'")
+    for key, spec in data["thresholds"].items():
+        _req(isinstance(spec, Mapping), f"threshold {key!r} must be an object")
+        val, lo, hi = spec.get("value"), spec.get("min"), spec.get("max")
+        ok = all(isinstance(x, (int, float)) for x in (val, lo, hi))
+        _req(ok and 0.0 < float(lo) <= float(val) <= float(hi) < 1.0, f"threshold {key!r} invalid")
     for table in RULE_TABLES:
-        rules = data.get(table)
-        if not isinstance(rules, list):
-            raise JevGatesError(f"jev-gates.json missing list {table!r}")
-        seen_ids: set[str] = set()
-        for idx, rule in enumerate(rules):
-            if not isinstance(rule, Mapping):
-                raise JevGatesError(f"{table}[{idx}] must be an object")
-            rid = str(rule.get("rule_id") or "")
-            if not RULE_ID_RE.match(rid):
-                raise JevGatesError(f"{table}[{idx}] invalid rule_id {rid!r}")
-            if rid in seen_ids:
-                raise JevGatesError(f"{table} duplicate rule_id {rid!r}")
-            seen_ids.add(rid)
-            thr = rule.get("threshold")
-            if not isinstance(thr, (int, float)) or not (0.50 <= float(thr) <= 0.98):
-                raise JevGatesError(f"{table}.{rid} threshold={thr!r} must be in [0.50, 0.98]")
-            for req in ("title_zh", "instructions_en", "true_en", "false_en"):
-                if not str(rule.get(req) or "").strip():
-                    raise JevGatesError(f"{table}.{rid} missing non-empty {req!r}")
-            if table == "gate4_semantic_lint":
-                if rule.get("severity") not in ("critical", "advisory"):
-                    raise JevGatesError(f"{table}.{rid} invalid severity {rule.get('severity')!r}")
-                if not str(rule.get("fix_hint_zh") or "").strip():
-                    raise JevGatesError(f"{table}.{rid} missing fix_hint_zh")
-                if "scope" in rule and rule.get("scope") not in ("all", "non_test", "prod_code", "tests"):
-                    raise JevGatesError(f"{table}.{rid} invalid scope {rule.get('scope')!r}")
-                if "added_only" in rule and not isinstance(rule.get("added_only"), bool):
-                    raise JevGatesError(f"{table}.{rid} invalid added_only {rule.get('added_only')!r}")
-            else:
-                if not str(rule.get("error_zh") or "").strip():
-                    raise JevGatesError(f"{table}.{rid} missing error_zh")
+        _req(isinstance(rules := data.get(table), list), f"missing list {table!r}")
+        seen = set()
+        for idx, r in enumerate(rules):
+            _req(isinstance(r, Mapping), f"{table}[{idx}] must be an object")
+            rid, thr = str(r.get("rule_id") or ""), r.get("threshold")
+            _req(bool(RULE_ID_RE.match(rid)) and rid not in seen, f"{table}[{idx}] bad rule_id {rid!r}")
+            seen.add(rid)
+            _req(isinstance(thr, (int, float)) and 0.50 <= float(thr) <= 0.98, f"{table}.{rid} bad threshold")
+            _req(all(str(r.get(f) or "").strip() for f in _REQ_FIELDS), f"{table}.{rid} missing fields")
+            ok_ext = (
+                r.get("severity") in ("critical", "advisory")
+                and bool(str(r.get("fix_hint_zh") or "").strip())
+                and ("scope" not in r or r.get("scope") in ("all", "non_test", "prod_code", "tests"))
+                and ("added_only" not in r or isinstance(r.get("added_only"), bool))
+            ) if table == "gate4_semantic_lint" else bool(str(r.get("error_zh") or "").strip())
+            _req(ok_ext, f"{table}.{rid} invalid table fields")
+
+
+def _load_gates_readonly(hwf_home: Path = HWF_HOME) -> dict[str, Any]:
+    path = hwf_home / DEFAULT_GATES_FILENAME
+    try:
+        st = os.stat(path)
+    except OSError:
+        path = REPO_ROOT / DEFAULT_GATES_FILENAME
+        st = os.stat(path)
+    sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    if (hit := _CONFIG_CACHE.get(path)) is not None and hit[0] == sig:
+        return hit[1]
+    parsed = json.loads(path.read_text(encoding="utf-8"))
+    validate_gates_schema(parsed)
+    _CONFIG_CACHE[path] = (sig, parsed)
+    return parsed
 
 
 def load_gates_config(hwf_home: Path = HWF_HOME) -> dict[str, Any]:
-    candidate = gates_config_path(hwf_home)
-    # 兼容单测传入未放置 jev-gates.json 的临时目录，回退读取仓库自带默认规则库
-    path = (candidate if candidate.is_file() else gates_config_path(REPO_ROOT)).resolve()
-    st = path.stat()
-    cached = _CONFIG_CACHE.get(path)
-    if cached is not None and cached[0] == st.st_mtime_ns:
-        return copy.deepcopy(cached[1])
-    parsed = json.loads(path.read_text(encoding="utf-8"))
-    validate_gates_schema(parsed)
-    _CONFIG_CACHE[path] = (st.st_mtime_ns, parsed)
-    return copy.deepcopy(parsed)
+    return clone_plain(_load_gates_readonly(hwf_home))
 
 
 def threshold_of(key: str, default: float, hwf_home: Path = HWF_HOME) -> float:
     try:
-        cfg = load_gates_config(hwf_home)
-        spec = (cfg.get("thresholds") or {}).get(key)
-        if isinstance(spec, Mapping) and isinstance(spec.get("value"), (int, float)):
+        spec = (_load_gates_readonly(hwf_home).get("thresholds") or {}).get(key)
+        if isinstance(spec, dict) and isinstance(spec.get("value"), (int, float)):
             return float(spec["value"])
     except (OSError, ValueError, JevGatesError):
         pass
@@ -150,595 +113,338 @@ def threshold_of(key: str, default: float, hwf_home: Path = HWF_HOME) -> float:
 
 
 def active_rules(table: str, hwf_home: Path = HWF_HOME) -> list[dict[str, Any]]:
-    cfg = load_gates_config(hwf_home)
-    rows = cfg.get(table) or []
-    return [dict(r) for r in rows if isinstance(r, Mapping) and r.get("enabled", True)]
+    rows = _load_gates_readonly(hwf_home).get(table) or ()
+    return [dict(r) for r in rows if isinstance(r, dict) and r.get("enabled", True)]
 
 
-# ---------- 滚动遥测账本 ----------
+def eval_jev_rules(
+    table: str, state: Any, *, jev: Any, rules: Any = None, hwf_home: Path = HWF_HOME,
+    state_dir: Any = None, images: Sequence[Any] = (), skip_invalid_images: bool = False,
+    timeout_s: Any = None, near_miss_margin: float = 0.12, meta: Any = None, record: bool = True,
+) -> dict[str, Any]:
+    import jev_client as JC
+    if not (eff := list(active_rules(table, hwf_home) if rules is None else rules)):
+        return {"ok": True, "scores": {}, "triggered": {}, "near_misses": {}, "input_tokens": 0}
+    qs = {str(r["rule_id"]): JC.Noul(r["instructions_en"], {"true": r["true_en"], "false": r["false_en"]}) for r in eff}
+    res = jev.decide(state, qs, images=images, skip_invalid_images=skip_invalid_images, timeout_s=timeout_s)
+    scores, thrs = {rid: round(res.noul(rid), 4) for rid in qs}, {str(r["rule_id"]): float(r["threshold"]) for r in eff}
+    trig = {k: v for k, v in scores.items() if v >= thrs[k]}
+    near = {k: v for k, v in scores.items() if k not in trig and v >= max(0.0, thrs[k] - near_miss_margin)}
+    if record:
+        record_gate_event(
+            table, "blocked" if trig else "clean", rules_evaluated=list(qs),
+            rules_triggered=trig, near_misses=near, meta=meta, state_dir=state_dir,
+        )
+    return {
+        "ok": not trig, "scores": scores, "triggered": trig,
+        "near_misses": near, "input_tokens": int(getattr(res, "input_tokens", 0)),
+    }
+
 
 def record_gate_event(
-    gate: str,
-    outcome: str,
-    *,
-    rules_evaluated: Sequence[str] = (),
-    rules_triggered: Optional[Mapping[str, float]] = None,
-    near_misses: Optional[Mapping[str, float]] = None,
-    meta: Optional[Mapping[str, Any]] = None,
-    state_dir: Optional[Path] = None,
-    now_ts: Optional[float] = None,
+    gate: str, outcome: str, *, rules_evaluated: Sequence[str] = (), rules_triggered: Any = None,
+    near_misses: Any = None, meta: Any = None, state_dir: Any = None, now_ts: Any = None,
 ) -> None:
-    """记录一次关卡决策摘要（不含原文与敏感信息）；单测默认隔离，不污染本机真实 state/。"""
-    if state_dir is None and _running_under_unittest():
+    if state_dir is None and "unittest" in sys.modules:
         return
-    target_dir = state_dir if state_dir is not None else (HWF_HOME / "state")
+    log_path = (state_dir or (HWF_HOME / "state")) / TELEMETRY_FILENAME
     try:
-        target_dir.mkdir(parents=True, exist_ok=True)
-        log_path = target_dir / TELEMETRY_FILENAME
-        row: dict[str, Any] = {
-            "at": _iso_now(now_ts),
-            "gate": gate,
-            "outcome": outcome,
-        }
-        if rules_evaluated:
-            row["eval"] = list(rules_evaluated)
-        if rules_triggered:
-            row["trig"] = {str(k): round(float(v), 4) for k, v in rules_triggered.items()}
-        if near_misses:
-            row["near"] = {str(k): round(float(v), 4) for k, v in near_misses.items()}
-        if meta:
-            row["meta"] = dict(meta)
-
-        with log_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-
+        append_jsonl(log_path, {
+            "at": iso_local(now_ts), "gate": gate, "outcome": outcome,
+            **({"eval": list(rules_evaluated)} if rules_evaluated else {}),
+            **({"trig": {str(k): round(float(v), 4) for k, v in rules_triggered.items()}} if rules_triggered else {}),
+            **({"near": {str(k): round(float(v), 4) for k, v in near_misses.items()}} if near_misses else {}),
+            **({"meta": dict(meta)} if meta else {}),
+        })
         if log_path.stat().st_size > MAX_TELEMETRY_BYTES:
             lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-            kept = "\n".join(lines[len(lines) // 2 :]) + "\n"
-            tmp = log_path.with_suffix(".tmp")
-            tmp.write_text(kept, encoding="utf-8")
-            tmp.replace(log_path)
+            atomic_write_text(log_path, "\n".join(lines[len(lines) // 2:]) + "\n")
+            _TELEMETRY_ROWS.pop(log_path, None)
     except OSError:
-        # 遥测写入失败绝不能中断主业务关卡。
         return
 
 
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    if not path.is_file():
-        return []
-    out: list[dict[str, Any]] = []
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        raw = raw.strip()
-        if not raw:
-            continue
-        try:
-            item = json.loads(raw)
-        except ValueError:
-            continue
-        if isinstance(item, dict):
-            out.append(item)
-    return out
+def _load_telemetry(log_path: Path, min_ts: float) -> list[tuple[Any, ...]]:
+    safe_floor = min_ts - 86400.0
+    cutoff = datetime.fromtimestamp(safe_floor, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") if safe_floor > 0 else ""
+    if (prev := _TELEMETRY_ROWS.get(log_path)) is not None and min_ts < prev[0]:
+        _TELEMETRY_IDX.clear()
+        _TELEMETRY_ROWS.clear()
+        prev = None
+    floor, rows = prev if prev is not None else _TELEMETRY_ROWS.setdefault(log_path, (min_ts, []))
+    search, keep_floor = _AT_PREFIX_RE.search, floor - 86400.0
 
+    def _on_rec(row: dict[str, Any], _raw: str) -> None:
+        if (ts := parse_iso_ts(at_s := row.get("at"))) is None or ts < keep_floor:
+            return
+        trig, near = row.get("trig"), row.get("near")
+        rows.append((
+            ts, str(at_s or ""), row.get("gate") or "unknown", row.get("outcome") or "unknown", row.get("eval") or (),
+            tuple(trig) if isinstance(trig, dict) and trig else (),
+            tuple(near) if isinstance(near, dict) and near else (),
+        ))
 
-# ---------- 周期与 30 天规则健康度统计 ----------
+    _TELEMETRY_IDX.sync(
+        log_path, _on_rec, on_reset=rows.clear,
+        line_filter=(lambda s: (m := search(s)) is None or m.group(1) >= cutoff) if cutoff else None,
+    )
+    return rows
+
 
 def summarize_gate_telemetry(
-    state_dir: Path,
-    hwf_home: Path,
-    since_ts: float,
-    now_ts: float,
-    *,
-    lifecycle_days: float = 30.0,
+    state_dir: Path, hwf_home: Path, since_ts: float, now_ts: float, *, lifecycle_days: float = 30.0,
 ) -> dict[str, Any]:
-    cfg = load_gates_config(hwf_home)
-    rows = _read_jsonl(state_dir / TELEMETRY_FILENAME)
-    lifecycle_since = now_ts - lifecycle_days * 86400.0
-
-    window_by_gate: dict[str, dict[str, Any]] = {}
-    rule_stats_30d: dict[tuple[str, str], dict[str, Any]] = {}
-
-    gate_to_table = {
-        "gate4_semantic_lint": "gate4_semantic_lint",
-        "gate5_media_guard": "gate5_media_guard",
-        "gate5_note_guard": "gate5_note_guard",
+    cfg, lc_since, hi_ts = _load_gates_readonly(hwf_home), now_ts - lifecycle_days * 86400.0, now_ts + 60.0
+    win: dict[str, Any] = {}
+    rstats = {
+        (t, str(r["rule_id"])): {
+            "rule_id": str(r["rule_id"]), "protected": bool(r.get("protected")), "severity": r.get("severity", "guard"),
+            "threshold": float(r["threshold"]), "title_zh": r["title_zh"], "created_at": r.get("created_at", ""),
+            "age_days": max(0.0, round((now_ts - (parse_iso_ts(r.get("created_at")) or now_ts)) / 86400.0, 1)),
+            "evals_30d": 0, "hits_30d": 0, "exempts_30d": 0, "near_misses_30d": 0,
+            "last_hit_at": "", "retirement_eligible": False,
+        }
+        for t in RULE_TABLES for r in (cfg.get(t) or ()) if r.get("enabled", True)
     }
-
-    for table in RULE_TABLES:
-        for rule in cfg.get(table) or []:
-            if not rule.get("enabled", True):
-                continue
-            rid = str(rule["rule_id"])
-            created_ts = _parse_ts(str(rule.get("created_at") or "")) or now_ts
-            age_days = max(0.0, round((now_ts - created_ts) / 86400.0, 1))
-            rule_stats_30d[(table, rid)] = {
-                "rule_id": rid,
-                "protected": bool(rule.get("protected")),
-                "severity": rule.get("severity", "guard"),
-                "threshold": float(rule["threshold"]),
-                "title_zh": rule["title_zh"],
-                "created_at": rule.get("created_at", ""),
-                "age_days": age_days,
-                "evals_30d": 0,
-                "hits_30d": 0,
-                "exempts_30d": 0,
-                "near_misses_30d": 0,
-                "last_hit_at": "",
-                "retirement_eligible": False,
-            }
-
-    for row in rows:
-        ts = _parse_ts(str(row.get("at") or ""))
-        if ts is None or ts > now_ts + 60:
+    rows = _load_telemetry(state_dir / TELEMETRY_FILENAME, min(since_ts, lc_since))
+    for ts, at_s, gate, outc, evals, trigs, nears in rows:
+        if ts > hi_ts:
             continue
-        gate = str(row.get("gate") or "unknown")
-        outcome = str(row.get("outcome") or "unknown")
-        eval_ids = [str(x) for x in (row.get("eval") or [])]
-        trig_map = row.get("trig") if isinstance(row.get("trig"), Mapping) else {}
-        near_map = row.get("near") if isinstance(row.get("near"), Mapping) else {}
-
         if ts >= since_ts:
-            g_bucket = window_by_gate.setdefault(
-                gate,
-                {"total": 0, "outcomes": {}, "triggered_counts": {}, "near_miss_counts": {}},
-            )
-            g_bucket["total"] += 1
-            g_bucket["outcomes"][outcome] = g_bucket["outcomes"].get(outcome, 0) + 1
-            for rid in trig_map:
-                g_bucket["triggered_counts"][rid] = g_bucket["triggered_counts"].get(rid, 0) + 1
-            for rid in near_map:
-                g_bucket["near_miss_counts"][rid] = g_bucket["near_miss_counts"].get(rid, 0) + 1
-
-        table = gate_to_table.get(gate)
-        if table and ts >= lifecycle_since:
-            for rid in eval_ids:
-                st = rule_stats_30d.get((table, rid))
-                if st is not None:
-                    st["evals_30d"] += 1
-            for rid in trig_map:
-                st = rule_stats_30d.get((table, rid))
-                if st is not None:
-                    if outcome == "exempted":
-                        st["exempts_30d"] += 1
-                    else:
-                        st["hits_30d"] += 1
-                        st["last_hit_at"] = str(row.get("at") or "")
-            for rid in near_map:
-                st = rule_stats_30d.get((table, rid))
-                if st is not None:
-                    st["near_misses_30d"] += 1
-
-    rules_by_table: dict[str, list[dict[str, Any]]] = {t: [] for t in RULE_TABLES}
-    retirement_candidates: list[dict[str, str]] = []
-    for (table, _), st in rule_stats_30d.items():
-        if (
-            not st["protected"]
-            and st["age_days"] >= 30.0
-            and st["evals_30d"] >= 30
-            and st["hits_30d"] == 0
-        ):
+            gb = win.setdefault(gate, {"total": 0, "outcomes": {}, "triggered_counts": {}, "near_miss_counts": {}})
+            gb["total"] += 1
+            gb["outcomes"][outc] = gb["outcomes"].get(outc, 0) + 1
+            for bucket, keys in ((gb["triggered_counts"], trigs), (gb["near_miss_counts"], nears)):
+                for rid in keys:
+                    bucket[rid] = bucket.get(rid, 0) + 1
+        if gate in RULE_TABLES and ts >= lc_since:
+            for field, keys in (("evals_30d", evals), ("near_misses_30d", nears)):
+                for rid in keys:
+                    if (st := rstats.get((gate, rid))) is not None:
+                        st[field] += 1
+            for rid in trigs:
+                if (st := rstats.get((gate, rid))) is not None:
+                    st["exempts_30d" if outc == "exempted" else "hits_30d"] += 1
+                    if outc != "exempted":
+                        st["last_hit_at"] = at_s
+    by_table: dict[str, list[Any]] = {t: [] for t in RULE_TABLES}
+    cands = []
+    for (t, _), st in rstats.items():
+        if not st["protected"] and st["age_days"] >= 30.0 and st["evals_30d"] >= 30 and st["hits_30d"] == 0:
             st["retirement_eligible"] = True
-            retirement_candidates.append({"target": table, "rule_id": st["rule_id"], "title_zh": st["title_zh"]})
-        rules_by_table[table].append(st)
-
-    recent_changes = _read_jsonl(state_dir / CHANGELOG_FILENAME)[-10:]
+            cands.append({"target": t, "rule_id": st["rule_id"], "title_zh": st["title_zh"]})
+        by_table[t].append(st)
+    retired = cfg.get("retired_rules") or ()
     return {
-        "thresholds": cfg.get("thresholds") or {},
-        "window_by_gate": window_by_gate,
-        "rules_30d": rules_by_table,
-        "retirement_candidates": retirement_candidates,
-        "retired_rules_count": len(cfg.get("retired_rules") or []),
-        "recent_retired_rule_ids": [str(r.get("rule_id")) for r in (cfg.get("retired_rules") or [])[-10:]],
-        "recent_gate_changelog": recent_changes,
+        "thresholds": {k: dict(v) for k, v in (cfg.get("thresholds") or {}).items()},
+        "window_by_gate": win, "rules_30d": by_table, "retirement_candidates": cands,
+        "retired_rules_count": len(retired), "recent_retired_rule_ids": [str(r.get("rule_id")) for r in retired[-10:]],
+        "recent_gate_changelog": read_jsonl(state_dir / CHANGELOG_FILENAME)[-10:],
     }
 
-
-# ---------- 受保护自动演进引擎 ----------
 
 def _default_verify_suite(hwf_home: Path) -> tuple[bool, str]:
-    test_modules = [
-        f"tests.{Path(name).stem}"
-        for name in (
-            "test_jev_gates.py",
-            "test_semantic_lint.py",
-            "test_upload_media.py",
-            "test_task_record.py",
-        )
-        if (hwf_home / "tests" / name).is_file()
-    ]
-    if not test_modules:
+    files = ("test_jev_gates.py", "test_semantic_lint.py", "test_upload_media.py", "test_task_record.py")
+    mods = [f"tests.{Path(n).stem}" for n in files if (hwf_home / "tests" / n).is_file()]
+    if not mods:
         return True, "no target test files found"
-    # Python 3.9 unittest 命令行不接受绝对文件路径，须在仓库根目录按模块名加载。
-    proc = subprocess.run(
-        [sys.executable, "-m", "unittest", *test_modules],
-        cwd=str(hwf_home),
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
+    p = subprocess.run(
+        [sys.executable, "-m", "unittest", *mods], cwd=str(hwf_home), capture_output=True, text=True, timeout=60,
     )
-    ok = proc.returncode == 0
-    detail = (proc.stderr or proc.stdout or "").strip()[-400:]
-    return ok, detail
+    return p.returncode == 0, (p.stderr or p.stdout or "").strip()[-400:]
 
 
-def _try_git_commit_and_push(
-    hwf_home: Path,
-    applied_summaries: Sequence[str],
-    run: Callable[..., "subprocess.CompletedProcess[str]"] = subprocess.run,
-) -> dict[str, Any]:
-    """仅当仓库在更新 jev-gates.json 之外无已暂存改动时，自动提交并同步双远端。"""
-    staged = run(["git", "-C", str(hwf_home), "diff", "--cached", "--name-only"], capture_output=True, text=True, check=False)
-    if staged.returncode != 0 or staged.stdout.strip():
+def _try_git_commit_and_push(hwf_home: Path, summaries: Sequence[str], run: Any = None) -> dict[str, Any]:
+    g = lambda *a, t=10: run_git(hwf_home, *a, timeout=t, runner=(subprocess.run if run is None else run))
+    if (st := g("diff", "--cached", "--name-only")).returncode != 0 or st.stdout.strip():
         return {"committed": False, "reason": "index has pre-existing staged files"}
-
-    add_res = run(["git", "-C", str(hwf_home), "add", DEFAULT_GATES_FILENAME], capture_output=True, text=True, check=False)
-    if add_res.returncode != 0:
-        return {"committed": False, "reason": "git add failed"}
-
     msg = (
-        "chore(jev-gates): 周期复盘自动演进关卡清单\n\n"
-        + "\n".join(f"- {s}" for s in applied_summaries)
+        "chore(jev-gates): 周期复盘自动演进关卡清单\n\n" + "\n".join(f"- {s}" for s in summaries)
         + "\n\nCo-authored-by: factory-droid[bot] <138933559+factory-droid[bot]@users.noreply.github.com>"
     )
-    commit_res = run(
-        ["git", "-C", str(hwf_home), "commit", "-m", msg, "--", DEFAULT_GATES_FILENAME],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if commit_res.returncode != 0:
-        return {"committed": False, "reason": (commit_res.stderr or commit_res.stdout).strip()[:200]}
+    if g("add", DEFAULT_GATES_FILENAME).returncode != 0 or (
+        cr := g("commit", "-m", msg, "--", DEFAULT_GATES_FILENAME)
+    ).returncode != 0:
+        return {"committed": False, "reason": "git add/commit failed"}
+    return {
+        "committed": True, "sha": g("rev-parse", "--short", "HEAD").stdout.strip(),
+        "pushed_remotes": [r for r in ("origin", "github") if g("push", r, "main", t=30).returncode == 0],
+    }
 
-    sha_res = run(["git", "-C", str(hwf_home), "rev-parse", "--short", "HEAD"], capture_output=True, text=True, check=False)
-    sha = sha_res.stdout.strip()
-    pushed: list[str] = []
-    for remote in ("origin", "github"):
-        pr = run(["git", "-C", str(hwf_home), "push", remote, "main"], capture_output=True, text=True, timeout=30, check=False)
-        if pr.returncode == 0:
-            pushed.append(remote)
-    return {"committed": True, "sha": sha, "pushed_remotes": pushed}
+
+def _valid_script(hwf_home: Path, rel: str) -> bool:
+    if not rel or (p := Path(rel)).is_absolute() or ".." in p.parts or p.parts[0] not in ("scripts", "tests"):
+        return False
+    try:
+        res = (hwf_home / p).resolve()
+        return res.is_file() and (res.relative_to(hwf_home.resolve()) is not None)
+    except (OSError, ValueError):
+        return False
 
 
 def apply_gate_updates(
-    raw_updates: Sequence[Mapping[str, Any]],
-    telemetry_summary: Mapping[str, Any],
-    *,
-    hwf_home: Path = HWF_HOME,
-    state_dir: Optional[Path] = None,
-    now_ts: Optional[float] = None,
-    verify_fn: Optional[Callable[[Path], tuple[bool, str]]] = None,
-    auto_git_sync: bool = False,
-    git_runner: Callable[..., "subprocess.CompletedProcess[str]"] = subprocess.run,
+    raw_updates: Sequence[Mapping[str, Any]], telemetry_summary: Mapping[str, Any], *, hwf_home: Path = HWF_HOME,
+    state_dir: Any = None, now_ts: Any = None, verify_fn: Any = None,
+    auto_git_sync: bool = False, git_runner: Any = None,
 ) -> dict[str, Any]:
-    """按安全护栏校验并落盘周期复盘产出的关卡更新；单测不通过时自动回滚原配置。"""
+    mk = lambda ap, rj, v=True, g=None: {"applied": ap, "rejected": rj, "verified": v, "git": g or {"committed": False}}
     if not raw_updates:
-        return {"applied": [], "rejected": [], "verified": True, "git": {"committed": False}}
-
+        return mk([], [])
     ts = time.time() if now_ts is None else now_ts
-    today = datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
-    cfg_path = gates_config_path(hwf_home)
+    today, cfg_path = datetime.fromtimestamp(ts).strftime("%Y-%m-%d"), gates_config_path(hwf_home)
     existed = cfg_path.is_file()
-    original_raw = (cfg_path if existed else gates_config_path(REPO_ROOT)).read_text(encoding="utf-8")
-    cfg = json.loads(original_raw)
-
-    stats_index: dict[tuple[str, str], Mapping[str, Any]] = {}
-    for table, items in (telemetry_summary.get("rules_30d") or {}).items():
-        for st in items:
-            stats_index[(table, str(st.get("rule_id")))] = st
-
-    retired_recent: dict[str, float] = {}
-    for r in cfg.get("retired_rules") or []:
-        rid = str(r.get("rule_id") or "")
-        rts = _parse_ts(str(r.get("retired_at") or ""))
-        if rid and rts is not None:
-            retired_recent[rid] = rts
-
-    applied: list[dict[str, Any]] = []
-    rejected: list[dict[str, Any]] = []
-    adds_done = 0
-
+    orig = (cfg_path if existed else gates_config_path(REPO_ROOT)).read_text(encoding="utf-8")
+    cfg = json.loads(orig)
+    stats_idx = {
+        (t, str(s.get("rule_id"))): s for t, rows in (telemetry_summary.get("rules_30d") or {}).items() for s in rows
+    }
+    ret_ts = {
+        str(r["rule_id"]): rts for r in (cfg.get("retired_rules") or [])
+        if r.get("rule_id") and (rts := parse_iso_ts(r.get("retired_at"))) is not None
+    }
+    applied, rejected, tuned, adds_done = [], [], set(), 0
     for item in raw_updates[:8]:
         if not isinstance(item, Mapping):
             continue
-        op = str(item.get("op") or "").strip()
-        target = str(item.get("target") or "").strip()
-        reason = str(item.get("reason") or "").strip()
-
+        op, tgt, reason = (str(item.get(k) or "").strip() for k in ("op", "target", "reason"))
+        rid = str(item.get("rule_id") or item.get("key") or "").strip()
+        rej = lambda msg, k="rule_id": rejected.append(
+            {"op": op, "target": tgt, **({k: rid} if k and rid else {}), "reason": msg}
+        )
+        ok = lambda summ, **kw: applied.append({"op": op, "target": tgt, **kw, "summary": summ, "reason": reason})
         if op == "add_rule":
-            if adds_done >= MAX_ADDS_PER_RUN:
-                rejected.append({"op": op, "target": target, "reason": "exceeded max 2 new rules per review cycle"})
-                continue
-            if target not in RULE_TABLES:
-                rejected.append({"op": op, "target": target, "reason": f"invalid rule table {target!r}"})
-                continue
-            active_count = sum(1 for r in cfg[target] if r.get("enabled", True))
-            if active_count >= MAX_ACTIVE_RULES[target]:
-                rejected.append({"op": op, "target": target, "reason": f"{target} reached active limit {MAX_ACTIVE_RULES[target]}"})
-                continue
-
-            rid = str(item.get("rule_id") or "").strip()
-            if not RULE_ID_RE.match(rid):
-                rejected.append({"op": op, "target": target, "rule_id": rid, "reason": "invalid rule_id format"})
-                continue
-            if any(r.get("rule_id") == rid for r in cfg[target]):
-                rejected.append({"op": op, "target": target, "rule_id": rid, "reason": "rule_id already exists"})
-                continue
-            if rid in retired_recent and (ts - retired_recent[rid]) < 14 * 86400:
-                rejected.append({"op": op, "target": target, "rule_id": rid, "reason": "rule_id was retired within last 14 days"})
-                continue
-
-            ev_count = int(item.get("evidence_count") or 0)
-            if ev_count < 2 or not reason:
-                rejected.append({
-                    "op": op, "target": target, "rule_id": rid,
-                    "reason": "new rule requires evidence_count >= 2 and non-empty reason",
-                })
-                continue
-
-            raw_thr = float(item.get("threshold") or 0.82)
-            thr = round(min(0.92, max(0.75, raw_thr)), 2)
-            title_zh = str(item.get("title_zh") or "").strip()
-            inst_en = str(item.get("instructions_en") or "").strip()
-            true_en = str(item.get("true_en") or "").strip()
-            false_en = str(item.get("false_en") or "").strip()
-            if not all((title_zh, inst_en, true_en, false_en)):
-                rejected.append({"op": op, "target": target, "rule_id": rid, "reason": "missing required prompt/title fields"})
-                continue
-
-            # 安全铁锁：自动新增规则一律禁止设为 protected 或 critical 阻断级。
-            new_entry: dict[str, Any] = {
-                "rule_id": rid,
-                "enabled": True,
-                "protected": False,
-                "threshold": thr,
-                "created_at": today,
-                "title_zh": title_zh,
-                "instructions_en": inst_en,
-                "true_en": true_en,
-                "false_en": false_en,
-                "added_reason": reason[:240],
-            }
-            if target == "gate4_semantic_lint":
-                fix_zh = str(item.get("fix_hint_zh") or "").strip()
-                if not fix_zh:
-                    rejected.append({"op": op, "target": target, "rule_id": rid, "reason": "missing fix_hint_zh"})
-                    continue
-                new_entry["severity"] = "advisory"
-                new_entry["fix_hint_zh"] = fix_zh
-            elif target == "gate5_media_guard":
-                err_zh = str(item.get("error_zh") or "").strip()
-                if not err_zh:
-                    rejected.append({"op": op, "target": target, "rule_id": rid, "reason": "missing error_zh"})
-                    continue
-                new_entry["allow_on_error_alt"] = bool(item.get("allow_on_error_alt", True))
-                new_entry["error_zh"] = err_zh
-            else:
-                err_zh = str(item.get("error_zh") or "").strip()
-                if not err_zh:
-                    rejected.append({"op": op, "target": target, "rule_id": rid, "reason": "missing error_zh"})
-                    continue
-                new_entry["min_outer_chars"] = max(0, int(item.get("min_outer_chars") or 0))
-                kinds = item.get("kinds") or ["todo", "risk", "answer", "delivery-done"]
-                new_entry["kinds"] = [str(k) for k in kinds]
-                new_entry["error_zh"] = err_zh
-
-            cfg[target].append(new_entry)
-            adds_done += 1
-            applied.append({
-                "op": "add_rule",
-                "target": target,
-                "rule_id": rid,
-                "title_zh": title_zh,
-                "threshold": thr,
-                "summary": f"新增 {target}.{rid}（{title_zh}，阈值 {thr}）",
-                "reason": reason,
-            })
-
-        elif op == "retire_rule":
-            rid = str(item.get("rule_id") or "").strip()
-            if target not in RULE_TABLES:
-                rejected.append({"op": op, "target": target, "rule_id": rid, "reason": f"invalid rule table {target!r}"})
-                continue
-            idx = next((i for i, r in enumerate(cfg[target]) if r.get("rule_id") == rid), None)
-            if idx is None:
-                rejected.append({"op": op, "target": target, "rule_id": rid, "reason": "rule_id not found"})
-                continue
-            rule = cfg[target][idx]
-            if rule.get("protected"):
-                rejected.append({
-                    "op": op, "target": target, "rule_id": rid,
-                    "reason": "protected security/core rule cannot be retired",
-                })
-                continue
-
-            st = stats_index.get((target, rid)) or {}
-            evals = int(st.get("evals_30d") or 0)
-            exempts = int(st.get("exempts_30d") or 0)
-            age_days = float(st.get("age_days") or 0.0)
-            eligible_silent = bool(st.get("retirement_eligible"))
-            eligible_noisy = evals >= 10 and (exempts / max(1, evals)) >= 0.50
-            superseded_path = str(item.get("superseded_by_script") or "").strip()
-            eligible_superseded = (
-                age_days >= 14.0
-                and bool(superseded_path)
-                and (hwf_home / superseded_path).is_file()
+            ext_k = "fix_hint_zh" if tgt == "gate4_semantic_lint" else "error_zh"
+            req_v = {k: str(item.get(k) or "").strip() for k in _REQ_FIELDS}
+            ext_v = str(item.get(ext_k) or "").strip()
+            act_n = sum(1 for r in cfg.get(tgt, ()) if r.get("enabled", True)) if tgt in RULE_TABLES else 0
+            checks = (
+                (adds_done >= MAX_ADDS_PER_RUN, "exceeded max 2 new rules"),
+                (tgt not in RULE_TABLES, f"invalid table {tgt!r}"),
+                (tgt in RULE_TABLES and act_n >= MAX_ACTIVE_RULES[tgt], "active limit reached"),
+                (not RULE_ID_RE.match(rid), "invalid rule_id"),
+                (any(r.get("rule_id") == rid for r in cfg.get(tgt, ())), "rule_id already exists"),
+                (rid in ret_ts and ts - ret_ts[rid] < 14 * 86400, "retired within last 14 days"),
+                (int(item.get("evidence_count") or 0) < 2 or not reason, "requires evidence_count >= 2"),
+                (not all(req_v.values()) or not ext_v, "missing required fields"),
             )
-            if not (eligible_silent or eligible_noisy or eligible_superseded):
-                rejected.append({
-                    "op": op, "target": target, "rule_id": rid,
-                    "reason": f"retirement criteria not met (age={age_days}d, evals_30d={evals}, hits_30d={st.get('hits_30d', 0)})",
-                })
+            if err := next((m for bad, m in checks if bad), None):
+                rej(err)
                 continue
-
-            removed = cfg[target].pop(idx)
+            thr = round(min(0.92, max(0.75, float(item.get("threshold") or 0.82))), 2)
+            extra = (
+                {"severity": "advisory"} if tgt == "gate4_semantic_lint"
+                else {"allow_on_error_alt": bool(item.get("allow_on_error_alt", True))} if tgt == "gate5_media_guard"
+                else {"min_outer_chars": max(0, int(item.get("min_outer_chars") or 0)),
+                      "kinds": [str(k) for k in (item.get("kinds") or ["todo", "risk", "answer", "delivery-done"])]}
+            )
+            cfg[tgt].append({
+                "rule_id": rid, "enabled": True, "protected": False, "threshold": thr,
+                "created_at": today, **req_v, "added_reason": reason[:240], ext_k: ext_v, **extra,
+            })
+            adds_done += 1
+            ok(f"新增 {tgt}.{rid}", rule_id=rid, title_zh=req_v["title_zh"], threshold=thr)
+        elif op == "retire_rule":
+            idx = next((i for i, r in enumerate(cfg.get(tgt, ())) if r.get("rule_id") == rid), None)
+            if tgt not in RULE_TABLES or idx is None:
+                rej("rule_id not found")
+                continue
+            rule, st = cfg[tgt][idx], stats_idx.get((tgt, rid)) or {}
+            ev, ex = int(st.get("evals_30d") or 0), int(st.get("exempts_30d") or 0)
+            sup = str(item.get("superseded_by_script") or "").strip()
+            ok_ret = (
+                bool(st.get("retirement_eligible")) or (ev >= 10 and ex / max(1, ev) >= 0.50)
+                or (float(st.get("age_days") or 0.0) >= 14.0 and _valid_script(hwf_home, sup))
+            )
+            if rule.get("protected") or not ok_ret:
+                rej("protected rule" if rule.get("protected") else "retirement criteria not met")
+                continue
+            rem = cfg[tgt].pop(idx)
+            ret_ts[rid] = ts
             cfg.setdefault("retired_rules", []).append({
-                "target": target,
-                "rule_id": rid,
-                "title_zh": removed.get("title_zh", ""),
-                "retired_at": _iso_now(ts),
-                "reason": reason or "auto-retired by retrospect",
-                "evals_30d": evals,
-                "hits_30d": int(st.get("hits_30d") or 0),
+                "target": tgt, "rule_id": rid, "title_zh": rem.get("title_zh", ""), "retired_at": iso_local(ts),
+                "reason": reason or "auto-retired", "evals_30d": ev, "hits_30d": int(st.get("hits_30d") or 0),
             })
-            applied.append({
-                "op": "retire_rule",
-                "target": target,
-                "rule_id": rid,
-                "title_zh": removed.get("title_zh", ""),
-                "summary": f"淘汰 {target}.{rid}（{removed.get('title_zh', '')}）",
-                "reason": reason,
-            })
-
+            ok(f"淘汰 {tgt}.{rid}", rule_id=rid, title_zh=rem.get("title_zh", ""))
         elif op == "tune_threshold":
-            key = str(item.get("rule_id") or item.get("key") or "").strip()
+            id_f = "key" if tgt == "thresholds" else "rule_id"
             try:
-                proposed = float(item["new_threshold"])
+                prop = float(item["new_threshold"])
             except (KeyError, TypeError, ValueError):
-                rejected.append({"op": op, "target": target, "key": key, "reason": "missing numeric new_threshold"})
+                rej("missing numeric new_threshold", id_f)
                 continue
-
-            if target == "thresholds":
-                spec = (cfg.get("thresholds") or {}).get(key)
-                if not isinstance(spec, dict):
-                    rejected.append({"op": op, "target": target, "key": key, "reason": "threshold key not found"})
-                    continue
-                old_val = float(spec["value"])
-                lo, hi = float(spec["min"]), float(spec["max"])
-                # 红线授权门槛禁止调松（调低），只允许往严微调。
-                if spec.get("protected") and proposed < old_val:
-                    rejected.append({"op": op, "target": target, "key": key, "reason": "protected threshold cannot be loosened"})
-                    continue
-                delta = proposed - old_val
-                if abs(delta) < MIN_THRESHOLD_STEP:
-                    rejected.append({"op": op, "target": target, "key": key, "reason": "change smaller than 0.02"})
-                    continue
-                clamped_step = old_val + (MAX_THRESHOLD_STEP if delta > 0 else -MAX_THRESHOLD_STEP) if abs(delta) > MAX_THRESHOLD_STEP else proposed
-                new_val = round(min(hi, max(lo, clamped_step)), 2)
-                if new_val == old_val:
-                    rejected.append({"op": op, "target": target, "key": key, "reason": "already at boundary"})
-                    continue
-                spec["value"] = new_val
-                applied.append({
-                    "op": "tune_threshold",
-                    "target": target,
-                    "key": key,
-                    "old": old_val,
-                    "new": new_val,
-                    "summary": f"调优阈值 thresholds.{key}：{old_val} -> {new_val}",
-                    "reason": reason,
-                })
-            elif target in RULE_TABLES:
-                rule = next((r for r in cfg[target] if r.get("rule_id") == key), None)
-                if rule is None:
-                    rejected.append({"op": op, "target": target, "rule_id": key, "reason": "rule_id not found"})
-                    continue
-                old_val = float(rule["threshold"])
-                # 红线拦截规则禁止调高阈值放水（变松），只允许往严微调。
-                if rule.get("protected") and proposed > old_val:
-                    rejected.append({"op": op, "target": target, "rule_id": key, "reason": "protected rule threshold cannot be loosened"})
-                    continue
-                delta = proposed - old_val
-                if abs(delta) < MIN_THRESHOLD_STEP:
-                    rejected.append({"op": op, "target": target, "rule_id": key, "reason": "change smaller than 0.02"})
-                    continue
-                clamped_step = old_val + (MAX_THRESHOLD_STEP if delta > 0 else -MAX_THRESHOLD_STEP) if abs(delta) > MAX_THRESHOLD_STEP else proposed
-                new_val = round(min(0.95, max(0.65, clamped_step)), 2)
-                if new_val == old_val:
-                    rejected.append({"op": op, "target": target, "rule_id": key, "reason": "already at boundary"})
-                    continue
-                rule["threshold"] = new_val
-                applied.append({
-                    "op": "tune_threshold",
-                    "target": target,
-                    "rule_id": key,
-                    "old": old_val,
-                    "new": new_val,
-                    "summary": f"调优阈值 {target}.{key}：{old_val} -> {new_val}",
-                    "reason": reason,
-                })
-            else:
-                rejected.append({"op": op, "target": target, "key": key, "reason": f"unknown target {target!r}"})
+            holder = (
+                (cfg.get("thresholds") or {}).get(rid) if tgt == "thresholds"
+                else next((r for r in cfg[tgt] if r.get("rule_id") == rid), None) if tgt in RULE_TABLES else None
+            )
+            if (tgt, rid) in tuned or not isinstance(holder, dict):
+                rej("already tuned or not found", id_f)
+                continue
+            val_k, lo, hi, up = (
+                ("value", float(holder["min"]), float(holder["max"]), False) if tgt == "thresholds"
+                else ("threshold", 0.65, 0.95, True)
+            )
+            old_v, prot = float(holder[val_k]), bool(holder.get("protected"))
+            delta = prop - old_v
+            new_v = round(min(hi, max(lo, old_v + max(-MAX_THRESHOLD_STEP, min(MAX_THRESHOLD_STEP, delta)))), 2)
+            loosen = (prop > old_v or new_v > old_v) if up else (prop < old_v or new_v < old_v)
+            err = (
+                "protected threshold cannot be loosened" if (prot and loosen)
+                else "change smaller than 0.02" if abs(delta) < MIN_THRESHOLD_STEP
+                else "already at boundary" if new_v == old_v else None
+            )
+            if err:
+                rej(err, id_f)
+                continue
+            holder[val_k] = new_v
+            tuned.add((tgt, rid))
+            ok(f"调优 {tgt}.{rid}: {old_v}->{new_v}", **{id_f: rid, "old": old_v, "new": new_v})
         else:
-            rejected.append({"op": op, "target": target, "reason": f"unsupported op {op!r}"})
-
+            rej(f"unsupported op {op!r}", "")
     if not applied:
-        return {"applied": [], "rejected": rejected, "verified": True, "git": {"committed": False}}
-
-    cfg["updated_at"] = _iso_now(ts)
+        return mk([], rejected)
+    cfg["updated_at"] = iso_local(ts)
     try:
         validate_gates_schema(cfg)
         cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        _CONFIG_CACHE.pop(cfg_path.resolve(), None)
-        checker = verify_fn or _default_verify_suite
-        ok, detail = checker(hwf_home)
-        if not ok:
-            raise JevGatesError(f"regression suite failed: {detail}")
+        clear_cache()
+        ok_v, detail = (verify_fn or _default_verify_suite)(hwf_home)
+        _req(ok_v, f"regression suite failed: {detail}")
     except Exception as exc:
-        if existed:
-            cfg_path.write_text(original_raw, encoding="utf-8")
-        else:
-            cfg_path.unlink(missing_ok=True)
-        _CONFIG_CACHE.pop(cfg_path.resolve(), None)
-        return {
-            "applied": [],
-            "rejected": [*rejected, {"op": "rollback", "reason": str(exc)}],
-            "verified": False,
-            "git": {"committed": False},
-        }
-
-    target_state_dir = state_dir if state_dir is not None else (hwf_home / "state")
-    target_state_dir.mkdir(parents=True, exist_ok=True)
-    with (target_state_dir / CHANGELOG_FILENAME).open("a", encoding="utf-8") as fh:
-        fh.write(
-            json.dumps(
-                {"at": _iso_now(ts), "applied": applied, "rejected": rejected},
-                ensure_ascii=False,
-            )
-            + "\n"
-        )
-
+        cfg_path.write_text(orig, encoding="utf-8") if existed else cfg_path.unlink(missing_ok=True)
+        clear_cache()
+        return mk([], [*rejected, {"op": "rollback", "reason": str(exc)}], False)
+    append_jsonl(
+        (state_dir or (hwf_home / "state")) / CHANGELOG_FILENAME,
+        {"at": iso_local(ts), "applied": applied, "rejected": rejected},
+    )
     git_info = (
         _try_git_commit_and_push(hwf_home, [a["summary"] for a in applied], run=git_runner)
-        if auto_git_sync
-        else {"committed": False}
+        if auto_git_sync else None
     )
-    return {"applied": applied, "rejected": rejected, "verified": True, "git": git_info}
+    return mk(applied, rejected, True, git_info)
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Inspect Jev decision gates config and 30-day telemetry.")
-    sub = parser.add_subparsers(dest="cmd", required=True)
-    p_stats = sub.add_parser("stats", help="Show gate telemetry and rule lifecycle summary")
-    p_stats.add_argument("--days", type=float, default=3.5, help="Window days for recent counts (default: 3.5)")
-    p_stats.add_argument("--json", action="store_true")
-    sub.add_parser("validate", help="Validate jev-gates.json schema")
-    args = parser.parse_args(argv)
-
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Inspect Jev gates config and telemetry.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("validate")
+    ps = sub.add_parser("stats")
+    ps.add_argument("--days", type=float, default=3.5)
+    ps.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
     if args.cmd == "validate":
         cfg = load_gates_config(HWF_HOME)
-        counts = {t: len(cfg[t]) for t in RULE_TABLES}
-        print(json.dumps({"ok": True, "rule_counts": counts}, ensure_ascii=False))
+        print(json.dumps({"ok": True, "rule_counts": {t: len(cfg[t]) for t in RULE_TABLES}}))
         return 0
-
     now = time.time()
-    since = now - float(args.days) * 86400.0
-    summary = summarize_gate_telemetry(HWF_HOME / "state", HWF_HOME, since, now)
-    if args.json:
-        print(json.dumps(summary, ensure_ascii=False, indent=2))
-        return 0
-
-    print(f"Jev Gates Summary (window: last {args.days:g}d, lifecycle: 30d)")
-    for gate, info in sorted(summary["window_by_gate"].items()):
-        print(f"  - {gate}: total={info['total']} outcomes={info['outcomes']}")
-    for table in RULE_TABLES:
-        rows = summary["rules_30d"][table]
-        print(f"\n[{table}] ({len(rows)} active rules)")
-        for r in rows:
-            lock = "LOCKED" if r["protected"] else ("RETIRE?" if r["retirement_eligible"] else "active")
-            print(
-                f"  * {r['rule_id']} [{lock}, thr={r['threshold']}]: "
-                f"30d evals={r['evals_30d']}, hits={r['hits_30d']}, near={r['near_misses_30d']} — {r['title_zh']}"
-            )
+    s = summarize_gate_telemetry(HWF_HOME / "state", HWF_HOME, now - float(args.days) * 86400.0, now)
+    out = json.dumps(s, ensure_ascii=False, indent=2) if args.json else "\n".join([
+        f"Jev Gates Summary (last {args.days:g}d / 30d)",
+        *(f"  - {g}: total={i['total']} outcomes={i['outcomes']}" for g, i in sorted(s["window_by_gate"].items())),
+        *(f"  * [{t}] {r['rule_id']} thr={r['threshold']} evals={r['evals_30d']} hits={r['hits_30d']}"
+          for t in RULE_TABLES for r in s["rules_30d"][t]),
+    ])
+    print(out)
     return 0
 
 

@@ -1,237 +1,159 @@
 #!/usr/bin/env python3
-"""先保存源码指纹与增量工作树快照再运行测试；不经 shell，保留测试真实退出码。
+"""先保存源码指纹与增量工作树快照再运行测试；不经 shell，保留真实退出码。"""
 
-快照记录全部 Git 跟踪文件及未忽略新文件的 SHA-256 清单（source.json），
-但只把相对 HEAD 有改动或新增的文件打进 dirty.tar，避免每次运行复制整仓数千个未改文件。
-用 `--restore <证据目录> --to <空目录>` 即可结合 HEAD 与 dirty.tar 完整还原当时被测源码。
-"""
-from __future__ import annotations
-
-import argparse
-from datetime import datetime, timezone
-import hashlib
-import json
-import os
+import argparse, json, os, shutil, subprocess, sys, tarfile
 from pathlib import Path
-import subprocess
-import sys
-import tarfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from hwf_core.io import iso_utc, sha256_bytes, sha256_file
 
 EXIT_EVIDENCE_ERROR = 125
+digest = sha256_file
+git = lambda repo, *args: subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.PIPE)
+manifest_digest = lambda m: sha256_bytes(
+    json.dumps(m, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode()
+)
 
 
-def git(repo: Path, *args: str) -> bytes:
-    return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.PIPE)
+def _req(cond, msg):
+    if not cond:
+        raise ValueError(msg)
 
 
-def digest(path: Path) -> str:
-    value = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            value.update(chunk)
-    return value.hexdigest()
+def source_files(repo):
+    _req(not any(e.startswith(b"160000 ") for e in git(repo, "ls-files", "--stage", "-z").split(b"\0")),
+         "Submodules unsupported")
+    raw = (*git(repo, "ls-files", "--cached", "--others", "--exclude-standard", "-z").split(b"\0"),
+           *git(repo, "ls-tree", "-r", "--name-only", "-z", "HEAD").split(b"\0"))
+    return sorted({os.fsdecode(p) for p in raw if p})
 
 
-def manifest_digest(manifest: dict[str, dict]) -> str:
-    canonical = json.dumps(manifest, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(canonical).hexdigest()
-
-
-def source_files(repo: Path) -> list[str]:
-    # 子模块是独立仓库，不能只存一个目录却声称保存了它的源码。
-    entries = git(repo, "ls-files", "--stage", "-z").split(b"\0")
-    if any(entry.startswith(b"160000 ") for entry in entries):
-        raise ValueError("Submodules require separate evidence runs in a repository without gitlinks")
-    paths = git(repo, "ls-files", "--cached", "--others", "--exclude-standard", "-z")
-    return sorted({os.fsdecode(p) for p in paths.split(b"\0") if p})
-
-
-def scan_manifest(repo: Path) -> dict[str, dict]:
-    """扫描工作树全部受控文件的精确状态，不落盘整仓归档。"""
-    manifest: dict[str, dict] = {}
+def scan_manifest(repo):
+    out = {}
     for name in source_files(repo):
-        path = repo / name
-        if not path.exists() and not path.is_symlink():
-            manifest[name] = {"kind": "deleted"}
+        p = repo / name
+        if (not p.exists() and not p.is_symlink()) or (p.is_dir() and not p.is_symlink()):
+            out[name] = {"kind": "deleted"}
             continue
-        # 不通过被替换为符号链接的父目录读取仓库外的内容。
-        if any(parent.is_symlink() for parent in path.parents if parent != repo and repo in parent.parents):
-            raise ValueError(f"Symlink parent is not supported: {name}")
-        if path.is_symlink():
-            manifest[name] = {"kind": "symlink", "target": os.readlink(path)}
-        elif path.is_file():
-            manifest[name] = {"kind": "file", "sha256": digest(path), "mode": path.stat().st_mode & 0o777}
+        _req(not any(par.is_symlink() for par in p.parents if par != repo and repo in par.parents), f"Symlink: {name}")
+        if p.is_symlink():
+            out[name] = {"kind": "symlink", "target": os.readlink(p)}
+        elif p.is_file():
+            out[name] = {"kind": "file", "sha256": digest(p), "mode": p.stat().st_mode & 0o777}
         else:
-            raise ValueError(f"Unsupported source entry: {name}")
-    return manifest
+            raise ValueError(f"Unsupported: {name}")
+    return out
 
 
-def dirty_files(repo: Path, manifest: dict[str, dict]) -> list[str]:
-    """找出相对 HEAD 有变化（含暂存、未暂存）或未跟踪的新文件，仅打包这些增量条目。"""
-    changed: set[str] = set()
-    for cmd in (
-        ("diff", "--name-only", "-z", "HEAD", "--"),
-        ("diff", "--cached", "--name-only", "-z", "--"),
-        ("ls-files", "--others", "--exclude-standard", "-z"),
-    ):
-        raw = git(repo, *cmd)
-        changed.update(os.fsdecode(p) for p in raw.split(b"\0") if p)
-    return sorted(name for name in changed if name in manifest and manifest[name].get("kind") != "deleted")
+def dirty_files(repo, manifest):
+    cmds = (("diff", "--name-only", "-z", "HEAD", "--"), ("diff", "--cached", "--name-only", "-z", "--"),
+            ("ls-files", "--others", "--exclude-standard", "-z"))
+    ch = {os.fsdecode(p) for c in cmds for p in git(repo, *c).split(b"\0") if p}
+    return sorted(n for n in ch if n in manifest and manifest[n].get("kind") != "deleted")
 
 
-def write_dirty_tar(repo: Path, target: Path, names: list[str]) -> None:
-    with tarfile.open(target, "w", dereference=False) as archive:
+def write_dirty_tar(repo, tar_path, names):
+    with tarfile.open(tar_path, "w", dereference=False) as arc:
         for name in names:
-            archive.add(repo / name, arcname=name, recursive=False)
+            arc.add(repo / name, arcname=name, recursive=False)
 
 
-def restore_snapshot(evidence: Path, target: Path, repo_override: Path | None = None) -> None:
-    """将证据目录记录的被测源码完整还原到空目录（兼容旧版 source.tar 与新版 HEAD + dirty.tar）。"""
-    evidence = evidence.resolve()
-    target = target.resolve()
-    if not evidence.is_dir():
-        raise ValueError(f"Evidence directory not found: {evidence}")
-    if target.exists():
-        if not target.is_dir() or any(target.iterdir()):
-            raise ValueError("--to must be a non-existent or empty directory")
-    else:
-        target.mkdir(parents=True, mode=0o700)
-
-    legacy_tar = evidence / "source.tar"
-    if legacy_tar.exists():
-        subprocess.run(["tar", "-xf", str(legacy_tar), "-C", str(target)], check=True)
+def restore_snapshot(evidence, target, repo_override=None):
+    ev, tgt = evidence.resolve(), target.resolve()
+    _req(ev.is_dir(), f"Missing evidence: {ev}")
+    _req(not tgt.exists() or (tgt.is_dir() and not any(tgt.iterdir())), "--to must be empty dir")
+    tgt.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if (leg := ev / "source.tar").exists():
+        subprocess.run(["tar", "-xf", str(leg), "-C", str(tgt)], check=True)
         return
-
-    run_record = json.loads((evidence / "run.json").read_text(encoding="utf-8"))
-    manifest = json.loads((evidence / "source.json").read_text(encoding="utf-8"))
-    expected = run_record.get("source_sha256")
-    if expected and manifest_digest(manifest) != expected:
-        raise ValueError("Evidence source.json digest mismatch")
-
-    repo = (repo_override or Path(run_record["repo"])).resolve()
-    head = str(run_record["head"])
-    with subprocess.Popen(
-        ["git", "-C", str(repo), "archive", "--format=tar", head],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    ) as git_proc:
-        tar_res = subprocess.run(["tar", "-xf", "-", "-C", str(target)], stdin=git_proc.stdout, capture_output=True)
-        if git_proc.stdout is not None:
-            git_proc.stdout.close()
-        git_err = git_proc.stderr.read().decode(errors="replace") if git_proc.stderr is not None else ""
-        if git_proc.wait() != 0:
-            raise ValueError(f"git archive failed for {head}: {git_err.strip()}")
-        if tar_res.returncode != 0:
-            raise ValueError(f"tar extract HEAD failed: {tar_res.stderr.decode(errors='replace').strip()}")
-
-    dirty_tar_path = evidence / "dirty.tar"
-    dirty_names: list[str] = []
-    if dirty_tar_path.exists():
-        if run_record.get("dirty_sha256") and digest(dirty_tar_path) != run_record["dirty_sha256"]:
-            raise ValueError("Evidence dirty.tar digest mismatch")
-        with tarfile.open(dirty_tar_path, "r") as archive:
-            dirty_names = [member.name for member in archive.getmembers()]
-
-    # 先删除工作树中已移除的文件和即将被覆盖的路径，防止普通文件与符号链接互换时解包串改目标。
-    for name, meta in manifest.items():
-        if meta.get("kind") == "deleted":
-            victim = target / name
-            if victim.exists() or victim.is_symlink():
-                victim.unlink()
-    for name in dirty_names:
-        victim = target / name
-        if victim.exists() or victim.is_symlink():
-            victim.unlink()
-
-    if dirty_names:
-        subprocess.run(["tar", "-xf", str(dirty_tar_path), "-C", str(target)], check=True)
+    rec, mf = json.loads((ev / "run.json").read_text()), json.loads((ev / "source.json").read_text())
+    _req(not rec.get("source_sha256") or manifest_digest(mf) == rec["source_sha256"], "source.json mismatch")
+    repo, head = (repo_override or Path(rec["repo"])).resolve(), str(rec["head"])
+    with subprocess.Popen(["git", "-C", str(repo), "archive", "--format=tar", head],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as gp:
+        tr = subprocess.run(["tar", "-xf", "-", "-C", str(tgt)], stdin=gp.stdout, capture_output=True)
+        if gp.stdout:
+            gp.stdout.close()
+        gerr = gp.stderr.read().decode(errors="replace") if gp.stderr else ""
+        err = gerr.strip() or tr.stderr.decode(errors="replace").strip() or "tar failed"
+        _req(gp.wait() == 0 and tr.returncode == 0, err)
+    dtar, dnames = ev / "dirty.tar", []
+    if dtar.exists():
+        _req(not rec.get("dirty_sha256") or digest(dtar) == rec["dirty_sha256"], "dirty.tar mismatch")
+        with tarfile.open(dtar, "r") as arc:
+            dnames = [m.name for m in arc.getmembers()]
+    for name in [*(n for n, m in mf.items() if m.get("kind") == "deleted"), *dnames]:
+        if (v := tgt / name).is_symlink() or v.is_file():
+            v.unlink()
+        elif v.is_dir():
+            shutil.rmtree(v)
+    if dnames:
+        subprocess.run(["tar", "-xf", str(dtar), "-C", str(tgt)], check=True)
 
 
-def now() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Capture source state and run one test command without a shell")
-    parser.add_argument("--restore", type=Path, help="Restore captured source from an evidence directory")
-    parser.add_argument("--to", type=Path, help="Empty target directory for --restore")
-    parser.add_argument("--repo", type=Path)
-    parser.add_argument("--out", type=Path)
-    parser.add_argument("--case")
-    parser.add_argument("--phase", choices=("red", "green"))
-    parser.add_argument("command", nargs=argparse.REMAINDER)
-    args = parser.parse_args()
-
-    if args.restore is not None:
-        if args.to is None:
-            parser.error("--to is required with --restore")
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    for fl in ("--restore", "--to", "--repo", "--out"):
+        p.add_argument(fl, type=Path)
+    for fl, kw in (("--case", {}), ("--phase", {"choices": ("red", "green")}),
+                   ("command", {"nargs": argparse.REMAINDER})):
+        p.add_argument(fl, **kw)
+    a = p.parse_args()
+    if a.restore is not None:
+        if a.to is None:
+            p.error("--to required with --restore")
         try:
-            restore_snapshot(args.restore, args.to, args.repo)
-        except (OSError, ValueError, KeyError, subprocess.SubprocessError, tarfile.TarError) as error:
-            print(f"Evidence restore error: {error}", file=sys.stderr)
+            restore_snapshot(a.restore, a.to, a.repo)
+            print(json.dumps({"restored": str(a.to.resolve())}))
+            return 0
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError, tarfile.TarError) as err:
+            print(f"Evidence restore error: {err}", file=sys.stderr)
             return EXIT_EVIDENCE_ERROR
-        print(json.dumps({"restored": str(args.to.resolve())}))
-        return 0
-
-    if args.repo is None or args.out is None or args.case is None or args.phase is None:
-        parser.error("--repo, --out, --case, and --phase are required when running tests")
-    command = args.command[1:] if args.command[:1] == ["--"] else args.command
-    if not command:
-        parser.error("A test command is required after --")
-    record = {"schema": 2, "case": args.case, "phase": args.phase, "command": command,
-              "started_at": now(), "test_exit_code": None, "source_unchanged": False}
-    out = args.out.resolve()
-    created = False
+    cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
+    if not all((a.repo, a.out, a.case, a.phase)) or not cmd:
+        p.error("--repo, --out, --case, --phase and command required")
+    rec = {"schema": 2, "case": a.case, "phase": a.phase, "command": cmd,
+           "started_at": iso_utc(), "test_exit_code": None, "source_unchanged": False}
+    out, created = a.out.resolve(), False
     try:
-        repo = args.repo.resolve()
+        repo = a.repo.resolve()
         top = Path(os.fsdecode(git(repo, "rev-parse", "--show-toplevel")).strip()).resolve()
-        if repo != top:
-            raise ValueError("--repo must be the repository root")
-        if out == repo:
-            raise ValueError("Evidence directory cannot be the repository root")
-        if repo in out.parents:
-            ignored = subprocess.run(["git", "-C", str(repo), "check-ignore", "-q", str(out) + "/"])
-            if ignored.returncode != 0:
-                raise ValueError("Evidence inside the repository must be gitignored")
+        _req(repo == top, "--repo must be root")
+        chk = ["git", "-C", str(repo), "check-ignore", "-q", f"{out}/"]
+        _req(out != repo and not (repo in out.parents and subprocess.run(chk).returncode != 0),
+             "Evidence inside repo must be gitignored")
         out.mkdir(parents=True, exist_ok=False, mode=0o700)
-        created = True
-        record.update(repo=str(repo), head=git(repo, "rev-parse", "HEAD").decode().strip())
-        (out / "status.z").write_bytes(git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all"))
-        (out / "staged.patch").write_bytes(git(repo, "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv"))
-        (out / "unstaged.patch").write_bytes(git(repo, "diff", "--binary", "--no-ext-diff", "--no-textconv"))
+        head_of = lambda: git(repo, "rev-parse", "HEAD").decode().strip()
+        created, head = True, head_of()
+        rec.update(repo=str(repo), head=head)
+        for fn, ga in (("status.z", ("status", "--porcelain=v1", "-z", "--untracked-files=all")),
+                       ("staged.patch", ("diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv")),
+                       ("unstaged.patch", ("diff", "--binary", "--no-ext-diff", "--no-textconv"))):
+            (out / fn).write_bytes(git(repo, *ga))
         before = scan_manifest(repo)
         dirty = dirty_files(repo, before)
         write_dirty_tar(repo, out / "dirty.tar", dirty)
-        record["source_sha256"] = manifest_digest(before)
-        record["dirty_sha256"] = digest(out / "dirty.tar")
-        record["dirty_count"] = len(dirty)
+        rec.update(source_sha256=manifest_digest(before), dirty_sha256=digest(out / "dirty.tar"), dirty_count=len(dirty))
         (out / "source.json").write_text(json.dumps(before, ensure_ascii=True, indent=2) + "\n")
-        # 打包后再扫一次清单，发现快照期间的并发编辑就不启动测试；运行期间必须独占工作树。
-        checked = scan_manifest(repo)
-        if before != checked or record["head"] != git(repo, "rev-parse", "HEAD").decode().strip():
-            raise ValueError("Source changed while capturing evidence")
+        _req(before == scan_manifest(repo) and head == head_of(), "Changed while capturing")
         with (out / "output.log").open("wb") as log:
-            result = subprocess.run(command, cwd=repo, stdout=log, stderr=subprocess.STDOUT)
-        record["test_exit_code"] = result.returncode
-        record["output_sha256"] = digest(out / "output.log")
+            res = subprocess.run(cmd, cwd=repo, stdout=log, stderr=subprocess.STDOUT)
         after = scan_manifest(repo)
-        record["source_unchanged"] = before == after and record["head"] == git(repo, "rev-parse", "HEAD").decode().strip()
-        record["after_sha256"] = manifest_digest(after)
-        if not record["source_unchanged"]:
-            raise ValueError("Source changed during test execution; evidence is invalid")
-        exit_code = result.returncode if result.returncode >= 0 else 128 - result.returncode
-    except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as error:
-        record["error"] = str(error)
-        print(f"Evidence error: {error}", file=sys.stderr)
-        exit_code = EXIT_EVIDENCE_ERROR
+        ok = before == after and head == head_of()
+        rec.update(test_exit_code=res.returncode, output_sha256=digest(out / "output.log"),
+                   source_unchanged=ok, after_sha256=manifest_digest(after))
+        _req(ok, "Source changed during test execution")
+        code = res.returncode if res.returncode >= 0 else 128 - res.returncode
+    except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as err:
+        rec["error"], code = str(err), EXIT_EVIDENCE_ERROR
+        print(f"Evidence error: {err}", file=sys.stderr)
     finally:
         if created:
-            record["finished_at"] = now()
-            (out / "run.json").write_text(json.dumps(record, ensure_ascii=True, indent=2) + "\n")
-            print(json.dumps({"record": str(out / "run.json"), "test_exit_code": record["test_exit_code"],
-                              "source_unchanged": record["source_unchanged"]}))
-    return exit_code
+            rec["finished_at"] = iso_utc()
+            (out / "run.json").write_text(json.dumps(rec, ensure_ascii=True, indent=2) + "\n")
+            print(json.dumps({"record": str(out / "run.json"), "test_exit_code": rec["test_exit_code"],
+                              "source_unchanged": rec["source_unchanged"]}))
+    return code
 
 
 if __name__ == "__main__":

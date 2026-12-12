@@ -107,18 +107,27 @@ class BatchRelayTest(unittest.TestCase):
 
     def test_partial_failure_survives_restart_and_skips_delivered_target(self):
         self.prepare()
-        self.w.issues[488]["state"] = "closed"
+        prev_run = self.b.run
+
+        calls = [0]
+
+        def fail_488_get(cmd, **kwargs):
+            if cmd[0] == "glab" and "GET" in cmd and cmd[cmd.index("-X") + 2].endswith("/issues/488"):
+                calls[0] += 1
+                if calls[0] >= 2:
+                    return subprocess.CompletedProcess(cmd, 1, "", "500 Internal Server Error")
+            return prev_run(cmd, **kwargs)
+
+        self.b.run = fail_488_get
         self.b.handle(msg("om_batch", "告诉484和488测试环境已经可以使用了，继续工作"))
         self.assertEqual([len(self.w.issues[i]["notes"]) for i in (484, 488)], [1, 0])
         self.assertIn("未转交", self.w.replies[-1]["text"])
         self.assertTrue(self.snapshots)
         # 重启只恢复已保存状态，不能依赖上次调用的内存标记。
         restored = json.loads(json.dumps(self.state))
-        run = self.b.run
-        self.b = FB.Bridge(self.b.cfg, restored, run=run, user_token="tok", now=lambda: 1_000_000.0,
+        self.b = FB.Bridge(self.b.cfg, restored, run=prev_run, user_token="tok", now=lambda: 1_000_000.0,
                            upload=self.fake_upload, media_dir=Path(self.tmp.name) / "media")
         self.b._secretary = FB.secretary_module().Secretary(self.b, home=Path(self.tmp.name))
-        self.w.issues[488]["state"] = "opened"
         self.b.handle(msg("om_retry", "继续转告未完成的任务"))
         self.assertEqual([len(self.w.issues[i]["notes"]) for i in (484, 488)], [1, 1])
         self.assertEqual(restored["pending_intents"], {})
@@ -142,9 +151,20 @@ class BatchRelayTest(unittest.TestCase):
 
     def test_single_remaining_target_keeps_original_directive(self):
         self.prepare()
-        self.w.issues[488]["state"] = "closed"
+        prev_run = self.b.run
+
+        calls = [0]
+
+        def fail_488_get(cmd, **kwargs):
+            if cmd[0] == "glab" and "GET" in cmd and cmd[cmd.index("-X") + 2].endswith("/issues/488"):
+                calls[0] += 1
+                if calls[0] >= 2:
+                    return subprocess.CompletedProcess(cmd, 1, "", "500 Internal Server Error")
+            return prev_run(cmd, **kwargs)
+
+        self.b.run = fail_488_get
         self.b.handle(msg("om_batch", "告诉484和488测试环境已经可以使用了，继续工作"))
-        self.w.issues[488]["state"] = "opened"
+        self.b.run = prev_run
         self.response = {"action": "relay", "issue": 488, "mode": "analyze", "reply": "",
                          "reference": "explicit", "evidence": "488"}
         self.b.handle(msg("om_retry", "然后告诉488"))
@@ -198,6 +218,15 @@ class BatchRelayTest(unittest.TestCase):
         self.b.handle(msg("om_batch", "#484 和 #488 测试环境已经可以使用了，继续工作"))
         self.assertEqual([len(self.w.issues[i]["notes"]) for i in (484, 488)], [1, 1])
         self.assertEqual(self.state["threads"], {})
+
+    def test_closed_issue_in_batch_marks_skipped_closed_and_releases_pending(self):
+        self.prepare()
+        self.w.issues[488]["state"] = "closed"
+        self.b.handle(msg("om_batch_closed", "告诉484和488测试环境已经可以使用了，继续工作"))
+        self.assertEqual([len(self.w.issues[i]["notes"]) for i in (484, 488)], [1, 0])
+        self.assertIn("任务已关闭，未转交", self.w.replies[-1]["text"])
+        self.assertNotIn("重试未完成项", self.w.replies[-1]["text"])
+        self.assertEqual(self.state["pending_intents"], {})
 
 
 if __name__ == "__main__":

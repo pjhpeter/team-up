@@ -927,6 +927,44 @@ def _build_dev_lint_fix_prompt_file(
     return _write_file(path, body)
 
 
+_UI_FILE_SUFFIXES = (".vue", ".css", ".scss", ".less", ".tsx", ".jsx")
+_UI_TEST_PATH_RE = re.compile(
+    r"(?:\.(?:spec|test|stories)\.[a-z]+$|(?:^|/)(?:__tests__|__mocks__|tests|e2e)/)",
+    re.IGNORECASE,
+)
+
+
+def _detect_ui_design_audit_hint(worktree: str, base: str, changed_files: Sequence[str]) -> str:
+    """当冻结 diff 含界面文件且目标仓库配置了本地设计预审脚本时，给 code-review 注入显式复跑要求。"""
+    ui_files = [
+        f for f in changed_files
+        if f and not _UI_TEST_PATH_RE.search(f.replace("\\", "/"))
+        and f.lower().endswith(_UI_FILE_SUFFIXES)
+    ]
+    if not ui_files:
+        return ""
+    pkg_path = Path(worktree) / "package.json"
+    if not pkg_path.is_file():
+        return ""
+    try:
+        pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    scripts = pkg.get("scripts") if isinstance(pkg, dict) else None
+    if not isinstance(scripts, dict) or "audit:design-ai" not in scripts:
+        return ""
+    cmds: list[str] = []
+    if "check:guard" in scripts:
+        cmds.append("`pnpm check:guard`")
+    cmds.append(f"`pnpm audit:design-ai --base {base}`")
+    if "sync:design-tokens" in scripts:
+        cmds.append("`pnpm sync:design-tokens --check`")
+    return (
+        f"- **界面设计规范独立复核（必做）**：本轮冻结 diff 含 {len(ui_files)} 个界面文件，"
+        f"请对照仓库设计规范 skill 复核并独立执行 {'、'.join(cmds)}，不得仅凭开发自报结果放行。\n"
+    )
+
+
 def _build_review_prompt_file(
     path: Path,
     *,
@@ -965,6 +1003,9 @@ def _build_review_prompt_file(
         )
     if dev_report_path and dev_report_path.is_file():
         extra += f"- 开发者本轮交付说明：`{dev_report_path}`\n"
+    design_hint = _detect_ui_design_audit_hint(worktree, base, changed_files)
+    if design_hint:
+        extra += design_hint
     if require_test_evidence:
         extra += "- 本切片要求核对 `test-evidence.py` 先红后绿留证（按 skill `test-first-evidence`）。\n"
     if arch_ruling_path is not None:
@@ -1013,7 +1054,7 @@ def _build_dev_review_fix_prompt_file(
         f"- 评审报告：`{review_report_path}`\n"
         f"- 工作目录：`{worktree}`（基准分支：`{base}`）\n\n"
         f"## 要求\n"
-        f"- 沿完整调用链一次修齐全部阻断项，并补齐/跑通真实有效的单元测试与 lint/type-check。\n"
+        f"- 沿完整调用链一次修齐全部阻断项，并补齐/跑通真实有效的单元测试、lint/type-check 与仓库要求的前置工程/设计门禁。\n"
         f"- 提交干净 commit（确保 `git status` 无未提交残留），回复中列出新 commit SHA 与逐项修复说明。\n"
         f"- 若修复会推翻架构决定、改变已确认验收口径或存在无法自行拍板的业务取舍，"
         f"请停止修改并单独一行输出 `需要升级调度者：<一句原因>`。\n"

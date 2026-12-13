@@ -23,8 +23,7 @@ DEFAULTS = dict(
     tool="omp", model="jc-gpt/gpt-6-luna", thinking="medium", gitlab_every_s=900,
     issue_delay_s=7200, overlap_s=300, release_ref=r"^(main|release-.+)$", daily_cap=200,
     judge_timeout_s=90, retries=3, auto_retries=2, judge_per_tick=10, auto_timeout_s=300,
-    auto_max_comment_chars=4000, inputs_keep_days=14, digest_hour=18,
-    unavailable_alert=5, ntfy_topic="pjh-herdr-task", jev_hit_threshold=0.20,
+    auto_max_comment_chars=4000, inputs_keep_days=14, jev_hit_threshold=0.20,
 )
 KINDS = {"GitLab issue": "gitlab_issue", "GitLab 流水线": "gitlab_pipeline"}
 KIND_LABEL = {v: k for k, v in KINDS.items()}
@@ -203,8 +202,7 @@ class Scout:
             act, now, st = [r for r in load_rules(self.rules_path) if r["mode"] != "off"], self.now(), self.state
             td = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
             if st["daily"].get("day") != td:
-                st["daily"] = dict(day=td, judged=0, would=0, accepted=0,
-                                   unavailable=0, digest_sent=False, alert_sent=False)
+                st["daily"] = dict(day=td, judged=0, would=0, accepted=0, unavailable=0)
             else:
                 st["daily"].setdefault("accepted", 0)
             [st["rule_seen"].setdefault(r["id"], {}).setdefault(r["version"], now) for r in act]
@@ -574,21 +572,6 @@ class Scout:
             id=rid, at=at, kind=ev["kind"], event={k: v for k, v in ev.items() if k != "_auto_progress"}))
 
     def housekeeping(self, now):
-        d, topic = self.state["daily"], self.cfg["ntfy_topic"]
-        def ntfy(t, b):
-            r = self.run(
-                ["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "-H", f"Title: {t}",
-                 "-d", b, f"https://ntfy.sh/{topic}"],
-                capture_output=True, text=True, timeout=15, check=False)
-            return r.returncode == 0 and (r.stdout or "").strip().startswith("2")
-        if (d.get("accepted", 0) or d["would"]) and not d["digest_sent"] and (
-            datetime.fromtimestamp(now).hour >= self.cfg["digest_hour"]
-        ):
-            ps = (([f"已自动接活 {d['accepted']} 条"] if d.get("accepted", 0) else [])
-                  + ([f"本来会接 {d['would']} 条"] if d["would"] else []))
-            d["digest_sent"] = ntfy("主动接活日报", f"今天主动接活：{'，'.join(ps)}")
-        if d["unavailable"] >= self.cfg["unavailable_alert"] and not d["alert_sent"]:
-            d["alert_sent"] = ntfy("主动接活异常", f"今天已有 {d['unavailable']} 个事件判不了")
         if now - float(self.state.get("last_prune", 0)) >= 86400:
             kp = now - self.cfg["inputs_keep_days"] * 86400
             if self.files.inputs.exists():

@@ -94,10 +94,6 @@ class Case(unittest.TestCase):
         patcher = patch.object(MW, "STATE_DIR", Path(tmp.name) / "state")
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.sent: list[str] = []
-        patcher = patch.object(MW, "ntfy", lambda title, body: self.sent.append(body) or True)
-        patcher.start()
-        self.addCleanup(patcher.stop)
         self.clock = Clock()
 
     def run_wait(self, world: World, repo: bool = True) -> tuple[int, str]:
@@ -121,7 +117,6 @@ class WaitTests(Case):
         self.assertIn("开新会话", text)
         self.assertLessEqual(self.clock.now - 1_000_000.0, MW.ERROR_GRACE_S + MW.POLL_S)
         self.assertTrue(self.top()["当前阶段"].startswith("⚠ i47-code-review 卡住"))
-        self.assertEqual(self.sent, [])
 
     def test_brief_disconnect_that_recovers_is_not_stuck(self) -> None:
         screens = ["Reconnecting... waiting for network"] * 4 + [f"• 读第 {n} 个文件" for n in range(40)]
@@ -136,12 +131,13 @@ class WaitTests(Case):
         self.assertEqual(code, MW.EXIT_STUCK)
         self.assertIn("分钟没有任何变化", text)
 
-    def test_login_or_proxy_failure_needs_user_and_sends_ntfy(self) -> None:
+    def test_login_or_proxy_failure_needs_user(self) -> None:
         world = World(["working"], ["unexpected status 503 Service Unavailable: CC Switch local proxy failed"])
-        code, _ = self.run_wait(world)
+        code, text = self.run_wait(world)
         self.assertEqual(code, MW.EXIT_USER)
+        self.assertIn("卡住需处理", text)
+        self.assertNotIn("ntfy", text.lower())
         self.assertIn("503 Service Unavailable", self.top()["待用户事项"])
-        self.assertEqual(len(self.sent), 1)
 
     def test_second_stall_within_an_hour_stops_retrying(self) -> None:
         stuck = ["Reconnecting... waiting for network"]
@@ -149,7 +145,6 @@ class WaitTests(Case):
         MW.state_file("w1:p9").unlink()
         self.clock.now += 1200
         self.assertEqual(self.run_wait(World(["working"], stuck))[0], MW.EXIT_USER)
-        self.assertEqual(len(self.sent), 1)
 
     def test_reaching_target_state_returns_at_once(self) -> None:
         code, text = self.run_wait(World(["working", "done"], ["• 写结论", "常规评审通过"]))
@@ -248,7 +243,6 @@ class WaitTests(Case):
         self.assertIn("交互确认", text)
         self.assertEqual(calls, 1)
         self.assertLessEqual(self.clock.now - 1_000_000.0, MW.JEV_QUIET_S + MW.POLL_S)
-        self.assertEqual(len(self.sent), 1)
 
     def test_jev_network_drop_respects_five_minute_grace_without_duplicate_api_calls(self) -> None:
         calls = 0

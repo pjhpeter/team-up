@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""调度者等成员的唯一入口：边等状态边看屏幕，卡住即回报并按需写 STATE / 发 ntfy。"""
+"""调度者等成员的唯一入口：边等状态边看屏幕，卡住即回报并按需写 STATE。"""
 
 import argparse, re, subprocess, sys, time
 from pathlib import Path
@@ -7,10 +7,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import active_locks as AL, herdr_runtime as HR, jev_client as JC, jev_gates as JG
 from hwf_core.io import (
-    append_jsonl, atomic_write_json, load_script, read_json_dict, read_jsonl, send_ntfy, sha256_bytes, state_dir,
+    append_jsonl, atomic_write_json, load_script, read_json_dict, read_jsonl, sha256_bytes, state_dir,
 )
 
-STATE_DIR, NTFY_URL = state_dir() / "member-wait", "https://ntfy.sh/pjh-herdr-task"
+STATE_DIR = state_dir() / "member-wait"
 MAX_WAIT_S, POLL_S, ERROR_GRACE_S, JEV_QUIET_S, QUIET_S, REPEAT_S = 600, 30, 300, 180, 900, 3600
 EXIT_OK, EXIT_ERROR, EXIT_TIMEOUT, EXIT_STUCK, EXIT_USER = 0, 1, 3, 4, 5
 STATUSES = ("idle", "working", "blocked", "done", "unknown")
@@ -36,7 +36,6 @@ _JEV_CHOICES = {
 }
 state_file = lambda pane: STATE_DIR / (re.sub(r"[^A-Za-z0-9_-]", "_", pane) + ".json")
 load_record = lambda: load_script("task-record.py", module_name="task_record")
-ntfy = lambda title, body: send_ntfy(NTFY_URL, body, title=title, timeout=15)
 
 
 class WaitError(RuntimeError):
@@ -144,8 +143,7 @@ def wait(target, until, repo, task, clock=time.time, sleep=time.sleep, *, jev=No
                 except Exception as err:  # noqa: BLE001
                     reason += f"（更新正文失败：{err}）"
             if needs_user:
-                sent = ntfy(f"成员卡住：{name}", f"{task or name}：{reason}")
-                return EXIT_USER, f"{name} 卡住需处理：{reason}；ntfy {'已发送' if sent else '失败'}"
+                return EXIT_USER, f"{name} 卡住需处理：{reason}"
             return EXIT_STUCK, f"{name} 卡住：{reason}。请关闭 {pane} 后用 member-start.py 开新会话。"
         if now - start >= MAX_WAIT_S:
             return EXIT_TIMEOUT, f"{name} 等满 10 分钟仍是 {st}；问 checkpoint 后续挂"

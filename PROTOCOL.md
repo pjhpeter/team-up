@@ -28,7 +28,7 @@
 2. **安全与不可逆底线**：禁止在远程服务器执行 shell 命令；默认不做灰度/功能开关（除非用户明确同意）；绝不泄露密钥、token、账号密码或用户隐私。
 3. **分支纯净与职责分离**：未经用户当次明确允许，禁止将 `develop`/`stage` 历史合入干净开发分支或 `release` 分支；测试分支冲突时从最新 `develop` 建一次性集成分支仅迁入本需求提交，绝不回流干净分支。**调度者严禁直接修改业务代码或手工解冲突**（含集成分支 cherry-pick/合并冲突，由守卫 Hook 硬拦截），出现冲突必须派 `dev` 在目标 worktree 解决并跑通定向验证。
 4. **环境与并发安全**：同一 worktree/文件同时只能有一名写者；严禁手动多开、重启或关闭 `ego lite` 主进程；每轮测试结束立即清理本任务测试服务与临时浏览器 `TaskSpace`，绝不留无主进程和未交代的 worktree。
-5. **单出口与免打扰**：成员不直接联系用户、评论 issue 或发 ntfy（仅 `test` 静默调 `upload-media.py` 传录屏）。默认免打扰模式：只通过 `task-record.py note` 发布 `todo`（待拍板）、`risk`（风险）、`answer`（答复用户新留言）、`delivery-done`（整项交卷），严禁在无新用户留言时用 `answer` 播报中间进度。
+5. **单出口与免打扰**：成员不直接联系用户或评论 issue（仅 `test` 静默调 `upload-media.py` 传录屏）。默认免打扰模式：只通过 `task-record.py note` 发布 `todo`（待拍板）、`risk`（风险）、`answer`（答复用户新留言）、`delivery-done`（整项交卷），严禁在无新用户留言时用 `answer` 播报中间进度。
 6. **防风险务实边界**：只针对不可逆或难以靠 `git revert` 恢复的改动（存量数据改删/迁移、本地或数据库升版本、强制上线顺序/破坏跨端兼容、资金扣款、安全鉴权放宽）要求可操作回滚方案与上线顺序。严禁借防风险索要不存在的隔离环境、改造 CI/Runner 基建或反复逼用户签字豁免；现有环境客观测不到的极端旧端或外部沙盒固有上限，以定向单测 + 代码审查 + 剩余风险披露闭环。
 
 ---
@@ -109,4 +109,4 @@
   - **单步派活与回收**：`member-start.py <role> --task <任务> --cwd <目录>`（长上下文先写 `.hwf/tmp/<任务>/dispatch-<角色>.md` 再传路径，只给目标、范围、验收标准与交付路径，不教步骤）→ 同轮必挂 `member-wait.py <成员> --repo <主仓库> --task <任务>`（同上后台挂起；退出 `3` 续挂、`4` 卡住换会话重派、`5` 报阻塞）→ `member-settle.py <成员> <落盘路径>` 收稿（校验 `finished: yes` 且非 `screen`；终端回复收到独立 `*-terminal.md`，勿覆写成员落盘报告，撞名先从原会话恢复再派回改）→ `member-release.py --issue <编号> --all-idle` 释放空闲成员。
 - **测试、红线与收尾**：领/还测试号 `test-account.py claim/release`；等部署 `wait-pipeline.py`；红线预检 `semantic-lint.py`；传/验录屏 `upload-media.py create/check`；版本同源校验 `task-record.py release-check`；停测试服务 `stop-test-services.py <worktree>...` → `wrapup.py` 整项收尾（仅用户明确说关单才加 `--close-request <评论链接>`）。
 - **记忆沉淀**：收到用户纠正、通用偏好、关键拍板或有跨会话价值的避坑根因时，按 `~/.agents/rules/topics/11-memory.md` 写入 `~/.agents/memory/<项目>/`，并用 `python3 ~/.agents/memory/memory-sync.py -m "<说明>"` 体检推送。
-- **终态/阻塞通知**：需要用户介入或整项交卷时，先发通知到 `https://ntfy.sh/pjh-herdr-task` 并核验 2xx 再停下。进行中且 `待用户事项：无` 时，严禁零活跃成员、零后台等待静默结束回合。
+- **终态/阻塞止步**：需要用户介入或整项交卷时，先完成 GitLab 评论回读与 `STATE.md` 更新再停下。进行中且 `待用户事项：无` 时，严禁零活跃成员、零后台等待静默结束回合。

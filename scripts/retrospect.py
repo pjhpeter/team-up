@@ -15,7 +15,7 @@ import jev_gates as JG, role_config as RC
 from hwf_core.html_page import esc, render_page, table as html_table, tag
 from hwf_core.io import (
     append_jsonl, atomic_write_json, fmt_local, iso_local, parse_iso_ts,
-    read_json, read_jsonl, send_ntfy as _send_ntfy,
+    read_json, read_jsonl,
 )
 from hwf_core.proc import find_executable as _find_exec
 from hwf_core.state_docs import read_state_top
@@ -27,7 +27,7 @@ DEFAULTS = dict(
     default_lookback_days=3.5, max_lookback_days=14.0, tool="droid",
     model="gemini-4-carbon", thinking="high", reasoning_effort="high",
     model_timeout_s=600, max_attempts_per_slot=3, retry_backoff_s=900,
-    ntfy_topic="pjh-herdr-task", feishu_notify=True,
+    feishu_notify=True,
     auto_evolve_gates=True, git_sync_gates=True,
 )
 BOUNCE_HINT_RE = re.compile(r"需修改|阻断|不通过|打回|退回|失败|违规|漏|critical|advisory", re.I)
@@ -623,14 +623,14 @@ class Retrospect:
         return f"{mc.get('tool') or 'droid'} ({mc.get('model') or ''}{', ' + th if th else ''})"
 
     def __init__(self, cfg, *, files=None, run=subprocess.run, now=time.time,
-                 hwf_home=HWF_HOME, send_ntfy_fn=None):
+                 hwf_home=HWF_HOME):
         fls = files or Files()
         st = fls.load_state()
         [st.setdefault(k, d) for k, d in (
             ("last_slot", ""), ("last_run_at", 0.0), ("attempts", {}), ("pending_notify", None))]
         self.__dict__.update(
             raw_config=cfg, _ov=dict(cfg.get("retrospect") or {}), files=fls, run=run, now=now,
-            hwf_home=Path(hwf_home), _ntfy_fn=send_ntfy_fn, cfg={}, state=st,
+            hwf_home=Path(hwf_home), cfg={}, state=st,
             _thread=None, _lock=threading.Lock())
         self.cfg = self.effective_model_cfg()
 
@@ -668,7 +668,7 @@ class Retrospect:
                 atts.pop(sid, None)
             except Exception as err:
                 att.update(count=cnt + 1, last_at=now, error=str(err)[:300])
-                att["count"] >= ma and self.send_ntfy("复盘失败", f"❌ {sid} 连败 {ma} 次 | {str(err)[:140]}")
+                att["count"] >= ma and log(f"retrospect {sid} failed {ma} times: {str(err)[:140]}")
                 res = None
             self.files.save_state(st)
             return res
@@ -710,12 +710,9 @@ class Retrospect:
             items=an["items"], gate_applied_count=len(evo.get("applied") or ()),
             gate_evolution=evo, report_path=str(rp), report_url=rurl))
         if notify:
-            ac = len(evo.get("applied") or ())
             self.state["pending_notify"] = dict(
                 key=f"retro-{slot_id or st}", feishu_done=not bool(c.get("feishu_notify", True)),
                 feishu_md=format_feishu_markdown(dg, an, f.latest_report, gate_evolution=evo, report_url=rurl),
-                ntfy_title="Herdr 周期复盘已生成", ntfy_done=False,
-                ntfy_body=f"✅ 复盘（{len(an['items'])}项/{ac}关）| {an['headline'][:90]} | {rurl or f.latest_report}",
             )
             self._flush_notify()
         return dict(digest=dg, analysis=an, gate_evolution=evo, report_path=str(rp), report_url=rurl)
@@ -735,9 +732,7 @@ class Retrospect:
             return
         not p.get("feishu_done") and p.__setitem__(
             "feishu_done", self.send_feishu_private(p["feishu_md"], p["key"]))
-        not p.get("ntfy_done") and p.__setitem__(
-            "ntfy_done", self.send_ntfy(p["ntfy_title"], p["ntfy_body"]))
-        p.get("feishu_done") and p.get("ntfy_done") and self.state.__setitem__("pending_notify", None)
+        p.get("feishu_done") and self.state.__setitem__("pending_notify", None)
 
     def send_feishu_private(self, md, ikey):
         sec = self.files.read_json(self.files.feishu_state, {}).get("secretary") or {}
@@ -752,12 +747,6 @@ class Retrospect:
             return False
         d = _try(lambda: json.loads(r.stdout) if r.stdout.strip() else {}, {})
         return not (_isd(d) and d.get("ok") is False)
-
-    def send_ntfy(self, title, body):
-        if self._ntfy_fn is not None:
-            return self._ntfy_fn(title, body)
-        return (not (t := _s(self.cfg.get("ntfy_topic")))) or _send_ntfy(
-            t, body, title=title if title.isascii() else "Herdr Retrospect", timeout=15)
 
 
 def main(argv=None):

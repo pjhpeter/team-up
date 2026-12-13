@@ -98,7 +98,6 @@ class World:
         self.post_fail_stderr = "glab: 502 Bad Gateway"
         self.prompts: list[str] = []
         self.auto_prompts: list[str] = []
-        self.ntfys: list[str] = []
 
     def __call__(self, cmd, env=None, cwd=None, **kw):
         self.calls.append(list(cmd))
@@ -131,9 +130,6 @@ class World:
                 self.omp_fail -= 1
                 return subprocess.CompletedProcess(cmd, 1, "", "boom")
             return ok(omp_reply(self.judge(prompt)))
-        if cmd[0] == "curl":
-            self.ntfys.append(cmd[cmd.index("-d") + 1])
-            return ok("200")
         raise AssertionError(f"unexpected {cmd}")
 
     def gitlab_get(self, path: str, *, as_user: bool = False) -> subprocess.CompletedProcess:
@@ -570,7 +566,7 @@ class ScoutTest(unittest.TestCase):
 
     # ---- 判断失败、超额 ----
 
-    def test_judge_failure_retries_then_unavailable_and_alerts_once(self) -> None:
+    def test_judge_failure_retries_then_unavailable(self) -> None:
         self.first_tick()
         self.w.issue(20, self.t - 3 * HOUR)
         self.w.omp_fail = 3
@@ -579,10 +575,9 @@ class ScoutTest(unittest.TestCase):
             self.t += 61
         recs = self.records()
         self.assertEqual([r["verdict"] for r in recs], ["unavailable"])
-        self.scout.cfg["unavailable_alert"] = 0
+        self.assertEqual(self.scout.state["daily"]["unavailable"], 1)
         self.scout.tick()
-        self.scout.tick()
-        self.assertEqual(len([n for n in self.w.ntfys if "判不了" in n]), 1)
+        self.assertFalse(any(c[0] == "curl" for c in self.w.calls))
 
     def test_daily_cap_skips_without_calling_model(self) -> None:
         self.first_tick()
@@ -601,19 +596,18 @@ class ScoutTest(unittest.TestCase):
         with self.assertRaises(P.ScoutError):
             P.parse_judgement("不是 JSON", rules)
 
-    # ---- 日报、标注、成绩、报告、重判 ----
+    # ---- 清理、标注、成绩、报告、重判 ----
 
-    def test_digest_once_after_hour_only_when_something_found(self) -> None:
-        self.scout.cfg["digest_hour"] = 0
+    def test_housekeeping_prunes_expired_inputs_without_sending_ntfy(self) -> None:
         self.first_tick()
-        self.assertEqual(self.w.ntfys, [])
-        self.t += 86400
         self.w.issue(70, self.t - 3 * HOUR)
         self.w.judge = hits("R2")
-        self.scout.state["daily"]["digest_sent"] = False
         self.scout.tick()
+        self.assertEqual(len(self.files.read(self.files.inputs)), 1)
+        self.t += 15 * 86400
         self.scout.tick()
-        self.assertEqual(len([n for n in self.w.ntfys if "本来会接" in n]), 1)
+        self.assertEqual(self.files.read(self.files.inputs), [])
+        self.assertFalse(any(c[0] == "curl" for c in self.w.calls))
 
     def test_mark_scorecard_and_report_with_accepted_and_would_accept(self) -> None:
         self.first_tick()

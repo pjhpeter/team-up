@@ -3,7 +3,7 @@
 // 问题 1：调度者派活（herdr agent prompt）后常常忘了挂后台 member-wait.py 就结束回合，
 // 或成员 blocked 通知用户后不再等待；成员干完/用户处理完都没人知道，要用户来催。
 // 问题 2：调度者释放全部成员（或根本没派人）后，在进行中任务且「待用户事项：无」时只在终端写「暂停」
-// 就结束回合，不发 GitLab/飞书/ntfy，导致任务陷入无人知晓的静默空转。
+// 就结束回合，不发 GitLab/飞书通知，导致任务陷入无人知晓的静默空转。
 // 做法：在 omp 准备结束回合（session_stop）时，先查属于本调度者且 working/blocked 却无后台等待的成员；
 // 再查本调度者名下进行中任务是否处于「零活跃成员 + 零后台等待 + 待用户事项为无 + 非待上线/等你处理/对话模式」，
 // 命中任一情况即拦下结束（最多连续拦 MAX_BLOCKS 次），要求补挂等待、继续派活或走正式阻塞通知流程。
@@ -275,7 +275,7 @@ export function buildStallReason(stall) {
     `[hwf 监听守卫] 检测到进行中任务 \`${stall.task}\` 准备静默停止（当前阶段：${stall.stage || "未写明"}；待用户事项：无），但当前没有任何在干活的成员，也没有后台等待作业。`,
     "禁止只在终端或本地 STATE 写「暂停」就结束回合（用户与飞书秘书都收不到通知）：",
     "1. 如果在既有授权内还能继续推进：请当回合派发下一步成员并挂 `python3 ~/.hwf/scripts/member-wait.py`（`async: true`），确认返回「Backgrounded as job」后再结束回合；",
-    "2. 如果确实受阻或需要用户拍板/操作：请先用 `task-record.py note --kind todo` 在 GitLab issue 写明阻塞原因与选项、贴 `状态:等你处理` 标签、发 ntfy，并用 `task-record.py state-set` 更新「待用户事项」后再停下。",
+    "2. 如果确实受阻或需要用户拍板/操作：请先用 `task-record.py note --kind todo` 在 GitLab issue 写明阻塞原因与选项、贴 `状态:等你处理` 标签，并用 `task-record.py state-set` 更新「待用户事项」后再停下。",
   ].join("\n");
 }
 

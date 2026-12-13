@@ -104,7 +104,6 @@ class RetrospectTests(unittest.TestCase):
 
     def test_first_boot_sets_watermark_then_runs_on_tuesday_and_catches_up_after_sleep(self) -> None:
         calls: list[list[str]] = []
-        ntfy_sent: list[tuple[str, str]] = []
         feishu_sent: list[str] = []
         self.files.feishu_state.write_text(json.dumps({"secretary": {"chat_id": "oc_sec_1"}}))
 
@@ -128,7 +127,6 @@ class RetrospectTests(unittest.TestCase):
             run=fake_run,
             now=lambda: now_box[0],
             hwf_home=self.root,
-            send_ntfy_fn=lambda t, b: (ntfy_sent.append((t, b)) or True),
         )
 
         # 1. Monday first tick only initializes watermark, does NOT invoke droid
@@ -143,7 +141,6 @@ class RetrospectTests(unittest.TestCase):
         self.assertEqual(retro.state["last_slot"], "2026-11-24-12:00")
         self.assertEqual(len(feishu_sent), 1)
         self.assertIn("清理已退群的补读游标", feishu_sent[0])
-        self.assertEqual(len(ntfy_sent), 1)
         self.assertTrue(self.files.latest_report.exists())
 
         # HTML checks: plain language sections present, SVG has no hardcoded hex colors
@@ -183,7 +180,6 @@ class RetrospectTests(unittest.TestCase):
             run=fake_run,
             now=lambda: ts_of(2026, 11, 24, 12, 2),
             hwf_home=self.root,
-            send_ntfy_fn=lambda t, b: True,
         )
         retro.tick()
         self.assertEqual(droid_runs, 1)
@@ -340,7 +336,6 @@ class RetrospectTests(unittest.TestCase):
             run=fake_run,
             now=lambda: now,
             hwf_home=self.root,
-            send_ntfy_fn=lambda t, b: True,
         )
         res = retro.execute_review(
             since,

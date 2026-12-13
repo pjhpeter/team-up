@@ -1,0 +1,389 @@
+"""统一路径、原子读写、安全 JSON/JSONL、文件锁、缓存索引与基础工具。"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from types import ModuleType
+from typing import Any, Callable, Iterator, Optional, Sequence
+import urllib.error
+import urllib.request
+
+from . import SCRIPTS_DIR
+
+_CACHE_CLEARERS: list[Callable[[], None]] = []
+_FRAC_RE = re.compile(r"\.(\d+)")
+
+
+def register_cache_clearer(fn: Callable[[], None]) -> None:
+    if fn not in _CACHE_CLEARERS:
+        _CACHE_CLEARERS.append(fn)
+
+def clear_all_caches() -> None:
+    for fn in list(_CACHE_CLEARERS):
+        fn()
+
+def hwf_home(home: Optional[str | Path] = None) -> Path:
+    return Path(home) if home is not None else Path(os.environ.get("HWF_HOME") or (Path.home() / ".hwf"))
+
+def state_dir(state_root: Optional[str | Path] = None) -> Path:
+    return Path(state_root) if state_root is not None else Path(os.environ.get("HWF_STATE_DIR") or hwf_home() / "state")
+
+def file_stat_key(path: Path) -> Optional[tuple[int, int, int, int]]:
+    try:
+        st = path.stat()
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
+
+def clone_plain(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: clone_plain(v) for k, v in obj.items()}
+    return [clone_plain(v) for v in obj] if isinstance(obj, list) else obj
+
+
+def load_script(filename: str, *, module_name: Optional[str] = None) -> ModuleType:
+    """按规范名在 sys.modules 单实例加载 scripts/ 下脚本，消除重复 exec_module。"""
+    resolved = (SCRIPTS_DIR / filename).resolve()
+    name = module_name or f"_hwf_script_{resolved.stem.replace('-', '_')}"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, str(resolved))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"无法加载脚本模块：{resolved}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    try:
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        sys.modules.pop(name, None)
+        raise
+
+
+class StatCache:
+    """通用的 (st_dev, st_ino, st_size, st_mtime_ns) 文件指纹缓存原语。"""
+
+    def __init__(self) -> None:
+        self._store: dict[Any, tuple[tuple[int, int, int, int], Any]] = {}
+
+    def get(self, path: Path, loader: Callable[[Path], Any], *, tag: Any = "", default: Any = None) -> Any:
+        skey, key = file_stat_key(path), (tag, os.path.abspath(str(path)))
+        if skey is None:
+            self._store.pop(key, None)
+            return default
+        if (hit := self._store.get(key)) is not None and hit[0] == skey:
+            return hit[1]
+        try:
+            self._store[key] = (skey, val := loader(path))
+            return val
+        except (OSError, ValueError):
+            self._store.pop(key, None)
+            return default
+
+    def put(self, path: Path, val: Any, *, tag: Any = "") -> None:
+        key = (tag, os.path.abspath(str(path)))
+        if (skey := file_stat_key(path)) is None:
+            self._store.pop(key, None)
+        else:
+            self._store[key] = (skey, val)
+
+    def invalidate(self, path: Path, *tags: Any) -> None:
+        ap = os.path.abspath(str(path))
+        for t in (tags or ("",)):
+            self._store.pop((t, ap), None)
+
+    def clear(self) -> None:
+        self._store.clear()
+
+
+class JsonMtimeCache(StatCache):
+    def get(self, path: Path, *, default: Any = None, copy: bool = False) -> Any:  # type: ignore[override]
+        val = super().get(path, lambda p: json.loads(p.read_text(encoding="utf-8")), tag="raw", default=default)
+        return clone_plain(val) if copy else val
+
+    def get_derived(self, path: Path, builder: Callable[[Any], Any], *, default: Any = None) -> Any:
+        def _build(p: Path) -> Any:
+            if (raw := self.get(p, default=None, copy=False)) is None:
+                raise ValueError
+            return builder(raw)
+        return super().get(path, _build, tag="drv", default=default)
+
+    def set_cached(self, path: Path, data: Any) -> None:
+        super().invalidate(path, "drv")
+        self.put(path, clone_plain(data), tag="raw")
+
+    def invalidate(self, path: Path) -> None:  # type: ignore[override]
+        super().invalidate(path, "raw", "drv")
+
+
+JSON_CACHE = JsonMtimeCache()
+register_cache_clearer(JSON_CACHE.clear)
+
+
+def read_json(path: Path, default: Any = None, *, strict: bool = False) -> Any:
+    if not path.exists():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise RuntimeError(f"JSON 文件损坏无法读取：{path} ({exc})") from exc
+        return default
+
+
+def read_json_dict(path: Path, default: Optional[dict[str, Any]] = None, *, strict: bool = False) -> dict[str, Any]:
+    data = read_json(path, default=None, strict=strict)
+    if isinstance(data, dict):
+        return data
+    if strict and path.exists():
+        raise RuntimeError(f"JSON 根节点不是对象：{path}")
+    return {} if default is None else dict(default)
+
+
+def atomic_write_text(path: Path, text: str, *, fsync: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            if fsync:
+                fh.flush()
+                os.fsync(fh.fileno())
+        os.replace(tmp, str(path))
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    JSON_CACHE.invalidate(path)
+
+
+def atomic_write_json(
+    path: Path, payload: Any, *, compact: bool = False, indent: Optional[int] = 2, fsync: bool = False
+) -> None:
+    opts = {"separators": (",", ":")} if compact else {"indent": indent}
+    atomic_write_text(path, json.dumps(payload, ensure_ascii=False, **opts) + "\n", fsync=fsync)
+    JSON_CACHE.set_cached(path, payload)
+
+
+def _iter_jsonl_dicts(
+    text: str, *, skip_bad: bool = True, line_filter: Optional[Callable[[str], bool]] = None
+) -> Iterator[tuple[dict[str, Any], str]]:
+    for line in text.split("\n"):
+        if not (s := line.strip()) or (line_filter and not line_filter(s)):
+            continue
+        try:
+            if isinstance(obj := json.loads(s), dict):
+                yield obj, s
+        except ValueError:
+            if not skip_bad:
+                raise
+
+
+def read_jsonl(path: Path, *, skip_bad: bool = True) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    return [obj for obj, _ in _iter_jsonl_dicts(path.read_text(encoding="utf-8", errors="replace"), skip_bad=skip_bad)]
+
+
+def append_jsonl(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+
+@contextmanager
+def file_lock(lock_path: Path, *, nonblocking: bool = False) -> Iterator[None]:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def locked_json(
+    path: Path, *, lock_path: Optional[Path] = None, strict: bool = False, compact: bool = False
+) -> Iterator[dict[str, Any]]:
+    with file_lock(lock_path or path.with_suffix(path.suffix + ".lock")):
+        data = read_json_dict(path, strict=strict)
+        yield data
+        atomic_write_json(path, data, compact=compact)
+
+
+class JsonStateStore:
+    def __init__(self, path: Path, *, compact: bool = True, strict: bool = False) -> None:
+        self.path, self.compact, self.strict = path, compact, strict
+
+    def load(self, *, copy: bool = True) -> dict[str, Any]:
+        if self.strict:
+            return read_json_dict(self.path, strict=True)
+        raw = JSON_CACHE.get(self.path, default={}, copy=copy)
+        return raw if isinstance(raw, dict) else {}
+
+    def save(self, data: dict[str, Any], *, fsync: bool = False) -> None:
+        atomic_write_json(self.path, data, compact=self.compact, fsync=fsync)
+
+
+class BoundedListIndex:
+    def __init__(self, backing: list[Any], limit: int) -> None:
+        self.limit, self._bid, self._n, self._seen = max(int(limit), 1), -1, -1, {}
+        self.sync(backing)
+
+    def sync(self, backing: list[Any]) -> None:
+        if id(backing) != self._bid or len(backing) != self._n:
+            self._seen, self._bid, self._n = dict.fromkeys(backing), id(backing), len(backing)
+
+    def contains(self, backing: list[Any], item: Any) -> bool:
+        self.sync(backing)
+        return item in self._seen
+
+    def add(self, backing: list[Any], item: Any) -> bool:
+        self.sync(backing)
+        if item in self._seen:
+            return False
+        backing.append(item)
+        self._seen[item] = None
+        if (over := len(backing) - self.limit) > 0:
+            for old in backing[:over]:
+                self._seen.pop(old, None)
+            del backing[:over]
+        self._n = len(backing)
+        return True
+
+
+class IncrementalJsonlIndex:
+    def __init__(self) -> None:
+        self._cursors: dict[str, tuple[int, int, int]] = {}
+
+    def sync(
+        self, path: Path, on_record: Callable[[dict[str, Any], str], None],
+        *, on_reset: Optional[Callable[[], None]] = None, line_filter: Optional[Callable[[str], bool]] = None,
+    ) -> int:
+        key, skey = os.path.abspath(str(path)), file_stat_key(path)
+        if skey is None:
+            if self._cursors.pop(key, None) is not None and on_reset:
+                on_reset()
+            return 0
+        dev, ino, size, _ = skey
+        prev = self._cursors.get(key)
+        offset = prev[2] if (same := bool(prev and prev[:2] == (dev, ino) and size >= prev[2])) else 0
+        if not same and on_reset:
+            on_reset()
+        self._cursors[key] = (dev, ino, offset)
+        if offset == size:
+            return 0
+        with path.open("rb") as fh:
+            fh.seek(offset)
+            chunk = fh.read()
+        if (last_nl := chunk.rfind(b"\n")) < 0:
+            return 0
+        usable = chunk[: last_nl + 1]
+        recs = list(_iter_jsonl_dicts(usable.decode("utf-8", errors="replace"), line_filter=line_filter))
+        for obj, s in recs:
+            on_record(obj, s)
+        self._cursors[key] = (dev, ino, offset + len(usable))
+        return len(recs)
+
+    def clear(self) -> None:
+        self._cursors.clear()
+
+
+def parse_iso_ts(raw: Any) -> Optional[float]:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    if not (s := str(raw).strip()):
+        return None
+    if s[-1] in ("Z", "z"):
+        s = s[:-1] + "+00:00"
+    elif len(s) >= 5 and s[-5] in ("+", "-") and s[-4:].isdigit():
+        s = s[:-2] + ":" + s[-2:]
+    if "." in s:
+        s = _FRAC_RE.sub(lambda m: "." + m.group(1)[:6].ljust(6, "0"), s, 1)
+    try:
+        return datetime.fromisoformat(s).timestamp()
+    except ValueError:
+        return None
+
+def iso_utc(ts: Optional[float] = None) -> str:
+    return datetime.fromtimestamp(time.time() if ts is None else ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def iso_local(ts: Optional[float] = None) -> str:
+    return datetime.fromtimestamp(time.time() if ts is None else ts).astimezone().isoformat(timespec="seconds")
+
+def fmt_local(ts: Optional[float] = None, fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
+    return datetime.fromtimestamp(time.time() if ts is None else ts).strftime(fmt)
+
+def read_keychain(service: str, account: Optional[str] = None, *, timeout: int = 5) -> str:
+    cmd = ["security", "find-generic-password", "-s", service] + (["-a", account] if account else []) + ["-w"]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return res.stdout.strip() if res.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+def mask_secret(value: str, keep: int = 2) -> str:
+    if not (s := str(value or "")):
+        return ""
+    if "@" in s:
+        local, domain = s.split("@", 1)
+        return f"{local[:keep] if len(local) > keep else local[:1]}***@{domain}"
+    return "***" if len(s) <= keep * 2 else f"{s[:keep]}***{s[-keep:]}"
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+def sha256_file(path: Path) -> str:
+    return sha256_bytes(path.read_bytes())
+
+
+def append_event_log(path: Path, line: str, *, max_bytes: int = 2 << 20, keep_bytes: int = 1 << 20) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(line if line.endswith("\n") else line + "\n")
+    try:
+        if path.stat().st_size > max_bytes:
+            tail = path.read_bytes()[-keep_bytes:]
+            tail = tail[tail.find(b"\n") + 1 :] if b"\n" in tail else tail
+            atomic_write_text(path, tail.decode("utf-8", errors="replace"))
+    except OSError:
+        pass
+
+def make_logger(prefix: str = "", *, log_path: Optional[Path] = None, stream: Any = None) -> Callable[[str], None]:
+    def _log(msg: str) -> None:
+        line = f"[{fmt_local()}] {f'[{prefix}] ' if prefix else ''}{msg}"
+        print(line, file=stream or sys.stdout, flush=True)
+        if log_path is not None:
+            append_event_log(log_path, line)
+    return _log
+
+class ScriptReloader:
+    def __init__(self, paths: Sequence[Path]) -> None:
+        self._snap = {Path(p): file_stat_key(Path(p)) for p in paths}
+
+    def changed(self) -> list[Path]:
+        return [p for p, prev in self._snap.items() if file_stat_key(p) != prev]
+
+def send_ntfy(topic_or_url: str, body: str, *, title: str = "", timeout: int = 10) -> bool:
+    url = topic_or_url if topic_or_url.startswith(("http://", "https://")) else f"https://ntfy.sh/{topic_or_url}"
+    headers = {"Content-Type": "text/plain; charset=utf-8", **({"Title": title} if title else {})}
+    try:
+        req = urllib.request.Request(url, data=body.encode("utf-8"), headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return 200 <= getattr(resp, "status", 200) < 300
+    except (urllib.error.URLError, OSError, TimeoutError):
+        return False

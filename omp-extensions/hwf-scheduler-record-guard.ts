@@ -51,15 +51,98 @@ function codeEditReason(target) {
   return `调度者禁止直接修改业务代码或仓库文件（目标：${target}，含 worktree 中的 cherry-pick/合并冲突文件）。请通过 member-start.py 派给对应研发角色（如 dev）在目标 worktree 中修改、解冲突并验证；调度者仅可写 .hwf/tmp/<任务>/ 下的派活/评论草稿、/tmp/ 临时文件或 ~/.agents/memory/ 记忆文件。`;
 }
 
+const ALLOWED_RECORD_SCRIPTS = new Set(["task-record.py", "wrapup.py"]);
+const ENV_ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const PY_ARG_FLAGS = new Set(["-W", "-X", "-Q"]);
+
+function splitShellSegments(command) {
+  const segs = [];
+  let cur = "", q = "", esc = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i], prev = i > 0 ? command[i - 1] : "\n";
+    if (esc) { cur += ch; esc = false; continue; }
+    if (q) {
+      if (ch === "\\" && q === '"') { cur += ch; esc = true; continue; }
+      if (ch === q) q = "";
+      cur += ch;
+      continue;
+    }
+    if (ch === "\\") { cur += ch; esc = true; continue; }
+    if (ch === "'" || ch === '"') { q = ch; cur += ch; continue; }
+    if (ch === "#" && /[\s;|&(\n]/.test(prev)) {
+      while (i < command.length && command[i] !== "\n") i++;
+      if (cur.trim()) segs.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    if (ch === "\n" || ch === ";" || ch === "|" || (ch === "&" && command[i + 1] === "&")) {
+      if (cur.trim()) segs.push(cur.trim());
+      cur = "";
+      if ((ch === "|" && command[i + 1] === "|") || (ch === "&" && command[i + 1] === "&")) i++;
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) segs.push(cur.trim());
+  return segs;
+}
+
+function tokenizeSimple(seg) {
+  const out = [];
+  let cur = "", q = "", esc = false;
+  for (let i = 0; i < seg.length; i++) {
+    const ch = seg[i];
+    if (esc) { cur += ch; esc = false; continue; }
+    if (q) {
+      if (ch === "\\" && q === '"') { esc = true; continue; }
+      if (ch === q) { q = ""; continue; }
+      cur += ch; continue;
+    }
+    if (ch === "\\") { esc = true; continue; }
+    if (ch === "'" || ch === '"') { q = ch; continue; }
+    if (/\s/.test(ch)) { if (cur) { out.push(cur); cur = ""; } continue; }
+    cur += ch;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+function isAllowedRecordSegment(seg) {
+  if (INDEX_WRITE.test(seg) || seg.includes("$(") || seg.includes("`")) return false;
+  const toks = tokenizeSimple(seg);
+  let i = 0;
+  while (i < toks.length && ENV_ASSIGN.test(toks[i])) i++;
+  if (i >= toks.length) return false;
+  let base = path.posix.basename(toks[i]).toLowerCase();
+  if (base === "env") {
+    i++;
+    while (i < toks.length && (ENV_ASSIGN.test(toks[i]) || toks[i].startsWith("-"))) i++;
+    if (i >= toks.length) return false;
+    base = path.posix.basename(toks[i]).toLowerCase();
+  }
+  if (ALLOWED_RECORD_SCRIPTS.has(base)) return true;
+  if (!base.startsWith("python")) return false;
+  for (i++; i < toks.length; i++) {
+    const t = toks[i];
+    if (t === "-c" || t === "-m") return false;
+    if (PY_ARG_FLAGS.has(t)) { i++; continue; }
+    if (t.startsWith("-")) continue;
+    return ALLOWED_RECORD_SCRIPTS.has(path.posix.basename(t).toLowerCase());
+  }
+  return false;
+}
+
 // 返回拦截理由；不该拦返回 null。
 export function violation(toolName, input) {
   if (toolName === "bash") {
     const command = String(input?.command ?? "");
-    if (command.includes("task-record.py") || command.includes("wrapup.py")) return null;
-    if (INDEX_WRITE.test(command)) return indexReason();
-    if (ISSUE_NOTE.test(command) || (ISSUE_NOTES_API.test(command) && API_WRITE.test(command))) return noteReason();
-    if (BARE_WAIT.test(command)) return WAIT_REASON;
-    if (AGENT_PROMPT.test(command) && command.length > MAX_PROMPT_CHARS) return promptLengthReason(command.length);
+    for (const seg of splitShellSegments(command)) {
+      if (isAllowedRecordSegment(seg)) continue;
+      if (INDEX_WRITE.test(seg)) return indexReason();
+      if (ISSUE_NOTE.test(seg) || (ISSUE_NOTES_API.test(seg) && API_WRITE.test(seg))) return noteReason();
+      if (BARE_WAIT.test(seg)) return WAIT_REASON;
+      if (AGENT_PROMPT.test(seg) && seg.length > MAX_PROMPT_CHARS) return promptLengthReason(seg.length);
+    }
     return null;
   }
   if (toolName === "write" || toolName === "edit") {

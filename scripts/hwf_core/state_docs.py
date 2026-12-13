@@ -1,0 +1,361 @@
+"""核心状态文档（INDEX.md / STATE.md / progress.json / role-ledger.jsonl）唯一真相源。"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+import re
+from typing import Any, NamedTuple, Optional, Sequence
+
+from .io import IncrementalJsonlIndex, StatCache, atomic_write_text, file_lock, parse_iso_ts
+from .io import read_json_dict, register_cache_clearer
+
+NAME_PREFIX = "delivery-scheduler-"
+TERMINAL_STATUS = ("done", "delivered", "closed", "cancelled")
+INDEX_RELATIVE = Path(".hwf/tmp/INDEX.md")
+INDEX_HEADER = "# 任务索引\n\n| 任务标识 | 输入原文 | 调度者 | 状态 |\n|---|---|---|---|\n"
+TOP_OPEN, TOP_CLOSE = "<!-- hwf:top 本段只由 task-record.py 改 -->", "<!-- /hwf:top -->"
+LEGACY_AGY_TOP_OPEN, LEGACY_AGY_TOP_CLOSE = "<!-- hwf-state-top -->", "<!-- /hwf-state-top -->"
+
+CELL_SPLIT_RE = re.compile(r"(?<!\\)\|")
+TASK_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+BARE_ISSUE_TASK_RE = re.compile(r"^(?:issue-|#)?(\d+)$", re.I)
+SCHEDULER_NAME_RE = re.compile(rf"{re.escape(NAME_PREFIX)}[A-Za-z0-9_-]+")
+ISSUE_URL_RE = re.compile(r"https?://(?P<host>[^/\s]+)/(?P<project>[^\s]+?)/-/(?:issues|work_items)/(?P<iid>\d+)")
+DATE_CELL_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_UNICODE_LINE_SEPS_RE = re.compile(r"[\x0b\x0c\x1c-\x1f\x85\u2028\u2029]+")
+_FENCE_BLOCK_RE = re.compile(r"(^|\n)([ \t]*(`{3,}|~{3,})[^\n]*\n.*?\n[ \t]*\3[ \t]*(?=\n|$))", re.S)
+_TOP_OPEN_ANY_RE = re.compile(r"<!--\s*hwf:top\b[^>]*-->")
+KIND_TAG_RE = re.compile(r"<!--\s*hwf-kind:([a-z0-9_-]+)\s*-->", re.I)
+_TOP_FIELD_RE = re.compile(r"^\s*-\s*([^：:]+)[：:](.*)$")
+_LEDGER_IID_RE = re.compile(r"#(\d+)")
+
+STEP_STATUS_TO_STATE: dict[str, str] = {
+    "pending": "pending", "未开始": "pending", "待开始": "pending", "排队中": "pending", "running": "running",
+    "进行中": "running", "blocked": "blocked", "阻塞": "blocked", "待处理": "blocked", "done": "done",
+    "已完成": "done", "已交付": "done", "已合并": "done", "failed": "failed", "失败": "failed",
+    "cancelled": "cancelled", "已取消": "cancelled",
+}
+STEP_STATE_TO_LABEL: dict[str, str] = {
+    "pending": "未开始", "running": "进行中", "blocked": "阻塞", "done": "已完成", "failed": "失败", "cancelled": "已取消",
+}
+
+
+class IndexRow(NamedTuple):
+    task: str
+    scheduler: str
+    status: str
+
+    @property
+    def open(self) -> bool:
+        return not self.status.strip().lstrip("*`_~").strip().lower().startswith(TERMINAL_STATUS)
+
+
+def sanitize_cell(text: str) -> str:
+    flat = str(text or "").replace("\r", "").replace("\n", "\\n")
+    return _UNICODE_LINE_SEPS_RE.sub(" ", flat).replace("|", "\\|").strip()
+
+
+def split_pipe_row(line: str) -> list[str]:
+    if not line.startswith("|"):
+        return []
+    cols = CELL_SPLIT_RE.split(line)[1:]
+    return cols[:-1] if cols and cols[-1].strip() == "" else cols
+
+
+def extract_scheduler_names(cell: str) -> list[str]:
+    return SCHEDULER_NAME_RE.findall(cell or "")
+
+
+def parse_index_row(line: str, *, allow_legacy_5col: bool = False) -> Optional[IndexRow]:
+    if len(cols := split_pipe_row(line)) < 4:
+        return None
+    c0 = cols[0].strip().strip("`")
+    is_legacy = allow_legacy_5col and len(cols) >= 5 and bool(DATE_CELL_RE.match(c0))
+    task, sched_col, status = (
+        (cols[1].strip().strip("`"), cols[3], cols[4].strip().strip("`"))
+        if is_legacy else (c0, cols[2], cols[3].strip().strip("`"))
+    )
+    if not TASK_ID_RE.fullmatch(task):
+        return None
+    names = extract_scheduler_names(sched_col)
+    head = sched_col.split("/", 1)[0].strip().strip("`")
+    return IndexRow(task, names[0] if names else (head if head and not head.startswith("-") else ""), status)
+
+
+class IndexStore(StatCache):
+    """INDEX.md 带指纹缓存的唯一读写存储。"""
+
+    def invalidate(self, repo: str | Path) -> None:  # type: ignore[override]
+        super().invalidate(Path(repo) / INDEX_RELATIVE, False, True)
+
+    def _load(
+        self, repo: str | Path, *, allow_legacy_5col: bool = False
+    ) -> tuple[tuple[IndexRow, ...], dict[str, IndexRow]]:
+        def _parse(p: Path) -> tuple[tuple[IndexRow, ...], dict[str, IndexRow]]:
+            rows = tuple(
+                r for ln in p.read_text(encoding="utf-8").split("\n")
+                if (r := parse_index_row(ln.rstrip("\r"), allow_legacy_5col=allow_legacy_5col)) is not None
+            )
+            return rows, {r.task: r for r in rows}
+        return self.get(Path(repo) / INDEX_RELATIVE, _parse, tag=allow_legacy_5col, default=((), {}))
+
+    def read_index(self, repo: str | Path, *, allow_legacy_5col: bool = False) -> list[IndexRow]:
+        return list(self._load(repo, allow_legacy_5col=allow_legacy_5col)[0])
+
+    def latest_rows(self, repo: str | Path, *, allow_legacy_5col: bool = False) -> dict[str, IndexRow]:
+        return dict(self._load(repo, allow_legacy_5col=allow_legacy_5col)[1])
+
+    def active_rows(self, repo: str | Path, *, allow_legacy_5col: bool = False) -> list[IndexRow]:
+        return [r for r in self._load(repo, allow_legacy_5col=allow_legacy_5col)[1].values() if r.open]
+
+    def append_row(
+        self, repo: str | Path, task: str, text: str, owner_cell: str, status: str,
+        *, owner_scheduler: str = "", reject_duplicate: bool = True,
+    ) -> str:
+        path = Path(repo) / INDEX_RELATIVE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        line = f"| `{task}` | {sanitize_cell(text)} | {owner_cell} | {sanitize_cell(status)} |\n"
+        with file_lock(path.parent / "INDEX.lock"):
+            if (
+                reject_duplicate and owner_scheduler
+                and (prev := self._load(repo)[1].get(task)) and prev.scheduler == owner_scheduler
+            ):
+                raise ValueError(f"INDEX 里 {task} 已经记在你名下，改状态用 index-set")
+            if not path.exists() or path.stat().st_size == 0:
+                atomic_write_text(path, INDEX_HEADER + line)
+            else:
+                with path.open("ab+") as fh:
+                    fh.seek(-1, os.SEEK_END)
+                    fh.write((b"\n" if fh.read(1) != b"\n" else b"") + line.encode("utf-8"))
+            self.invalidate(repo)
+        return line.strip()
+
+    def update_status(
+        self, repo: str | Path, task: str, scheduler: str, status: str, *, require_owner_match: bool = True
+    ) -> None:
+        path = Path(repo) / INDEX_RELATIVE
+        with file_lock(path.parent / "INDEX.lock"):
+            if not path.exists():
+                raise LookupError(f"INDEX 不存在：{path}")
+            lines = path.read_text(encoding="utf-8").rstrip("\n").split("\n")
+            for idx in range(len(lines) - 1, -1, -1):
+                if (row := parse_index_row(lines[idx].rstrip("\r"))) and row.task == task:
+                    if require_owner_match and scheduler and row.scheduler and row.scheduler != scheduler:
+                        raise PermissionError(f"{task} 在 INDEX 中归属 {row.scheduler}，不是 {scheduler}")
+                    cols = split_pipe_row(lines[idx].rstrip("\r"))
+                    cols[3] = f" {sanitize_cell(status)} "
+                    lines[idx] = "|" + "|".join(cols) + "|"
+                    atomic_write_text(path, "\n".join(lines) + "\n")
+                    self.invalidate(repo)
+                    return
+            raise LookupError(f"INDEX 里找不到 {task} 的行")
+
+
+INDEX_STORE = IndexStore()
+register_cache_clearer(INDEX_STORE.clear)
+
+
+def state_path(repo: str | Path, task: str) -> Path:
+    return Path(repo) / ".hwf/tmp" / task / "STATE.md"
+
+def state_history_path(repo: str | Path, task: str) -> Path:
+    return Path(repo) / ".hwf/tmp" / task / "STATE-history.md"
+
+def _find_top_span(text: str, *, allow_legacy_agy_marker: bool = False) -> Optional[tuple[int, int, str, str]]:
+    if (m := _TOP_OPEN_ANY_RE.search(text)) and (end := text.find(TOP_CLOSE, m.end())) >= 0:
+        return m.start(), end, m.group(0), TOP_CLOSE
+    if allow_legacy_agy_marker and (s := text.find(LEGACY_AGY_TOP_OPEN)) >= 0:
+        if (e := text.find(LEGACY_AGY_TOP_CLOSE, s + len(LEGACY_AGY_TOP_OPEN))) >= 0:
+            return s, e, LEGACY_AGY_TOP_OPEN, LEGACY_AGY_TOP_CLOSE
+    return None
+
+def read_state_top(text: str, *, allow_legacy_agy_marker: bool = False) -> dict[str, str]:
+    if (span := _find_top_span(text, allow_legacy_agy_marker=allow_legacy_agy_marker)) is None:
+        return {}
+    return {
+        m.group(1).strip(): m.group(2).strip()
+        for line in text[span[0] + len(span[2]) : span[1]].split("\n")
+        if (m := _TOP_FIELD_RE.match(line.rstrip("\r")))
+    }
+
+
+def write_state_top(path: Path, updates: dict[str, str], *, title: str = "") -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock(path.with_name("STATE.lock")):
+        old = path.read_text(encoding="utf-8") if path.exists() else ""
+        fields = read_state_top(old)
+        fields.update((str(k).strip(), sanitize_cell(str(v)).replace("\\|", "|")) for k, v in updates.items())
+        block = "\n".join([TOP_OPEN, *(f"- {k}：{v}" for k, v in fields.items()), TOP_CLOSE])
+        if (span := _find_top_span(old)) is not None:
+            new_text = old[: span[0]] + block + old[span[1] + len(span[3]) :]
+        else:
+            new_text = f"{block}\n\n{old}" if old else (f"# {title}\n\n{block}\n" if title else f"{block}\n")
+        atomic_write_text(path, new_text)
+        return new_text
+
+
+class StateSourceCache(StatCache):
+    def get(self, path: Path) -> tuple[str, frozenset[str]]:  # type: ignore[override]
+        def _load(p: Path) -> tuple[str, frozenset[str]]:
+            text = p.read_text(encoding="utf-8", errors="replace")
+            return text, frozenset(m.group(0) for m in ISSUE_URL_RE.finditer(text))
+        return super().get(path, _load, default=("", frozenset()))
+
+
+STATE_SOURCE_CACHE = StateSourceCache()
+register_cache_clearer(STATE_SOURCE_CACHE.clear)
+
+
+def legacy_task_id_for(url: str) -> Optional[str]:
+    m = ISSUE_URL_RE.search(url or "")
+    return f"{m.group('project').strip('/').replace('/', '-')}-{m.group('iid')}" if m else None
+
+def task_id_for(url: str) -> Optional[str]:
+    if not (m := ISSUE_URL_RE.search(url or "")):
+        return None
+    proj, iid = m.group("project").strip("/"), m.group("iid")
+    enc = proj.replace("/", "--")
+    return f"{enc}-{hashlib.sha256(proj.encode()).hexdigest()[:6]}-{iid}" if "--" in proj else f"{enc}-{iid}"
+
+def task_id_candidates(url: str) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(x for x in (task_id_for(url), legacy_task_id_for(url)) if x))
+
+def normalize_step_status(raw: Any) -> str:
+    key = str(raw or "pending").strip()
+    if (state := STEP_STATUS_TO_STATE.get(key) or STEP_STATUS_TO_STATE.get(key.lower())) is None:
+        raise ValueError(f"步骤状态不支持：{raw}")
+    return state
+
+
+def normalize_step_commits(commits: Any, default_project: str = "") -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for item in commits if isinstance(commits, list) else ():
+        if isinstance(item, dict) and (sha := str(item.get("sha") or "").strip()):
+            out.append({"project": str(item.get("project") or default_project).strip(), "sha": sha})
+        elif isinstance(item, str) and (sha := item.strip()):
+            out.append({"project": default_project, "sha": sha})
+    return out
+
+
+def validate_step_dag(steps: Sequence[dict[str, Any]]) -> list[str]:
+    n, adj, errors = len(steps), {i: [] for i in range(1, len(steps) + 1)}, []
+    for idx, step in enumerate(steps, 1):
+        if not isinstance(deps := step.get("blocked_by") or [], list):
+            errors.append(f"第 {idx} 步 blocked_by 不是列表")
+            continue
+        for dep in deps:
+            if isinstance(dep, bool) or not isinstance(dep, int) or not (1 <= dep <= n) or dep == idx:
+                errors.append(f"第 {idx} 步依赖编号非法或越界：{dep!r}")
+            else:
+                adj[idx].append(dep)
+    if errors:
+        return errors
+    color: dict[int, int] = {}
+
+    def _cyc(u: int) -> bool:
+        color[u] = 1
+        hit = any(color.get(v, 0) == 1 or (color.get(v, 0) == 0 and _cyc(v)) for v in adj[u])
+        color[u] = 2
+        return hit
+
+    return ["拆单步骤依赖存在循环"] if any(color.get(u, 0) == 0 and _cyc(u) for u in adj) else []
+
+def merge_progress_steps(
+    disk_steps: Sequence[dict[str, Any]], incoming_steps: Sequence[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    by_id = {str(s["step_id"]): s for s in disk_steps if s.get("step_id")}
+    by_ch = {int(s["child"]): s for s in disk_steps if type(s.get("child")) is int}
+    merged: list[dict[str, Any]] = []
+    for idx, inc in enumerate(incoming_steps):
+        cur = dict(inc)
+        same = disk_steps[idx] if idx < len(disk_steps) and disk_steps[idx].get("title") == cur.get("title") else None
+        if prev := (by_id.get(str(cur.get("step_id") or "")) or by_ch.get(cur.get("child")) or same):
+            for f in ("child", "commits", "mr_iid"):
+                if prev.get(f) and not cur.get(f):
+                    cur[f] = prev[f]
+            if prev.get("state") == "done" and cur.get("state") != "done":
+                cur["state"], cur["status"] = "done", STEP_STATE_TO_LABEL["done"]
+        merged.append(cur)
+    return merged
+
+def parse_issue_triple(issue_url: str) -> Optional[tuple[str, str, str]]:
+    m = ISSUE_URL_RE.search(issue_url or "")
+    return (m.group("host").lower(), m.group("project").strip("/").lower(), m.group("iid")) if m else None
+
+
+class RoleLedgerIndex:
+    """role-ledger.jsonl 字节偏移增量索引（零重复扫描 + 跨仓库严格隔离）。"""
+
+    def __init__(self) -> None:
+        self._scanner = IncrementalJsonlIndex()
+        self._buckets: dict[str, tuple[dict[str, list[dict[str, Any]]], ...]] = {}
+
+    def clear(self) -> None:
+        self._scanner.clear()
+        self._buckets.clear()
+
+    def _sync(self, ledger_path: Path) -> tuple[dict[str, list[dict[str, Any]]], ...]:
+        key = os.path.abspath(str(ledger_path))
+        self._buckets.setdefault(key, ({}, {}, {}))
+
+        def _on_rec(obj: dict[str, Any], _raw: str) -> None:
+            obj.setdefault("_ts_epoch", parse_iso_ts(obj.get("ts") or obj.get("at") or obj.get("time")))
+            raw = str(obj.get("issue") or obj.get("issue_url") or "")
+            m = ISSUE_URL_RE.search(raw) or _LEDGER_IID_RE.search(raw)
+            keys = (
+                str(obj.get("task") or "").strip(), m.group(m.lastindex) if m and m.lastindex else "",
+                str(obj.get("scheduler") or "").strip(),
+            )
+            for bucket, k in zip(self._buckets[key], keys):
+                if k:
+                    bucket.setdefault(k, []).append(obj)
+
+        self._scanner.sync(ledger_path, _on_rec, on_reset=lambda: self._buckets.__setitem__(key, ({}, {}, {})))
+        return self._buckets[key]
+
+    def by_scheduler(self, ledger_path: Path, scheduler: str) -> list[dict[str, Any]]:
+        return list(self._sync(ledger_path)[2].get(scheduler, ()))
+
+    def query_task(
+        self, ledger_path: Path, *, repo: str = "", task: str = "", issue_url: str = "", iid: str = ""
+    ) -> list[dict[str, Any]]:
+        by_task, by_iid, _ = self._sync(ledger_path)
+        triple = parse_issue_triple(issue_url)
+        t_iid, t_repo = iid or (triple[2] if triple else ""), (os.path.realpath(repo) if repo else "")
+        cands = (*(by_task.get(task, ()) if task else ()), *(by_iid.get(t_iid, ()) if t_iid else ()))
+        return list({
+            id(r): r for r in cands
+            if _ledger_record_matches_scope(r, repo_real=t_repo, task=task, triple=triple)
+        }.values())
+
+
+def _ledger_record_matches_scope(
+    rec: dict[str, Any], *, repo_real: str, task: str, triple: Optional[tuple[str, str, str]]
+) -> bool:
+    rt = parse_issue_triple(str(rec.get("issue_url") or ""))
+    rec_proj = str(rec.get("project") or "").strip("/").lower()
+    rec_repo, rec_task = str(rec.get("repo") or "").strip(), str(rec.get("task") or "").strip()
+    if (rt and triple and rt != triple) or (rec_proj and triple and rec_proj != triple[1]):
+        return False
+    if rec_repo and repo_real and os.path.realpath(rec_repo) != repo_real:
+        return False
+    return not (rec_task and task and rec_task != task and not (rt and triple and rt == triple))
+
+
+ROLE_LEDGER_INDEX = RoleLedgerIndex()
+register_cache_clearer(ROLE_LEDGER_INDEX.clear)
+
+
+def strip_fences(text: str) -> str:
+    return _FENCE_BLOCK_RE.sub(r"\1", text or "")
+
+def strip_kind_tag(text: str) -> str:
+    return KIND_TAG_RE.sub("", text or "").strip()
+
+def format_kind_tag(kind: str) -> str:
+    return f"<!-- hwf-kind:{kind} -->"
+
+def read_progress_json(repo: str | Path, task: str) -> dict[str, Any]:
+    return read_json_dict(Path(repo) / ".hwf/tmp" / task / "progress.json", strict=False)

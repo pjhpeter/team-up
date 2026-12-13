@@ -53,16 +53,19 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 | --- | --- |
 | `PROTOCOL.md` | 唯一核心交付协议：入口摸底分流、六条铁律红线、四道交卷硬门槛、角色菜单与运行底座速查 |
 | `protocol/` | 两份底座手册：`communication.md`（通知模式、独立需求边界与收件箱行为）与 `worktrees.md`（worktree 生命周期与资料保全） |
-| `docs/` | 面向人阅读的完整使用与运维文档（团队模式、飞书接入与秘书、主动接活、桌面演进思路） |
+| `docs/` | 面向人阅读的完整使用与运维文档（团队模式、飞书接入与秘书、主动接活、桌面演进思路；`docs/refactor-v2/` 存放 v2 重构设计、基准与验证报告） |
 | `skills/` | 成员作业手册（`install.sh` 链接至 `~/.agents/skills/`、`~/.claude/skills/` 与 `~/.codex/skills/`）：`scoped-code-review`、`real-browser-acceptance`、`test-first-evidence`、`acceptance-test-cases` |
 | `roles.yaml` | **全部角色的团队默认配置源（入库）**：定义 11 个交付角色（`team`）与 4 个后台服务（`services`：`secretary` / `proactive` / `retrospect` / `typesafe`）。本机个人覆盖写在不入库的 `roles.local.yaml`，**全部角色与后台服务改完免重启热读生效** |
 | `herdr/` | `herdr/config.yaml` 为 `role_config.py sync` 生成的团队默认配置参考（请勿手改）；如需将角色切为 `droid`，会自动托管对应 `droid-<role>.json` |
 | `scripts/herdr_runtime.py` | Herdr Desktop（`hc` + `herdr-app`）统一运行时底座：封装终端启停、标签、状态轮询、桌面布局编排与多工具会话文件反查 |
+| `scripts/hwf_core/` | Python 3.9+ 标准库零依赖共享正交底座（`io.py`、`proc.py`、`state_docs.py`、`html_page.py`、`cli.py`）：统一收口原子读写与文件锁、子进程/Git 探测、核心状态文档读写、单文件浅色 HTML 渲染与 CLI 包装 |
 | `scripts/` | 全部核心自动化脚本（详见下节分类速查） |
 | `omp-extensions/` 与 `scripts/agy-scheduler-guard.py` | 调度者双工具硬守卫：`agy-scheduler-guard.py` 挂载至 `~/.gemini/config/hooks.json`（仅对 `delivery-scheduler-*` 生效），拦截手改 `INDEX.md`、直改业务代码/解冲突、裸发评论、裸等待、超 2500 字派活、终端弹框、内置子代理代干活与静默躺平；`omp-extensions/` 兼容 `omp` 调度者 |
 | `gitlab-inbox.config.json` / `jev-gates.json` / `proactive-rules.md` | 收件箱共用配置、Jev 五道决策关卡与红线清单（按 mtime 热加载）、GitLab 主动接活规则 |
 | `templates/project/` | `init-project.py` 写入目标业务仓库的配置与说明模板 |
-| `tests/` | 全量单元测试（868 项，CI 每次推送自动运行） |
+| `tests/` | 全量单元测试与全历史 Bug 属性测试（`tests/property/`，共 968 项，CI 每次推送自动运行） |
+| `benchmarks/` | 16 项全隔离可复现性能基准套件（`benchmarks/bench_suite.py` 与基线 `baseline.json`，含输出 SHA-256 摘要校验） |
+| `verification/` | 36 条核心隐式不变量形式化验证套件与一键回归入口（`verification/run_all.py`） |
 
 **本机私有文件（不入库）**：`state/`（运行状态与滚动日志）、`roles.local.yaml`（本机角色覆盖）、`herdr/config.local.yaml`、`gitlab-inbox.local.json`（项目路径与白名单覆盖）、`feishu-bridge.local.json`（飞书应用与用户映射）。
 
@@ -70,8 +73,9 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 
 | 类别 | 主要脚本 |
 | --- | --- |
+| 公共底座（`hwf_core/`） | `hwf_core/io.py`、`hwf_core/proc.py`、`hwf_core/state_docs.py`、`hwf_core/html_page.py`、`hwf_core/cli.py` |
 | 调度与成员编排 | `herdr_runtime.py`、`start-scheduler.py`、`find-scheduler.py`、`name-tab.py`、`reset-session.py`、`role_config.py`、`member-start.py`、`member-wait.py`、`member-settle.py`、`member-release.py`、`dev-review-loop.py`、`active_locks.py` |
-| 常驻服务与智能体 | `gitlab-inbox.py`、`gitlab_projects.py`、`feishu-bridge.py`、`secretary.py`、`proactive.py`、`retrospect.py`、`poll_backoff.py` |
+| 常驻服务与智能体 | `gitlab-inbox.py`、`gitlab_projects.py`、`feishu-bridge.py`、`secretary.py`、`task_intent.py`、`proactive.py`、`retrospect.py`、`poll_backoff.py` |
 | 门禁、记录与收尾 | `task-record.py`、`semantic-lint.py`、`jev_client.py`、`jev_gates.py`、`wait-pipeline.py`、`wrapup.py`、`clean-tmp.py`、`stop-test-services.py`、`init-project.py` |
 | 测试与证据上传 | `test-account.py`、`test-browser.py`、`test-evidence.py`、`test-record.py`、`upload-media.py`、`upload-html.py`、`upload-snippet.py` |
 
@@ -117,10 +121,13 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 
 1. 按 `AGENTS.md`「规则维护方式」修改对应条款或脚本，不追加事故流水账，同步核对 `README.md` 与 `docs/`。
 2. 调整本机个人模型/工具直接改不入库的 `~/.hwf/roles.local.yaml`（免重启热生效）；调整团队默认才改 `roles.yaml` 并跑 `python3 ~/.hwf/scripts/role_config.py sync` 将 `herdr/config.yaml` 一同提交。
-3. 提交前跑通校验与单元测试：
+3. 提交前跑通校验与测试（按需补跑性能基准与形式化不变量回归）：
    ```sh
    python3 ~/.hwf/scripts/role_config.py check
    python3 -m unittest discover -s ~/.hwf/tests -p "test_*.py"
+   # 可选：全隔离性能基准对比与形式化不变量检验（均不触碰 ~/.hwf/state）
+   python3 ~/.hwf/benchmarks/bench_suite.py --mode quick --compare ~/.hwf/benchmarks/baseline.json
+   python3 ~/.hwf/verification/run_all.py
    ```
 
 协议、`skills/`、`roles.yaml` 与 `jev-gates.json` 修改后立即热读生效（收件箱也会自动提醒在途调度者查阅协议差异）；新增 skill 需重跑一次 `sh ~/.hwf/install.sh`；常驻的 `gitlab-inbox.py` 与 `feishu-bridge.py` 会在空闲时自动热重载代码变更（改本机 JSON 配置仍需在原标签页 `Ctrl+C` 重启）。

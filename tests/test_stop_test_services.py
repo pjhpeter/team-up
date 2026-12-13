@@ -124,6 +124,44 @@ class StopTestServicesProtectionTest(unittest.TestCase):
         }
         self.assertEqual(STS.ancestors(10, table), {10, 11})
 
+    def test_process_table_real_invocation_returns_valid_dict_with_current_pid(self) -> None:
+        # 回归：防止重构后错把返回 str 的 hwf_core.proc.ps_table() 当 dict 调用 .items()
+        table = STS.process_table()
+        self.assertIsInstance(table, dict)
+        my_pid = os.getpid()
+        self.assertIn(my_pid, table)
+        ppid, comm, cmd = table[my_pid]
+        self.assertIsInstance(ppid, int)
+        self.assertIsInstance(comm, str)
+        self.assertIsInstance(cmd, str)
+        self.assertTrue(bool(cmd))
+
+    def test_hwf_core_caches_detect_same_size_and_longer_in_place_overwrites(self) -> None:
+        # 回归：覆盖 Linux coarse mtime 下同大小原地覆写（StatCache）及更长原地覆写（IncrementalJsonlIndex）
+        from hwf_core.io import IncrementalJsonlIndex, StatCache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "same_size.txt"
+            cache = StatCache()
+            p.write_text("AAAA", encoding="utf-8")
+            st = p.stat()
+            self.assertEqual(cache.get(p, lambda x: x.read_text(encoding="utf-8")), "AAAA")
+            p.write_text("BBBB", encoding="utf-8")
+            # 模拟 Linux 4ms coarse clock 同 tick 覆写（mtime_ns 与 size 均不变）
+            os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+            self.assertEqual(cache.get(p, lambda x: x.read_text(encoding="utf-8")), "BBBB")
+
+            jl = Path(tmp) / "ledger.jsonl"
+            idx = IncrementalJsonlIndex()
+            rows: list[dict] = []
+            jl.write_text('{"id":1,"role":"dev"}\n', encoding="utf-8")
+            idx.sync(jl, lambda obj, _: rows.append(obj), on_reset=rows.clear)
+            self.assertEqual([r["id"] for r in rows], [1])
+            # 原地覆写为更长文件（inode 不变且 size >= prev_offset），必须自动重置而非沿用旧记录
+            jl.write_text('{"id":2,"role":"code-review"}\n{"id":3,"role":"test"}\n', encoding="utf-8")
+            idx.sync(jl, lambda obj, _: rows.append(obj), on_reset=rows.clear)
+            self.assertEqual([r["id"] for r in rows], [2, 3])
+
 
 if __name__ == "__main__":
     unittest.main()

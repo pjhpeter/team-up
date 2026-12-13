@@ -17,11 +17,11 @@ import tempfile
 import time
 from types import ModuleType
 from typing import Any, Callable, Iterator, Optional, Sequence
-import urllib.error
-import urllib.request
+import zlib
 
 from . import SCRIPTS_DIR
 
+_RACY_NS = 50_000_000
 _CACHE_CLEARERS: list[Callable[[], None]] = []
 _FRAC_RE = re.compile(r"\.(\d+)")
 
@@ -72,21 +72,38 @@ def load_script(filename: str, *, module_name: Optional[str] = None) -> ModuleTy
         raise
 
 
+def _file_crc(path: Path) -> Optional[int]:
+    try:
+        return zlib.crc32(path.read_bytes())
+    except OSError:
+        return None
+
+
 class StatCache:
-    """通用的 (st_dev, st_ino, st_size, st_mtime_ns) 文件指纹缓存原语。"""
+    """通用的 (st_dev, st_ino, st_size, st_mtime_ns) 文件指纹缓存原语（含 racy-clean 同 tick 防护）。"""
 
     def __init__(self) -> None:
-        self._store: dict[Any, tuple[tuple[int, int, int, int], Any]] = {}
+        self._store: dict[Any, tuple[tuple[int, int, int, int], Optional[int], Any]] = {}
 
     def get(self, path: Path, loader: Callable[[Path], Any], *, tag: Any = "", default: Any = None) -> Any:
         skey, key = file_stat_key(path), (tag, os.path.abspath(str(path)))
         if skey is None:
             self._store.pop(key, None)
             return default
+        now_ns = time.time_ns()
+        racy_now = abs(now_ns - skey[3]) < _RACY_NS
         if (hit := self._store.get(key)) is not None and hit[0] == skey:
-            return hit[1]
+            if hit[1] is None and not racy_now:
+                return hit[2]
+            cur_crc = _file_crc(path)
+            if hit[1] is not None and cur_crc == hit[1]:
+                if not racy_now:
+                    self._store[key] = (skey, None, hit[2])
+                return hit[2]
         try:
-            self._store[key] = (skey, val := loader(path))
+            crc = _file_crc(path) if racy_now else None
+            val = loader(path)
+            self._store[key] = (skey, crc, val)
             return val
         except (OSError, ValueError):
             self._store.pop(key, None)
@@ -97,7 +114,8 @@ class StatCache:
         if (skey := file_stat_key(path)) is None:
             self._store.pop(key, None)
         else:
-            self._store[key] = (skey, val)
+            crc = _file_crc(path) if abs(time.time_ns() - skey[3]) < _RACY_NS else None
+            self._store[key] = (skey, crc, val)
 
     def invalidate(self, path: Path, *tags: Any) -> None:
         ap = os.path.abspath(str(path))
@@ -266,7 +284,18 @@ class BoundedListIndex:
 
 class IncrementalJsonlIndex:
     def __init__(self) -> None:
-        self._cursors: dict[str, tuple[int, int, int]] = {}
+        self._cursors: dict[str, tuple[int, int, int, int, bytes, bytes, bool]] = {}
+
+    @staticmethod
+    def _sigs(fh: Any, end_offset: int) -> tuple[bytes, bytes]:
+        if end_offset <= 0:
+            return b"", b""
+        fh.seek(0)
+        head = fh.read(min(64, end_offset))
+        tail_start = max(0, end_offset - 64)
+        fh.seek(tail_start)
+        tail = fh.read(end_offset - tail_start)
+        return head, tail
 
     def sync(
         self, path: Path, on_record: Callable[[dict[str, Any], str], None],
@@ -277,24 +306,39 @@ class IncrementalJsonlIndex:
             if self._cursors.pop(key, None) is not None and on_reset:
                 on_reset()
             return 0
-        dev, ino, size, _ = skey
+        dev, ino, size, mtime_ns = skey
         prev = self._cursors.get(key)
-        offset = prev[2] if (same := bool(prev and prev[:2] == (dev, ino) and size >= prev[2])) else 0
-        if not same and on_reset:
-            on_reset()
-        self._cursors[key] = (dev, ino, offset)
-        if offset == size:
+        racy_now = abs(time.time_ns() - mtime_ns) < _RACY_NS
+        if (
+            prev and prev[:2] == (dev, ino) and size == prev[2] and mtime_ns == prev[3]
+            and not prev[6] and not racy_now
+        ):
             return 0
+        same = bool(prev and prev[:2] == (dev, ino) and size >= prev[2])
+        offset = prev[2] if same else 0
         with path.open("rb") as fh:
+            if same and offset > 0:
+                if self._sigs(fh, offset) != (prev[4], prev[5]):
+                    same, offset = False, 0
+            if not same and on_reset:
+                on_reset()
+            if offset == size:
+                head, tail = self._sigs(fh, offset)
+                self._cursors[key] = (dev, ino, offset, mtime_ns, head, tail, racy_now)
+                return 0
             fh.seek(offset)
             chunk = fh.read()
-        if (last_nl := chunk.rfind(b"\n")) < 0:
-            return 0
-        usable = chunk[: last_nl + 1]
+            if (last_nl := chunk.rfind(b"\n")) < 0:
+                head, tail = self._sigs(fh, offset)
+                self._cursors[key] = (dev, ino, offset, mtime_ns, head, tail, racy_now)
+                return 0
+            usable = chunk[: last_nl + 1]
+            new_off = offset + len(usable)
+            head, tail = self._sigs(fh, new_off)
         recs = list(_iter_jsonl_dicts(usable.decode("utf-8", errors="replace"), line_filter=line_filter))
         for obj, s in recs:
             on_record(obj, s)
-        self._cursors[key] = (dev, ino, offset + len(usable))
+        self._cursors[key] = (dev, ino, new_off, mtime_ns, head, tail, racy_now)
         return len(recs)
 
     def clear(self) -> None:
@@ -377,13 +421,3 @@ class ScriptReloader:
 
     def changed(self) -> list[Path]:
         return [p for p, prev in self._snap.items() if file_stat_key(p) != prev]
-
-def send_ntfy(topic_or_url: str, body: str, *, title: str = "", timeout: int = 10) -> bool:
-    url = topic_or_url if topic_or_url.startswith(("http://", "https://")) else f"https://ntfy.sh/{topic_or_url}"
-    headers = {"Content-Type": "text/plain; charset=utf-8", **({"Title": title} if title else {})}
-    try:
-        req = urllib.request.Request(url, data=body.encode("utf-8"), headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return 200 <= getattr(resp, "status", 200) < 300
-    except (urllib.error.URLError, OSError, TimeoutError):
-        return False

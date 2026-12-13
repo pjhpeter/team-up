@@ -1,4 +1,8 @@
 # 每次推送跑一遍流程脚本的单元测试（只测脚本逻辑，不连 GitLab、不起 Herdr）
+variables:
+  # 历史 Bug 属性覆盖门禁需要校验完整 git 历史提交，避免默认浅克隆漏掉早期 commit。
+  GIT_DEPTH: "0"
+
 test:
   image: python:3.11-slim
   before_script:

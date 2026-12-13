@@ -6,7 +6,7 @@ from contextlib import suppress
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from hwf_core.proc import pid_alive, ps_table, run_cmd
+from hwf_core.proc import pid_alive, run_cmd
 
 AGENT_NAMES = frozenset({
     "omp", "codex", "claude", "pi", "herdr", "herdr-core", "herdr-app",
@@ -16,9 +16,18 @@ LAUNCHER_NAMES = frozenset({"node", "bun", "deno", "env", "python", "python3"})
 WRAPPER_NAMES = frozenset({"node", "bun", "pnpm", "npm", "npx", "yarn", "corepack"})
 run = lambda argv: run_cmd(argv, timeout=15).stdout
 under = lambda path, roots: any(path == r or path.startswith(r + os.sep) for r in roots)
-process_table = lambda: {
-    pid: (pp, os.path.basename(c.split()[0]) if c.split() else "", c) for pid, (pp, c) in ps_table().items()
-}
+def process_table():
+    table = {}
+    for ln in run(["ps", "-Ao", "pid=,ppid=,comm="]).splitlines():
+        parts = ln.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            table[int(parts[0])] = (int(parts[1]), os.path.basename(parts[2].strip()), "")
+    for ln in run(["ps", "-Ao", "pid=,command="]).splitlines():
+        parts = ln.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit() and (pid := int(parts[0])) in table:
+            ppid, name, _ = table[pid]
+            table[pid] = (ppid, name, parts[1])
+    return table
 
 
 def _lsof_pairs(argv):

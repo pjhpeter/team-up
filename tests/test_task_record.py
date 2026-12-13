@@ -632,6 +632,15 @@ class NoteTests(Case):
                 code, _ = self.note("delivery-done", video_delivery + "\n\n（常规全独立交付）")
                 self.assertEqual(code, TR.EXIT_OK)
 
+                # 6b) 独立 test-desktop（Electron / Computer Use 专职验收）同样受独立性硬门禁认可
+                write_ledger([
+                    {"issue": "#47", "profile": "dev", "name": "p-47-dev", "pane_id": "p1", "session": "s1"},
+                    {"issue": "#47", "profile": "code-review", "name": "p-47-cr", "pane_id": "p2", "session": "s2"},
+                    {"issue": "#47", "profile": "test-desktop", "name": "p-47-test-desktop", "pane_id": "p4", "session": "s4"},
+                ])
+                code, _ = self.note("delivery-done", video_delivery + "\n\n（桌面端独立交付）")
+                self.assertEqual(code, TR.EXIT_OK)
+
     def test_protected_tag_blocks_and_unreadable_rule_is_disclosed(self) -> None:
         will = "tag=https://git.example.com/group/proj@2.7.20"
         self.glab.protected_tags = [{"name": "*", "create_access_levels": [{"access_level": 40}]}]

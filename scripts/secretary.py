@@ -27,7 +27,7 @@ _PMARK = ("半小时巡检", "已暂停巡检", "移出巡检", "暂停巡检", 
 _ST_TX = {"working": "正在干活", "idle": "空闲", "done": "空闲", "blocked": "卡在确认界面", "unknown": "状态不明"}
 _ROLE = {
     "arch": "架构师", "arch-lite": "方案作者", "precheck": "取证", "code-review": "代码评审",
-    "test-writer": "写用例", "test": "测试", "test-herdr": "测试",
+    "test-writer": "写用例", "test": "测试", "test-desktop": "桌面测试", "test-herdr": "测试",
     "dev": "开发", "dev-fe": "前端开发", "dev-be": "后端开发",
 }
 _DEF_MDL = {"tool": "omp", "model": "jc-gpt/gpt-6-luna", "thinking": "medium", "timeout_s": 120}

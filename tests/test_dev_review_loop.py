@@ -1039,6 +1039,69 @@ class DevReviewLoopFlowTests(unittest.TestCase):
         self.assertEqual(res_escalate.exit_code, LOOP.EXIT_ESCALATE)
         self.assertEqual(res_escalate.reason, "review_requested_arch_escalation")
 
+    def test_review_prompt_injects_design_audit_hint_only_for_ui_diffs_with_script(self) -> None:
+        """含界面改动且仓库配置了 audit:design-ai 时，评审派活提示自动要求独立复跑设计门禁。"""
+        pkg = self.wt / "package.json"
+        pkg.write_text(
+            json.dumps({
+                "scripts": {
+                    "check:guard": "node scripts/guard/check-guard.mjs",
+                    "audit:design-ai": "node scripts/design-system-audit/ai-preview.mjs",
+                    "sync:design-tokens": "node scripts/design-system-audit/sync-tokens.mjs",
+                }
+            }),
+            encoding="utf-8",
+        )
+        lint_json = self.repo / ".hwf" / "tmp" / "lint.json"
+        lint_json.parent.mkdir(parents=True, exist_ok=True)
+        lint_json.write_text("{}", encoding="utf-8")
+
+        ui_prompt = LOOP._build_review_prompt_file(
+            self.repo / ".hwf" / "tmp" / "prompt-ui.md",
+            round_no=1,
+            acceptance_file=self.dispatch,
+            worktree=str(self.wt),
+            base="release-654",
+            head_sha="abc123",
+            changed_files=["src/components/Card.vue", "src/utils/a.ts"],
+            dev_report_path=None,
+            lint_json_path=lint_json,
+            lint_report={"status": "pass", "advisory": []},
+        ).read_text(encoding="utf-8")
+        self.assertIn("界面设计规范独立复核", ui_prompt)
+        self.assertIn("pnpm audit:design-ai --base release-654", ui_prompt)
+        self.assertIn("pnpm sync:design-tokens --check", ui_prompt)
+        self.assertIn("pnpm check:guard", ui_prompt)
+
+        non_ui_prompt = LOOP._build_review_prompt_file(
+            self.repo / ".hwf" / "tmp" / "prompt-non-ui.md",
+            round_no=1,
+            acceptance_file=self.dispatch,
+            worktree=str(self.wt),
+            base="release-654",
+            head_sha="abc123",
+            changed_files=["src/utils/a.ts", "tests/components/Card.test.tsx"],
+            dev_report_path=None,
+            lint_json_path=lint_json,
+            lint_report={"status": "pass", "advisory": []},
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("界面设计规范独立复核", non_ui_prompt)
+
+        pkg.write_text(json.dumps({"scripts": {"lint": "oxlint"}}), encoding="utf-8")
+        no_script_prompt = LOOP._build_review_prompt_file(
+            self.repo / ".hwf" / "tmp" / "prompt-no-script.md",
+            round_no=1,
+            acceptance_file=self.dispatch,
+            worktree=str(self.wt),
+            base="release-654",
+            head_sha="abc123",
+            changed_files=["src/components/Card.vue"],
+            dev_report_path=None,
+            lint_json_path=lint_json,
+            lint_report={"status": "pass", "advisory": []},
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("界面设计规范独立复核", no_script_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

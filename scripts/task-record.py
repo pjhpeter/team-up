@@ -33,8 +33,8 @@ TITLE_LIMIT, NOW_LIMIT, DEFAULT_MAX_SUBTASKS = 40, 80, 2
 TOP_FIELDS = ("通知模式", "当前阶段", "下一动作", "待用户事项", "最近用户通知")
 MODES = ("免打扰", "详尽")
 KINDS = ("todo", "risk", "answer", "stage", "step-done", "delivery-done", "record")
-DEV_ROLES = frozenset({"dev", "developer"})
-TEST_ROLES = frozenset({"test", "qa", "tester"})
+DEV_ROLES = frozenset({"dev", "dev-fe", "dev-be", "developer"})
+TEST_ROLES = frozenset({"test", "test-desktop", "test-herdr", "qa", "tester"})
 AREA_OPEN, AREA_CLOSE = "<!-- hwf:start 以下由交付流程维护 -->", "<!-- hwf:end -->"
 _rc, _U = (lambda p, f=0: re.compile(p, f)), r"[^\s|)\"'<>`]+"
 _RX = {

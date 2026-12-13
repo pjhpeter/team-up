@@ -38,6 +38,8 @@ _STAND_ARCH_RE = re.compile(_P + r"需要?升级架构师(?:\s*\*\*)?(?:\s*[：:
 _DEV_ESC_RE = re.compile(_P + r"需要?升级(?:调度者|架构师)(?:\s*\*\*)?(?:\s*[：:—\-](.*))?$")
 _NEG_ESC_RE = re.compile(r"(?:无需|不需要|不用|不需|未触发|不需要再)升级(?:调度者|架构师)")
 _DOTSLASH_RE, _NON_TAG_RE = re.compile(r"^(?:\./)+"), re.compile(r"[^A-Za-z0-9_.-]+")
+_UI_FILE_SUFFIXES = (".vue", ".css", ".scss", ".less", ".tsx", ".jsx")
+_UI_TEST_PATH_RE = re.compile(r"(?:\.(?:spec|test|stories)\.[a-z]+$|(?:^|/)(?:__tests__|__mocks__|tests|e2e)/)", re.I)
 
 _rt = lambda p: p.read_text(encoding="utf-8")
 active_loops_dir = lambda: state_dir() / "active-loops"
@@ -375,6 +377,46 @@ def _exec_turn(runner, role, info, pf, d, out, cfg, excl, lbl, req_md=False):
                 return (EXIT_NEED_USER if wc == 5 else EXIT_ERROR), (wm or f"等待异常({wc})"), cur, ""
 
 
+def _detect_ui_design_audit_hint(worktree, base, changed_files):
+    ui = [f for f in changed_files if f and not _UI_TEST_PATH_RE.search(f.replace("\\", "/"))
+          and f.lower().endswith(_UI_FILE_SUFFIXES)]
+    if not ui:
+        return ""
+    pkg = read_json_dict(Path(worktree) / "package.json")
+    sc = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
+    if "audit:design-ai" not in sc:
+        return ""
+    cmds = ([*(["`pnpm check:guard`"] if "check:guard" in sc else ()),
+             f"`pnpm audit:design-ai --base {base}`",
+             *(["`pnpm sync:design-tokens --check`"] if "sync:design-tokens" in sc else ())])
+    return (f"- **界面设计规范独立复核（必做）**：本轮冻结 diff 含 {len(ui)} 个界面文件，"
+            f"请对照仓库设计规范 skill 复核并独立执行 {'、'.join(cmds)}，不得仅凭开发自报结果放行。\n")
+
+
+def _build_review_prompt_file(
+    path, *, round_no, acceptance_file, worktree, base, head_sha, changed_files, dev_report_path=None,
+    lint_json_path=None, lint_report=None, prev_sha=None, prev_review=None,
+    require_test_evidence=False, arch_ruling_path=None, user_ruling_url="",
+):
+    hint = _detect_ui_design_audit_hint(worktree, base, changed_files)
+    ex = [ln for c, ln in (
+        (round_no > 1 and prev_sha and prev_review, f"- 增量：`{prev_sha}..{head_sha}`；上次：`{prev_review}`"),
+        (bool(dev_report_path and Path(dev_report_path).is_file()), f"- 开发：`{dev_report_path}`"),
+        (bool(hint), hint.rstrip("\n")),
+        (require_test_evidence, "- 核对 `test-evidence.py` 留证。"),
+        (bool(arch_ruling_path), f"- 裁定：`{arch_ruling_path}`（封闭核验硬约束：仅核对裁定项）"),
+        (not arch_ruling_path and bool(user_ruling_url), f"- 拍板：{user_ruling_url}"),
+    ) if c]
+    fmd = "\n".join(f"- `{f}`" for f in changed_files[:80])
+    return _wp(
+        path,
+        f"# 评审 r{round_no}\n- 验收：`{acceptance_file}`\n- `{worktree}` | `{base}...{head_sha}`\n"
+        + ("\n".join(ex) + "\n" if ex else "") + f"\n## 变更\n{fmd}\n\n"
+        "单行结论：`常规评审通过` 或 `常规评审需修改`\n附：`是否需要升级架构师：是/否 + 理由`"
+        + ("\n附：`是否碰到关键决定：是/否 + 依据`" if (round_no > 1 or arch_ruling_path) else ""),
+    )
+
+
 def _has_green_evidence(repo, task, worktree, sha):
     roots = dict.fromkeys((Path(repo).resolve() / ".hwf/tmp" / task, Path(worktree).resolve() / ".hwf/tmp" / task))
     return any(
@@ -514,20 +556,11 @@ def _run_body(cfg, act, stag):
                     raise RuntimeError(f"独立性硬校验失败：{rm.get('name')} 与 {st['d'].get('name')} 重合")
             st["r"], sha = rm, st["h"]
             set_st(f"评审({rno}/{eff_max}, {rm['name']})")
-            ex = [ln for c, ln in (
-                (rno > 1 and prev_sha and prev_rev, f"- 增量：`{prev_sha}..{sha}`；上次：`{prev_rev}`"),
-                (bool(st["ld"] and st["ld"].is_file()), f"- 开发：`{st['ld']}`"),
-                (cfg.require_test_evidence, "- 核对 `test-evidence.py` 留证。"),
-                (bool(arch_p), f"- 裁定：`{arch_p}`（封闭核验硬约束：仅核对裁定项）"),
-                (not arch_p and bool(user_url), f"- 拍板：{user_url}"),
-            ) if c]
-            fmd = "\n".join(f"- `{f}`" for f in st["ch"][:80])
-            rpf = _wp(
-                rd / f"prompt-review-r{rno}.md",
-                f"# 评审 r{rno}\n- 验收：`{ap}`\n- `{cfg.worktree}` | `{cfg.base}...{sha}`\n"
-                + ("\n".join(ex) + "\n" if ex else "") + f"\n## 变更\n{fmd}\n\n"
-                "单行结论：`常规评审通过` 或 `常规评审需修改`\n附：`是否需要升级架构师：是/否 + 理由`"
-                + ("\n附：`是否碰到关键决定：是/否 + 依据`" if (rno > 1 or arch_p) else ""),
+            rpf = _build_review_prompt_file(
+                rd / f"prompt-review-r{rno}.md", round_no=rno, acceptance_file=ap, worktree=cfg.worktree,
+                base=cfg.base, head_sha=sha, changed_files=st["ch"], dev_report_path=st["ld"],
+                prev_sha=prev_sha, prev_review=prev_rev, require_test_evidence=cfg.require_test_evidence,
+                arch_ruling_path=arch_p, user_ruling_url=user_url,
             )
             rout = rd / f"review-r{rno}.md"
             rdir = (f"按裁定({arch_p})封闭核验 {cfg.base}...{sha[:8]}。" if arch_p
@@ -572,7 +605,7 @@ def _run_body(cfg, act, stag):
             if rno >= eff_max:
                 return fin(EXIT_ESCALATE, "max_review_rounds_reached", f"连续打回 {st['rj']} 轮：{rout}")
             prev_sha, prev_rev = sha, rout
-            fx = _wp(rd / f"prompt-dev-fix-r{rno}.md", f"# 返修 r{rno}\n`{rout}`\n修齐提交。")
+            fx = _wp(rd / f"prompt-dev-fix-r{rno}.md", f"# 返修 r{rno}\n`{rout}`\n修齐提交（含单测与前置工程/设计门禁）。")
             if stp := dev_turn(fx, f"r{rno} 需修改，修齐提交。", rd / f"dev-fix-r{rno}.md",
                                st["d"] is not None, "dev_fix_failed", f"返修 r{rno}({{name}})", True):
                 return stp

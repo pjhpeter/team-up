@@ -506,19 +506,15 @@ class TestTestAccountProperties(unittest.TestCase):
                     self.assertNotIn(accounts[0], rem)
                     self.assertIn(accounts[1], rem)
 
-    @pbt.found_bug(
-        commits=["f083ad1", "adf862d"],
-        bug_id="FOUND-BUG-03",
-        description="test-account.claims_locked() crashes with AttributeError (instead of raising controlled RuntimeError) when test-accounts.json contains valid non-dict JSON such as [], null, or 123.",
-    )
     @pbt.bug_property(
         commits=["f083ad1", "adf862d"],
-        bug_ids=["B-TA-02"],
+        bug_ids=["B-TA-02", "FOUND-BUG-03"],
         subsystem="test-account",
         summary="Corrupted test-accounts.json must fail closed with RuntimeError (never raw AttributeError/TypeError)",
     )
     @pbt.forall(pbt.corrupted_json_bytes(), examples=50)
     def test_corrupt_test_accounts_file_fails_closed_cleanly(self, payload: bytes) -> None:
+        """Regression guard promoted from FOUND-BUG-03 (f083ad1/adf862d; fixed in refactor/v2 via strict read_json_dict)."""
         with tempfile.TemporaryDirectory(prefix="hwf-pbt-tacorrupt-") as td:
             claims_file = Path(td) / "test-accounts.json"
             claims_file.write_bytes(payload)

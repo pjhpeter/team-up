@@ -529,23 +529,23 @@ class TestProactiveAndRetrospectProperties(unittest.TestCase):
             self.assertIn("<!doctype html>", html.lower())
             self.assertNotIn("prefers-color-scheme", html.lower())
 
-    @pbt.found_bug(
-        commits=["4600b09", "2098f0a"],
-        bug_id="FOUND-BUG-08",
-        description="Global light-mode HTML invariant violated in scripts/proactive.py:1677 (REPORT_TEMPLATE) and scripts/task-record.py:3070 (brief HTML): both still embed '@media (prefers-color-scheme: dark)' while retrospect.py already removed it",
-    )
     @pbt.bug_property(
         commits=["4600b09", "2098f0a"],
-        bug_ids=["B-RET-02"],
+        bug_ids=["B-RET-02", "FOUND-BUG-08"],
         subsystem="retrospect",
-        summary="All user-facing HTML generators (retrospect, proactive, task-record) MUST use light background and NEVER embed prefers-color-scheme: dark",
+        summary="All user-facing HTML generators (retrospect, proactive, task-record, hwf_core/html_page) MUST use light background and NEVER embed prefers-color-scheme: dark",
     )
-    @pbt.forall(pbt.sampled_from(["retrospect", "proactive", "task-record"]), examples=50)
+    @pbt.forall(pbt.sampled_from(["retrospect", "proactive", "task-record", "hwf_core/html_page"]), examples=50)
     def test_all_html_generators_forbid_dark_mode_media_query(self, generator: str) -> None:
+        """Regression guard promoted from FOUND-BUG-08 (4600b09/2098f0a; fixed in refactor/v2 via unified light-mode hwf_core/html_page.py)."""
         if generator == "proactive":
-            self.assertNotIn("prefers-color-scheme", PRO.REPORT_TEMPLATE.lower())
+            src = (L.REPO_ROOT / "scripts/proactive.py").read_text(encoding="utf-8")
+            self.assertNotIn("prefers-color-scheme", src.lower())
         elif generator == "task-record":
             src = (L.REPO_ROOT / "scripts/task-record.py").read_text(encoding="utf-8")
+            self.assertNotIn("prefers-color-scheme", src.lower())
+        elif generator == "hwf_core/html_page":
+            src = (L.REPO_ROOT / "scripts/hwf_core/html_page.py").read_text(encoding="utf-8")
             self.assertNotIn("prefers-color-scheme", src.lower())
         else:
             src = (L.REPO_ROOT / "scripts/retrospect.py").read_text(encoding="utf-8")

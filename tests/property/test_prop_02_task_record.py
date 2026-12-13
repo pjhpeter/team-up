@@ -361,19 +361,15 @@ class TestSplitPlanProperties(unittest.TestCase):
             self.assertEqual(len(after["steps"]), 2)
             self.assertEqual(after["steps"][0]["state"], "running")
 
-    @pbt.found_bug(
-        commits=["8fafd32", "a7d354b"],
-        bug_id="FOUND-BUG-02",
-        description="task-record.split_plan() crashes with AttributeError when existing progress.json contains valid non-dict JSON (e.g. [], null, 123) because it catches ValueError without checking isinstance(existing, dict).",
-    )
     @pbt.bug_property(
         commits=["8fafd32", "a7d354b"],
-        bug_ids=["B-TR-06"],
+        bug_ids=["B-TR-06", "FOUND-BUG-02"],
         subsystem="task-record",
         summary="split_plan gracefully recovers from corrupted/non-dict existing progress.json",
     )
     @pbt.forall(pbt.corrupted_json_bytes(), examples=50)
     def test_split_plan_recovers_from_corrupted_progress_json(self, payload: bytes) -> None:
+        """Regression guard promoted from FOUND-BUG-02 (8fafd32/a7d354b; fixed in refactor/v2 via read_json_dict)."""
         with L.isolated_state_env(), tempfile.TemporaryDirectory(prefix="hwf-pbt-spcorrupt-") as td:
             repo = Path(td)
             task = "g-p-99"

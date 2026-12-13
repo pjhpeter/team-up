@@ -513,14 +513,9 @@ class TestInboxLifecycleAndClosedGuardsProperties(unittest.TestCase):
 
         self.assertEqual(user_items_called[0], 1 if kind == "jitter" else 0)
 
-    @pbt.found_bug(
-        commits=["b1a0e60"],
-        bug_id="FOUND-BUG-04",
-        description="gitlab-inbox._step_merged_in_gitlab() in shared mode checks `any(tok in src for tok in child_branch_tokens)` without a trailing non-digit boundary `(?!\\d)`, so child #N falsely matches unrelated merged branches like `issue-<N>0` or `release-<N>3`.",
-    )
     @pbt.bug_property(
         commits=["b1a0e60"],
-        bug_ids=["B-GI-09"],
+        bug_ids=["B-GI-09", "FOUND-BUG-04"],
         subsystem="gitlab-inbox",
         summary="Cross-project merged MR check must NEVER falsely match prefix-colliding branch numbers (e.g. child #12 vs branch issue-123)",
     )
@@ -536,6 +531,7 @@ class TestInboxLifecycleAndClosedGuardsProperties(unittest.TestCase):
         extra_digit: int,
         release_mode: str,
     ) -> None:
+        """Regression guard promoted from FOUND-BUG-04 (b1a0e60; fixed in refactor/v2 with non-digit boundary matching)."""
         parent_iid = 500
         colliding_iid = child_iid * 10 + extra_digit
         target_branch = f"release-{parent_iid}" if release_mode == "shared" else "main"

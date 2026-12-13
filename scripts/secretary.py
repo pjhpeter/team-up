@@ -119,17 +119,13 @@ class Secretary:
     is_patrol_paused = lambda self, u: canon(u) in self.state.get("patrol_paused", {})
     is_tracking = lambda self, u: canon(u) in self.state["issues"]
     auto_resume_patrol = lambda self, u, t="": bool(
-        (not t or self.should_auto_resume_text(t)) and self.resume_patrol(u)[0]
-    )
+        (not t or self.should_auto_resume_text(t)) and self.resume_patrol(u)[0])
     task_line = lambda self, u, iss: st["line"] if (st := self._task_status(u, iss)) else ""
     should_auto_resume_text = staticmethod(
-        lambda t: bool(s := _s(t)) and s.split(None, 1)[0].lower() not in _NO_RES_CMD
-    )
+        lambda t: bool(s := _s(t)) and s.split(None, 1)[0].lower() not in _NO_RES_CMD)
     pending_review_count = staticmethod(lambda ls: sum(
-        "你已回复，等调度者接着处理" not in l
-        and any(k in l for k in ("等你处理", "卡在确认界面", "已待上线，但调度者没 @你", "状态:待上线"))
-        for l in ls
-    ))
+        "你已回复，等调度者接着处理" not in l and any(k in l for k in ("等你处理", "卡在确认界面", "已待上线，但调度者没 @你", "状态:待上线"))
+        for l in ls))
     is_patrol_quiet_hours = staticmethod(lambda now: (h := time.localtime(now).tm_hour) >= 23 or h < 9)
     review_load_banner = classmethod(lambda cls, ls: (
         f"⚠️ 当前有 {p} 个需求同时等你拍板或确认上线（达到审核提醒阈值 3），建议先集中批处理完再开新任务。"
@@ -154,8 +150,7 @@ class Secretary:
             _lo_u=[], _lo_e=[], _ic=(None, set(), set(), set()), _kc=(None, {}, {}),
             _ecfg=dict(bcfg.get("secretary") or {}), intent_error=None,
             jev=getattr(bridge, "jev", None) or _mod("_JC").JevClient(
-                bcfg.get("typesafe") if "typesafe" in bcfg else None),
-        )
+                bcfg.get("typesafe") if "typesafe" in bcfg else None))
         self._merge_links()
         self._mcfg()
 
@@ -165,8 +160,7 @@ class Secretary:
 
     def _mcfg(self):
         self.cfg = _mod("_RC").resolve_service_role(
-            "secretary", overrides=self._ecfg, defaults=_DEF_MDL, hwf_home=self.home
-        )
+            "secretary", overrides=self._ecfg, defaults=_DEF_MDL, hwf_home=self.home)
         return self.cfg
 
     def _dref(self, iss):
@@ -393,8 +387,7 @@ class Secretary:
         self.state["followed"][cu] = {
             **(self.state["followed"].get(cu) or {}), "project": p, "iid": i,
             "last_active_at": int(self.bridge.now()), **({"title": t} if t else {}),
-            **({"origin_mid": origin_mid} if origin_mid else {}),
-        }
+            **({"origin_mid": origin_mid} if origin_mid else {})}
         k = self.track(cu, {"project": p, "iid": i, "title": t}, last_note=last_note)
         k.update(title=k.get("title") or t, private_thread=True)
         return k
@@ -832,17 +825,15 @@ class Secretary:
             mt = _try(lambda: (Path(str(iss.get("repo") or "")) / ".hwf/tmp" / t / "STATE.md").stat().st_mtime, 0.0) if t else 0.0
             ex = [
                 *([f"要用户处理：{'；'.join(ts['asks'])}"] if ts["asks"] else []),
-                *(["记录：" + "，".join(rec)] if rec else []),
-                *([f"Agent 发言：{_ago(now - float(iss['last_agent_at']))}"] if iss.get("last_agent_at") else []),
-                *([f"记录更新：{_ago(now - mt)}"] if mt else []),
-            ]
+                *(["调度者任务记录：" + "，".join(rec)] if rec else []),
+                *([f"Agent 最近一次在 issue 发言：{_ago(now - float(iss['last_agent_at']))}"] if iss.get("last_agent_at") else []),
+                *([f"任务记录最近更新：{_ago(now - mt)}"] if mt else [])]
             fr.append(ts["line"] + "".join(f"\n  {x}" for x in ex))
         at = float(sn.get("at") or 0)
         at_s = time.strftime("%m-%d %H:%M", time.localtime(at)) if at else "未知时间"
         return "\n\n".join([
             *([f"## 任务实时状态（秘书 {time.strftime('%H:%M', time.localtime(now))} 刚查到的事实）\n" + "\n".join(fr)] if fr else []),
-            *([f"## 其余任务（{at_s} 巡检时的快照）\n" + "\n".join(stl)] if stl else []),
-        ])
+            *([f"## 其余任务（{at_s} 巡检时的快照）\n" + "\n".join(stl)] if stl else [])])
 
     def _uspk(self, iss):
         ns = self.bridge.api(_ip(iss["project"], iss["iid"], "/notes?sort=desc&order_by=created_at&per_page=10"))
@@ -1085,8 +1076,7 @@ class Secretary:
         opts = {
             str(i): f"#{i}: {it.get('title') or ''}" + (
                 f" [{','.join(ts)}]" if (ts := [t for t in ("waiting_user", "recent_question") if it.get(t)]) else "")
-            for it in idents if type(i := it.get("iid")) is int and i > 0
-        }
+            for it in idents if type(i := it.get("iid")) is int and i > 0}
         type(li) is int and li > 0 and opts.setdefault(str(li), f"#{li}")
         if not opts:
             return None
@@ -1102,8 +1092,7 @@ class Secretary:
                     batch="2+", create="New", overview_or_help="Help", clarify="Unclear")),
                 target=jc.Choice("Task", opts),
                 mode=jc.Choice("Mode", dict(analyze="Read", deliver="Impl", debug="Fix")),
-                auth_now=jc.Noul("Authorize now?", {"true": "Yes", "false": "No"}),
-            ))
+                auth_now=jc.Noul("Authorize now?", {"true": "Yes", "false": "No"})))
             (act, _, ap), (tgt, _, tp), (mode, mc, _), auth_p = (
                 res.choice("action"), res.choice("target"), res.choice("mode"), res.noul("auth_now"))
         except jc.JevUnavailableError:

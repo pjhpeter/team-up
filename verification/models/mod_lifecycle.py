@@ -152,6 +152,17 @@ def verify_inv_task_p2() -> VerificationRecord:
 
     # Exhaustively check ALL directed graphs on N=1,2,3,4 (2^1 + 2^4 + 2^9 + 2^16 = 66,066 graphs)
     # Plus out-of-range dependency edge cases
+    dag_fn = getattr(tr, "validate_step_dag", None)
+
+    def is_valid_dag(steps: List[Dict[str, Any]]) -> bool:
+        if dag_fn is not None:
+            return len(dag_fn(steps)) == 0
+        try:
+            tr._validate_dag(steps)
+            return True
+        except tr.RecordError:
+            return False
+
     checked = 0
     for n in (1, 2, 3, 4):
         all_pairs = [(u, v) for u in range(1, n + 1) for v in range(1, n + 1)]
@@ -162,16 +173,11 @@ def verify_inv_task_p2() -> VerificationRecord:
             deps_map: Dict[int, List[int]] = {i: [] for i in range(1, n + 1)}
             for bit, (u, v) in enumerate(all_pairs):
                 if (mask >> bit) & 1:
-                    # step u depends_on v (edge v -> u in Kahn)
                     edges.append((v, u))
                     deps_map[u].append(v)
             steps = [{"index": i, "title": f"s{i}", "blocked_by": deps_map[i]} for i in range(1, n + 1)]
             expected_valid = not has_cycle_dfs(n, edges)
-            try:
-                tr._validate_dag(steps)
-                actual_valid = True
-            except tr.RecordError:
-                actual_valid = False
+            actual_valid = is_valid_dag(steps)
             assert actual_valid == expected_valid, (
                 f"DAG mismatch for n={n}, deps={deps_map}: actual={actual_valid}, expected={expected_valid}"
             )
@@ -183,19 +189,16 @@ def verify_inv_task_p2() -> VerificationRecord:
         [{"index": 1, "blocked_by": [-1]}],
         [{"index": 1, "blocked_by": ["abc"]}],
         [{"index": 1, "blocked_by": [None]}],
+        [{"index": 1, "blocked_by": [True]}],
     ]
     for steps in invalid_cases:
         checked += 1
-        try:
-            tr._validate_dag(steps)
-            raise AssertionError(f"Expected RecordError for {steps}")
-        except tr.RecordError:
-            pass
+        assert not is_valid_dag(steps), f"Expected invalid DAG for {steps}"
 
     return VerificationRecord(
         inv_id="INV-TASK-P2",
         domain=DOMAIN,
-        title="拆单依赖图 _validate_dag() 有向无环图判定可靠性与完备性",
+        title="拆单依赖图 validate_step_dag() 有向无环图判定可靠性与完备性",
         verdict="PROVED",
         severity="—",
         method="Exhaustive Graph Enumeration (N=1..4 全部 66,066 张有向图 + 越界/非法边)",
@@ -203,8 +206,8 @@ def verify_inv_task_p2() -> VerificationRecord:
         transitions_explored=checked,
         formal_spec=(
             "∀N ∈ {1..4}, ∀G=(V={1..N}, E ⊆ V×V):\n"
-            "  _validate_dag(G) succeeds  ⟺  (∀(u,v)∈E: v ∈ {1..N} ∧ u ≠ v) ∧ G is acyclic.\n"
-            "  对一般有限 N：Kahn 拓扑排序访问节点数 = N ⟺ G 无环。"
+            "  validate_step_dag(G) == []  ⟺  (∀(u,v)∈E: v ∈ {1..N} ∧ u ≠ v ∧ ¬isinstance(v, bool)) ∧ G is acyclic.\n"
+            "  对一般有限 N：三色 DFS / Kahn 拓扑排序无环判定与图无环充要等价。"
         ),
         assumptions=[
             "A1: steps 列表按 1..N 顺序对应 blocked_by 编号（字段名为 blocked_by，由 validate_split_plan 传入）",

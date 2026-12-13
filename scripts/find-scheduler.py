@@ -87,20 +87,16 @@ def _stat(p: str):
 
 def _load_idx(repo: str):
     if (skey := _stat(p := f"{repo}/.hwf/tmp/INDEX.md")) is None:
-        _IDX_C.pop(p, None)
-        return (), {}
+        return (_IDX_C.pop(p, None), (), {})[1:]
     if (hit := _IDX_C.get(p)) is not None and hit[0] == skey:
         return hit[1], hit[2]
     with open(p, "rb") as fh:
         raw = fh.read().decode("utf-8").replace("\r", "")
-    if "\\|" in raw:
-        rows, by_task = INDEX_STORE._load(repo)
-    else:
-        rows = tuple(
+    rows, by_task = INDEX_STORE._load(repo) if "\\|" in raw else (
+        r := tuple(
             IndexRow(m[1], sm[0] if (NAME_PREFIX in m[2] and (sm := SCHEDULER_NAME.search(m[2]))) else "", m[3].strip())
             for m in _ROW_RE.finditer(raw)
-        )
-        by_task = {r.task: r for r in rows}
+        ), {x.task: x for x in r})
     len(_IDX_C) >= 32 and _IDX_C.clear()
     _IDX_C[p] = (skey, rows, by_task)
     return rows, by_task
@@ -130,8 +126,7 @@ def is_same_issue_task(task, expected_task) -> bool:
 
 def open_origin_tasks(repo: str) -> frozenset[str]:
     if (skey := file_stat_key(p := Path(INBOX_STATE))) is None:
-        _ORG_C.pop(str(p), None)
-        return frozenset()
+        return (_ORG_C.pop(str(p), None), frozenset())[1]
     if (hit := _ORG_C.get(str(p))) is None or hit[0] != skey:
         raw = json.loads(p.read_bytes())
         if not isinstance(raw, dict) or not isinstance(origins := (raw.get("origins") or {}), dict):
@@ -143,8 +138,7 @@ def open_origin_tasks(repo: str) -> frozenset[str]:
                 and not (o.get("is_subtask") and str(o.get("release_mode") or "").lower() == "shared")
                 and (pi := _parse_issue(str(url)))[1]
             ):
-                b = tmp.setdefault(rp := _rp(rstr := str(rr)), set())
-                np, op = _pids(pi[0])
+                b, (np, op) = tmp.setdefault(rp := _rp(rstr := str(rr)), set()), _pids(pi[0])
                 b.update((np + pi[1], op + pi[1]))
                 rstr != rp and tmp.__setitem__(rstr, b)
         _ORG_C[str(p)] = hit = (skey, {k: frozenset(v) for k, v in tmp.items()})
@@ -205,9 +199,8 @@ def release_claim(pane: str, *, only_before=None) -> bool:
     if not pane or not claims_path().exists():
         return False
     with claims_locked() as claims:
-        if (rec := claims.get(pane)) is None or (only_before is not None and rec > only_before):
-            return False
-        return claims.pop(pane, None) is not None
+        return (False if (rec := claims.get(pane)) is None or (only_before is not None and rec > only_before)
+                else claims.pop(pane, None) is not None)
 
 
 def _state_text(repo: str, task: str) -> str:
@@ -226,12 +219,9 @@ def _state_text(repo: str, task: str) -> str:
 def _state_mentions(repo: str, row: IndexRow, url: str, proj: str, iid: str) -> bool:
     if not iid or not (text := _state_text(repo, row.task)):
         return False
-    if f"/{proj}/-/issues/{iid}" in text or f"/{proj}/-/work_items/{iid}" in text:
-        if re.search(rf"{re.escape(proj)}/-/(?:issues|work_items)/{iid}(?!\d)", text):
-            return True
-    elif url in text:
-        return True
-    return bool(row.task.startswith(_pids(proj)) and re.search(rf"(?<![\w/&])#{iid}(?!\d)", text))
+    return (bool(re.search(rf"{re.escape(proj)}/-/(?:issues|work_items)/{iid}(?!\d)", text))
+            if (f"/{proj}/-/issues/{iid}" in text or f"/{proj}/-/work_items/{iid}" in text)
+            else (url in text or bool(row.task.startswith(_pids(proj)) and re.search(rf"(?<![\w/&])#{iid}(?!\d)", text))))
 
 
 def owner_of(url: str, repo: str, agents) -> dict[str, str | None]:

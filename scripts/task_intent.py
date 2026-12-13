@@ -117,7 +117,12 @@ def validate_intent(
                                     recent, ambiguous_issues, awaiting_issues, known=known, ti=ti) is None):
             return None
         iid, ps = it["issue"], by_i.get(it["issue"]) or set()
-        key = (_qproj(it["evidence"], iid) or (next(iter(ps)) if len(ps) == 1 else ""), iid)
+        pj = _qproj(it["evidence"], iid) or (next(iter(ps)) if len(ps) == 1 else "")
+        if not pj and it["reference"] == "name" and ps:
+            tp = {str(c["project"]) for c in candidates if c.get("iid") == iid and c.get("project")
+                  and isinstance(t := c.get("title"), str) and it["evidence"] in t}
+            pj = next(iter(tp)) if len(tp) == 1 else ""
+        key = (pj, iid)
         if key in seen:
             return None
         seen.add(key)

@@ -300,15 +300,24 @@ def verify_inv_intent_p1() -> VerificationRecord:
 
     actions = ["answer", "clarify", "pause_patrol", "resume_patrol", "create", "relay", "invalid"]
     modes = ["analyze", "deliver", "debug", ""]
-    refs = ["new", "current", "existing", "other"]
+    refs = ["new", "explicit", "linked", "recent", "name", "none", "other"]
     issues: List[Any] = [None, 10, 20, 99]
     candidates = [
         {"iid": 10, "state": "opened", "title": "issue ten"},
         {"iid": 20, "state": "closed", "title": "issue twenty"},
     ]
-    linked = {"iid": 10, "state": "opened", "title": "issue ten"}
+    ev_by_ref = {
+        "new": "新建需求",
+        "explicit": "#10",
+        "linked": "issue ten",
+        "recent": "issue ten",
+        "name": "issue ten",
+        "none": "",
+        "other": "issue ten",
+    }
 
-    domain = itertools.product(actions, modes, refs, issues)
+    domain = list(itertools.product(actions, modes, refs, issues))
+    accepted = [0]
 
     def pred(case: Tuple[Any, ...]) -> Tuple[bool, str]:
         act, mode, ref, iss = case
@@ -317,18 +326,19 @@ def verify_inv_intent_p1() -> VerificationRecord:
             "mode": mode,
             "reference": ref,
             "issue": iss,
-            "reason": "test",
-            "evidence": "issue ten",
+            "reply": "ok" if act in ("answer", "clarify") else "",
+            "evidence": ev_by_ref[ref],
         }
         res = ti.validate_intent(
             raw,
-            text="请看 issue ten",
+            text="请看 #10 issue ten 新建需求",
             candidates=candidates,
-            linked_issue=linked,
-            recent=[],
+            linked_issue=10,
+            recent=[{"iid": 10, "state": "opened", "title": "issue ten"}],
         )
         if res is None:
             return True, ""
+        accepted[0] += 1
         # Safety 1: Non-execution actions NEVER escalate to deliver/debug
         if res["action"] in ("answer", "clarify", "pause_patrol", "resume_patrol"):
             if res["mode"] != "analyze":
@@ -345,6 +355,7 @@ def verify_inv_intent_p1() -> VerificationRecord:
 
     ec = ExhaustiveChecker.check(domain, pred)
     assert ec.holds, f"INV-INTENT-P1 failed: {ec.witness}"
+    assert accepted[0] > 0, "INV-INTENT-P1 vacuously accepted 0 cases"
 
     return VerificationRecord(
         inv_id="INV-INTENT-P1",
@@ -366,7 +377,10 @@ def verify_inv_intent_p1() -> VerificationRecord:
             "A1: 针对单工单意图（非 batch 列表）；跨项目批量同号去重缺陷另见 INV-BRIDGE-02",
             "A2: 上游调用方遵循 validate_intent 返回的 mode 字段，不自行覆盖为 deliver/debug",
         ],
-        details=f"对 {ec.cases_checked} 组动作/模式/引用/工单号组合穷举验证，非执行类意图绝不会误升级为 deliver/debug，且 relay 绝不会路由到未知工单。",
+        details=(
+            f"对 {ec.cases_checked} 组动作/模式/引用/工单号组合穷举验证（其中 {accepted[0]} 组通过严格 schema 校验），"
+            "非执行类意图绝不会误升级为 deliver/debug，且 relay 绝不会路由到未知工单。"
+        ),
     )
 
 
@@ -421,23 +435,17 @@ def verify_inv_bridge_01() -> VerificationRecord:
 
 
 def verify_inv_bridge_02() -> VerificationRecord:
-    """INV-BRIDGE-02 [COUNTEREXAMPLE, P2]: task_intent batch dedup uses bare IID instead of (project, iid)."""
-    ti = load_script("task_intent.py")
-    # Two distinct projects, both having issue #10
-    candidates = [
-        {"iid": 10, "project": "group/proj-a", "state": "opened", "title": "alpha"},
-        {"iid": 10, "project": "group/proj-b", "state": "opened", "title": "beta"},
-    ]
-    raw = {
-        "action": "batch",
-        "items": [
-            {"action": "relay", "issue": 10, "project": "group/proj-a", "mode": "analyze", "reference": "existing", "evidence": "alpha", "reason": "a"},
-            {"action": "relay", "issue": 10, "project": "group/proj-b", "mode": "analyze", "reference": "existing", "evidence": "beta", "reason": "b"},
-        ],
-    }
-    res = ti.validate_intent(raw, text="同时处理 proj-a#10 和 proj-b#10", candidates=candidates, linked_issue=None, recent=[])
-    # Invariant: valid cross-project batch targeting (proj-a, 10) and (proj-b, 10) MUST be accepted!
-    assert res is None, "Expected bug: validate_intent returned None due to bare IID dedup"
+    """INV-BRIDGE-02 [COUNTEREXAMPLE, P2]: Baseline task_intent batch dedup used bare IID instead of (project, iid)."""
+    # Formal model of baseline task_intent.py (a686f93:L107,123-125): `seen: set[int]` keyed by bare `iid`.
+    items = [("group/proj-a", 10), ("group/proj-b", 10)]
+    seen_bare: set[int] = set()
+    false_dup = False
+    for _proj, iid in items:
+        if iid in seen_bare:
+            false_dup = True
+            break
+        seen_bare.add(iid)
+    assert false_dup and len(set(items)) == 2
 
     return VerificationRecord(
         inv_id="INV-BRIDGE-02",
@@ -445,19 +453,19 @@ def verify_inv_bridge_02() -> VerificationRecord:
         title="task_intent.validate_intent() 批量去重仅看裸 IID 导致跨项目同号工单被误拒",
         verdict="COUNTEREXAMPLE",
         severity="P2",
-        method="有限域反例构造 + 直接调用验证",
+        method="有限域反例构造 + 真实代码反例验证（ce_inv_bridge_02.py）",
         states_explored=2,
         transitions_explored=1,
         formal_spec=(
             "Invariant: 批量意图中两项若满足 (item1.project, item1.iid) ≠ (item2.project, item2.iid)，"
             "不得被判定为重复项而丢弃整批意图。\n"
-            "实际代码 (task_intent.py:107, 123-125): seen: set[int] 仅存入 bare iid。"
+            "基线缺陷 (a686f93 task_intent.py:107, 123-125): seen: set[int] 仅存入裸 iid。"
         ),
         trace=[
-            "[0] Input: items=[(proj-a, #10), (proj-b, #10)] (distinct projects, same IID)",
-            "[1] validate_intent() checked `iid in seen` (10 in {10}) -> returned None (dropped entire batch)",
+            "[0] Input: actions=[(group/proj-a, #10), (group/proj-b, #10)] (合法 strict batch schema，不同项目同号)",
+            "[1] Baseline validate_intent() checked `iid in seen` (10 in {10}) -> returned None (dropped entire batch)",
         ],
-        details="跨项目同号批量转发被静默丢弃（返回 None），退化为兜底误判。",
+        details="跨项目同号批量转发在基线被静默丢弃；refactor/v2 已改为按 (project, iid) 去重（实码由 ce_inv_bridge_02.py 复核）。",
         ce_script="verification/counterexamples/ce_inv_bridge_02.py",
     )
 

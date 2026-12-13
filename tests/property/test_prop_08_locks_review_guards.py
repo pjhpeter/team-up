@@ -186,14 +186,9 @@ class TestActiveLocksProperties(unittest.TestCase):
             # Quoted text in conversation body MUST NOT trigger!
             self.assertIsNone(got)
 
-    @pbt.found_bug(
-        commits=["303c948", "2ce4a8c"],
-        bug_id="FOUND-BUG-06",
-        description="scripts/active_locks.py:243 calls int(meta.get('pid') or 0) without catching (TypeError, ValueError), crashing has_live_active_lock() on corrupt JSON like {'pid': 'bad'} or {'pid': []}",
-    )
     @pbt.bug_property(
         commits=["303c948", "2ce4a8c"],
-        bug_ids=["B-AL-03"],
+        bug_ids=["B-AL-03", "FOUND-BUG-06"],
         subsystem="active_locks",
         summary="has_live_active_lock must ignore any corrupted lock JSON (including non-integer pid like {'pid': 'bad'}) without raising",
     )
@@ -209,6 +204,7 @@ class TestActiveLocksProperties(unittest.TestCase):
         examples=50,
     )
     def test_corrupt_active_lock_json_never_crashes(self, payload: bytes) -> None:
+        """Regression guard promoted from FOUND-BUG-06 (303c948/2ce4a8c; fixed in refactor/v2 with safe int(pid) guard)."""
         with L.isolated_state_env() as state_dir:
             loop_dir = AL.active_loops_dir(state_dir)
             loop_dir.mkdir(parents=True, exist_ok=True)
@@ -661,14 +657,9 @@ console.log("OK:" + cases.length);
             self.assertEqual(res.returncode, 0, f"Node omp-extensions batch failed:\nstdout={res.stdout}\nstderr={res.stderr}")
             self.assertIn("OK:50", res.stdout)
 
-    @pbt.found_bug(
-        commits=["92329a9", "3803250", "4c931d9"],
-        bug_id="FOUND-BUG-07",
-        description="scripts/agy-scheduler-guard.py has TWO real production contract bugs against task-record.py: (1) parse_index_last_rows():236 calls .strip('|') before .split('|') then checks len(cells)<5, dropping ALL 4-column task-record.py INDEX.md rows; (2) TOP_OPEN:92 looks for '<!-- hwf-state-top -->' instead of real '<!-- hwf:top ... -->', so find_silent_stall() NEVER fires on real repos!",
-    )
     @pbt.bug_property(
         commits=["92329a9", "3803250", "4c931d9"],
-        bug_ids=["B-GD-04"],
+        bug_ids=["B-GD-04", "FOUND-BUG-07"],
         subsystem="agy-scheduler-guard",
         summary="Cross-module contract: agy-scheduler-guard.find_silent_stall MUST detect silent stall on real task-record.py INDEX.md (4 columns) and STATE.md (<!-- hwf:top ... -->)",
     )
@@ -682,6 +673,7 @@ console.log("OK:" + cases.length);
         iid: int,
         sched_num: int,
     ) -> None:
+        """Regression guard promoted from FOUND-BUG-07 (92329a9/3803250/4c931d9; fixed in refactor/v2 via unified hwf_core.state_docs parsing)."""
         sched = f"delivery-scheduler-{sched_num}"
         task = f"frontend-web-v1-{iid}"
         with L.isolated_state_env(), tempfile.TemporaryDirectory(prefix="hwf-pbt-agy-stall-") as td:

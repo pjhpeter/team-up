@@ -18,36 +18,43 @@ from verification.loader import isolated_env, load_script
 def reproduce() -> str:
     with isolated_env():
         ti = load_script("task_intent.py")
+        text = "分别跟进 group/proj-a#10 前端改版 和 group/proj-b#10 后端鉴权"
         candidates = [
             {"iid": 10, "project": "group/proj-a", "state": "opened", "title": "前端改版"},
             {"iid": 10, "project": "group/proj-b", "state": "opened", "title": "后端鉴权"},
         ]
         raw = {
             "action": "batch",
-            "items": [
+            "actions": [
                 {
                     "action": "relay",
                     "issue": 10,
-                    "project": "group/proj-a",
                     "mode": "analyze",
-                    "reference": "existing",
-                    "evidence": "前端改版",
-                    "reason": "a",
+                    "reply": "",
+                    "reference": "explicit",
+                    "evidence": "group/proj-a#10",
+                    "text": "group/proj-a#10 前端改版",
                 },
                 {
                     "action": "relay",
                     "issue": 10,
-                    "project": "group/proj-b",
                     "mode": "analyze",
-                    "reference": "existing",
-                    "evidence": "后端鉴权",
-                    "reason": "b",
+                    "reply": "",
+                    "reference": "explicit",
+                    "evidence": "group/proj-b#10",
+                    "text": "group/proj-b#10 后端鉴权",
                 },
             ],
         }
+        # Sanity check: each individual action satisfies strict single-intent schema
+        first_single = {k: v for k, v in raw["actions"][0].items() if k != "text"}
+        assert ti.validate_intent(
+            first_single, text=text, candidates=candidates, linked_issue=None, recent=[]
+        ) is not None, "Calibrated single-action schema unexpectedly failed"
+
         res = ti.validate_intent(
             raw,
-            text="分别跟进 group/proj-a#10 前端改版 和 group/proj-b#10 后端鉴权",
+            text=text,
             candidates=candidates,
             linked_issue=None,
             recent=[],

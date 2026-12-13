@@ -197,12 +197,15 @@ class TestHistoricalBugCoverageCompleteness(unittest.TestCase):
         missing_in_matrix = sorted(sha for sha in expected_matrix_shas if sha not in matrix_text)
         self.assertEqual(missing_in_matrix, [], f"Commits missing from bug-property-matrix.md: {missing_in_matrix}")
 
-        for rec in pbt.PROPERTY_REGISTRY:
-            if rec.found_bug:
-                m = re.search(r"FOUND-BUG-\d+", rec.found_bug_note)
-                self.assertIsNotNone(m)
-                assert m is not None
-                self.assertIn(m.group(0), matrix_text, f"{m.group(0)} missing from bug-property-matrix.md")
+        # 6. Verify all 8 historical Phase-1 residual bugs (FOUND-BUG-01..08) are promoted to hard PASS
+        #    (zero remaining XFAILs) AND remain documented in bug-property-matrix.md!
+        remaining_xfails = [r.qualname for r in pbt.PROPERTY_REGISTRY if r.found_bug]
+        self.assertEqual(remaining_xfails, [], f"Unexpected remaining @found_bug XFAILs: {remaining_xfails}")
+        promoted_ids = {bid for r in pbt.PROPERTY_REGISTRY for bid in r.bug_ids if bid.startswith("FOUND-BUG-")}
+        expected_found_ids = {f"FOUND-BUG-{i:02d}" for i in range(1, 9)}
+        self.assertEqual(promoted_ids, expected_found_ids)
+        for bid in sorted(expected_found_ids):
+            self.assertIn(bid, matrix_text, f"{bid} missing from bug-property-matrix.md")
 
 
 if __name__ == "__main__":

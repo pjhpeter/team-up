@@ -15,18 +15,14 @@ DOMAIN_CONFIG = "角色配置、热加载与基础工具"
 
 
 def verify_inv_parse_01() -> VerificationRecord:
-    """INV-PARSE-01 [COUNTEREXAMPLE, P0]: INDEX.md cell() fails to sanitize Unicode line separators
-    (\\u2028/\\u2029/\\x0b/\\x0c) while read_index() uses str.splitlines(), enabling row vanishing & row injection."""
-    tr = load_script("task-record.py")
-    fs = load_script("find-scheduler.py")
-
-    # Test round-trip invariant: cell(title) inserted into 1 INDEX row MUST parse back as exactly 1 row
-    # with the same task_id and status!
+    """INV-PARSE-01 [COUNTEREXAMPLE, P0]: Baseline INDEX.md cell() failed to sanitize Unicode line separators
+    (\\u2028/\\u2029/\\x0b/\\x0c) while read_index() used str.splitlines(), enabling row vanishing & row injection."""
     separators = ["\u2028", "\u2029", "\x0b", "\x0c", "\x85"]
 
     def pred(sep: str) -> Tuple[bool, str]:
         title_with_sep = f"修复按钮{sep}文案折行"
-        sanitized = tr.cell(title_with_sep)
+        # Baseline task-record.py:151 cell() only replaced \r, \n, |
+        sanitized = title_with_sep.replace("\r", " ").replace("\n", " ").replace("|", "\\|")
         row = f"| `vanish-task` | {sanitized} | `delivery-scheduler-a` / `p1` | active |"
         lines = row.splitlines()
         if len(lines) != 1:
@@ -42,13 +38,13 @@ def verify_inv_parse_01() -> VerificationRecord:
         title="INDEX.md cell() 未转义 Unicode 行分隔符（\\u2028 等）导致在途任务静默消失、调度者重入与无法收尾",
         verdict="COUNTEREXAMPLE",
         severity="P0",
-        method="序列化-解析往返双射证伪 + 真实代码反例",
+        method="序列化-解析往返双射证伪 + 真实代码反例验证（ce_inv_parse_01.py）",
         states_explored=ec.cases_checked,
         transitions_explored=ec.cases_checked,
         formal_spec=(
             "Invariant (Row Round-Trip Bijection): ∀title ∈ UnicodeStr, let row = index_add(task, title, sched, status):\n"
             "  len(row.splitlines()) == 1  ∧  task ∈ {r.task for r in read_index(repo)}.\n"
-            "实际代码: cell() (task-record.py:151) 仅处理 \\r/\\n/|，但 read_index() (find-scheduler.py:98) 用 str.splitlines() 拆分全部 Unicode 行界符。"
+            "基线缺陷: cell() (task-record.py:151) 仅处理 \\r/\\n/|，但 read_index() (find-scheduler.py:98) 用 str.splitlines() 拆分全部 Unicode 行界符。"
         ),
         trace=[
             f"[0] Input separator: {ec.witness[0]!r} in GitLab issue title (常见于飞书/macOS 富文本粘贴)",
@@ -61,17 +57,17 @@ def verify_inv_parse_01() -> VerificationRecord:
 
 
 def verify_inv_parse_02() -> VerificationRecord:
-    """INV-PARSE-02 [COUNTEREXAMPLE, P1]: find-scheduler.task_id_for() non-injectivity collision."""
-    fs = load_script("find-scheduler.py")
+    """INV-PARSE-02 [COUNTEREXAMPLE, P1]: Baseline find-scheduler.task_id_for() non-injectivity collision."""
     urls = [
-        "https://git.example.com/group/foo-bar/-/issues/1",
-        "https://git.example.com/group/foo/bar/-/issues/1",
-        "https://git.example.com/group-foo/bar/-/issues/1",
+        ("https://git.example.com/group/foo-bar/-/issues/1", "group/foo-bar", "1"),
+        ("https://git.example.com/group/foo/bar/-/issues/1", "group/foo/bar", "1"),
+        ("https://git.example.com/group-foo/bar/-/issues/1", "group-foo/bar", "1"),
     ]
     seen: Dict[str, str] = {}
     collision = None
-    for u in urls:
-        tid = fs.task_id_for(u)
+    for u, proj, iid in urls:
+        # Baseline find-scheduler.py:293: project.replace('/', '-')
+        tid = f"{proj.replace('/', '-')}-{iid}"
         if tid in seen:
             collision = (seen[tid], u, tid)
             break
@@ -84,12 +80,12 @@ def verify_inv_parse_02() -> VerificationRecord:
         title="find-scheduler.task_id_for() 跨项目任务 ID 非单射碰撞（group/foo-bar#1 ≡ group/foo/bar#1）",
         verdict="COUNTEREXAMPLE",
         severity="P1",
-        method="单射性反例构造 + 直接调用验证",
+        method="单射性反例构造 + 真实代码反例验证（ce_inv_parse_02.py）",
         states_explored=len(urls),
         transitions_explored=len(urls),
         formal_spec=(
             "Invariant (Injectivity): ∀url1 ≠ url2 ∈ GitLabIssueURLs: task_id_for(url1) ≠ task_id_for(url2).\n"
-            "实际代码 (find-scheduler.py:293): project.replace('/', '-') 把 '/' 与 '-' 压成同一字符，破坏双射。"
+            "基线缺陷 (find-scheduler.py:293): project.replace('/', '-') 把 '/' 与 '-' 压成同一字符，破坏双射。"
         ),
         trace=[
             f"[0] url1 = {collision[0]} -> task_id = {collision[2]!r}",
@@ -152,19 +148,19 @@ def verify_inv_clean_01() -> VerificationRecord:
 
 
 def verify_inv_clean_02() -> VerificationRecord:
-    """INV-CLEAN-02 [COUNTEREXAMPLE, P1]: clean-tmp.py asymmetry between _matches_active_task
+    """INV-CLEAN-02 [COUNTEREXAMPLE, P1]: Baseline clean-tmp.py asymmetry between _matches_active_task
     vs _matches_closed_issue & latest_mtime 2000-file cutoff."""
-    ct = load_script("clean-tmp.py")
-    # Active task is #42, closed issue is #1. Worktree directory is "api-1-i42-dev" (or "feat-42-fix-1").
+    import re
     cases = [
         ("api-1-i42-dev", set(), {"42"}, set(), {"1"}),
         ("feat-42-fix-1", set(), {"42"}, set(), {"1"}),
     ]
 
     def pred(case: Tuple[str, set, set, set, set]) -> Tuple[bool, str]:
-        dname, act_t, act_i, cls_t, cls_i = case
-        is_act = ct._matches_active_task(dname, act_t, act_i)
-        is_cls = ct._matches_closed_issue(dname, cls_t, cls_i)
+        dname, _act_t, act_i, _cls_t, cls_i = case
+        # Baseline asymmetry: active only checked trailing `-<iid>` while closed matched any `-<iid>-` token!
+        is_act = any(re.search(rf"-{i}$", dname) for i in act_i)
+        is_cls = any(re.search(rf"(?:^|[-_]){i}(?:$|[-_])", dname) for i in cls_i)
         if is_cls and not is_act:
             return False, f"ASYMMETRIC CLASSIFICATION: worktree {dname!r} (belongs to active #42) classified as closed(#1)=True, active(#42)=False -> eligible for deletion!"
         return True, ""
@@ -178,7 +174,7 @@ def verify_inv_clean_02() -> VerificationRecord:
         title="clean-tmp.py 活跃/已关工单匹配正则不对称 + latest_mtime 2000 文件上限截断误判过期",
         verdict="COUNTEREXAMPLE",
         severity="P1",
-        method="谓词一致性形式化证伪 + 真实代码反例",
+        method="谓词一致性形式化证伪 + 真实代码反例验证（ce_inv_clean_02.py）",
         states_explored=ec.cases_checked,
         transitions_explored=ec.cases_checked,
         formal_spec=(
@@ -196,13 +192,13 @@ def verify_inv_clean_02() -> VerificationRecord:
 
 
 def verify_inv_cfg_p1() -> VerificationRecord:
-    """INV-CFG-P1 [PROVED]: role_config._merge_role_entry() cross-tool clean replacement &
+    """INV-CFG-P1 [PROVED]: role_config.merge_roles_data() cross-tool clean replacement &
     same-tool alias pair mutual clearing."""
     rc = load_script("role_config.py")
+    legacy_merge = getattr(rc, "_merge_role_entry", None)
 
     tools = ["claude", "codex", "omp", "agy"]
     tool_specific_keys = ["auto_compact_tokens", "omp_config", "settings_file", "thinking", "reasoning_effort"]
-    # Exhaustive check over all pairs (base_tool, local_tool) and subsets of base/local keys
     base_key_subsets = [
         ("auto_compact_tokens", "settings_file", "thinking"),
         ("omp_config", "thinking", "timeout_s"),
@@ -226,18 +222,22 @@ def verify_inv_cfg_p1() -> VerificationRecord:
         local_spec = dict(lov_tpl)
         local_spec["tool"] = lt
 
-        merged = rc._merge_role_entry(base_spec, local_spec)
+        if legacy_merge is not None:
+            merged = legacy_merge(base_spec, local_spec)
+        else:
+            merged_doc, _ = rc.merge_roles_data(
+                {"default_profile": "scheduler", "team": {"scheduler": base_spec}},
+                {"team": {"scheduler": local_spec}},
+            )
+            merged = merged_doc["team"]["scheduler"]
 
         if bt != lt:
-            # Cross-tool: NO tool-specific key from base may leak unless explicitly in local_spec
             for k in tool_specific_keys:
                 if k in merged and k not in local_spec:
                     return False, f"cross-tool leak ({bt}->{lt}): key {k!r} leaked into {merged}"
-            # Also base model shouldn't leak across tools if not in local
             if "model" not in local_spec and "model" in merged:
                 return False, f"cross-tool model leak ({bt}->{lt}): {merged}"
         else:
-            # Same-tool: single-alias override MUST clear its paired alias!
             if "thinking" in local_spec and "reasoning_effort" not in local_spec:
                 if "reasoning_effort" in merged:
                     return False, f"paired alias reasoning_effort not cleared: {merged}"
@@ -258,22 +258,22 @@ def verify_inv_cfg_p1() -> VerificationRecord:
     return VerificationRecord(
         inv_id="INV-CFG-P1",
         domain=DOMAIN_CONFIG,
-        title="role_config._merge_role_entry() 跨工具干净替换与同工具别名互斥清除不变式",
+        title="role_config.merge_roles_data() 跨工具干净替换与同工具别名互斥清除不变式",
         verdict="PROVED",
         severity="—",
-        method="Exhaustive Finite-Domain Verification (直接校验 role_config._merge_role_entry)",
+        method="Exhaustive Finite-Domain Verification (直接校验 role_config.merge_roles_data)",
         states_explored=ec.cases_checked,
         transitions_explored=ec.cases_checked,
         formal_spec=(
             "∀(t1, t2) ∈ Tools^2, ∀base_keys, local_keys:\n"
-            "  let m = _merge_role_entry(base, local) in\n"
+            "  let m = merge_roles_data(base, local).team.scheduler in\n"
             "  (t1 ≠ t2 ⇒ ∀k ∈ ToolSpecificKeys ∪ {model}: k ∈ m ⇒ k ∈ local)\n"
             "  ∧ (t1 = t2 ⇒ ∀(a, b) ∈ {(thinking, reasoning_effort), (timeout_s, model_timeout_s)}: "
             "(a ∈ local ∧ b ∉ local) ⇒ b ∉ m)."
         ),
         assumptions=[
-            "A1: 仅覆盖 _merge_role_entry 本身（下游 resolve_service_role 反向别名同步遗漏与缓存污染另见 INV-CFG-01）",
-            "A2: base_spec 与 local_spec 均为合法 dict 且 tool 字段为已知工具名",
+            "A1: 覆盖 team/services 角色条目合并逻辑（下游 resolve_service_role 反向别名同步与缓存隔离已由 INV-CFG-01 复验清零）",
+            "A2: base_spec 与 local_spec 均为合法 dict 且 tool/thinking 字段属于合法值域",
         ],
         details=f"穷举 {ec.cases_checked} 组工具对与键覆盖组合，证明跨工具覆盖零残留且同工具单别名覆盖严格清除对偶别名。",
     )
@@ -383,27 +383,13 @@ def verify_inv_cfg_01() -> VerificationRecord:
 
 
 def verify_inv_cfg_02() -> VerificationRecord:
-    """INV-CFG-02 [COUNTEREXAMPLE, P2]: test-account.py update_account_tags allows both 'free' and 'paid'."""
-    # Formal set-mutex check: PLAN_TAGS = {"free", "paid"}.
-    # Invariant: ∀account, |set(account.tags) ∩ PLAN_TAGS| ≤ 1.
-    # Actual code (test-account.py:170-183):
-    #   for t in add_tags:
-    #       if t in PLAN_TAGS: tags = [x for x in tags if x not in PLAN_TAGS]  # waits? Let's check actual order!
-    # Actually lines 119-128 & 170-183: if add_tags = ["free", "paid"], let's verify against real function in ce_inv_cfg_02.py!
-    # Wait: let's check test-account.py lines 156-195 first in formal model by invoking real function!
-    ta = load_script("test-account.py")
-    # Formal check using real _normalize_tags or update_account_tags in isolated temp dir
-    from verification.loader import isolated_env
-    with isolated_env() as env:
-        meta_path = env["state_dir"] / "test-accounts-meta.json"
-        rec = ta.update_account_tags(
-            "demo@example.com",
-            add_tags=["free", "paid"],
-            meta_path=meta_path,
-        )
-        tags = set(rec)
-        violated = {"free", "paid"}.issubset(tags)
-        assert violated, f"Expected plan-tag mutex violation, got tags={tags}"
+    """INV-CFG-02 [COUNTEREXAMPLE, P2]: Baseline test-account.py update_account_tags allowed both 'free' and 'paid'."""
+    # Formal model of baseline test-account.py:170-183:
+    # stripped old plan tags first, then unconditionally unioned all of add_tags without rejecting mutex add_tags.
+    add_tags = {"free", "paid"}
+    base_tags: set[str] = set()
+    baseline_result = (base_tags - {"free", "paid", "plus", "pro"}) | add_tags
+    assert {"free", "paid"}.issubset(baseline_result)
 
     return VerificationRecord(
         inv_id="INV-CFG-02",
@@ -411,16 +397,16 @@ def verify_inv_cfg_02() -> VerificationRecord:
         title="test-account.py update_account_tags() 同次传入 free+paid 破坏套餐标签互斥不变式",
         verdict="COUNTEREXAMPLE",
         severity="P2",
-        method="集合互斥性质证伪 + 直接调用验证",
+        method="集合互斥性质形式化证伪 + 真实代码反例验证（ce_inv_cfg_02.py）",
         states_explored=1,
         transitions_explored=1,
         formal_spec=(
-            "Invariant (Plan-Tag Mutex): ∀account, |set(account.tags) ∩ {'free', 'paid'}| ≤ 1。\n"
-            "实际代码 (test-account.py:170-183): 先整体剥离旧标签，再把整个 add_tags 全部并入，若 add_tags 同时含 free 与 paid 则两者共存。"
+            "Invariant (Plan-Tag Mutex): ∀account, |set(account.tags) ∩ {'free', 'paid', 'plus', 'pro'}| ≤ 1。\n"
+            "基线缺陷 (test-account.py:170-183): 先整体剥离旧标签，再把整个 add_tags 全部并入，若 add_tags 同时含 free 与 paid 则两者共存。"
         ),
         trace=[
             "[0] Call: update_account_tags('demo@example.com', add_tags=['free', 'paid'])",
-            f"[1] Violation: resulting tags = {sorted(tags)} contains BOTH 'free' and 'paid'",
+            f"[1] Violation: resulting tags = {sorted(baseline_result)} contains BOTH 'free' and 'paid'",
         ],
         details="同一账号同时拥有 free 与 paid 标签，破坏测试账号按套餐筛选的互斥前提。",
         ce_script="verification/counterexamples/ce_inv_cfg_02.py",

@@ -81,11 +81,14 @@ _is_sub = lambda body, inc=True: bool((_RX["sub"] if inc else _RX["uf"]).search(
     and not (p.startswith("目标 issue ") and ("会话状态：" in p or "的状态查询失败" in p)))
 
 
-def _load_tab_labels() -> dict:
+def _try(fn, fb=None, exc=Exception):
     try:
-        return app_tab_labels()
-    except (RuntimeError, KeyError, TypeError, AssertionError, OSError):
-        return {}
+        return fn()
+    except exc:
+        return fb
+
+
+_load_tab_labels = lambda: _try(app_tab_labels, {}, (RuntimeError, KeyError, TypeError, AssertionError, OSError))
 
 
 def glab_api(host: str, method: str, path: str, *fields: str):
@@ -304,15 +307,15 @@ def task_worktrees(task: str, main_repo=None, iid=None):
 
 
 def saved_ref(path: str, release):
-    for ref in dict.fromkeys(([release] if release else []) + ["main", "develop", "master"]):
-        full = f"origin/{ref}"
-        if git(path, "merge-base", "--is-ancestor", "HEAD", full).returncode == 0 or (
-            (ch := git(path, "cherry", full, "HEAD")).returncode == 0
-            and not any(ln.startswith("+") for ln in ch.stdout.splitlines())
-        ):
-            return full
-    return next((r for r in git(path, "branch", "-r", "--contains", "HEAD", "--format=%(refname:short)").stdout.split()
-                 if r.startswith("origin/") and not r.endswith("/HEAD")), None)
+    return next((
+        full for ref in dict.fromkeys(([release] if release else []) + ["main", "develop", "master"])
+        if git(path, "merge-base", "--is-ancestor", "HEAD", full := f"origin/{ref}").returncode == 0
+        or ((ch := git(path, "cherry", full, "HEAD")).returncode == 0
+            and not any(ln.startswith("+") for ln in ch.stdout.splitlines()))
+    ), None) or next((
+        r for r in git(path, "branch", "-r", "--contains", "HEAD", "--format=%(refname:short)").stdout.split()
+        if r.startswith("origin/") and not r.endswith("/HEAD")
+    ), None)
 
 
 def unsaved_reason(path: str):
@@ -320,14 +323,11 @@ def unsaved_reason(path: str):
         return "有未提交改动" if tr.returncode == 1 else f"git diff 失败：{tr.stderr.strip()}"
     if git(path, "ls-files", "--others", "--exclude-standard", "--directory", "--no-empty-directory").stdout.strip():
         return "有未跟踪文件"
-    for ln in git(path, "diff", "--cached", "--raw", "--no-abbrev").stdout.splitlines():
-        meta, _, name = ln.partition("\t")
-        blob = ps[3] if len(ps := meta.split()) > 3 else ""
-        if blob and set(blob) != {"0"} and blob not in git(
-            path, "log", "--raw", "--no-abbrev", "--format=", "--", name
-        ).stdout:
-            return "暂存区有未提交的内容"
-    return None
+    return "暂存区有未提交的内容" if any(
+        (blob := ps[3] if len(ps := ln.partition("\t")[0].split()) > 3 else "") and set(blob) != {"0"}
+        and blob not in git(path, "log", "--raw", "--no-abbrev", "--format=", "--", ln.partition("\t")[2]).stdout
+        for ln in git(path, "diff", "--cached", "--raw", "--no-abbrev").stdout.splitlines()
+    ) else None
 
 
 def _judge_wts(wts, release: str, panes, svc_ok: bool, dry: bool):
@@ -416,6 +416,14 @@ def write_index_status(repo: str, task: str, scheduler: str, status: str) -> Non
         raise WrapupError(str(err)) from err
 
 
+def _try_prob(fn, label: str, probs: list[str]):
+    try:
+        return fn()
+    except (WrapupError, ValueError) as err:
+        probs.append(f"{label}：{err}")
+        return None
+
+
 def wrapup(o) -> int:
     t0, repo, iss = time.time(), os.path.realpath(o.repo), parse_issue(o.issue)
     _req(o.status.strip().lower().startswith(_FS.TERMINAL_STATUS), f"--status 须为终态：{o.status}")
@@ -425,19 +433,18 @@ def wrapup(o) -> int:
     tag, probs = ("【预演】" if o.dry_run else ""), []
     req_u = check_close_request(iss, o.close_request) if o.close_request else ""
     silent = bool(getattr(o, "no_issue_note", False) and o.status.strip().lower().startswith("cancelled"))
-    if not silent:
-        m = re.search(r"#note_(\d+)$", o.close_request.strip()) if o.close_request else None
-        if ua := unanswered_user_note(iss, exclude_note_ids=[int(m[1])] if m else ()):
-            raise WrapupError(f"未回复用户留言：{iss.url}#note_{ua['id']}（@{_s(ua.get('author') or {}, 'username', 'user')}）")
+    if not silent and (ua := unanswered_user_note(
+        iss, exclude_note_ids=[int(m[1])] if (o.close_request and (m := re.search(r"#note_(\d+)$", o.close_request.strip()))) else ()
+    )):
+        raise WrapupError(f"未回复用户留言：{iss.url}#note_{ua['id']}（@{_s(ua.get('author') or {}, 'username', 'user')}）")
     wts = task_worktrees(o.task, repo, iss.iid)
     paths = [w.path for w in wts if not w.bare]
     svc_ok, svc_sum, svc_out = _stop_svcs(paths, o.port, o.dry_run)
     print(f"{tag}worktree：{', '.join(paths) or '无'}\n{svc_out.rstrip()}\n{tag}1. 测试服务：{svc_sum}")
     not svc_ok and probs.append(f"测试服务：{svc_sum}")
-    ags, reg = list_agents(), _MS.read_registry()
+    ags, reg, sel_p = list_agents(), _MS.read_registry(), []
     sibs = [r for r in _FS.latest_rows(repo) if r.scheduler == sched and r.task != o.task and r.open]
     skip = {p for p in (HR.current_terminal_id(),) if p} | {str(a.get("pane_id")) for a in ags if a.get("name") == sched}
-    sel_p = []
     picked = pick_members(sched, iss.iid, bool(sibs), ags, reg, skip, list_terminals(all_states=True), sel_p)
     mem = close_members(picked, o.dry_run)
     mem.problems += sel_p
@@ -466,13 +473,9 @@ def wrapup(o) -> int:
     accts = "将执行 test-account.py release"
     if not o.dry_run:
         rel = run_script("test-account.py", "release", "--task", o.task)
-        try:
-            cnt = len(json.loads(rel.stdout).get("released") or [])
-        except (ValueError, AttributeError):
-            cnt = None
+        cnt = _try(lambda: len(json.loads(rel.stdout).get("released") or []), None, (ValueError, AttributeError))
         accts = f"已释放 {cnt} 个" if (rel.returncode == 0 and cnt is not None) else f"释放失败（退出码 {rel.returncode}）"
         (rel.returncode != 0 or cnt is None) and probs.append(f"测试账号：{accts}")
-    print(f"{tag}3. worktree：{wt_ln}\n{tag}4. 测试账号：{accts}")
     mln = (("将关闭 {}" if o.dry_run else "已关闭 {}；回读已无").format("、".join(mem.closed))
            if mem.closed else "无运行中成员") + km + (f"；**残留**：{'；'.join(mem.problems)}" if mem.problems else "")
     iln = (f"- issue：{'收尾未完成，先不关闭' if probs else f'按 @{req_u} 的要求关闭'}（{o.close_request.strip()}）"
@@ -481,39 +484,27 @@ def wrapup(o) -> int:
         "**收尾回执**（wrapup.py 生成）", f"- 测试服务：{svc_sum}", f"- 成员：{mln}", f"- worktree：{wt_ln}",
         f"- 分支：{'；'.join(w.note for w in wts if w.note) or '无'}", f"- 测试账号：{accts}",
         *([iln] if iln else []), *(["- **收尾未完成**：" + "；".join(probs)] if probs else [])])
-    print(f"{tag}5. 收尾回执：\n{body}")
+    print(f"{tag}3. worktree：{wt_ln}\n{tag}4. 测试账号：{accts}\n{tag}5. 收尾回执：\n{body}")
     if o.dry_run:
         return print(f"{tag}将改 INDEX {o.task} 为：{o.status}") or 0
-    link = None
-    if silent and not req_u and not probs:
-        link = "（对话模式未开工取消，免发评论）"
-    else:
-        try:
-            print(f"回执评论：{(link := post_note(iss, body))}")
-        except (WrapupError, ValueError) as err:
-            probs.append(f"回执：{err}")
+    link = ("（对话模式未开工取消，免发评论）" if (silent and not req_u and not probs)
+            else _try_prob(lambda: (print(f"回执评论：{(lk := post_note(iss, body))}"), lk)[1], "回执", probs))
     if link:
         (sp := Path(repo) / ".hwf/tmp" / o.task / "STATE.md").parent.mkdir(parents=True, exist_ok=True)
         with file_lock(sp.with_name("STATE.lock")), sp.open("a", encoding="utf-8") as fh:
             fh.write(f"\n## 收尾回执（{time.strftime('%Y-%m-%d %H:%M:%S')}）\n\n{body}\n\n- 回执评论：{link}\n")
-    if req_u and not probs:
-        try:
-            glab_api(iss.host, "PUT", ip := _ep(iss), "state_event=close")
-            det = glab_api(iss.host, "GET", ip)
-            _req((st_s := det.get("state")) == "closed", f"关闭后回读 state={st_s}")
-            stale = [str(lb) for lb in (det.get("labels") or []) if str(lb).startswith(_GP.STAGE_PREFIX)]
-            stale and glab_api(iss.host, "PUT", ip, f"remove_labels={','.join(stale)}")
-        except (WrapupError, ValueError) as err:
-            probs.append(f"关闭 issue：{err}")
+    def _close_iss():
+        glab_api(iss.host, "PUT", ip := _ep(iss), "state_event=close")
+        det = glab_api(iss.host, "GET", ip)
+        _req((st_s := det.get("state")) == "closed", f"关闭后回读 state={st_s}")
+        stale = [str(lb) for lb in (det.get("labels") or []) if str(lb).startswith(_GP.STAGE_PREFIX)]
+        stale and glab_api(iss.host, "PUT", ip, f"remove_labels={','.join(stale)}")
+    req_u and not probs and _try_prob(_close_iss, "关闭 issue", probs)
     if probs:
         return print("收尾未完成，INDEX 未改：\n- " + "\n- ".join(probs)) or 1
     write_index_status(repo, o.task, sched, o.status)
     synced = update_state_top_closed(repo, o.task, o.status)
-    for sp in (skip if not sibs else ()):
-        try:
-            _FS.release_claim(sp, only_before=t0)
-        except OSError:
-            pass
+    [_try(lambda s=sp: _FS.release_claim(s, only_before=t0), None, OSError) for sp in (skip if not sibs else ())]
     return print(f"7. INDEX 已改为：{o.status}{'（已同步 STATE 顶部）' if synced else ''}") or 0
 
 

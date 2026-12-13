@@ -56,21 +56,18 @@ def _allowed_cmd(toks, joined: str) -> bool:
     if (b := os.path.basename(t).lower()) in _T["allow"] or not b.startswith("python"):
         return b in _T["allow"]
     for x in it:
-        if x in ("-c", "-m"):
-            return False
         if x in ("-W", "-X", "-Q"):
             next(it, None)
-        elif not x.startswith("-"):
-            return os.path.basename(x).lower() in _T["allow"]
+        elif x in ("-c", "-m") or not x.startswith("-"):
+            return x not in ("-c", "-m") and os.path.basename(x).lower() in _T["allow"]
     return False
 
 
 def pre_tool_violation(tool_name: str, args):
     lo = (name := (tool_name or "").strip()).lower()
-    if lo in _T["ask"]:
-        return "禁交互提问框；用 task-record.py note --kind todo。"
-    if lo in _T["sub"]:
-        return f"禁内置子代理 `{name}`；用 member-start.py。"
+    if lo in _T["ask"] or lo in _T["sub"]:
+        return ("禁交互提问框；用 task-record.py note --kind todo。"
+                if lo in _T["ask"] else f"禁内置子代理 `{name}`；用 member-start.py。")
     if lo in _T["sh"]:
         cmd = next((v for k in ("CommandLine", "commandLine", "command", "cmd")
                     if isinstance(v := args.get(k), str) and v), "")
@@ -94,14 +91,12 @@ def pre_tool_violation(tool_name: str, args):
         bs = tuple(np(b).rstrip("/") + "/" for b in (
             "/tmp", "/private/tmp", "/var/folders", "/private/var/folders",
             tmp, os.path.realpath(tmp), mem, os.path.realpath(mem)))
-        for k, val in args.items():
-            if str(k).lower() in _T["pk"] and isinstance(val, str) and (raw := val.strip()):
-                s = raw.strip("\"'")
-                nm = np(os.path.expanduser(s) if s.startswith("~/") else s)
-                if _RX["idx_f"].search(nm):
-                    return _M_IDX
-                if nm and not _RX["tmp"].search(nm) and not nm.startswith(bs):
-                    return f"禁止直接修改业务代码（{raw}），用 member-start.py。"
+        return next((
+            _M_IDX if _RX["idx_f"].search(nm) else f"禁止直接修改业务代码（{raw}），用 member-start.py。"
+            for k, val in args.items()
+            if str(k).lower() in _T["pk"] and isinstance(val, str) and (raw := val.strip())
+            and (nm := np(os.path.expanduser(s) if (s := raw.strip("\"'")).startswith("~/") else s))
+            and (_RX["idx_f"].search(nm) or (not _RX["tmp"].search(nm) and not nm.startswith(bs)))), None)
     return None
 
 
@@ -118,18 +113,20 @@ def parse_state_top(text: str) -> dict[str, str]:
     return read_state_top(text or "", allow_legacy_agy_marker=True)
 
 
-find_unwatched_members = lambda idle, agents, pane, reg, sched: [
-    {"name": _s(ag, "name") or p, "status": st} for ag in (agents or () if idle else ())
-    if ag and (p := _s(ag, "pane_id")) != pane and (st := _s(ag, "agent_status")) in ("working", "blocked")
-    and isinstance(e := reg.get(p), dict) and (not sched or e.get("scheduler") == sched)]
+find_unwatched_members = lambda fully_idle, agents, self_pane, registry, self_scheduler: [
+    {"name": _s(ag, "name") or p, "status": st} for ag in (agents or () if fully_idle else ())
+    if ag and (p := _s(ag, "pane_id")) != self_pane and (st := _s(ag, "agent_status")) in ("working", "blocked")
+    and isinstance(e := registry.get(p), dict) and (not self_scheduler or e.get("scheduler") == self_scheduler)]
 
 
-def find_silent_stall(idle, agents, pane, reg, sched, repo_dir, read_file=_read):
-    if not (idle and sched and repo_dir) or find_unwatched_members(True, agents, pane, reg, sched):
+def find_silent_stall(fully_idle, agents, self_pane, registry, self_scheduler, repo_dir, read_file=_read):
+    if not (fully_idle and self_scheduler and repo_dir) or find_unwatched_members(
+        True, agents, self_pane, registry, self_scheduler
+    ):
         return None
     st, rd = None, Path(repo_dir) / ".hwf/tmp"
     for r in parse_index_last_rows(read_file(rd / "INDEX.md")):
-        if r["scheduler"] == sched and r["status"].strip().lower().startswith(("in-progress", "active")):
+        if r["scheduler"] == self_scheduler and r["status"].strip().lower().startswith(("in-progress", "active")):
             if top := parse_state_top(read_file(rd / r["task"] / "STATE.md")):
                 td = (top.get("待用户事项") or "").strip()
                 if (td and not NO_USER_TODO_RE.match(td)) or WAITING_STAGE_RE.search(top.get("当前阶段") or ""):
@@ -144,8 +141,8 @@ def evaluate_stop(pl, *, agents, self_pane, self_scheduler, registry, repo_dir, 
     idle = pl.get("fullyIdle") is not False
     if unw := find_unwatched_members(idle, agents, self_pane, registry, self_scheduler):
         its = "、".join(f"{u['name']}（{u['status']}）" for u in unw)
-        return (f"[hwf] 成员在跑：{its}，挂 member-wait.py。",
-                "unwatched:" + ",".join(sorted(f"{u['name']}:{u['status']}" for u in unw)))
+        return f"[hwf] 成员在跑：{its}，挂 member-wait.py。", "unwatched:" + ",".join(
+            sorted(f"{u['name']}:{u['status']}" for u in unw))
     if st := find_silent_stall(idle, agents, self_pane, registry, self_scheduler, repo_dir, read_file=read_file):
         return f"[hwf] `{st['task']}` 静默停止（{st.get('stage') or '未写明'}）。", f"stall:{st['task']}"
     return None, ""
@@ -156,33 +153,31 @@ def install_hooks(hooks_file=None, *, script_path=None) -> Path:
     tgt, s = hooks_file or (Path.home() / ".gemini/config/hooks.json"), str(script_path or Path(__file__).resolve())
     mat = "|".join(sorted(_T["ask"] | _T["sub"] | {"run_command"} | (_T["ed"] - {"write", "edit"})))
     mk = lambda sub: {"type": "command", "command": f"python3 '{s}' {sub}", "timeout": 10}
-    d = read_json_dict(tgt, strict=False)
-    d["hwf-scheduler"] = {"PreToolUse": [{"matcher": mat, "hooks": [mk("pre-tool-use")]}], "Stop": [mk("stop")]}
-    atomic_write_json(tgt, d)
+    atomic_write_json(tgt, {
+        **read_json_dict(tgt, strict=False),
+        "hwf-scheduler": {"PreToolUse": [{"matcher": mat, "hooks": [mk("pre-tool-use")]}], "Stop": [mk("stop")]}})
     return tgt
 
 
-def _self_term(pane: str) -> dict:
+def _try(fn, fb=None):
     try:
-        return __getattr__("HR").get_terminal(pane, binary=_hc(), timeout=5)
+        return fn()
     except Exception:
-        return {}
+        return fb
 
 
+_self_term = lambda p: _try(lambda: __getattr__("HR").get_terminal(p, binary=_hc(), timeout=5), {})
 _self_scheduler_name = lambda p: n if (n := _s(_self_term(p), "name")).startswith("delivery-scheduler-") else ""
 
 
 def handle_pre_tool_use(raw_stdin: str, env=os.environ) -> dict:
-    try:
-        pl = json.loads(raw_stdin) if raw_stdin.strip() else {}
-    except ValueError:
-        return {"decision": "allow"}
+    pl = _try(lambda: json.loads(raw_stdin) if raw_stdin.strip() else {}, None)
     if not (pane := env.get("HC_TERMINAL_ID") or "") or not isinstance(pl, dict):
         return {"decision": "allow"}
     tc = pl.get("toolCall") if isinstance(pl.get("toolCall"), dict) else {}
-    tn = _s(tc, "name") or _s(pl, "toolName") or _s(pl, "tool_name")
     ra = tc.get("args") if isinstance(tc.get("args"), dict) else pl.get("toolInput")
-    rsn = pre_tool_violation(tn, ra if isinstance(ra, dict) else {})
+    rsn = pre_tool_violation(
+        _s(tc, "name") or _s(pl, "toolName") or _s(pl, "tool_name"), ra if isinstance(ra, dict) else {})
     return {"decision": "deny", "reason": rsn} if (rsn and _self_scheduler_name(pane)) else {"decision": "allow"}
 
 
@@ -200,10 +195,7 @@ def main(argv) -> int:
             pl := (json.loads(raw) if raw.strip() else {}), dict
         ) and (sn := _s(me := _self_term(pane), "name")).startswith("delivery-scheduler-"):
             from hwf_core.io import append_event_log, atomic_write_json, read_json_dict
-            try:
-                ags = __getattr__("HR").list_agents(binary=_hc(), detailed=False, timeout=5)
-            except Exception:
-                ags = []
+            ags = _try(lambda: __getattr__("HR").list_agents(binary=_hc(), detailed=False, timeout=5), [])
             cs = list(dict.fromkeys(r for r in (
                 me.get("cwd"), me.get("foreground_cwd"), pl.get("cwd"),
                 *(pl.get("workspacePaths") or ()), os.getcwd()) if isinstance(r, str) and r))

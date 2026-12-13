@@ -132,8 +132,7 @@ def _collect_task_dir(td, since, now):
                 top == "testing" and trs.add(rel[1] if len(rel) >= 2 else fn)
                 fn.lower().endswith(".md") and len(bnc) < 4 and bnc.extend([
                     f"{td.name}/{top}/{fn}: {s[:200]}" for ln in _rtxt(Path(rt, fn)).splitlines()
-                    if len(s := ln.strip()) >= 6 and not s.startswith("<!--")
-                    and BOUNCE_HINT_RE.search(s)
+                    if len(s := ln.strip()) >= 6 and not s.startswith("<!--") and BOUNCE_HINT_RE.search(s)
                 ][:2])
     if mx < 0:
         return None
@@ -194,8 +193,7 @@ def _collect_omp_sessions(root, since):
             compactions=comp, dispatched_prompts=len(pl), async_tool_calls=an,
             session_kind="member" if ".herdr-worktrees-" in sf else ("scheduler" if pl else "other"),
             prompt_chars_median=int(statistics.median(pl)) if pl else 0,
-            prompt_chars_max=max(pl) if pl else 0, step_gaps_3m_to_15m=gaps,
-        ))
+            prompt_chars_max=max(pl) if pl else 0, step_gaps_3m_to_15m=gaps))
     return sorted(out, key=lambda x: (x["size_mb"], x["dispatched_prompts"]), reverse=True)[:15]
 
 
@@ -286,8 +284,7 @@ def _collect_gitlab_issues(host, projs, allowed, by_p, since, now, run):
                 agent_substantive_notes_in_window=an,
                 reply_latency_median_min=round(statistics.median(lats), 1) if lats else None,
                 reply_latency_max_min=max(lats) if lats else None,
-                unanswered_user_note_id=pn if ua is not None else None, unanswered_minutes=ua,
-            ))
+                unanswered_user_note_id=pn if ua is not None else None, unanswered_minutes=ua))
     return out
 
 
@@ -420,8 +417,7 @@ def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
         window=dict(since=iso_local(since_ts), until=iso_local(now_ts), since_label=fmt_local(since_ts),
                     until_label=fmt_local(now_ts), hours=round((now_ts - since_ts) / 3600.0, 1)),
         hwf_home=str(hwf_home), jev_gates=jsum,
-        workflow_health=_collect_workflow_health(hwf_home, projs, inb, since_ts, jsum),
-        delivery=dict(
+        workflow_health=_collect_workflow_health(hwf_home, projs, inb, since_ts, jsum), delivery=dict(
             active_tasks_count=len(tasks), active_tasks=tasks, watch_guard_events_count=len(wg),
             watch_guard_samples=wg[-10:], scheduler_omp_sessions=_collect_omp_sessions(omp, since_ts),
             hygiene=dict(registered_members_count=len(mems), live_member_panes=ln, idle_member_panes=idl,
@@ -430,9 +426,7 @@ def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
             review_test_bounce_samples=[l for t in tasks for l in (t.get("bounce_samples") or ())][:15],
             gitlab_issues_checked=_collect_gitlab_issues(
                 str(cfg.get("host") or "git.bootingai.net"), projs,
-                set(cfg.get("allowed_users") or ()), by_p, since_ts, now_ts, run,
-            ),
-        ),
+                set(cfg.get("allowed_users") or ()), by_p, since_ts, now_ts, run)),
         feishu_bridge=dict(
             log_summary=fbl, secretary_chat_ready=bool(sec.get("chat_id")),
             active_threads_count=len(ths), pending_intents_count=len(fst.get("pending_intents") or {}),
@@ -440,8 +434,7 @@ def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
             history_cursors_count=len(fst.get("history_cursors") or {}),
             held_unsent_notes_count=sum(len(v) for v in (sec.get("held") or {}).values() if isinstance(v, list)),
             failing_threads=[{"issue": t.get("issue_url"), "fails": t.get("fails")}
-                             for t in ths.values() if _isd(t) and int(t.get("fails") or 0) > 0],
-        ),
+                             for t in ths.values() if _isd(t) and int(t.get("fails") or 0) > 0]),
         gitlab_inbox=dict(
             log_summary=inbl, open_origins_count=len(ist.get("origins") or {}),
             followed_issues_count=len(ist.get("followed") or {}), protocol_rev=ist.get("protocol_rev") or "",
@@ -449,12 +442,10 @@ def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
             proactive_marks_in_window=dict(Counter(str(m.get("mark") or "unknown") for m in mw)),
             proactive_feedback_samples=[f"{m.get('id')}({m.get('mark')}): {m.get('reason')}"
                                         for m in mw if m.get("mark") in ("wrong", "should") and m.get("reason")][:6],
-        ),
-        dedup_context=dict(
+        ), dedup_context=dict(
             recent_hwf_commits_in_window=cmts,
             previous_review_item_titles=[it["title"] for row in read_jsonl(files.history)[-2:]
-                                         for it in (row.get("items") or ()) if _isd(it) and it.get("title")],
-        ),
+                                         for it in (row.get("items") or ()) if _isd(it) and it.get("title")]),
     )
 
 
@@ -486,13 +477,11 @@ def parse_analysis_json(raw):
             priority=p if p in {"P1", "P2", "P3"} else "P2", title=ti, symptom_and_evidence=sy,
             area=pk(it, "area", {"交付流程", "飞书桥", "收件箱", "Jev关卡"}, "交付流程"), action=ac,
             category=pk(it, "category", {"松绑减负", "修缺陷提效", "守底线加固", "新增规则"}, "修缺陷提效"),
-            root_cause=_s(it.get("root_cause")) or "见证据", effort=pk(it, "effort", {"小", "中", "大"}, "小"),
-        ))
+            root_cause=_s(it.get("root_cause")) or "见证据", effort=pk(it, "effort", {"小", "中", "大"}, "小")))
     out.sort(key=lambda x: {"P1": 0, "P2": 1, "P3": 2}.get(x["priority"], 9))
     rgu, rb = d.get("gate_updates"), d.get("balance_check")
     return {
-        **{k: _s(d[k]) for k in rf}, "items": out,
-        "balance_check": {k: _s(rb.get(k)) if _isd(rb) else ""
+        **{k: _s(d[k]) for k in rf}, "items": out, "balance_check": {k: _s(rb.get(k)) if _isd(rb) else ""
                           for k in ("keep_strict", "loosen_or_prune", "patch_guard")},
         "gate_updates": [dict(u) for u in rgu[:8] if _isd(u)] if isinstance(rgu, list) else [],
     }
@@ -559,8 +548,7 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
             [f"#{i}{tag(it['priority'])}", f"{tag(it['area'])} {e(it.get('category') or '修缺陷提效')}",
              f"<b>{e(it['title'])}</b> {e(it['symptom_and_evidence'])}", e(it["action"]), btns(i)]
             for i, it in enumerate(items, 1)
-        ] or [["—", "—", "平稳", "", ""]]),
-        ("Jev 关卡本轮自动演进记录", "", ["状态", "动作", "变更", "原因"], [
+        ] or [["—", "—", "平稳", "", ""]]), ("Jev 关卡本轮自动演进记录", "", ["状态", "动作", "变更", "原因"], [
             *([tag("生效", "ok"), e(a.get("op")), e(a.get("summary")), e(a.get("reason") or "—")] for a in app),
             *([tag("护栏拦截", "warn"), e(r.get("op")), e(r.get("rule_id") or r.get("key")),
                e(r.get("reason"))] for r in rej),
@@ -571,8 +559,7 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
             ["调度", f"任务{dlv['active_tasks_count']} 窗{hyg['live_member_panes']}/wt{hyg['worktree_count']}"],
             ["流程健康度体检", f"协议{wfp.get('kb',0)}KB·低用脚本：无 审{wfr.get('pass_rounds',0)}/"
              f"{wfr.get('needs_fix_rounds',0)} 软规则{wfs.get('non_protected_total',0)}"
-             f"(高豁免误伤 {hfn}){wfw}"],
-        ]),
+             f"(高豁免误伤 {hfn}){wfw}"]]),
     )
     body = "".join([
         f"<div class='card'><b>结论</b><div>{e(analysis['headline'])}</div></div>",
@@ -581,15 +568,13 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
         cg("松绑但不放纵 · 双向体检", (
             ("不放纵 · 硬底线核查", _s(bc.get("keep_strict")) or "红线已锁死"),
             ("该松绑 · 减法与去摩擦", _s(bc.get("loosen_or_prune")) or "；".join(wf.get("warnings") or ()) or "无"),
-            ("反打补丁自检", _s(bc.get("patch_guard")) or csum),
-        )),
+            ("反打补丁自检", _s(bc.get("patch_guard")) or csum))),
         f"<h2>链路</h2><div class='card'>{_retro_svg(ns('飞书桥'), ns('收件箱'), ns('交付流程'), js)}</div>",
         *(f"<h2>{t}</h2>{ex}{html_table(h, r, raw_cells=True)}" for t, ex, h, r in tbls),
         cg("本周期核心四问自检", (
             ("1.做了什么", f"{dlv['active_tasks_count']}任务/{jc}把关"),
             ("2.为何取舍", analysis["solution_plain"]), ("3.何时会坏", f"拦{len(rej)}项"),
-            ("4.踩坑收获", analysis["headline"]),
-        )),
+            ("4.踩坑收获", analysis["headline"]))),
         "<div class='preview-wrap' id='pw'><textarea id='pa' readonly></textarea></div>",
     ])
     dock = ('<button class="btn" id="bc">清空</button><button class="btn" id="bp">预览</button>'
@@ -629,22 +614,24 @@ def format_feishu_markdown(digest, analysis, report_path, *, gate_evolution=None
 class Retrospect:
     effective_model_cfg = lambda self: {
         **self.cfg, **RC.resolve_service_role(
-            "retrospect", overrides=self._ov, defaults=DEFAULTS, hwf_home=self.hwf_home
-        )
+            "retrospect", overrides=self._ov, defaults=DEFAULTS, hwf_home=self.hwf_home)
     }
+
+    def _model_label(self, cfg=None):
+        mc = cfg or self.effective_model_cfg()
+        th = _s(mc.get("thinking") or mc.get("reasoning_effort"))
+        return f"{mc.get('tool') or 'droid'} ({mc.get('model') or ''}{', ' + th if th else ''})"
 
     def __init__(self, cfg, *, files=None, run=subprocess.run, now=time.time,
                  hwf_home=HWF_HOME, send_ntfy_fn=None):
         fls = files or Files()
         st = fls.load_state()
         [st.setdefault(k, d) for k, d in (
-            ("last_slot", ""), ("last_run_at", 0.0), ("attempts", {}), ("pending_notify", None)
-        )]
+            ("last_slot", ""), ("last_run_at", 0.0), ("attempts", {}), ("pending_notify", None))]
         self.__dict__.update(
             raw_config=cfg, _ov=dict(cfg.get("retrospect") or {}), files=fls, run=run, now=now,
             hwf_home=Path(hwf_home), _ntfy_fn=send_ntfy_fn, cfg={}, state=st,
-            _thread=None, _lock=threading.Lock(),
-        )
+            _thread=None, _lock=threading.Lock())
         self.cfg = self.effective_model_cfg()
 
     def tick_in_background(self):
@@ -695,26 +682,21 @@ class Retrospect:
         pp = f.cwd / "prompt.txt"
         pp.write_text(ANALYSIS_PROMPT_TEMPLATE.format(
             since_label=dg["window"]["since_label"],
-            until_label=dg["window"]["until_label"], hwf_home=self.hwf_home,
-        ))
-        an = parse_analysis_json(self.ask_droid(pp))
+            until_label=dg["window"]["until_label"], hwf_home=self.hwf_home))
+        an = parse_analysis_json(self.ask_model(pp))
         do_e = bool(c.get("auto_evolve_gates", True)) if apply_gates is None else apply_gates
         evo = (JG.apply_gate_updates(
             an["gate_updates"], dg["jev_gates"], hwf_home=self.hwf_home, state_dir=f.dir,
             now_ts=now_ts, verify_fn=verify_gates_fn,
             auto_git_sync=bool(notify and c.get("git_sync_gates", True)), git_runner=self.run,
         ) if do_e and an.get("gate_updates") else {
-            "applied": [], "rejected": [], "verified": True, "git": {"committed": False},
-        })
+            "applied": [], "rejected": [], "verified": True, "git": {"committed": False}})
         if evo.get("applied"):
             dg["jev_gates"] = JG.summarize_gate_telemetry(f.dir, self.hwf_home, since_ts, now_ts)
         f.reports_dir.mkdir(parents=True, exist_ok=True)
-        st, mc = datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d-%H%M"), self.effective_model_cfg()
-        rp, th = f.reports_dir / f"retrospect-{st}.html", _s(mc.get("thinking") or mc.get("reasoning_effort"))
-        doc = render_html_report(
-            dg, an, now_ts, gate_evolution=evo,
-            model_label=f"{mc.get('tool') or 'droid'} ({mc.get('model') or ''}{', ' + th if th else ''})",
-        )
+        st = datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d-%H%M")
+        rp = f.reports_dir / f"retrospect-{st}.html"
+        doc = render_html_report(dg, an, now_ts, gate_evolution=evo, model_label=self._model_label())
         [p.write_text(doc) for p in (rp, f.latest_report)]
         hr, sc = self.raw_config.get("html_reports"), self.hwf_home / "scripts/upload-html.py"
         r = _run(self.run, [sys.executable, str(sc), "create", "--file", str(rp)], 30) if (
@@ -726,8 +708,7 @@ class Retrospect:
             until=dg["window"]["until"], headline=an["headline"],
             balance_check=an.get("balance_check") or {}, item_count=len(an["items"]),
             items=an["items"], gate_applied_count=len(evo.get("applied") or ()),
-            gate_evolution=evo, report_path=str(rp), report_url=rurl,
-        ))
+            gate_evolution=evo, report_path=str(rp), report_url=rurl))
         if notify:
             ac = len(evo.get("applied") or ())
             self.state["pending_notify"] = dict(
@@ -744,23 +725,18 @@ class Retrospect:
         txt, _, err, diag = RC.run_headless(
             "retrospect", prompt_file=pp, mode="retrospect", forbid_tools=False, cwd=self.files.cwd,
             overrides=mc, defaults=DEFAULTS, hwf_home=self.hwf_home,
-            timeout_s=int(mc.get("model_timeout_s") or mc.get("timeout_s") or 600), run=self.run,
-        )
+            timeout_s=int(mc.get("model_timeout_s") or mc.get("timeout_s") or 600), run=self.run)
         _req(not err and txt, f"{_s(mc.get('tool') or 'droid').lower()} 失败（{err or 'empty'}）：{diag}")
         return txt
-
-    ask_droid = ask_model
 
     def _flush_notify(self):
         if not _isd(p := self.state.get("pending_notify")):
             self.state["pending_notify"] = None
             return
         not p.get("feishu_done") and p.__setitem__(
-            "feishu_done", self.send_feishu_private(p["feishu_md"], p["key"])
-        )
+            "feishu_done", self.send_feishu_private(p["feishu_md"], p["key"]))
         not p.get("ntfy_done") and p.__setitem__(
-            "ntfy_done", self.send_ntfy(p["ntfy_title"], p["ntfy_body"])
-        )
+            "ntfy_done", self.send_ntfy(p["ntfy_title"], p["ntfy_body"]))
         p.get("feishu_done") and p.get("ntfy_done") and self.state.__setitem__("pending_notify", None)
 
     def send_feishu_private(self, md, ikey):
@@ -781,8 +757,7 @@ class Retrospect:
         if self._ntfy_fn is not None:
             return self._ntfy_fn(title, body)
         return (not (t := _s(self.cfg.get("ntfy_topic")))) or _send_ntfy(
-            t, body, title=title if title.isascii() else "Herdr Retrospect", timeout=15,
-        )
+            t, body, title=title if title.isascii() else "Herdr Retrospect", timeout=15)
 
 
 def main(argv=None):
@@ -811,8 +786,7 @@ def main(argv=None):
     elif args.cmd == "run":
         res = retro.execute_review(
             now - float(args.days) * 86400.0, now,
-            notify=not args.no_notify, apply_gates=not args.no_apply_gates,
-        )
+            notify=not args.no_notify, apply_gates=not args.no_apply_gates)
         retro.files.save_state(retro.state)
         args.open and webbrowser.open(Path(res["report_path"]).as_uri())
         print(_jd({"report_path": res["report_path"], "item_count": len(res["analysis"]["items"])}))

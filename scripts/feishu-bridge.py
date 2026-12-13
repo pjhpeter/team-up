@@ -25,7 +25,6 @@ NOTE_RETRIES, CONTEXT_TEXT_CAP = 3, 6000
 PENDING_INTENT_TTL_S, PENDING_INTENT_MAX_S = 1800, 86400
 _RELAY_HEAD = re.compile(r"^[^\n]*?\((https?://[^\s()]+/-/(?:issues|work_items)/\d+#note_\d+)\)")
 _RCPT_HEAD, _FOLD = re.compile(r"^(?:已建|已关联|已转给)\s+\["), re.compile(r"<details>.*?</details>", re.S)
-_KTAG = re.compile(r"\s*<!--\s*hwf-kind:([a-z-]+)\s*-->\s*")
 _CRE_RE = re.compile(r"^\s*(?:/需求|/issue|需求\s*[:：])\s*", re.I)
 _IMG_RE = re.compile(r"\[Image: (img_[^\]\s]+)\]|!\[Image\]\((img_[^)\s]+)\)")
 _FILE_RE = re.compile(r'<(?P<t>file|video|audio)\b[^>]*?\bkey="([^"]+)"[^>]*?/?>')
@@ -156,20 +155,18 @@ class Bridge:
         now = self.now()
         return [
             (p["mid"], [{"key": p["key"], "kind": p.get("kind", "image"), "name": p.get("name", "")}])
-            for p in self.state["pending_images"].pop(c, []) if now - p["ts"] <= 600
-        ]
+            for p in self.state["pending_images"].pop(c, []) if now - p["ts"] <= 600]
 
     def is_bot_mention(self, m):
-        mid = str(m.get("id") or "")
-        ids = (self.cfg.get("bot_open_id"), self.cfg.get("bot_app_id"), self.cfg.get("app_id"), self._bot_app_id)
+        mid, c = str(m.get("id") or ""), self.cfg
+        ids = (c.get("bot_open_id"), c.get("bot_app_id"), c.get("app_id"), getattr(self, "_bot_app_id", None))
         return bool(mid) and mid in {v for v in ids if v}
 
     def __init__(self, config, state, run=subprocess.run, user_token="", now=time.time,
                  upload=None, media_dir=MEDIA_DIR, persist=None):
         [state.setdefault(k, {}) for k in (
             "threads", "chats", "history_seen", "help_sent", "thread_ids",
-            "pending_images", "pending_intents", "recent_targets",
-        )]
+            "pending_images", "pending_intents", "recent_targets")]
         [state.setdefault(k, []) for k in ("seen", "posted_notes", "group_chats")]
         state.setdefault("history_cursors", {f"chat:{c}": ms for c, ms in state["chats"].items()})
         pc = GP.ProjectActivityCache()
@@ -182,8 +179,7 @@ class Bridge:
             project_cache=pc, _seen_idx=BoundedListIndex(state["seen"], SEEN_CAP),
             _posted_idx=BoundedListIndex(state["posted_notes"], SEEN_CAP),
             history_requested=threading.Event(), next_history_poll=0.0,
-            _history_tracker=PB.PollFailureTracker(heartbeat_every=0, label="catch-up"),
-        )
+            _history_tracker=PB.PollFailureTracker(heartbeat_every=0, label="catch-up"))
         self.agent = config.get("agent_account") or self.api("user")["username"]
 
     @property
@@ -206,8 +202,7 @@ class Bridge:
     def sh(self, cmd, stdin=None, env=None, cwd=None, timeout=CMD_TIMEOUT_S):
         return self._exec(
             cmd, lambda: self.run(cmd, input=stdin, capture_output=True, text=True, timeout=timeout, env=env, cwd=cwd),
-            timeout,
-        )
+            timeout)
 
     def api(self, path, method="GET", fields=None, as_user=False, *, polling=False):
         cmd = ["glab", "api", "--hostname", self.host, "-X", method, path,
@@ -218,8 +213,7 @@ class Bridge:
             env = {**os.environ, "GITLAB_TOKEN": self.user_token}
         out = self._exec(cmd, lambda: GP.run_glab_api(
             cmd, method=method, run=self.run, timeout=CMD_TIMEOUT_S, env=env,
-            polling=polling, sleep_fn=self.sleep, log_fn=log,
-        ))
+            polling=polling, sleep_fn=self.sleep, log_fn=log))
         return json.loads(out) if out.strip() else None
 
     def lark(self, args, stdin=None, cwd=None, timeout=CMD_TIMEOUT_S):
@@ -241,8 +235,7 @@ class Bridge:
         req = urllib.request.Request(
             f"https://{self.host}/api/v4/projects/{quote(proj, safe='')}/uploads", method="POST",
             data=hd.encode() + path.read_bytes() + f"\r\n--{b}--\r\n".encode(),
-            headers={"PRIVATE-TOKEN": self.user_token, "Content-Type": f"multipart/form-data; boundary={b}"},
-        )
+            headers={"PRIVATE-TOKEN": self.user_token, "Content-Type": f"multipart/form-data; boundary={b}"})
         try:
             with urllib.request.urlopen(req, timeout=300) as r:
                 return json.loads(r.read())["markdown"]
@@ -400,8 +393,7 @@ class Bridge:
     def _rpend(self, k, msg, prev, q, *, li, lp, st="clarify", ik="intent-ambig", it=False, rcu=None):
         e = self.save_pending_intent(
             k, msg, prev, linked_issue=li, linked_project=lp, status=st,
-            question=q if st == "clarify" else "", rejected_closed_url=rcu,
-        )
+            question=q if st == "clarify" else "", rejected_closed_url=rcu)
         self.persist()
         (rid := self._r(msg["message_id"], q, ik, it)) and e["reply_ids"].append(rid)
 
@@ -445,8 +437,7 @@ class Bridge:
         cmd = self.strip_images(text)
         if (pc := self._parse_patrol_command(cmd)) is not None:
             return None if self.handle_patrol_command(msg, *pc, linked=lk, target=tg, private=priv) else (
-                self.natural_entry(msg, text, user, linked=lk, target=self._rtgt(msg, lk, tg))
-            )
+                self.natural_entry(msg, text, user, linked=lk, target=self._rtgt(msg, lk, tg)))
         if text.startswith("/") and (lk or tg):
             return self.follow_up(lk, msg, text) if lk else s.relay(tg, msg, text)
         c = _CRE_RE.match(cmd)
@@ -710,8 +701,7 @@ class Bridge:
         ps += ["## 机器人用法\n" + HELP_TEXT, "## 候选任务最近评论\n" + "\n".join(s.recent_notes(candidates=candidates))]
         return s.classify_intent(
             text, "\n\n".join(ps), candidates=candidates, linked_issue=linked_issue,
-            recent=recent, **({"linked_issues": linked_issues} if linked_issues else {}),
-        )
+            recent=recent, **({"linked_issues": linked_issues} if linked_issues else {}))
 
     def pending_keys(self, msg):
         now, pend = self.now(), self.state["pending_intents"]
@@ -1013,8 +1003,7 @@ class Bridge:
         self.state["threads"][mid] = dict(
             project=tp, iid=iid, chat_id=ch, title=title, last_note=ln,
             closed=bool(iss and iss.get("state") == "closed"), last_active_at=int(self.now()),
-            **({"bound": True} if bound else {}),
-        )
+            **({"bound": True} if bound else {}))
         return None
 
     def create(self, mid, ch, text, user, name, msg=None, *, mode="analyze", title="", earlier=()):
@@ -1194,7 +1183,7 @@ class Bridge:
 
     def render_note(self, t, n):
         url = f"{self.issue_url(t['project'], t['iid'])}#note_{n['id']}"
-        bd = _FOLD.sub(f"[查看完整内容]({url})", _KTAG.sub("", n.get("body") or "").strip())
+        bd = _FOLD.sub(f"[查看完整内容]({url})", secretary_module().strip_kind_tag(n.get("body") or "")[0])
         bd = bd[:2500].rstrip() + f"\n\n…全文见 [GitLab]({url})" if len(bd) > 2500 else bd
         who = n.get("author", {}).get("name") or n.get("author", {}).get("username", "?")
         return f"**{who}**（[{self.issue_ref(t['project'], t['iid'])}]({url})）：\n{bd}"

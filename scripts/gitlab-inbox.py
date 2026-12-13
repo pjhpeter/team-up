@@ -43,7 +43,7 @@ task_in_delivery_mode, _canon, _proj_of = (
 )
 NOTIFY_REMINDER = "\n[通知] 评论只用 task-record.py note；答复新提问发一次 --kind answer，免打扰禁无新留言播报。"
 _GO_PRE = "免等待用户确认验收条件与整项代码评审，自动推进——按 ~/.hwf/PROTOCOL.md "
-_GO_TAIL = "短路径领 dev，留单测；develop 自动化验收后开 release-<根编号> MR"
+_GO_TAIL = "短路径领 dev/dev-fe/dev-be，留单测；develop 自动化验收后开 release-<根编号> MR"
 _C = {
     "sched": "delivery-scheduler-",
     "proto": ("PROTOCOL.md", "protocol/", "skills/", "roles.yaml", "herdr/"),
@@ -92,7 +92,8 @@ class DuplicateSubtaskError(InboxError):
     pass
 
 
-_isd, _isi = (lambda x: isinstance(x, dict)), (lambda x: isinstance(x, int))
+_isd, _isl, _isi, _rp = (
+    lambda x: isinstance(x, dict)), (lambda x: isinstance(x, list)), (lambda x: isinstance(x, int)), os.path.realpath
 _d = lambda x: x if _isd(x) else {}
 _num = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
 _s = lambda d, k, fb="": str(d.get(k) or fb)
@@ -100,6 +101,8 @@ _sdir = lambda: Path(d) if (d := os.environ.get("HWF_STATE_DIR")) else STATE_PAT
 _norm = lambda t: " ".join(str(t or "").split())
 _q = lambda s: quote(str(s), safe="")
 _ep = lambda w: f"projects/{w['project_id']}/issues/{w['iid']}"
+_ubase = lambda u, h, p: u.split("/-/issues/")[0] if "/-/issues/" in u else f"https://{h}/{p}"
+_is_sc, _idle = (lambda a: _s(a, "name").startswith(_C["sched"])), (lambda a: _s(a, "agent_status") in ("idle", "done"))
 _iso_q = lambda ts: quote(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(max(0.0, float(ts)))))
 _str_list = lambda v: (
     [] if v is None else [
@@ -160,8 +163,7 @@ def _try_api(b, path: str, default=None, *, method="GET", polling=False, env=Non
 
 
 def _put_labels(b, base: str, *, add=(), remove=(), add_first=False):
-    a = [f"add_labels={quote(','.join(add))}"] if add else []
-    r = [f"remove_labels={quote(','.join(remove))}"] if remove else []
+    a, r = ([f"add_labels={quote(','.join(add))}"] if add else []), ([f"remove_labels={quote(','.join(remove))}"] if remove else [])
     return (ps := (a + r) if add_first else (r + a)) and b.api(f"{base}?{'&'.join(ps)}", "PUT")
 
 
@@ -169,7 +171,7 @@ def _poll_iids(b, proj: str, iids, query: str, *, batch=100) -> list[dict]:
     out, pid = [], _q(proj)
     for i in range(0, len(iids), batch):
         q = f"projects/{pid}/issues?{query}&per_page=100" + "".join(f"&iids[]={x}" for x in iids[i : i + batch])
-        isinstance(rows := b.poll_api(q), list) and out.extend(r for r in rows if _isd(r))
+        _isl(rows := b.poll_api(q)) and out.extend(r for r in rows if _isd(r))
     return out
 
 
@@ -261,18 +263,6 @@ def _blocking(b, name: str, pane: str, *, agents=None, task="", ps_output=None):
     return AL.blocking_reason(
         name, pane, agents=agents, task=task, now=float(b.now()), ps_output=ps_output,
         ps_reader=ps_rd, state_root=_sdir(), screen_reader=lambda p: _try(lambda: b.read_screen(p, lines=24)))
-
-
-def _busy_and_claimed(b, ags, fs, now: float):
-    busy = {r.scheduler for rp in b._repos(ags) for r in fs.active_rows(rp) if r.scheduler}
-    for u, o in b.state["origins"].items():
-        if o.get("repo") and not (o.get("is_subtask") and _s(o, "release_mode").lower() == "shared"):
-            (s := _try(lambda u=u, rp=o["repo"]: fs.owner_of(u, rp, ags).get("scheduler"), "")) and busy.add(str(s))
-    cp = fn() if callable(fn := getattr(fs, "claims_path", None)) else getattr(fs, "CLAIMS_PATH", None)
-    ttl = float(getattr(fs, "CLAIM_TTL_S", 600))
-    cl = {str(p) for p, at in (read_json_dict(Path(cp), strict=False) if cp else {}).items()
-          if _num(at) and now - float(at) < ttl}
-    return busy, cl
 
 
 def _reset_sched(b, pane: str, label: str, *, clear_task=False, needs_act=False, msg="", **tkw):
@@ -517,7 +507,20 @@ class Inbox:
     owner = lambda self, repo, url: (lambda i: (i["task"], i["pane"]))(self.owner_info(repo, url))
     _hc_list_agents = lambda self, *, detailed=True: _hc_list(self, detailed=detailed, agents_only=True)
     agent_state = lambda self, pane: _s(_hc_get(self, pane) or {}, "agent_status", "unknown")
-    _busy_scheduler_names = lambda self, ag, fs: _busy_and_claimed(self, ag, fs, float(self.now()))[0]
+    _as_str_list = staticmethod(_str_list)
+
+    def _busy_scheduler_names(self, ags, fs) -> set[str]:
+        busy = {r.scheduler for rp in self._repos(ags) for r in fs.active_rows(rp) if r.scheduler}
+        for u, o in self.state["origins"].items():
+            if o.get("repo") and not (o.get("is_subtask") and _s(o, "release_mode").lower() == "shared"):
+                (s := _try(lambda u=u, rp=o["repo"]: fs.owner_of(u, rp, ags).get("scheduler"), "")) and busy.add(str(s))
+        return busy
+
+    @staticmethod
+    def _active_claimed_panes(fs, now: float) -> set[str]:
+        cp = fn() if callable(fn := getattr(fs, "claims_path", None)) else getattr(fs, "CLAIMS_PATH", None)
+        ttl = float(getattr(fs, "CLAIM_TTL_S", 600))
+        return {str(p) for p, at in (read_json_dict(Path(cp)) if cp else {}).items() if _num(at) and now - float(at) < ttl}
     comment = lambda self, w, b: self.api(f"{_ep(w)}/notes", "POST", payload={"body": b})
     is_command = lambda self, b, cmds: len(w := self.words(b)) == 1 and w[0].lower() in cmds
     is_from_feishu = staticmethod(lambda b: (lns := b.rstrip().rsplit("\n", 1))[-1].strip() in _C["feishu"])
@@ -619,35 +622,32 @@ class Inbox:
         st, now = self.state, float(self.now())
         if _in_grace(self, now) or (panes := _tail_panes(self)) is None:
             return []
-        ags = [t for t in panes if HR.is_agent_terminal(t)]
+        ags, fs, subs = [t for t in panes if HR.is_agent_terminal(t)], find_scheduler_module(), _d(st.get("subtasks"))
         tab_c = Counter(str(p["tab_id"]) for p in panes if p.get("tab_id"))
         ch_c = Counter(str(p["parent"]) for p in panes if p.get("parent"))
-        fs, subs, sc = find_scheduler_module(), _d(st.get("subtasks")), _C["sched"]
-        busy, cl = _busy_and_claimed(self, ags, fs, now)
+        busy, cl = self._busy_scheduler_names(ags, fs), self._active_claimed_panes(fs, now)
         sub_t = ({x for b in ("origins", "closed_origins") for u, o in _d(st.get(b)).items()
                   if _d(o).get("is_subtask") for x in (_def_tid(o), fs.task_id_for(str(u))) if x}
                  | {t for cu in subs if (t := fs.task_id_for(str(cu)))}
                  | {f"{p.replace('/', '-')}-{m['child_iid']}" for m in subs.values()
                     if _d(m).get("child_iid") is not None and (p := _proj_of(_s(m, "parent_url")))})
         lfn = getattr(fs, "latest_rows", None) or getattr(fs, "read_index", None)
-        rset = {str(a["cwd"]) for a in ags if _s(a, "name").startswith(sc) and a.get("cwd")} if lfn else ()
-        lmap = {(os.path.realpath(rp), r.scheduler): r for rp in rset for r in lfn(rp) if r.scheduler}
+        rset = {str(a["cwd"]) for a in ags if _is_sc(a) and a.get("cwd")} if lfn else ()
+        lmap = {(_rp(rp), r.scheduler): r for rp in rset for r in lfn(rp) if r.scheduler}
         sub_l, by_r = [], {}
         for a in ags:
-            nm, pn = _s(a, "name"), _s(a, "pane_id")
-            rc = os.path.realpath(str(a["cwd"])) if a.get("cwd") else ""
+            nm, pn, rc = _s(a, "name"), _s(a, "pane_id"), _rp(str(a["cwd"])) if a.get("cwd") else ""
             lr = lmap.get((rc, nm)) if rc else None
-            if (not nm.startswith(sc) or not pn or _s(a, "agent_status") not in ("idle", "done")
-                    or pn in cl or nm in busy or ch_c[pn] > 0 or ((tid := _s(a, "tab_id")) and tab_c[tid] > 1)
+            if (not _is_sc(a) or not pn or not _idle(a) or pn in cl or nm in busy or ch_c[pn] > 0
+                    or ((tid := _s(a, "tab_id")) and tab_c[tid] > 1)
                     or (lr and lr.open) or self._scheduler_has_active_members(nm, pn, ags)):
                 continue
-            lt = str(lr.task) if lr else ""
-            (sub_l if lt and lt in sub_t else by_r.setdefault(rc, [])).append((a, lt))
+            (sub_l if (lt := str(lr.task) if lr else "") and lt in sub_t else by_r.setdefault(rc, [])).append((a, lt))
         ss, keep, closed = _d(st.get("scheduler_sessions")), self.max_idle_schedulers_per_repo, []
         sk = lambda it: (float(_d(ss.get(_s(it[0], "pane_id"))).get("last_activity_at") or 0.0), _s(it[0], "pane_id"))
         plan = sub_l + [it for xs in by_r.values() if len(xs) > keep
                         for it in (sorted(xs, key=sk)[:-keep] if keep else sorted(xs, key=sk))]
-        for a, lt in plan:
+        for a, _ in plan:
             nm, pn = str(a["name"]), str(a["pane_id"])
             if (r := self._exec(["hc", "kill", "--json", pn])).returncode == 0:
                 self._exec(["hc", "rm", "--json", pn])
@@ -664,12 +664,12 @@ class Inbox:
         if not (ags := _tail_panes(self, agents_only=True)):
             return []
         now, ss, cands = float(self.now()), _d(self.state.get("scheduler_sessions")), []
-        for a in (x for x in ags if _s(x, "name").startswith(_C["sched"]) and x.get("pane_id")):
+        for a in (x for x in ags if _is_sc(x) and x.get("pane_id")):
             nm, pn, ast = str(a["name"]), str(a["pane_id"]), _s(a, "agent_status")
             if ast == "working":
                 e = _touch_sess(self, pn, name=nm)
                 (not e.get("needs_real_activity") and not int(e.get("turns") or 0)) and e.__setitem__("turns", 1)
-            elif ast in ("idle", "done"):
+            elif _idle(a):
                 sf, sz = _sess_size(a)
                 if sf:
                     sz > MAX_IDLE_SCHEDULER_SESSION_BYTES and cands.append((a, f"{sz / (1 << 20):.1f}MB"))
@@ -678,12 +678,11 @@ class Inbox:
                     t, sa = int(m.get("turns") or 0), float(m.get("started_at") or now)
                     d = self._count_scheduler_dispatches_since(nm, sa)
                     (not m.get("needs_real_activity") and (t > 0 or d > 0)) and cands.append((a, f"t={t},d={d}"))
-        busy, cl = _busy_and_claimed(self, ags, find_scheduler_module(), now) if cands else ((), ())
-        return [
-            nm for a, why in cands
-            if (pn := str(a["pane_id"])) not in cl and (nm := str(a["name"])) not in busy
-            and not self._scheduler_has_active_members(nm, pn, ags)
-            and _reset_sched(self, pn, f"rotate {nm}", clear_task=True) is not None]
+        busy, cl = (self._busy_scheduler_names(ags, fs := find_scheduler_module()),
+                    self._active_claimed_panes(fs, now)) if cands else ((), ())
+        return [nm for a, _ in cands if (pn := str(a["pane_id"])) not in cl and (nm := str(a["name"])) not in busy
+                and not self._scheduler_has_active_members(nm, pn, ags)
+                and _reset_sched(self, pn, f"rotate {nm}", clear_task=True) is not None]
 
     def auto_clear_long_schedulers(self) -> list[str]:
         st, ss = self.state, _d(self.state.get("scheduler_sessions"))
@@ -691,16 +690,16 @@ class Inbox:
             return []
         now, fs = float(self.now()), find_scheduler_module()
         by_p = {str(a["pane_id"]): a for a in ags if a.get("pane_id")}
-        u_rt = {(os.path.realpath(str(o["repo"])), t): str(u) for u, o in st["origins"].items()
+        u_rt = {(_rp(str(o["repo"])), t): str(u) for u, o in st["origins"].items()
                 if _isd(o) and o.get("repo") and (t := _def_tid(o))}
-        act = {str(r.scheduler): (rp, str(rt), u_rt.get((os.path.realpath(rp), str(rt)), ""))
+        act = {str(r.scheduler): (rp, str(rt), u_rt.get((_rp(rp), str(rt)), ""))
                for rp in self._repos() for r in fs.active_rows(rp)
                if getattr(r, "scheduler", "") and (rt := getattr(r, "task", ""))}
         clr, dirty = [], False
         for pn, meta in list(ss.items()):
-            if not (_isd(meta) and (a := by_p.get(pn)) and (nm := _s(a, "name")).startswith(_C["sched"])):
+            if not (_isd(meta) and (a := by_p.get(pn)) and _is_sc(a)):
                 continue
-            rp, tk = _s(meta, "repo"), _s(meta, "task")
+            rp, tk, nm = _s(meta, "repo"), _s(meta, "task"), _s(a, "name")
             if nm in act:
                 ar, at, au = act[nm]
                 if rp != ar or tk != at or (au and _s(meta, "url") != au):
@@ -708,10 +707,9 @@ class Inbox:
                     (not au and tk != at) and meta.pop("url", None)
                     dirty = True
                 rp, tk = ar, at
-            if _s(a, "agent_status") not in ("idle", "done"):
+            if not _idle(a):
                 continue
-            ts, sa = int(meta.get("turns") or 0), float(meta.get("started_at") or now)
-            dp = self._count_scheduler_dispatches_since(nm, sa, task=tk)
+            ts, dp = int(meta.get("turns") or 0), self._count_scheduler_dispatches_since(nm, float(meta.get("started_at") or now), task=tk)
             if meta.get("needs_real_activity"):
                 if dp <= 0:
                     continue
@@ -725,9 +723,8 @@ class Inbox:
                 continue
             _py(self, TASK_RECORD, "state-compact", "--repo", rp, "--task", tk)
             msg = f"[GitLab 收件箱] 自动清脑续跑（{why}）。任务 {tk}：读 ~/.hwf/PROTOCOL.md 与 {sfp} 继续。"
-            if _reset_sched(self, pn, f"clear {nm}", needs_act=True, msg=msg,
-                            task=tk, repo=rp, url=_s(meta, "url"), name=nm) is not None:
-                clr.append(nm)
+            _reset_sched(self, pn, f"clear {nm}", needs_act=True, msg=msg,
+                         task=tk, repo=rp, url=_s(meta, "url"), name=nm) is not None and clr.append(nm)
         dirty and not clr and save_state(st)
         return clr
 
@@ -976,19 +973,18 @@ class Inbox:
         self.prune_closed_followed(now)
         fs = find_scheduler_module()
         for ru, m in list(st["followed"].items()):
-            url, pj, iid = _canon(ru), (_s(m, "project") or _proj_of(_canon(ru)) if isinstance(m, dict) else ""), (_d(m).get("iid"))
+            url, pj, iid = _canon(ru), (_s(m, "project") or _proj_of(_canon(ru)) if _isd(m) else ""), _d(m).get("iid")
             if (url in st["origins"] or not pj or iid is None or not self.is_project_allowed(pj)
                     or not (rp := self.ensure_repo(pj, clone=False))
-                    or not task_in_delivery_mode(rp, tid := f"{pj.replace('/', '-')}-{iid}")):
-                continue
-            if (ir := _try(lambda r=rp, t=tid: [x for x in fs.read_index(r) if x.task == t], [])) and not ir[-1].open:
+                    or not task_in_delivery_mode(rp, tid := f"{pj.replace('/', '-')}-{iid}")
+                    or ((ir := _try(lambda r=rp, t=tid: [x for x in fs.read_index(r) if x.task == t], [])) and not ir[-1].open)):
                 continue
             iss = _try_api(self, f"projects/{_q(pj)}/issues/{iid}", polling=True, err=f"inspect {url}")
-            if isinstance(iss, dict) and iss.get("state") == "opened" and iss.get("project_id") is not None:
+            if _isd(iss) and iss.get("state") == "opened" and iss.get("project_id") is not None:
                 lat = _try_api(self, f"{_ep(iss)}/notes?sort=desc&per_page=1", [], polling=True)
                 orig = st["origins"][url] = _mk_origin(
                     pj, iss["project_id"], int(iid), rp, sorted(self.allowed)[0] if self.allowed else "pengjh",
-                    last_note_id=int(lat[0]["id"]) if lat and isinstance(lat[0], dict) else 0,
+                    last_note_id=int(lat[0]["id"]) if lat and _isd(lat[0]) else 0,
                     mode=DELIVER, note_stamp=GP.issue_stamp(iss, with_state=False))
                 self.promote_watched_active(url)
                 self.ensure_type_label(url, orig, iss.get("labels"))
@@ -1031,7 +1027,7 @@ class Inbox:
                         continue
                     ok = _log_ret(f"prune watched {pj}: {exc}", False)
                     break
-                its = [(int(r["iid"]), r) for r in found if isinstance(r.get("iid"), int)]
+                its = [(int(r["iid"]), r) for r in found if _isi(r.get("iid"))]
                 for mi in (x for x in bt if x not in {k for k, _ in its}):
                     try:
                         its.append((mi, self.poll_api(f"projects/{pid}/issues/{mi}")))
@@ -1082,28 +1078,25 @@ class Inbox:
     def prune_closed_origins(self, now: float) -> None:
         st, closed, chg, miss = self.state, self.state["closed_origins"], False, {}
         for u, o in list(closed.items()):
-            if not isinstance(o, dict):
+            if not _isd(o):
                 closed.pop(u)
                 chg = True
             elif "closed_at" not in o:
                 pj, iid = o.get("project") or _proj_of(u), o.get("iid")
-                if self.dynamic_projects and pj and isinstance(iid, int) and self.is_project_allowed(pj):
-                    miss.setdefault(pj, {}).setdefault(iid, []).append(u)
-                else:
-                    o["closed_at"], chg = now, True
+                (miss.setdefault(pj, {}).setdefault(iid, []).append(u)
+                 if (self.dynamic_projects and pj and _isi(iid) and self.is_project_allowed(pj))
+                 else (o.__setitem__("closed_at", now), (chg := True)))
         for pj, imap in miss.items():
             rows = _guard(lambda p=pj, m=imap: _poll_iids(self, p, sorted(m), "state=closed", batch=GP.ISSUE_BATCH_SIZE),
                           f"backfill {pj}", [])
             tm = {int(r["iid"]): (parse_iso_ts(r.get("closed_at") or r.get("updated_at")) or now)
-                  for r in rows if isinstance(r.get("iid"), int) and r["iid"] in imap}
+                  for r in rows if _isi(r.get("iid")) and r["iid"] in imap}
             for i, us in imap.items():
-                for u in us:
-                    if u in closed and (i in tm or "closed_at" not in closed[u]):
-                        closed[u]["closed_at"], chg = tm.get(i, now), True
+                for u in (x for x in us if x in closed and (i in tm or "closed_at" not in closed[x])):
+                    closed[u]["closed_at"], chg = tm.get(i, now), True
         for u, o in list(closed.items()):
             if not _num(cat := o.get("closed_at")):
-                cat = o["closed_at"] = now
-                chg = True
+                cat, chg = (o.__setitem__("closed_at", now) or now), True
             if now - float(cat) >= 14 * 86400:
                 closed.pop(u)
                 chg = True
@@ -1216,10 +1209,8 @@ class Inbox:
                 if ns and ags is None:
                     raise InboxError("hc ls failed")
                 return sorted(a["pane_id"] for a in (ags or ()) if a.get("name") in ns and a.get("pane_id"))
-            if (pns := _guard(_panes, "proto notice skipped", None, Exception)) is None:
-                return
             txt = f"[GitLab 收件箱] 协议更新（{old[:8]}→{rev[:8]}）：`git -C ~/.hwf diff {old} {rev} -- {' '.join(_C['proto'])}`"
-            if not all([self.prompt(p, txt) for p in pns]):
+            if (pns := _guard(_panes, "proto notice skipped", None, Exception)) is None or not all([self.prompt(p, txt) for p in pns]):
                 return
         st["protocol_rev"] = rev
         save_state(st)
@@ -1232,7 +1223,7 @@ class Inbox:
         try:
             for pg in range(1, 21):
                 bt = self.poll_api("todos?state=pending&type=Issue&per_page=100" + (f"&page={pg}" if pg > 1 else ""), env=env) or []
-                val = [t for t in bt if isinstance(t, dict) and isinstance(t.get("id"), int)]
+                val = [t for t in bt if _isd(t) and _isi(t.get("id"))]
                 if not (nr := [t for t in val if int(t["id"]) not in sids]):
                     trunc = trunc or (pg > 1 and bool(val))
                     break
@@ -1271,12 +1262,12 @@ class Inbox:
                 q = f"issues?scope=all&state=opened&assignee_username={quote(user)}&updated_after={quote(s_s)}&per_page=100"
                 if (iss_l := _try_api(self, q, None, polling=True, env=env, err=f"assigned {user}")) is None:
                     ok = False
-                    continue
-                for iss in (x for x in iss_l if isinstance(x, dict) and x.get("state") == "opened"):
-                    u = _canon(_s(iss, "web_url"))
-                    chg = _watch_standby(
-                        self, skip_u, iss, u, _proj_of(u), "assigned_user",
-                        _s(_d(iss.get("author")), "username").strip() or user, f"user-assigned:{u}", skip_ex=True) or chg
+                else:
+                    for iss in (x for x in iss_l if _isd(x) and x.get("state") == "opened"):
+                        u = _canon(_s(iss, "web_url"))
+                        chg = _watch_standby(
+                            self, skip_u, iss, u, _proj_of(u), "assigned_user",
+                            _s(_d(iss.get("author")), "username").strip() or user, f"user-assigned:{u}", skip_ex=True) or chg
             ok and st.__setitem__("user_assigned_since", n_iso)
         chg and save_state(st)
 
@@ -1288,24 +1279,24 @@ class Inbox:
         save_state(st)
         if last is None or not CLEAN_TMP.is_file():
             return
-        for i, rp in enumerate(sorted({os.path.realpath(p) for r in self._repos() if (p := Path(r)) and (p / ".git").exists()})):
+        for i, rp in enumerate(sorted({_rp(p) for r in self._repos() if (p := Path(r)) and (p / ".git").exists()})):
             _guard(lambda r=rp, i=i: _py(self, CLEAN_TMP, r, *(["--no-worktrees"] if i > 0 else []), timeout=120),
                    f"clean-tmp {rp}", None, Exception)
 
     def _save_progress_plan(self, pp: Path, plan, *, orig_raw, step_updates, set_parent_notified_at=None):
         """持锁写回 progress.json；mark_done 带 child 时严禁标题回退（INV-TASK-03）。"""
         with file_lock(pp.with_suffix(".lock")):
-            lraw = pp.read_text(encoding="utf-8") if pp.is_file() else None
-            lat = read_json_dict(pp, strict=False) if lraw is not None else None
-            if orig_raw is None or lraw == orig_raw or not isinstance(_d(lat).get("steps"), list):
-                atomic_write_json(pp, plan, indent=2)
+            lraw = pp.read_text("utf-8") if pp.is_file() else None
+            lat = read_json_dict(pp) if lraw is not None else None
+            if orig_raw is None or lraw == orig_raw or not _isl(_d(lat).get("steps")):
+                atomic_write_json(pp, plan)
                 return dict(plan)
             steps = lat["steps"]
             for u in step_updates:
                 kd, ch, ti, ix = _s(u, "kind"), u.get("child"), _norm(u.get("title")), int(u.get("step_index") or 0)
                 tgt = (next((s for s in steps if _d(s).get("child") == ch), None) if (kd == "mark_done" and ch)
                        else (next((s for s in steps if ti and _norm(_d(s).get("title")) == ti), None)
-                             or (c if 1 <= ix <= len(steps) and isinstance(c := steps[ix - 1], dict)
+                             or (c if 1 <= ix <= len(steps) and _isd(c := steps[ix - 1])
                                  and (not ti or _norm(c.get("title")) == ti) else None)))
                 if tgt is None:
                     continue
@@ -1320,17 +1311,16 @@ class Inbox:
                                **({"state": "running", "status": "进行中"} if kd == "launched" else {}))
             if set_parent_notified_at and steps and all(_s(_d(s), "state") == "done" for s in steps):
                 lat["parent_notified_at"] = set_parent_notified_at
-            atomic_write_json(pp, lat, indent=2)
+            atomic_write_json(pp, lat)
             return lat
 
     def _close_shared_subtasks_for_parent(self, parent_url: str, porig=None, plan=None) -> tuple[int, bool]:
         st, cp, po = self.state, _canon(parent_url), _d(porig)
         if plan is None and po.get("repo") and (tid := _def_tid(po)):
-            plan = read_json_dict(Path(str(po["repo"])) / ".hwf/tmp" / tid / "progress.json", strict=False) or None
+            plan = read_json_dict(Path(str(po["repo"])) / ".hwf/tmp" / tid / "progress.json") or None
         dp = _s(po, "project") or _proj_of(cp)
-        dpid = po.get("project_id") or (_q(dp) if dp else "")
+        dpid, base = po.get("project_id") or (_q(dp) if dp else ""), _ubase(cp, self.host, dp)
         sh = lambda m: _s(_d(m), "release_mode").lower() == "shared" and _canon(_s(_d(m), "parent_url")) == cp
-        base = cp.split("/-/issues/")[0] if "/-/issues/" in cp else f"https://{self.host}/{dp}"
         kids = {}
         for cu, pid, iid, sk in (
             [(cu, o.get("project_id"), o.get("iid"), "") for cu, o in st["origins"].items() if o.get("is_subtask") and sh(o)]
@@ -1347,7 +1337,7 @@ class Inbox:
                 if (iss := _try_api(self, f"projects/{pid}/issues/{ci}", False, err=f"sub #{ci}")) is False:
                     ok = False
                     continue
-                if isinstance(iss, dict):
+                if _isd(iss):
                     self.clear_stage_labels(cc, {"project_id": pid, "iid": ci}, iss.get("labels"))
                     if iss.get("state") == "opened":
                         if _try_api(self, f"projects/{pid}/issues/{ci}?state_event=close", False, method="PUT",
@@ -1372,7 +1362,7 @@ class Inbox:
             return False
         if (ck := (str(pid), tbr)) not in mr_c:
             q = f"projects/{pid}/merge_requests?state=merged&target_branch={quote(tbr)}&per_page=100"
-            mr_c[ck] = [m for m in (_try_api(self, q, []) or ()) if isinstance(m, dict)]
+            mr_c[ck] = [m for m in (_try_api(self, q, []) or ()) if _isd(m)]
         s = str(ci)
         bre = re.compile(rf"(?:^|[/\-_])(?:release|issue|subtask|child)-{re.escape(s)}(?!\d)")
         ire = re.compile(rf"(?<!\d)#{re.escape(s)}(?!\d)")
@@ -1381,13 +1371,13 @@ class Inbox:
                for m in mr_c[ck]):
             return True
         rel = _try_api(self, f"projects/{pid}/issues/{ci}/related_merge_requests?per_page=100", [])
-        return any(isinstance(m, dict) and m.get("state") == "merged" and _s(m, "target_branch") == tbr
-                   and is_br(_s(m, "source_branch")) for m in (rel if isinstance(rel, list) else ()))
+        return any(_isd(m) and m.get("state") == "merged" and _s(m, "target_branch") == tbr
+                   and is_br(_s(m, "source_branch")) for m in (rel if _isl(rel) else ()))
 
     def _ensure_child_issue(self, po, plan, sp: dict, idx: int, existing_subtasks_cache=None) -> tuple[int, str]:
         proj, pi, pu = str(po["project"]), po["iid"], _s(plan, "issue")
         pid, rm, ca = po.get("project_id") or _q(proj), _s(plan, "release_mode", "shared"), existing_subtasks_cache
-        base = pu.split("/-/issues/")[0] if "/-/issues/" in pu else f"https://{self.host}/{proj}"
+        base = _ubase(pu, self.host, proj)
         if ei := sp.get("child"):
             sp["child_url"] = eu = _canon(_s(sp, "child_url") or f"{base}/-/issues/{ei}")
             return int(ei), eu
@@ -1395,7 +1385,7 @@ class Inbox:
             ck = (pid, int(pi))
             if (rows := ca.get(ck) if ca is not None else None) is None:
                 q = f"projects/{pid}/issues?state=all&labels={_q(SUBTASK_LABEL)}&search={_q(f'[父#{pi}')}&in=title&per_page=100"
-                rows = [it for it in (self.api(q) or ()) if isinstance(it, dict)]
+                rows = [it for it in (self.api(q) or ()) if _isd(it)]
                 ca is not None and ca.__setitem__(ck, rows)
             dre = re.compile(rf"^\[父#{int(pi)}\s*[·・\-]\s*子\d+\]\s*(.+)$")
             if (dup := next((it for it in rows if (m := dre.match(_norm(it.get("title")))) and _norm(m[1]) == tgt), None)) and dup.get("iid"):
@@ -1413,7 +1403,7 @@ class Inbox:
                 f"单独录屏：{'是' if ddev else '否'}\n\n## 验收条目\n{acc}\n")
         pl = {"title": ti, "description": body, "labels": f"{SUBTASK_LABEL},状态:待开始",
               **({"assignee_ids": [self.me_id]} if self.me_id else {})}
-        if not isinstance(cr := self.api(f"projects/{pid}/issues", "POST", payload=pl), dict) or not cr.get("iid"):
+        if not _isd(cr := self.api(f"projects/{pid}/issues", "POST", payload=pl)) or not cr.get("iid"):
             raise InboxError(f"create child failed: {str(cr)[:160]}")
         ci, cu = int(cr["iid"]), _canon(_s(cr, "web_url", f"{base}/-/issues/{int(cr['iid'])}"))
         sp["child"], sp["child_url"] = ci, cu
@@ -1424,21 +1414,21 @@ class Inbox:
     def orchestrate_split_plans(self) -> int:
         st, og, subs, raw_c = self.state, self.state["origins"], self.state["subtasks"], []
         if (rp := _sdir() / "split-plans.json").is_file():
-            for pu, it in read_json_dict(rp, strict=False).items():
-                if isinstance(it, dict):
+            for pu, it in read_json_dict(rp).items():
+                if _isd(it):
                     rp_s = (_s(it, "progress_file") or _s(it, "progress_path")).strip()
                     raw_c.append((p, str(pu), _s(it, "repo"), _s(it, "task"))) if (
                         rp_s and (p := Path(rp_s)).is_file()) else _unreg_split(str(pu))
         raw_c += [(p, u, str(o["repo"]), tid) for u, o in og.items()
-                  if isinstance(o, dict) and not o.get("is_subtask") and o.get("repo") and (tid := _def_tid(o))
+                  if _isd(o) and not o.get("is_subtask") and o.get("repo") and (tid := _def_tid(o))
                   and (p := Path(str(o["repo"])) / ".hwf/tmp" / tid / "progress.json").is_file()]
-        plans, snaps, chg, act = [], {}, False, 0
+        plans, chg, act, mr_c, ex_c = [], False, 0, {}, {}
         for path, pu, repo, tk in list({str(c[0]): c for c in reversed(raw_c)}.values())[::-1]:
-            rt = _try(lambda p=path: p.read_text(encoding="utf-8"), "")
+            rt = _try(lambda p=path: p.read_text("utf-8"), "")
             pl = _try(lambda r=rt: json.loads(r), None) if rt else None
-            if not isinstance(pl, dict) or not pl.get("approved_by") or len(pl.get("steps") or ()) < 2:
+            if not _isd(pl) or not pl.get("approved_by") or len(pl.get("steps") or ()) < 2:
                 continue
-            snaps[path], cp = rt, _canon(_s(pl, "issue", pu))
+            cp = _canon(_s(pl, "issue", pu))
             if (o := _cget(og, cp)) is None:
                 if (co := _cget(_d(st.get("closed_origins")), cp)) is not None:
                     bo, bs = len(og), len(subs)
@@ -1453,37 +1443,33 @@ class Inbox:
                 o = _mk_origin(pj, _q(pj), int(m[1]), repo, next(iter(self.allowed), ""), mode=DELIVER, notify=QUIET)
             for k, v in (("issue", cp), ("repo", repo or _s(o, "repo")), ("task", tk or _def_tid(o) or "")):
                 pl.setdefault(k, v)
-            plans.append((path, pl, o))
-        if not plans:
-            chg and save_state(st)
-            return act
-        mr_c, ex_c, pd, pu_m = {}, {}, {}, {}
-        for pp, pl, po in plans:
-            dirty, upds, pu = False, pu_m.setdefault(pp, []), _s(pl, "issue")
-            cp = _canon(pu)
+            dirty, upds = False, []
             for idx, sp in enumerate(pl["steps"], 1):
                 sv, rc, ci = _s(sp, "state", "pending"), _s(sp, "child_url").strip(), sp.get("child")
-                chg = (sv in ("running", "done") and _clear_fails(self, pu, idx)) or chg
+                chg = (sv in ("running", "done") and _clear_fails(self, cp, idx)) or chg
                 sk = next((k for k in (rc, _canon(rc) if rc else "") if k and k in subs), "") or next(
                     (k for k, m in subs.items() if ci is not None and _canon(_s(_d(m), "parent_url")) == cp
                      and str(_d(m).get("child_iid")) == str(ci)), "")
                 sm = subs.get(sk) if sk else None
-                if sv == "done" and isinstance(sm, dict) and sm.get("status") != "done":
+                if sv == "done" and _isd(sm) and sm.get("status") != "done":
                     sm["status"], chg, act = "done", True, act + 1
-                elif sv == "running" and self._step_merged_in_gitlab(po, pl, sp, mr_c):
+                elif sv == "running" and self._step_merged_in_gitlab(o, pl, sp, mr_c):
                     fk = "merged_to_release" if pl.get("release_mode") == "shared" else "merged_to_main"
                     sp.update({"state": "done", "status": "已完成", fk: True})
                     upds.append({"kind": "mark_done", "step_index": idx, "title": sp.get("title"), "child": ci, fk: True})
-                    isinstance(sm, dict) and sm.__setitem__("status", "done")
+                    _isd(sm) and sm.__setitem__("status", "done")
                     chg = dirty = True
                     act += 1
-            pd[pp] = dirty
+            plans.append((path, pl, o, rt, dirty, upds))
+        if not plans:
+            chg and save_state(st)
+            return act
         slots = sum(
-            (not isinstance(iss := _try_api(self, _ep(o)), dict))
+            (not _isd(iss := _try_api(self, _ep(o))))
             or (iss.get("state") != "closed" and READY_TO_SHIP_LABEL not in set(iss.get("labels") or ()))
             for cu, m in list(subs.items()) if _d(m).get("status") == "running" and (o := og.get(cu)))
-        for pp, pl, po in plans:
-            dirty, upds, nat, steps = pd.get(pp, False), pu_m[pp], None, pl["steps"]
+        for pp, pl, po, rt, dirty, upds in plans:
+            nat, steps = None, pl["steps"]
             cap = min(self.max_active_subtasks, max(1, int(pl.get("max_concurrency") or self.max_active_subtasks)))
             done_s = {i for i, s in enumerate(steps, 1) if _s(s, "state") == "done"}
             pu, rm, mb, pi = _s(pl, "issue"), _s(pl, "release_mode", "shared"), _s(pl, "main_branch", "main"), po["iid"]
@@ -1512,7 +1498,7 @@ class Inbox:
                 pt = (f"[子任务自动派单] {cu}（父单 {pu} #{pi} 子{idx}，已批：{pl.get('approved_by')}，免重复走门槛 1）\n"
                       f"任务标识：{ctk}（登记 INDEX.md、STATE.md 与收尾时 --task 固定传此值）\n目标：{sp.get('title')}\n"
                       f"可写：{', '.join(_str_list(sp.get('writable_files'))) or '按范围'}\n"
-                      f"验收条目：{'; '.join(_str_list(sp.get('acceptance'))) or '见父单'}\n{rl}")
+                      f"验收条目：{'; '.join(_str_list(sp.get('acceptance'))) or '见父单'}\n角色经 member-start.py 领取。\n{rl}")
                 try:
                     ok, lerr = self.launch(str(po["repo"]), pt, _def_tid(co) or cu, cu), ""
                 except InboxError as exc:
@@ -1538,7 +1524,7 @@ class Inbox:
                     nat = pl["parent_notified_at"] = iso_utc(self.now())
                     dirty, act = True, act + 1
             if dirty:
-                sv = self._save_progress_plan(pp, pl, orig_raw=snaps.get(pp), step_updates=upds, set_parent_notified_at=nat)
+                sv = self._save_progress_plan(pp, pl, orig_raw=rt, step_updates=upds, set_parent_notified_at=nat)
                 if (sr := _s(sv, "repo")) and (st_t := _s(sv, "task")) and (si := _s(sv, "issue")):
                     _py(self, TASK_RECORD, "progress", "--repo", sr, "--task", st_t, "--issue", si)
         chg and save_state(st)
@@ -1547,7 +1533,7 @@ class Inbox:
     def poll(self) -> None:
         if not self.me:
             u = self.api("user")
-            self.me, self.me_id = u["username"], (u["id"] if isinstance(u.get("id"), int) else self.me_id)
+            self.me, self.me_id = u["username"], (u["id"] if _isi(u.get("id")) else self.me_id)
         self.notify_protocol_change()
         err = None
         try:

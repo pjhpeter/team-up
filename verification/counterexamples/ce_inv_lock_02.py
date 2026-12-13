@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
@@ -27,24 +28,38 @@ def reproduce() -> str:
         fs = load_script("find-scheduler.py")
         rs = load_script("reset-session.py")
 
-        # 1) Real wrapup.write_index_status vs task-record.index_add lost-task race:
+        # 1) Real concurrent wrapup.write_index_status vs task-record.index_add race:
+        #    Spawn a real background thread right after wrapup reads INDEX.md.
+        #    - On baseline (wrapup holds NO INDEX.lock): bg thread finishes index_add("task-b") inside
+        #      the read->write gap, then wrapup overwrites INDEX.md and silently wipes "task-b"!
+        #    - On fixed refactor/v2 (wrapup holds INDEX.lock): bg thread cleanly blocks on INDEX.lock
+        #      until wrapup releases it, then appends "task-b" with zero lost rows and no deadlock!
         tr.scheduler_of = lambda s: tuple(part.strip() for part in str(s).split("/", 1))
         tr.index_add(str(repo), "task-a", "任务A", "active", False, "delivery-scheduler-a / p1")
         index_file = repo / ".hwf/tmp/INDEX.md"
         assert "task-a" in index_file.read_text(encoding="utf-8")
 
-        # Intercept wrapup's write_index_status RIGHT AFTER it reads INDEX.md (no lock held!)
-        # by injecting a concurrent task-record.index_add("task-b") inside Path.read_text hook.
         orig_read_text = Path.read_text
         injected = [False]
+        bg_errors: list[BaseException] = []
+        bg_holder: list[threading.Thread] = []
+
+        def _concurrent_add() -> None:
+            try:
+                tr.index_add(str(repo), "task-b", "任务B", "active", False, "delivery-scheduler-b / p2")
+            except BaseException as exc:  # noqa: BLE001
+                bg_errors.append(exc)
 
         def interleaved_read_text(self: Path, *args, **kwargs) -> str:
             text = orig_read_text(self, *args, **kwargs)
             if self.resolve() == index_file.resolve() and not injected[0]:
                 injected[0] = True
-                # Concurrent scheduler acquires INDEX.lock (succeeds immediately because wrapup holds NO lock!)
-                # and adds task-b to INDEX.md!
-                tr.index_add(str(repo), "task-b", "任务B", "active", False, "delivery-scheduler-b / p2")
+                t = threading.Thread(target=_concurrent_add, daemon=True)
+                bg_holder.append(t)
+                t.start()
+                # Give unlocked baseline enough time for bg thread to finish index_add before wrapup writes;
+                # on locked refactor/v2, bg thread stays safely blocked on INDEX.lock until wrapup exits.
+                t.join(timeout=0.08)
             return text
 
         Path.read_text = interleaved_read_text  # type: ignore[assignment]
@@ -53,13 +68,16 @@ def reproduce() -> str:
         finally:
             Path.read_text = orig_read_text  # type: ignore[assignment]
 
+        assert bg_holder, "Hook did not trigger on INDEX.md read"
+        bg_holder[0].join(timeout=5.0)
+        assert not bg_holder[0].is_alive(), "Concurrent index_add thread deadlocked on INDEX.lock!"
+        assert not bg_errors, f"Concurrent index_add raised unexpected error: {bg_errors[0]!r}"
+
         rows_after = {r.task: r.status for r in fs.read_index(str(repo))}
         assert rows_after.get("task-a") == "done", f"Expected task-a=done, got {rows_after}"
         assert "task-b" not in rows_after, f"Expected task-b wiped out by unlocked wrapup, got {rows_after}"
 
         # 2) _reset_agy() global DB snapshot misattribution:
-        #    Pane B creates a brand-new agy DB while Pane A is running _reset_agy(paneA);
-        #    Pane A claims Pane B's conversation DB stem as its own new session!
         conv_dir = env["fake_home"] / ".gemini/antigravity-cli/conversations"
         conv_dir.mkdir(parents=True, exist_ok=True)
         (conv_dir / "old-paneA-sess.db").write_text("", encoding="utf-8")
@@ -67,16 +85,17 @@ def reproduce() -> str:
         persisted = []
 
         def fake_send_text(target, text, **_kw):
-            # Concurrently, UNRELATED pane B creates its own new conversation DB!
             (conv_dir / "unrelated-paneB-sess.db").write_text("", encoding="utf-8")
 
         rs.HR.send_text = fake_send_text
         rs.HR.persist_session_label = lambda target, sid, **_kw: persisted.append((target, sid))
         rs.agent = lambda target: {"agent_status": "idle", "name": "sched-a", "pane_id": "paneA", "agent": "agy"}
-        rs._current_session = lambda _a, **_kw: "old-paneA-sess"  # paneA itself has NOT changed session yet!
+        for attr in ("_current_session", "_cur_session"):
+            if hasattr(rs, attr):
+                setattr(rs, attr, lambda _a, **_kw: "old-paneA-sess")
         rs.screen_text = lambda _t, lines=40: "ready"
 
-        res = rs._reset_agy("paneA", old_session="old-paneA-sess")
+        res = rs._reset_agy("paneA", "old-paneA-sess")
         assert res == "agy-cleared:unrelated-paneB-sess", f"Expected cross-pane DB misattribution, got {res!r}"
         assert persisted == [("paneA", "unrelated-paneB-sess")]
 

@@ -622,19 +622,15 @@ class TestFindSchedulerProperties(unittest.TestCase):
             self.assertFalse(FS.release_claim(pane, only_before=now_real - 1.0))
             self.assertTrue(FS.release_claim(pane, only_before=now_real + 1.0))
 
-    @pbt.found_bug(
-        commits=["57a3ae1"],
-        bug_id="FOUND-BUG-01",
-        description="find-scheduler.claims_locked() crashes with AttributeError/ValueError when scheduler-claims.json contains valid non-dict JSON (e.g. [], null, 123) or non-numeric timestamp values instead of recovering to empty claims.",
-    )
     @pbt.bug_property(
         commits=["57a3ae1"],
-        bug_ids=["B-FS-04"],
+        bug_ids=["B-FS-04", "FOUND-BUG-01"],
         subsystem="find-scheduler",
         summary="Corrupted scheduler-claims.json (arbitrary bytes / non-dict JSON) must gracefully reset to empty without blocking discovery",
     )
     @pbt.forall(pbt.corrupted_json_bytes(), examples=60)
     def test_corrupt_claims_file_never_crashes_discovery(self, payload: bytes) -> None:
+        """Regression guard promoted from FOUND-BUG-01 (57a3ae1; fixed in refactor/v2 via read_json_dict)."""
         with L.isolated_state_env() as state_dir:
             claims_file = state_dir / "scheduler-claims.json"
             claims_file.write_bytes(payload)

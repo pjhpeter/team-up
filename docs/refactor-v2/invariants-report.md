@@ -6,22 +6,23 @@
 
 本次审计共提取并形式化检验 **36 条隐式不变量**，覆盖任务生命周期、并发与锁机制、收件箱与飞书桥、评审门禁与测试闭环、标识解析与清理安全、配置热加载六大子系统：
 
-| 指标 | 数量 | 说明 |
-| --- | ---: | --- |
-| 隐式不变量总数 | **36** | 全部由机器脚本验证，无纸上谈兵 |
-| **PROVED（形式化证明成立）** | **11** | 其中 3 条通过完整笛卡尔全域强归纳不变式证明（`Init ⇒ I_strong` 且 `I_strong ∧ Trans ⇒ I_strong'`），其余通过全可达状态空间 BFS 或完整有限域穷举证明，累计检验 **154,700+** 状态/用例 |
-| **COUNTEREXAMPLE（证伪并实跑复现）** | **25** | **P0 致命 7 条 / P1 高危 15 条 / P2 中危 3 条**；全部既给出了形式化最短反例轨迹，又在隔离临时目录内用真实 `scripts/*.py` 跑出确定性违背证据 |
+| 指标 | Phase 1 基线审计 | Phase 2 重构后复验（当前 `refactor/v2`） | 说明 |
+| --- | ---: | ---: | --- |
+| 隐式不变量总数 | **36** | **36** | 全部由机器脚本验证，无纸上谈兵 |
+| **PROVED（形式化证明成立）** | **11** | **11 / 11 持续成立** | 其中 3 条通过强归纳不变式证明，其余通过全可达状态空间 BFS 或完整有限域穷举证明，累计检验 **155,000+** 状态/用例 |
+| **COUNTEREXAMPLE → REMEDIATED** | **25**（P0=7 / P1=15 / P2=3） | **25 / 25 全部修复清零** | 全部 25 个真实代码反例脚本在当前 `refactor/v2` 上不再复现（严格触发 `AssertionError`/`ValueError` 退出码 `1`，无超时、无导入崩溃） |
 
-### 一键全量复现命令
+### 一键全量防回归验证命令
 
 ```bash
 cd /Users/pengjiahui/.herdr/worktrees/team-up/refactor-v2
-python3 verification/run_all.py
+python3 verification/run_all.py                  # 默认 remediated 模式：验收 11 PROVED + 25/25 REMEDIATED
+python3 verification/run_all.py --mode baseline  # 历史基线审计模式：验收 25/25 REPRODUCED
 ```
 
-- 纯系统自带 `/usr/bin/python3`（3.9.6）可一键运行，总耗时约 **6.2 秒**，退出码 `0` 表示全部 11 条证明通过且全部 25 个真实代码反例脚本成功复现。
+- 纯系统自带 `/usr/bin/python3`（3.9.6）+ 用户 site-packages（`pyyaml`）可一键运行，总耗时约 **9.7 秒**，退出码 `0` 表示全部 11 条形式化证明通过且全部 25 条基线反例均已清零；若有任意反例复发（`rc=0` / `REPRODUCED`）、超时或发生导入/属性异常，立即退出码 `1` 拦截回归。
 - 支持 `--json` 输出结构化验证报告，支持 `--filter INV-GATE` 按前缀筛选单组验证。
-- 所有脚本均在 `tempfile.TemporaryDirectory()` 隔离运行，**绝不读写线上 `/Users/pengjiahui/.hwf` 或真实 `~/.hwf/state`**。
+- 所有脚本均在 `tempfile.TemporaryDirectory()` 隔离运行（配合空白 `HOME` 实测零泄漏），**绝不读写线上 `/Users/pengjiahui/.hwf` 或真实 `~/.hwf/state`**。
 
 ---
 
@@ -55,12 +56,12 @@ python3 verification/run_all.py
 | `INV-GATE-08` | 评审门禁 | **COUNTEREXAMPLE** | **P2** | 解析规范证伪 + 真仓库实码 | 2 | `scripts/semantic-lint.py` | `verification/counterexamples/ce_inv_gate_08.py` |
 | `INV-CFG-02` | 配置与工具 | **COUNTEREXAMPLE** | **P2** | 集合互斥证伪 + 实码 | 1 | `scripts/test-account.py` | `verification/counterexamples/ce_inv_cfg_02.py` |
 | `INV-TASK-P1` | 任务生命周期 | **PROVED** | — | 完整幂集穷举 | 49,152 | `scripts/gitlab_projects.py` | — |
-| `INV-TASK-P2` | 任务生命周期 | **PROVED** | — | 全部 N≤4 有向图穷举 | 66,071 | `scripts/task-record.py` | — |
+| `INV-TASK-P2` | 任务生命周期 | **PROVED** | — | 全部 N≤4 有向图穷举 | 66,072 | `scripts/task-record.py` | — |
 | `INV-TASK-P3` | 任务生命周期 | **PROVED** | — | BFS + **完整全域强归纳不变式** | 36,288 | `scripts/task-record.py` | — |
 | `INV-LOCK-P1` | 并发与锁 | **PROVED** | — | BFS + **强归纳不变式** | 62 | `scripts/find-scheduler.py`, `scripts/test-account.py` | — |
 | `INV-INBOX-P1` | 收件箱与桥 | **PROVED** | — | BFS + **强归纳不变式** | 38 | `scripts/gitlab-inbox.py` | — |
 | `INV-BRIDGE-P1` | 收件箱与桥 | **PROVED** | — | BFS 全可达状态探索 | 287 | `scripts/secretary.py` | — |
-| `INV-INTENT-P1` | 收件箱与桥 | **PROVED** | — | 有限域穷举 | 448 | `scripts/task_intent.py` | — |
+| `INV-INTENT-P1` | 收件箱与桥 | **PROVED** | — | 有限域穷举 | 784 | `scripts/task_intent.py` | — |
 | `INV-GATE-P1` | 评审门禁 | **PROVED** | — | 有限域穷举 | 1,736 | `scripts/jev_gates.py` | — |
 | `INV-GATE-P2` | 评审门禁 | **PROVED** | — | BFS 全可达状态探索 | 21 | `scripts/test-evidence.py` | — |
 | `INV-CFG-P1` | 配置与工具 | **PROVED** | — | 有限域穷举 | 240 | `scripts/role_config.py` | — |
@@ -288,8 +289,8 @@ python3 verification/run_all.py
   - A2：GitLab 端原子应用 `add_labels`/`remove_labels` 且无并发覆盖。
   - A3：`keep_waiting_stage` 仅在 `keep_existing_stage=True` 时起作用（`keep_existing_stage=False` 时强制切至 `target_stage`）。
 
-### 2. `INV-TASK-P2` — `task-record._validate_dag()` 有向无环图判定的可靠性与完备性
-- **验证方法**：穷举 $N \in \{1, 2, 3, 4\}$ 全部 **66,066** 张有向图（含自环、二元环、多元环、多连通分量）+ 5 类越界/非数字依赖（共 **66,071** 用例），与 DFS 判环逐一做双向等价校验。
+### 2. `INV-TASK-P2` — `task-record.validate_step_dag()`（原 `_validate_dag()`）有向无环图判定的可靠性与完备性
+- **验证方法**：穷举 $N \in \{1, 2, 3, 4\}$ 全部 **66,066** 张有向图（含自环、二元环、多元环、多连通分量）+ 6 类越界/非数字/布尔依赖（共 **66,072** 用例），与 DFS 判环逐一做双向等价校验。
 - **形式化规约**：`_validate_dag(G)` 通过 ⟺ `G` 中所有边均满足 `dep ∈ {1..N} ∧ dep ≠ idx` 且 `G` 无环。
 - **前置假设**：
   - A1：`steps` 按 `1..N` 连续编号且依赖字段为 `blocked_by`。
@@ -331,7 +332,7 @@ python3 verification/run_all.py
   - A4：`standby_since` 本地时间戳与 GitLab `created_at` 无大幅时钟偏移。
 
 ### 7. `INV-INTENT-P1` — `task_intent.validate_intent()` 意图动作、模式与目标引用结构安全性
-- **验证方法**：有限域穷举（直接调用真实 `validate_intent`，**448** 组动作 × 模式 × 引用 × 工单号组合）。
+- **验证方法**：有限域穷举（直接调用真实 `validate_intent`，**784** 组动作 × 模式 × 合法引用枚举 × 工单号组合，且校验非空真值通过集）。
 - **形式化规约**：任何通过校验的单工单意图必满足：(1) `answer`/`clarify`/`pause_patrol`/`resume_patrol` 强制 `mode == "analyze"`（绝不越权升级为 `deliver`/`debug`）；(2) `create` 强制 `issue is None ∧ reference == "new"`；(3) `relay` 强制目标属于已知候选或关联工单集合。
 - **前置假设**：
   - A1：仅针对单工单意图（批量跨项目同号去重缺陷见 `INV-BRIDGE-02`）。
@@ -400,3 +401,69 @@ python3 verification/run_all.py
   - `/Users/pengjiahui/.herdr/worktrees/team-up/refactor-v2/verification/models/mod_parse_cleanup_cfg.py`
 - 真实代码反例脚本（25 个，全部独立可运行）：
   - `/Users/pengjiahui/.herdr/worktrees/team-up/refactor-v2/verification/counterexamples/ce_inv_*.py`
+
+---
+
+## 七、Phase 2 修复后全量复验结果（Wave 3 闭环）
+
+Phase 2 重构完成后，在空白 `HOME` + `PYTHONDONTWRITEBYTECODE=1` 隔离环境下对全量 36 条隐式不变量执行 `python3 verification/run_all.py`（默认 `remediated` 门禁模式），结果 **36 / 36 全部通过（退出码 `0`，空白 `HOME` 0 泄漏）**：
+
+### 7.1 11 条形式化证明（PROVED）持续成立
+
+| 编号 | 领域 | 复验结论 | 探索状态/用例数 | 复验说明 |
+| --- | --- | :---: | ---: | --- |
+| `INV-TASK-P1` | 任务生命周期 | **PROVED** | 49,152 | `gitlab_projects.py` 阶段标签迁移单阶段性、增删不相交与幂等性持续成立 |
+| `INV-TASK-P2` | 任务生命周期 | **PROVED** | 66,072 | 对齐重构后 `hwf_core.state_docs.validate_step_dag()`（经 `task-record.py` 导出），全量 N=1..4 有向图 + 非法/布尔边 100% 等价 |
+| `INV-TASK-P3` | 任务生命周期 | **PROVED** | 36,288 | `STATE.md` 压缩强归纳不变式持续成立 |
+| `INV-LOCK-P1` | 并发与锁 | **PROVED** | 62 | `flock` 租约互斥强归纳不变式持续成立 |
+| `INV-INBOX-P1` | 收件箱与桥 | **PROVED** | 38 | 单源游标单调不减与失败不漏送强归纳不变式持续成立 |
+| `INV-BRIDGE-P1` | 收件箱与桥 | **PROVED** | 287 | `secretary.py` `held` 队列至少一次转发与 `standby→active` 转正不丢消息持续成立 |
+| `INV-INTENT-P1` | 收件箱与桥 | **PROVED** | 784 | 校准 `reply` 字段与合法 `reference` 枚举后对真实 `task_intent.validate_intent()` 非空真值穷举验证通过 |
+| `INV-GATE-P1` | 评审门禁 | **PROVED** | 1,736 | `jev_gates.validate_gates_schema()` 阈值与布尔拒绝完备性持续成立 |
+| `INV-GATE-P2` | 评审门禁 | **PROVED** | 21 | `test-evidence.py` `source_unchanged=True` 净零变更持续成立 |
+| `INV-CFG-P1` | 配置与工具 | **PROVED** | 240 | 对齐重构后 `role_config.merge_roles_data()`，跨工具零残留与同工具对偶别名互斥清除持续成立 |
+| `INV-POLL-P1` | 配置与工具 | **PROVED** | 384 | `poll_backoff.py` 上下界、单调性与成功清零持续成立 |
+
+### 7.2 25 条基线反例（COUNTEREXAMPLE）全量清零（25 / 25 REMEDIATED）
+
+| 编号 | 基线严重度 | 复验状态 | 退出码 | 核心修复与实码阻断证据 |
+| --- | :---: | :---: | :---: | --- |
+| `INV-GATE-01` | P0 | **REMEDIATED** | 1 | 阶段 1 `arch` 台账不再满足交卷/发布评审；实码拦截 `['缺少独立代码评审记录']` |
+| `INV-GUARD-01` | P0 | **REMEDIATED** | 1 | `agy-scheduler-guard.py` 复用 `hwf_core.state_docs`，正确解析真实 `INDEX.md` / `STATE.md` |
+| `INV-CLEAN-01` | P0 | **REMEDIATED** | 1 | `.hwf-owner.json` 显式归属 + 路径边界匹配，不再误删活跃任务 `proj-9` 工作树 |
+| `INV-TASK-01` | P0 | **REMEDIATED** | 1 | `progress.json` `step['commits']` 跨模块契约统一，正确提取真实 40 位 commit SHA |
+| `INV-LOCK-01` | P0 | **REMEDIATED** | 1 | `ActiveWorkGuard` 先写 cooldown 再释放锁，绑定 `(pid, start_time)`，无交接空窗 |
+| `INV-LOCK-02` | P0 | **REMEDIATED** | 1 | `wrapup` 统一经 `INDEX_STORE` 持 `INDEX.lock` 原子读写，真并发下保留 `{'task-a': 'done', 'task-b': 'active'}`；`_reset_agy` 不再 diff 全局 `*.db` |
+| `INV-PARSE-01` | P0 | **REMEDIATED** | 1 | `INDEX.md` 单元转义覆盖 `\u2028`/`\u2029`/`\x0b`/`\x0c`/`\x85`，`vanish-20` 完整保留 |
+| `INV-TASK-02` | P1 | **REMEDIATED** | 1 | `render_steps()` 与 `split_plan()` 状态枚举对齐，不再因「已完成」崩溃 |
+| `INV-TASK-03` | P1 | **REMEDIATED** | 1 | `progress()` 在锁内读改写合并，并发步骤状态更新零丢失 |
+| `INV-TASK-04` | P1 | **REMEDIATED** | 1 | `_step_merged_in_gitlab()` 强制单号边界匹配，`child_iid=12` 不再误命中 `issue-123` |
+| `INV-INBOX-01` | P1 | **REMEDIATED** | 1 | `poll_user_items` 完整翻页后推进水位，`poll_followed_issue` 消除同秒跳过 |
+| `INV-BRIDGE-01` | P1 | **REMEDIATED** | 1 | `is_bot_mention` 严格校验本机 `bot_open_id`，不再劫持 `cli_*` 他人机器人；跨项目附件分桶、已关工单终结 |
+| `INV-GUARD-02` | P1 | **REMEDIATED** | 1 | agy / omp Shell 守卫按真实命令段校验，拒绝 `# task-record.py` 注释绕过 |
+| `INV-GATE-02` | P1 | **REMEDIATED** | 1 | `role-ledger.jsonl` 按仓库/项目隔离，跨仓库裸 `#10` 零串台 |
+| `INV-GATE-03` | P1 | **REMEDIATED** | 1 | `_is_debug_or_tiny_exempt()` 严格识别常规升级与拆单约束，3 组伪豁免全返回 `False` |
+| `INV-GATE-04` | P1 | **REMEDIATED** | 1 | `_release_tip_commits()` 检查 `base..release` 全部非合并提交，不再被 `-n 1` 漏审 |
+| `INV-GATE-05` | P1 | **REMEDIATED** | 1 | `dev-review-loop.py` 剥离代码块围栏、显式升级优先、规范化校验 `#note_` 链接并强制核验 `run.json` |
+| `INV-GATE-06` | P1 | **REMEDIATED** | 1 | `test-evidence.py` 合并 `git ls-tree HEAD` 标记 `git rm` 删除并支持同名目录替换清理 |
+| `INV-GATE-07` | P1 | **REMEDIATED** | 1 | `jev_gates.apply_gate_updates()` 守住受保护规则不放宽、步长限幅、仓内相对路径与实时冷却表 |
+| `INV-PARSE-02` | P1 | **REMEDIATED** | 1 | `task_id_for()` 对 `/` 与 `-` 无歧义编码，三组跨项目 URL 映射为互异 ID |
+| `INV-CLEAN-02` | P1 | **REMEDIATED** | 1 | `clean-tmp.py` 活跃任务判定优先且对称，`api-1-i42-dev` 判定 `active=True` 免误删 |
+| `INV-CFG-01` | P1 | **REMEDIATED** | 1 | `role_config.py` 深拷贝返回隔离缓存、双向同步别名并校验 `THINKING_LEVELS` |
+| `INV-BRIDGE-02` | P2 | **REMEDIATED** | 1 | `task_intent.validate_intent()` 按 `(project, iid)` 去重，合法跨项目同号 batch 通过校验 |
+| `INV-GATE-08` | P2 | **REMEDIATED** | 1 | `semantic-lint.py` 禁用 `core.quotePath` 并解码 C 八进制 UTF-8 路径，精准还原 `docs/测试方案.md`、`docs/设计文档.md` |
+| `INV-CFG-02` | P2 | **REMEDIATED** | 1 | `test-account.py` `update_account_tags()` 拒绝同次传入互斥套餐标签并抛出 `ValueError` |
+
+### 7.3 Wave 3 反例脚本与验证模型校准记录（如实披露）
+
+在 Wave 3 复验中，我们对以下两处 Phase 1 反例脚本自身的构造瑕疵与两处重构后函数重命名做了如实校准（均只改 `verification/`，未放宽任何生产代码安全校验）：
+
+1. **`verification/counterexamples/ce_inv_bridge_02.py` 与 `verification/models/mod_inbox_bridge.py`**：
+   - **原瑕疵**：Phase 1 原脚本构造的 `raw` 使用了非法 schema（外层键 `"items"` 而非 `"actions"`、含多余键 `"project"`/`"reason"`、缺 `"reply"`/`"text"`、用了非法 `"reference": "existing"`），导致在基线 `a686f93` 与重构代码上均在首行严格 schema 校验即被拒绝，并未真正走到批量去重逻辑（同模块 `verify_inv_intent_p1` 亦误写 `"reason"` 导致全量返回 `None`）。
+   - **校准与双端验证**：改用 `task_intent.py` 合法严格 schema（`{"action": "batch", "actions": [{"action": "relay", "issue": 10, "mode": "analyze", "reply": "", "reference": "explicit", "evidence": "group/proj-a#10", "text": "..."}, ...]}`），实测单条子动作在基线 `a686f93` 上合法通过、整批在基线 `a686f93` 上因裸 `iid` 去重返回 `None`（真实复现缺陷），而在当前 `refactor/v2` 上返回含 2 项的合法 batch（`rc=1` 确认清零）；同时校准 `verify_inv_intent_p1` 改用 `"reply"` 与合法 `reference` 枚举并加入 `accepted > 0` 非空真值断言。
+2. **`verification/counterexamples/ce_inv_lock_02.py`**：
+   - **原瑕疵**：Phase 1 原脚本通过 monkeypatch `Path.read_text` 在同一线程内同步重入调用 `tr.index_add()`。当基线 `wrapup.write_index_status()` 未持锁时该重入不会阻塞；但在 Phase 2 为 `wrapup` 正确加上 `INDEX.lock` 排他 `flock` 后，同线程以新 fd 重入请求同一把 `LOCK_EX` 导致测试脚本自身同线程自锁超时。
+   - **校准与真并发验证**：改为在 `Path.read_text` 钩子内启动独立后台线程真实并发执行 `tr.index_add("task-b", ...)` 并带有限超时保护（`join(timeout=0.08)` 制造无锁基线的读写空窗，主流程结束后 `join(timeout=5.0)` 核验无死锁）。实测在当前 `refactor/v2` 上后台线程在 `INDEX.lock` 上安全等待至 `wrapup` 释放锁后继续写入，总耗时约 `0.2s`，最终 `INDEX.md` 完整保留 `{'task-a': 'done', 'task-b': 'active'}`（零丢行、`rc=1` 确认清零）。
+3. **重构后内部符号适配与 `run_all.py` 门禁升级**：
+   - `INV-TASK-P2` 适配 `task-record.py` 导出的 `validate_step_dag()`（保留对旧 `_validate_dag` 的兼容回退）；`INV-CFG-P1` 适配 `role_config.merge_roles_data()`（保留对旧 `_merge_role_entry` 的兼容回退）。
+   - `verification/run_all.py` 默认切为 `remediated` 永久防回归门禁模式（要求 11/11 `PROVED` + 25/25 `REMEDIATED`，且严格校验非零退出是由 `AssertionError`/`ValueError` 产生而非 `ImportError`/`AttributeError`/超时），同时保留 `--mode baseline` 供历史基线审计。

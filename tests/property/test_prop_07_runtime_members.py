@@ -360,19 +360,15 @@ class TestMemberSettleWaitReleaseResetProperties(unittest.TestCase):
                     prev_digest = d
                 now += float(dt)
 
-    @pbt.found_bug(
-        commits=["e27ddab", "adf862d"],
-        bug_id="FOUND-BUG-05",
-        description="scripts/member-wait.py:122-126 catches ValueError on json.loads() but does not check isinstance(saved, dict), crashing with AttributeError when state file contains valid non-dict JSON like [] or null",
-    )
     @pbt.bug_property(
         commits=["e27ddab", "adf862d"],
-        bug_ids=["B-MW-02"],
+        bug_ids=["B-MW-02", "FOUND-BUG-05"],
         subsystem="member-wait",
         summary="member-wait remember() must recover cleanly from any corrupted JSON state file (including valid non-dict JSON like []/null/123)",
     )
     @pbt.forall(pbt.corrupted_json_bytes(), examples=60)
     def test_member_wait_corrupt_state_file_recovers_cleanly(self, raw_bytes: bytes) -> None:
+        """Regression guard promoted from FOUND-BUG-05 (e27ddab/adf862d; fixed in refactor/v2 via read_json_dict)."""
         with L.isolated_state_env() as state_dir, patch.object(MW, "STATE_DIR", state_dir / "member-wait"):
             sf = MW.state_file("pane-corrupt-1")
             sf.parent.mkdir(parents=True, exist_ok=True)

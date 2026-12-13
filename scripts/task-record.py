@@ -15,11 +15,11 @@ from hwf_core.io import (
     append_jsonl, atomic_write_json, atomic_write_text, file_lock,
     iso_utc, load_script, locked_json, read_json_dict, read_jsonl,
 )
-from hwf_core.proc import parse_git_remote
+from hwf_core.proc import parse_git_remote, run_cmd
 from hwf_core.state_docs import (
     BARE_ISSUE_TASK_RE, INDEX_RELATIVE, INDEX_STORE, ISSUE_URL_RE, ROLE_LEDGER_INDEX,
     TOP_CLOSE, TOP_OPEN, IndexRow, format_kind_tag, merge_progress_steps,
-    normalize_step_commits, parse_issue_triple, read_state_top, sanitize_cell,
+    normalize_step_commits, parse_issue_triple, read_progress_json, read_state_top, sanitize_cell,
     state_history_path, state_path, validate_step_dag,
 )
 
@@ -100,15 +100,14 @@ def _try(fn, fb=None):
         return fb
 
 
-_m = lambda n: globals()[n] if n in globals() else __getattr__(n)
+_m, _wr, _isd = (lambda n: globals()[n] if n in globals() else __getattr__(n)), (lambda: _m("_WR")), (lambda x: isinstance(x, dict))
 _q, _s = (lambda s: quote(str(s), safe="")), (lambda d, k, fb="": str(d.get(k) or fb))
 _sdir = lambda: Path(os.environ.get("HWF_STATE_DIR") or (Path.home() / ".hwf/state"))
 role_ledger_path = lambda: _sdir() / "role-ledger.jsonl"
-progress_path = lambda r, t: state_path(r, t).with_name("progress.json")
-cell = sanitize_cell
-_read = lambda p: p.read_text(encoding="utf-8", errors="replace") if p.is_file() else ""
-_glab = lambda h, m, p, *f: _m("_WR").glab_api(h, m, p, *f)
-_git = lambda r, *a: res.stdout.strip() if (res := _m("_WR").git(r, *a)).returncode == 0 else None
+progress_path, cell = (lambda r, t: state_path(r, t).with_name("progress.json")), sanitize_cell
+_read = lambda p: p.read_text("utf-8", errors="replace") if p.is_file() else ""
+_glab = lambda h, m, p, *f: _wr().glab_api(h, m, p, *f)
+_git = lambda r, *a: res.stdout.strip() if (res := _wr().git(r, *a)).returncode == 0 else None
 _rev = lambda r, *a: [ln for ln in (_git(r, *a) or "").splitlines() if ln]
 _commit = lambda r, ref: _git(r, "rev-parse", "--verify", f"{ref}^{{commit}}")
 _ep = lambda iss: f"projects/{_q(iss.project)}/issues/{iss.iid}"
@@ -135,7 +134,7 @@ _find_url = lambda r, t, txt: (
 def _mr_closing(h: str, p: str, i: str) -> list[str]:
     rows = _try(lambda: _glab(h, "GET", f"projects/{_q(p)}/merge_requests/{i}/closes_issues"))
     return [f"#{r.get('iid')}" for r in (rows if isinstance(rows, list) else ())
-            if isinstance(r, dict) and r.get("state") == "opened"]
+            if _isd(r) and r.get("state") == "opened"]
 
 
 def normalize_task_id(repo: str, task: str) -> str:
@@ -154,8 +153,7 @@ def scheduler_of(explicit=None) -> tuple[str, str]:
     if explicit:
         return explicit, ""
     pane = (os.environ.get("HC_TERMINAL_ID") or os.environ.get("HERDR_PANE") or "").strip()
-    hit = next((a for a in (_m("_WR").list_agents() if pane else ())
-                if a.get("pane_id") == pane and a.get("name")), None)
+    hit = next((a for a in (_wr().list_agents() if pane else ()) if a.get("pane_id") == pane and a.get("name")), None)
     _req(hit, "无法识别调度者，请传 --scheduler")
     return str(hit["name"]), pane
 
@@ -175,7 +173,7 @@ def index_add(repo: str, task: str, input_text: str, status: str, queued: bool, 
 def index_set(repo: str, task: str, status: str, scheduler=None) -> None:
     task = normalize_task_id(repo, task)
     _req(IndexRow(task, "", status).open, f"不能改终态 {status!r}，收尾走 wrapup.py")
-    _m("_WR").write_index_status(repo, task, scheduler_of(scheduler)[0], status)
+    _wr().write_index_status(repo, task, scheduler_of(scheduler)[0], status)
 
 
 def read_top(text: str) -> dict[str, str]:
@@ -191,10 +189,11 @@ def read_top(text: str) -> dict[str, str]:
 
 
 def state_compact(repo: str, task: str, max_lines=220, keep_sections=6, keep_bullets=25) -> dict:
-    task = normalize_task_id(repo, task)
+    task, noop = normalize_task_id(repo, task), (
+        lambda b: {"compacted": False, "before_lines": b, "after_lines": b, "archived_chunks": 0})
     sp, hp = state_path(repo, task), state_history_path(repo, task)
     if not sp.is_file():
-        return {"compacted": False, "before_lines": 0, "after_lines": 0, "archived_chunks": 0}
+        return noop(0)
     pin = "来源 授权 基线 关键决定 需求 理解卡 接口约定 步骤 依赖 验收口径 待定清单 上线清单".split()
     logk = "成员 收取 过程 流水 记录 日志 轮次 交接".split()
     is_pin = lambda h: any(k in (t := h.lstrip("#").strip()) for k in pin) and (
@@ -203,7 +202,7 @@ def state_compact(repo: str, task: str, max_lines=220, keep_sections=6, keep_bul
         raw = sp.read_text(encoding="utf-8")
         before = raw.count("\n") + int(bool(raw) and not raw.endswith("\n"))
         if before <= max_lines and len(raw.encode("utf-8")) <= 28_000:
-            return {"compacted": False, "before_lines": before, "after_lines": before, "archived_chunks": 0}
+            return noop(before)
         hf, pre, secs, fn = ("```" in raw or "~~~" in raw), [], [], ""
         for ln in raw.splitlines():
             fn = _step_fence(ln, fn) if hf else ""
@@ -234,30 +233,32 @@ def state_compact(repo: str, task: str, max_lines=220, keep_sections=6, keep_bul
                 h = f"> 早期累计 {pa + cut} 条历史记录已无损归档至同目录 `STATE-history.md`"
                 kept.append((hdr, ["", *(ki + [""] if ki else []), h, "", *(x for b in blks[cut:] for x in b)]))
         if not arch:
-            return {"compacted": False, "before_lines": before, "after_lines": before, "archived_chunks": 0}
+            return noop(before)
         bat = f"\n<!-- archived at {time.strftime('%Y-%m-%d %H:%M:%S')} -->\n\n" + "\n\n".join(arch) + "\n"
-        old_h = hp.read_text(encoding="utf-8") if (hp.is_file() and hp.stat().st_size) else f"# {task} 归档（STATE-history.md）"
-        atomic_write_text(hp, old_h.rstrip("\n") + "\n" + bat)
+        if not hp.is_file() or not hp.stat().st_size:
+            atomic_write_text(hp, f"# {task} 调度历史归档（STATE-history.md）\n\n"
+                              "> 本文件由 `task-record.py` 自动从 `STATE.md` 无损迁入，供按需检索早期轮次证据。\n" + bat)
+        else:
+            with hp.open("ab+") as fh:
+                fh.seek(-1, os.SEEK_END)
+                fh.write((b"\n" if fh.read(1) != b"\n" else b"") + bat.encode("utf-8"))
         pt = "\n".join(pre).rstrip()
         if "STATE-history.md" not in pt:
             pt = f"{pt}\n\n> 早期历史已归档至 `STATE-history.md`。"
-        body_s = "\n\n".join("\n".join([h, *b]).rstrip() for h, b in kept)
-        atomic_write_text(sp, doc := f"{pt}\n\n{body_s}\n")
+        atomic_write_text(sp, doc := f"{pt}\n\n" + "\n\n".join("\n".join([h, *b]).rstrip() for h, b in kept) + "\n")
         return {"compacted": True, "before_lines": before, "after_lines": doc.count("\n"),
                 "archived_chunks": len(arch), "history_path": str(hp)}
 
 
 def _sync_labels(url: str, stage, *, req_type=False, rm_memo=False):
-    if not (stage or req_type or rm_memo):
-        return
     def _go():
-        iss = _m("_WR").parse_issue(url)
-        if isinstance(d := _glab(iss.host, "GET", ep := _ep(iss)), dict) and d.get("state") != "closed":
+        iss = _wr().parse_issue(url)
+        if _isd(d := _glab(iss.host, "GET", ep := _ep(iss))) and d.get("state") != "closed":
             a, r, _ = _m("_GP").plan_stage_label_update(
                 d.get("labels") or (), stage, ensure_type=req_type, remove_memo=rm_memo)
             fs = ([f"remove_labels={','.join(r)}"] if r else []) + ([f"add_labels={','.join(a)}"] if a else [])
             fs and _glab(iss.host, "PUT", ep, *fs)
-    _try(_go)
+    (stage or req_type or rm_memo) and _try(_go)
 
 
 def _sync_stage_after_state_set(repo: str, task: str, state_text: str, top) -> None:
@@ -308,9 +309,7 @@ def body_autoclose_problems(body: str, checked_urls: set[str]) -> list[str]:
         if (u := m[0]) not in seen:
             seen.add(u)
             mr = _try(lambda m=m: _glab(m["host"], "GET", f"projects/{_q(m['project'])}/merge_requests/{m['iid']}"))
-            if isinstance(mr, dict) and mr.get("state") == "opened" and (
-                cl := _mr_closing(m["host"], m["project"], m["iid"])
-            ):
+            if _isd(mr) and mr.get("state") == "opened" and (cl := _mr_closing(m["host"], m["project"], m["iid"])):
                 probs.append(_ac_err(u, cl))
     return probs
 
@@ -320,11 +319,9 @@ def check(will: str) -> tuple[str, str]:
     if act == "merge":
         _req(m := _RX["mr"].match(tgt), f"--will merge= 须为 MR 链接：{tgt}")
         mr = _glab(m["host"], "GET", f"projects/{_q(m['project'])}/merge_requests/{m['iid']}")
-        if mr.get("state") != "opened":
-            return "no", f"{tgt} 状态 {mr.get('state')}"
-        if cl := _mr_closing(m["host"], m["project"], m["iid"]):
-            return "autoclose", _ac_err(tgt, cl)
-        return (("no", f"{tgt} 有冲突") if mr.get("has_conflicts")
+        return (("no", f"{tgt} 状态 {mr.get('state')}") if mr.get("state") != "opened"
+                else ("autoclose", _ac_err(tgt, cl)) if (cl := _mr_closing(m["host"], m["project"], m["iid"]))
+                else ("no", f"{tgt} 有冲突") if mr.get("has_conflicts")
                 else ("ok", f"可合并 {tgt}") if (mr.get("user") or {}).get("can_merge", True)
                 else ("no", f"没有把 {tgt} 合并的权限"))
     if act == "tag":
@@ -333,7 +330,7 @@ def check(will: str) -> tuple[str, str]:
         ep, h, tg = f"projects/{_q(m['project'])}", m["host"], m["tag"]
         if (rules := _try(lambda: _glab(h, "GET", f"{ep}/protected_tags?per_page=100"))) is None:
             return "unknown", f"读不到 {m['project']} 的受保护 tag 规则"
-        pm = (pj.get("permissions") or {}) if isinstance(pj := _glab(h, "GET", ep), dict) else {}
+        pm = (pj.get("permissions") or {}) if _isd(pj := _glab(h, "GET", ep)) else {}
         lvl = max(int((pm.get(k) or {}).get("access_level") or 0) for k in ("project_access", "group_access"))
         hit = next((
             r.get("name") for r in (rules if isinstance(rules, list) else ())
@@ -535,8 +532,7 @@ def independence_problems(body: str, *, kind: str, repo="", task="", issue_url="
     if not (repo and task):
         return []
     sp = state_path(repo, task)
-    cids = [int(s["child"]) for s in (read_json_dict(progress_path(repo, task), strict=False).get("steps") or ())
-            if isinstance(s, dict) and s.get("child")]
+    cids = [int(s["child"]) for s in (read_progress_json(repo, task).get("steps") or ()) if _isd(s) and s.get("child")]
     ex = _is_debug_or_tiny_exempt(_read(sp), cl, allow_tiny=not cids)
     devs, revs, tests = _split_roles(rows := _load_task_role_ledger(repo, task, issue_url))
     probs = [f"成员独立性冲突：dev 与{lb}重合（{w}）"
@@ -565,7 +561,7 @@ def _release_tip_commits(repo: str, release_ref: str, base_ref="") -> list[str]:
 def _eval_approval(repo, tdir: Path, commits, *, task, issue_url, release_ref, prefix, req_empty):
     ap, sn, mn = set(), 0, set()
     for sf in sorted(tdir.glob("loop-*/**/summary.json")):
-        if d := read_json_dict(sf, strict=False):
+        if d := read_json_dict(sf):
             sn += 1
             if d.get("outcome") == "approved" and (sha := _s(d, "final_sha").strip()) and (f := _commit(repo, sha)):
                 ap.add(f)
@@ -574,8 +570,8 @@ def _eval_approval(repo, tdir: Path, commits, *, task, issue_url, release_ref, p
         if _RX["rpass"].search(txt) and not _RX["rfail"].search(txt) and (
             cs := list(dict.fromkeys(m[0].lower() for m in re.finditer(r"\b[0-9a-f]{7,40}\b", txt, re.I)))
         ):
-            r = subprocess.run(["git", "-C", repo, "cat-file", "--batch-check=%(objectname) %(objecttype)"],
-                               input="\n".join(cs) + "\n", capture_output=True, text=True, timeout=10, check=False)
+            r = run_cmd(["git", "-C", repo, "cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                        input_text="\n".join(cs) + "\n", timeout=10)
             r.returncode == 0 and mn.update(
                 p[0] for ln in r.stdout.splitlines() if len(p := ln.split()) == 2 and p[1] == "commit")
     if mn:
@@ -584,7 +580,7 @@ def _eval_approval(repo, tdir: Path, commits, *, task, issue_url, release_ref, p
         ap |= mn
     if not sn and not mn:
         return [f"{prefix}未通过独立代码评审：无过审稿"] if req_empty else []
-    wr = _m("_WR")
+    wr = _wr()
     bad = [c[:12] for c in commits if c not in ap
            and not any(wr.git(repo, "merge-base", "--is-ancestor", c, a).returncode == 0 for a in ap)]
     return [f"{prefix}未通过独立代码评审：{', '.join(bad)}"] if bad else []
@@ -610,10 +606,8 @@ def release_review_approval_problems(repo: str, release_ref: str, commits, *,
 def delivery_review_approval_problems(body: str, *, repo="", task="", issue_url="", outer=None) -> list[str]:
     if not (repo and task):
         return []
-    tdir = state_path(repo, task).parent
-    steps = read_json_dict(progress_path(repo, task), strict=False).get("steps") or ()
-    at = not any(isinstance(s, dict) and s.get("child") for s in steps)
-    cl = _strip_folded_and_fences(body) if outer is None else outer
+    tdir, steps = state_path(repo, task).parent, read_progress_json(repo, task).get("steps") or ()
+    cl, at = _strip_folded_and_fences(body) if outer is None else outer, not any(_isd(s) and s.get("child") for s in steps)
     if _is_debug_or_tiny_exempt(_read(tdir / "STATE.md"), cl, allow_tiny=at):
         return []
     if not (ref := _find_rel(repo, task, issue_url)) or not (tips := _release_tip_commits(repo, ref)):
@@ -623,7 +617,7 @@ def delivery_review_approval_problems(body: str, *, repo="", task="", issue_url=
 
 
 def _latest_notes(issue_url: str):
-    wr, cmds = _m("_WR"), ("/go", "/stop", "/help", "/ping", "/pause", "/resume", "/mode")
+    wr, cmds = _wr(), ("/go", "/stop", "/help", "/ping", "/pause", "/resume", "/mode")
     wm = _try(lambda: wr.latest_note_watermark(wr.parse_issue(issue_url), extra_cmds=cmds, max_pages=1))
     aid = wm["latest_user_facing_agent_id"] if wm else None
     return (wm["latest_user"], ({"id": aid} if aid else None)) if wm else (None, None)
@@ -684,9 +678,9 @@ def note(repo: str, task: str, issue_url: str, kind: str, body: str, wills, *, j
             dk = hashlib.sha256(json.dumps(dm, sort_keys=True).encode()).hexdigest()[:16]
         if rsn := _duplicate_delivery_reason(sent, issue_url, dk, dm):
             return EXIT_HELD, rsn
-    iss, pl = _m("_WR").parse_issue(issue_url), f"body={body.rstrip() + ''.join(ext)}\n\n{format_kind_tag(kind)}"
+    iss, pl = _wr().parse_issue(issue_url), f"body={body.rstrip() + ''.join(ext)}\n\n{format_kind_tag(kind)}"
     resp = _glab(iss.host, "POST", f"{_ep(iss)}/notes", pl)
-    nid = resp.get("id") if isinstance(resp, dict) else ""
+    nid = resp.get("id") if _isd(resp) else ""
     lnk = f"{issue_url.split('#', 1)[0]}#note_{nid}" if nid else issue_url
     append_jsonl(nf, {"at": iso_utc(), "issue": issue_url, "kind": kind, "sha256": bh, "link": lnk,
                       **({"delivery_key": dk, "delivery_meta": dm} if dk else {})})
@@ -734,24 +728,20 @@ def card_check(text: str) -> list[str]:
     return probs
 
 
-def _patch_in_dev(repo: str, base: str, rel: str, dev: str, fp: str) -> bool:
-    d = _m("_WR").git(repo, "diff", base, rel, "--", fp)
-    if d.returncode != 0 or not d.stdout.strip():
-        return True
-    if (b := _m("_WR").git(repo, "show", f"{dev}:{fp}")).returncode != 0:
+def _file_patch_preserved_in_develop(repo: str, base: str, rel: str, dev: str, fp: str) -> bool:
+    d = _wr().git(repo, "diff", "--no-renames", base, rel, "--", fp)
+    if d.returncode != 0 or not d.stdout.strip() or (b := _wr().git(repo, "show", f"{dev}:{fp}")).returncode != 0:
         return False
     with tempfile.TemporaryDirectory(prefix="hwf-patch-") as td:
         (tgt := Path(td) / fp).parent.mkdir(parents=True, exist_ok=True)
-        tgt.write_text(b.stdout, encoding="utf-8")
-        return subprocess.run(
-            ["git", "apply", "--reverse", "--check", "-C1"], cwd=td, input=d.stdout,
-            capture_output=True, text=True, timeout=10, check=False,
-        ).returncode == 0
+        tgt.write_text(b.stdout, "utf-8")
+        return run_cmd(["git", "apply", "--reverse", "--check", "--whitespace=nowarn"],
+                       cwd=td, input_text=d.stdout, timeout=10).returncode == 0
 
 
 def release_check(repo: str, release_ref: str, base_ref: str, approved_commits, develop=None,
                   *, fetch=True, task=None, task_dir=None) -> dict:
-    wr = _m("_WR")
+    wr = _wr()
     fetch and wr.git(repo, "fetch", "origin")
     rr = release_ref if _git(repo, "rev-parse", "--verify", release_ref) else f"origin/{release_ref}"
     rs, bs = _commit(repo, rr), _commit(repo, base_ref)
@@ -773,7 +763,7 @@ def release_check(repo: str, release_ref: str, base_ref: str, approved_commits, 
     if develop and ds:
         for fp in chg:
             if wr.git(repo, "diff", "--quiet", rs, ds, "--", fp).returncode != 0:
-                (do if _patch_in_dev(repo, bs, rs, ds, fp) else dd).append(fp)
+                (do if _file_patch_preserved_in_develop(repo, bs, rs, ds, fp) else dd).append(fp)
         dd and probs.append(f"与 {develop} 有差异：{', '.join(dd)}")
     probs += release_review_approval_problems(
         repo, rr, ap, task=task, task_dir=Path(task_dir) if task_dir else None)
@@ -881,14 +871,14 @@ def progress(repo: str, task: str, issue_url=None, steps=None) -> str:
     task = normalize_task_id(repo, task)
     (pf := progress_path(repo, task)).parent.mkdir(parents=True, exist_ok=True)
     with file_lock(pf.with_name("progress.lock")):
-        ex = read_json_dict(pf, strict=False)
+        ex = read_json_dict(pf)
         rec = {**ex, **({"issue": issue_url} if issue_url else {})}
         _req(rec.get("issue"), "第一次 progress 须传 --issue")
         if steps is not None:
-            _req(isinstance(rs := steps.get("steps") if isinstance(steps, dict) else None, list), "缺 steps 数组")
+            _req(isinstance(rs := steps.get("steps") if _isd(steps) else None, list), "缺 steps 数组")
             rec["steps"] = [dict(s) for s in rs]
         rec.setdefault("steps", [])
-    iss = _m("_WR").parse_issue(str(rec["issue"]))
+    iss = _wr().parse_issue(str(rec["issue"]))
     rd = render_steps(
         iss.host, f"release-{iss.iid}", rec["steps"], release_mode=_s(rec, "release_mode", "shared"),
         main_branch=_s(rec, "main_branch", "main"), default_project=iss.project)
@@ -900,11 +890,9 @@ def progress(repo: str, task: str, issue_url=None, steps=None) -> str:
     blk = "\n".join([
         AREA_OPEN, "## 进度", f"- **现在**：{top.get('当前阶段', '未登记')}",
         f"- **等你处理**：{top.get('待用户事项', '无')}", "", *rd, *(["", chk] if chk else []), "", "---", AREA_CLOSE])
-    if ha:
-        pre, tail = old[: old.index(AREA_OPEN)], old[old.index(AREA_CLOSE) + len(AREA_CLOSE) :]
-        new = (pre.rstrip() + ("\n\n" if pre.strip() else "") + blk + tail).strip()
-    else:
-        new = (blk + ("\n\n" + old.strip() if old.strip() else "")).strip()
+    pre, tail = (old[: old.index(AREA_OPEN)], old[old.index(AREA_CLOSE) + len(AREA_CLOSE) :]) if ha else ("", "")
+    new = ((pre.rstrip() + ("\n\n" if pre.strip() else "") + blk + tail) if ha
+           else (blk + ("\n\n" + old.strip() if old.strip() else ""))).strip()
     new != old and _glab(iss.host, "PUT", ep, f"description={new}")
     if steps is not None or (issue_url and not ex.get("issue")):
         with locked_json(pf, lock_path=pf.with_name("progress.lock")) as fn:
@@ -928,8 +916,8 @@ def split_plan(repo: str, task: str, issue_url: str, plan, *, sync_issue=True, a
     task, cu, val = normalize_task_id(repo, task), issue_url.split("#", 1)[0].rstrip("/"), validate_split_plan(plan)
     (pf := progress_path(repo, task)).parent.mkdir(parents=True, exist_ok=True)
     with file_lock(pf.with_name("progress.lock")):
-        old = read_json_dict(pf, strict=False)
-        os_ = [s for s in (old.get("steps") or ()) if isinstance(s, dict)]
+        old = read_json_dict(pf)
+        os_ = [s for s in (old.get("steps") or ()) if _isd(s)]
         bc = {int(s["child"]): s for s in os_ if s.get("child")}
         bt = {t: s for s in os_ if (t := _s(s, "title").strip())}
         od = bool(os_) and all(s.get("state") == "done" for s in os_)
@@ -960,7 +948,7 @@ def split_plan(repo: str, task: str, issue_url: str, plan, *, sync_issue=True, a
             "rev": int(old.get("rev") or 0) + 1, **({"parent_notified_at": pn} if pn else {}),
         }
         atomic_write_json(pf, rec)
-    ps = _m("_WR").parse_issue(cu)
+    ps = _wr().parse_issue(cu)
     _mutate_split_reg(cu, {
         "repo": os.path.realpath(repo), "task": task, "progress_file": str(pf),
         "host": ps.host, "project": ps.project, "iid": ps.iid, "release_mode": rec["release_mode"],
@@ -974,7 +962,7 @@ def _brief_html(o) -> Path:
     _req(o.state or (o.repo and o.task), "brief-html 须传 --state 或 --repo+--task")
     tn = (o.task or Path(o.state).parent.name) if o.state else normalize_task_id(o.repo, o.task)
     _req((sp := Path(o.state) if o.state else state_path(o.repo, tn)).is_file(), f"STATE.md 不存在：{sp}")
-    txt = sp.read_text(encoding="utf-8")
+    txt = sp.read_text("utf-8")
     top = read_top(txt)
     stg, nxt, wt, ntc = (top.get(k, d) for k, d in (
         ("当前阶段", "未登记"), ("下一动作", "无"), ("待用户事项", "无"), ("最近用户通知", "无")))
@@ -982,22 +970,21 @@ def _brief_html(o) -> Path:
     ds, ps = pk(r"理由|刻意不做|决定|方案"), pk(r"回滚|踩坑|收获|风险|坑")
     rvs = sorted(p.name for p in (sp.parent / "reviews").glob("*.md")) if (sp.parent / "reviews").is_dir() else []
     svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 44">'
-        '<defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6"'
-        ' orient="auto"><path d="M0,1 L9,5 L0,9 z" fill="var(--mu)"/></marker></defs>' + "".join(
+        '<svg viewBox="0 0 480 44"><defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5"'
+        ' markerWidth="6" markerHeight="6" orient="auto"><path d="M0,1L9,5L0,9z" fill="var(--mu)"/></marker></defs>'
+        + "".join(
             f'<rect x="{4+i*120}" y="6" width="96" height="32" rx="6" fill="var(--sf)" stroke="var(--pr)"/>'
             f'<text x="{52+i*120}" y="26" text-anchor="middle" font-size="12" fill="var(--tx)">{lb}</text>'
             + (f'<line x1="{102+i*120}" y1="22" x2="{122+i*120}" y2="22" stroke="var(--mu)"'
                ' marker-end="url(#arrow)"/>' if i < 3 else "")
             for i, lb in enumerate(("1.需求", "2.开发", "3.验收", "4.收尾"))) + "</svg>")
     ul = lambda xs: "<ul>" + "".join(f"<li>{_esc(x)}</li>" for x in (xs or ["暂无"])) + "</ul>"
-    body = (f'<section class="card"><h2>1. 进度</h2>{svg}</section>'
-            f'<section class="card"><h2>2. 决定</h2>{ul(ds)}</section>'
-            f'<section class="card"><h2>3. 风险与评审</h2>{ul(ps)}'
-            f'<p>{" ".join(_tag(n, "info") for n in rvs) or _tag("无")}</p></section>'
-            '<section class="card"><h2>4. 核心四问自检</h2>' + _tbl(["问题", "结论"], [
-                ["现状", stg], ["下一步", nxt], ["待拍板", wt],
-                ["不做与回滚", "；".join(ds[:2] + ps[:2]) or "见详情"]]) + "</section>")
+    sec = lambda t, c: f'<section class="card"><h2>{t}</h2>{c}</section>'
+    body = "".join((
+        sec("1. 进度", svg), sec("2. 决定", ul(ds)),
+        sec("3. 风险与评审", ul(ps) + f'<p>{" ".join(_tag(n, "info") for n in rvs) or _tag("无")}</p>'),
+        sec("4. 核心四问自检", _tbl(["问题", "结论"], [
+            ["现状", stg], ["下一步", nxt], ["待拍板", wt], ["不做与回滚", "；".join(ds[:2] + ps[:2]) or "见详情"]]))))
     dk = (f'<span>通知：{_esc(ntc)}</span>'
           '<button class="btn primary" onclick="hwfUI.copyText(reply.value,\'已复制\')">一键复制回复指令</button>'
           f'<textarea id="reply" style="display:none">确认（{_esc(stg)}），继续。</textarea>')
@@ -1049,42 +1036,43 @@ def main(argv=None) -> int:
                 **({"required": True} if fl.endswith("!") else {}),
                 **({"action": "store_true"} if fl.endswith("?") else {}),
                 **({"action": "append", "default": []} if "*" in fl else {})})
-    o, rj = p.parse_args(argv), lambda f: json.loads(Path(f).read_text(encoding="utf-8"))
+    o, rj = p.parse_args(argv), lambda f: json.loads(Path(f).read_text("utf-8"))
+    r, t = getattr(o, "repo", ""), getattr(o, "task", "")
     lb = {"ok": "能做", "no": "做不了", "autoclose": "禁止", "unknown": "无法确认"}
     dsp = {
-        "index-add": lambda: (EXIT_OK, index_add(o.repo, o.task, o.input, o.status, o.queued, o.scheduler)),
-        "index-set": lambda: (index_set(o.repo, o.task, o.status, o.scheduler) or EXIT_OK, f"INDEX 已改：{o.status}"),
+        "index-add": lambda: (EXIT_OK, index_add(r, t, o.input, o.status, o.queued, o.scheduler)),
+        "index-set": lambda: (index_set(r, t, o.status, o.scheduler) or EXIT_OK, f"INDEX 已改：{o.status}"),
         "state-set": lambda: _cli_state_set(o),
         "state-compact": lambda: (
-            EXIT_OK, f"已归档：{r['before_lines']}->{r['after_lines']}（{r['history_path']}）"
-            if (r := state_compact(o.repo, o.task, o.max_lines, o.keep_sections, o.keep_bullets))["compacted"]
-            else f"无需归档（{r['before_lines']} 行）"),
-        "note": lambda: note(o.repo, o.task, o.issue, o.kind, Path(o.body_file).read_text(encoding="utf-8"), o.will),
-        "progress": lambda: (EXIT_OK, f"已更新：{progress(o.repo, o.task, o.issue, rj(o.steps_file) if o.steps_file else None)}"),
+            EXIT_OK, f"已归档：{res['before_lines']}->{res['after_lines']}（{res['history_path']}）"
+            if (res := state_compact(r, t, o.max_lines, o.keep_sections, o.keep_bullets))["compacted"]
+            else f"无需归档（{res['before_lines']} 行）"),
+        "note": lambda: note(r, t, o.issue, o.kind, Path(o.body_file).read_text("utf-8"), o.will),
+        "progress": lambda: (EXIT_OK, f"已更新：{progress(r, t, o.issue, rj(o.steps_file) if o.steps_file else None)}"),
         "split-plan": lambda: (
             EXIT_OK, f"拆解计划已落盘（{'分开上线' if sv['release_mode'] == 'independent' else '一起上线'}）：{sv['issue']}"
-        ) if (sv := split_plan(o.repo, o.task, o.issue, rj(o.plan_file), sync_issue=not o.no_sync,
+        ) if (sv := split_plan(r, t, o.issue, rj(o.plan_file), sync_issue=not o.no_sync,
                                allow_reset_completed=bool(o.allow_reset_completed))) else (EXIT_ERROR, ""),
         "card-check": lambda: (
             (EXIT_HELD, "\n".join(f"缺：{pr}" for pr in prb))
-            if (prb := card_check(tx := Path(o.file).read_text(encoding="utf-8")))
+            if (prb := card_check(tx := Path(o.file).read_text("utf-8")))
             else (EXIT_OK, f"理解卡齐全：\n{(sc := card_sections(tx))['验收条件']}\n验收前提：\n{sc['验收前提']}")),
         "release-check": lambda: (
-            EXIT_HELD if (rp := release_check(o.repo, o.release, o.base, o.commit, develop=o.develop,
-                                              fetch=not o.no_fetch, task=o.task, task_dir=o.task_dir))["problems"] else EXIT_OK,
+            EXIT_HELD if (rp := release_check(r, o.release, o.base, o.commit, develop=o.develop,
+                          fetch=not o.no_fetch, task=t, task_dir=o.task_dir))["problems"] else EXIT_OK,
             format_release_check(rp)),
         "brief-html": lambda: (EXIT_OK, str(_brief_html(o))),
-        "preflight": lambda: (
-            (EXIT_HELD if any(v != "ok" for v, _ in rs) else EXIT_OK, "\n".join(f"{lb[v]}：{t}" for v, t in rs))
-            if (rs := [check(w) for w in o.will]) is not None else (EXIT_OK, "")),
+        "preflight": lambda: (lambda rs: (
+            EXIT_HELD if any(v != "ok" for v, _ in rs) else EXIT_OK,
+            "\n".join(f"{lb[v]}：{s}" for v, s in rs)))([check(w) for w in o.will]),
     }
     try:
-        if getattr(o, "task", None) and getattr(o, "repo", None):
-            o.task = normalize_task_id(o.repo, o.task)
+        if t and r:
+            o.task = t = normalize_task_id(r, t)
         code, text = dsp[o.command]()
         print(text)
         return code
-    except (RecordError, _m("_WR").WrapupError, OSError, ValueError, KeyError) as exc:
+    except (RecordError, _wr().WrapupError, OSError, ValueError, KeyError) as exc:
         print(f"task-record failed: {exc}", file=sys.stderr)
         return EXIT_ERROR
 

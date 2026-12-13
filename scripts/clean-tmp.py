@@ -41,6 +41,22 @@ _wt_subs = lambda root: sorted(
     for s in d.iterdir() if s.is_dir() and not s.is_symlink())
 
 
+def _try(fn, fb=None):
+    try:
+        return fn()
+    except Exception:
+        return fb
+
+
+def _load_panes(wr, root: Path, panes=None):
+    if panes is not None:
+        return panes, None
+    try:
+        return wr.list_terminals(all_states=False), None
+    except Exception as exc:
+        return None, [(root, "pane_list_failed", str(exc))]
+
+
 def _strip_known_cache_paths(wt_p: str, relpaths: list[str]) -> bool:
     root, ps = Path(wt_p).resolve(), set()
     try:
@@ -56,11 +72,8 @@ def _strip_known_cache_paths(wt_p: str, relpaths: list[str]) -> bool:
                 cur = cur.parent
     except OSError:
         return False
-    for d in sorted(ps, key=lambda p: len(p.parts), reverse=True):
-        try:
-            d.is_dir() and not any(d.iterdir()) and d.rmdir()
-        except OSError:
-            pass
+    [_try(lambda d=d: d.is_dir() and not any(d.iterdir()) and d.rmdir())
+     for d in sorted(ps, key=lambda p: len(p.parts), reverse=True)]
     return _mod("_WR").unsaved_reason(wt_p) is None
 
 
@@ -70,11 +83,7 @@ def latest_mtime(path: Path, max_files: int = 50_000, *, fail_safe_on_cap: bool 
         ds[:] = [d for d in ds if d not in _SKIP
                  and not d.endswith((".app", ".asar.unpacked", ".framework", ".dSYM"))
                  and not d.startswith(("asar-", "unpacked-", "hwf-inspect-"))]
-        for nm in (*ds, *fs):
-            try:
-                lat = max(lat, (Path(rt) / nm).lstat().st_mtime)
-            except FileNotFoundError:
-                pass
+        lat = max((_try(lambda p=Path(rt) / nm: p.lstat().st_mtime, lat) for nm in (*ds, *fs)), default=lat)
         if (n := n + len(fs)) >= max_files:
             return max(lat, time.time()) if fail_safe_on_cap else lat
     return lat
@@ -91,11 +100,8 @@ def expired_dirs(repo: str, days: int, now: float) -> list[Path]:
 
 def _repo_sets(rp: str):
     disc = _mod("DISCOVERY")
-    try:
-        at = {r.task for r in disc.active_rows(rp)}
-        ct = {r.task for r in disc.latest_rows(rp) if not r.open and r.task not in at}
-    except Exception:
-        at, ct = set(), set()
+    at, ct = _try(lambda: (a := {r.task for r in disc.active_rows(rp)},
+                           {r.task for r in disc.latest_rows(rp) if not r.open and r.task not in a}), (set(), set()))
     ai = {m[1] for t in at if (m := re.search(r"-(\d+)$", t))}
     return at, ai, ct, {m[1] for t in ct if (m := re.search(r"-(\d+)$", t)) and m[1] not in ai}
 
@@ -104,11 +110,9 @@ def inspect_orphan_temp_dirs(days: int, now: float, *, panes=None):
     wr = _mod("_WR")
     if not (root := wr.worktree_root()).is_dir():
         return [], []
-    if panes is None:
-        try:
-            panes = wr.list_terminals(all_states=False)
-        except Exception as exc:
-            return [], [(root, "pane_list_failed", str(exc))]
+    panes, err = _load_panes(wr, root, panes)
+    if err is not None:
+        return [], err
     cut, rem, skip = now - days * 86400, [], []
     for sub in (s for s in _wt_subs(root) if _is_orphan(s)):
         blk = (("recent", f"未满 {days} 天") if latest_mtime(sub, fail_safe_on_cap=True) >= cut
@@ -121,10 +125,10 @@ def _arch_wt(wr, wp: str, ar: str, base: str) -> bool:
     if (hr := wr.git(wp, "rev-parse", "HEAD")).returncode != 0 or not (head := hr.stdout.strip()):
         return False
     fmt = wr.git(wp, "format-patch", "--binary", "--stdout", f"{base}..HEAD")
-    body = fmt.stdout if fmt.returncode == 0 else None
-    if body is not None and not body.strip():
-        dr = wr.git(wp, "diff", "--binary", f"{base}..HEAD")
-        body = (dr.stdout or f"# empty net diff vs {base} ({head})\n") if dr.returncode == 0 else None
+    body = (fmt.stdout if (fmt.returncode == 0 and fmt.stdout.strip())
+            else ((dr.stdout or f"# empty net diff vs {base} ({head})\n")
+                  if (fmt.returncode == 0 and (dr := wr.git(wp, "diff", "--binary", f"{base}..HEAD")).returncode == 0)
+                  else None))
     if not body:
         return False
     slug = lambda s, fb: re.sub(r"[^A-Za-z0-9._-]+", "-", s).strip("-") or fb
@@ -137,10 +141,9 @@ def inspect_worktrees(repo: str, days: int, now: float, *, strip_caches: bool = 
     wr, rrepo = _mod("_WR"), os.path.realpath(repo)
     if not (root := wr.worktree_root()).is_dir() or not (Path(rrepo) / ".git").exists():
         return [], []
-    try:
-        panes = wr.list_terminals(all_states=False)
-    except Exception as exc:
-        return [], [(root, "pane_list_failed", str(exc))]
+    panes, err = _load_panes(wr, root)
+    if err is not None:
+        return [], err
     ps, fetched, rem, skip = _repo_sets(rrepo), {}, {}, []
     sc, cut = {rrepo: ps}, now - days * 86400
     acut, ucut = now - max(days, 14) * 86400, now - max(days, 30) * 86400
@@ -159,10 +162,8 @@ def inspect_worktrees(repo: str, days: int, now: float, *, strip_caches: bool = 
             ents = wr.list_worktrees(rsub)
         except Exception as exc:
             return "not_git_worktree", str(exc)[:120]
-        if not ents:
-            return "not_git_worktree", "非有效 worktree"
-        if rsub == (wm := os.path.realpath(ents[0][0])) or not (Path(wm) / ".git").exists():
-            return "standalone_clone", "独立克隆"
+        if not ents or rsub == (wm := os.path.realpath(ents[0][0])) or not (Path(wm) / ".git").exists():
+            return ("not_git_worktree", "非有效 worktree") if not ents else ("standalone_clone", "独立克隆")
         wm not in sc and sc.__setitem__(wm, tuple(a | b for a, b in zip(_repo_sets(wm), ps)))
         rat, rai, rct, rci = sc[wm]
         if is_act(sub, rat, rai):
@@ -185,13 +186,11 @@ def inspect_worktrees(repo: str, days: int, now: float, *, strip_caches: bool = 
             ):
                 return "unique_hwf_tmp", "含独有 .hwf/tmp"
             if (why := wr.unsaved_reason(wp)) is not None:
-                if why != "有未跟踪文件":
-                    return "unsaved", why
-                res = wr.git(wp, "ls-files", "--others", "--exclude-standard",
-                             "--directory", "--no-empty-directory", "-z")
-                ut = [x for x in res.stdout.split("\0") if x] if res.returncode == 0 else []
-                if not ut or (nc := [p for p in ut if not _is_known_cache_relpath(p)]):
-                    return "unsaved", f"{why} ({', '.join(nc[:5])})" if (ut and nc) else why
+                res = (wr.git(wp, "ls-files", "--others", "--exclude-standard", "--directory", "--no-empty-directory", "-z")
+                       if why == "有未跟踪文件" else None)
+                ut = [x for x in res.stdout.split("\0") if x] if (res and res.returncode == 0) else []
+                if why != "有未跟踪文件" or not ut or (nc := [p for p in ut if not _is_known_cache_relpath(p)]):
+                    return "unsaved", f"{why} ({', '.join(nc[:5])})" if (why == "有未跟踪文件" and ut and nc) else why
                 caches.append((wp, ut))
             if wr.saved_ref(wp, "") is None:
                 base = next((
@@ -253,13 +252,12 @@ def main(argv=None) -> int:
     for path, tag in tgts:
         if args.dry_run:
             print(f"would remove {tag}{path}")
-            continue
-        try:
-            shutil.rmtree(path)
-            print(f"removed {tag}{path}")
-        except OSError as err:
-            fail = True
-            print(f"failed {tag}{path}: {err}", file=sys.stderr)
+        else:
+            try:
+                shutil.rmtree(path)
+                print(f"removed {tag}{path}")
+            except OSError as err:
+                fail = bool(print(f"failed {tag}{path}: {err}", file=sys.stderr) or True)
     [print(ln) for ln in format_skipped_summary(skip)]
     return int(fail)
 

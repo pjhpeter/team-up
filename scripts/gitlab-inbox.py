@@ -1641,10 +1641,11 @@ def load_config(shared_path=CONFIG_PATH, local_path=LOCAL_CONFIG_PATH):
 
 def watched_scripts(base_dir=None) -> tuple[Path, ...]:
     root = base_dir or Path(__file__).resolve().parent
+    core = tuple(sorted((root / "hwf_core").glob("*.py"))) if (root / "hwf_core").is_dir() else ()
     return tuple(root / n for n in (
         "gitlab-inbox.py", "herdr_runtime.py", "start-scheduler.py", "active_locks.py", "gitlab_projects.py",
         "find-scheduler.py", "proactive.py", "retrospect.py", "jev_client.py", "jev_gates.py",
-        "poll_backoff.py", "role_config.py"))
+        "poll_backoff.py", "role_config.py")) + core
 
 
 def reloadable_changes(baseline, paths) -> list[Path]:

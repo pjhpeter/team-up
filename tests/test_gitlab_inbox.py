@@ -2108,9 +2108,12 @@ class NaturalGoTest(unittest.TestCase):
         }
 
     def test_watched_scripts_includes_jev_client(self) -> None:
-        names = {p.name for p in INBOX.watched_scripts()}
+        paths = INBOX.watched_scripts()
+        names = {p.name for p in paths}
         self.assertIn("jev_client.py", names)
         self.assertIn("gitlab-inbox.py", names)
+        self.assertIn("io.py", names)
+        self.assertIn("state_docs.py", names)
 
     def test_high_confidence_natural_go_switches_chat_to_deliver_and_preserves_full_text(self) -> None:
         state = self._chat_state()

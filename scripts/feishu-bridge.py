@@ -1279,10 +1279,13 @@ def normalize_history(m, default_root=""):
 
 
 _ktok = lambda sp: os.environ.get("HWF_GITLAB_USER_TOKEN") or (read_keychain(sp["service"], sp["account"]) if sp else "")
-watched_scripts = lambda bd=None: tuple((bd or Path(__file__).resolve().parent) / n for n in (
-    "feishu-bridge.py active_locks.py gitlab_projects.py secretary.py task_intent.py "
-    "jev_client.py jev_gates.py poll_backoff.py role_config.py"
-).split())
+def watched_scripts(bd=None):
+    root = bd or Path(__file__).resolve().parent
+    core = tuple(sorted((root / "hwf_core").glob("*.py"))) if (root / "hwf_core").is_dir() else ()
+    return tuple(root / n for n in (
+        "feishu-bridge.py active_locks.py gitlab_projects.py secretary.py task_intent.py "
+        "jev_client.py jev_gates.py poll_backoff.py role_config.py"
+    ).split()) + core
 snapshot_mtimes = lambda ps: {p: p.stat().st_mtime_ns for p in ps if p.exists()}
 
 

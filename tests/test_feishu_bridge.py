@@ -1083,6 +1083,12 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.w.replies, [])
         self.assertEqual(self.w.writes, [])
 
+    def test_watched_scripts_includes_hwf_core_modules(self) -> None:
+        names = {p.name for p in FB.watched_scripts()}
+        self.assertIn("feishu-bridge.py", names)
+        self.assertIn("io.py", names)
+        self.assertIn("state_docs.py", names)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4813,6 +4813,146 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         with self.assertRaisesRegex(INBOX.InboxError, "TLS handshake timeout"):
             inbox_user_err.poll()
 
+    def test_poll_user_items_watches_agent_authored_assigned_issue_but_skips_mentions_memos_and_subtasks(self) -> None:
+        """机器人账号新建并指派给白名单本人的正式单应登记 standby 提醒，但 @本人 评论、备忘轻单与子任务仍跳过。"""
+        u_req = "https://git.example/frontend/web-v1/-/issues/671"
+        u_fallback = "https://git.example/frontend/web-v1/-/issues/672"
+        u_mention = "https://git.example/frontend/web-v1/-/issues/673"
+        u_memo = "https://git.example/frontend/web-v1/-/issues/674"
+        u_subtask = "https://git.example/frontend/web-v1/-/issues/675"
+        user_todos = [
+            {
+                "id": 6201,
+                "action_name": "assigned",
+                "target_url": "https://git.example/frontend/web-v1/-/work_items/671",
+                "project": {"id": 10, "path_with_namespace": "frontend/web-v1"},
+                "author": {"username": "pjhagent"},
+                "body": "修复全仓样式错杀",
+                "target": {
+                    "iid": 671,
+                    "project_id": 10,
+                    "state": "opened",
+                    "title": "修复全仓样式错杀",
+                    "labels": ["需求", "状态:待开始"],
+                    "web_url": "https://git.example/frontend/web-v1/-/work_items/671",
+                },
+            },
+            {
+                "id": 6202,
+                "action_name": "mentioned",
+                "target_url": f"{u_mention}#note_99",
+                "project": {"id": 10, "path_with_namespace": "frontend/web-v1"},
+                "author": {"username": "pjhagent"},
+                "body": "@pengjh 方案已出，请确认",
+                "target": {
+                    "iid": 673,
+                    "project_id": 10,
+                    "state": "opened",
+                    "title": "机器人回复提及本人",
+                    "labels": ["需求"],
+                    "web_url": u_mention,
+                },
+            },
+            {
+                "id": 6203,
+                "action_name": "assigned",
+                "target_url": u_memo,
+                "project": {"id": 10, "path_with_namespace": "frontend/web-v1"},
+                "author": {"username": "pjhagent"},
+                "body": "记录一条备忘",
+                "target": {
+                    "iid": 674,
+                    "project_id": 10,
+                    "state": "opened",
+                    "title": "顺手记的备忘轻单",
+                    "labels": ["备忘"],
+                    "web_url": u_memo,
+                },
+            },
+            {
+                "id": 6204,
+                "action_name": "assigned",
+                "target_url": u_subtask,
+                "project": {"id": 10, "path_with_namespace": "frontend/web-v1"},
+                "author": {"username": "pjhagent"},
+                "body": "编排子单",
+                "target": {
+                    "iid": 675,
+                    "project_id": 10,
+                    "state": "opened",
+                    "title": "[父#607 · 子1] 子任务",
+                    "labels": ["子任务", "状态:待开始"],
+                    "web_url": u_subtask,
+                },
+            },
+        ]
+        assigned_fallback_issues = [
+            {
+                "iid": 672,
+                "project_id": 10,
+                "state": "opened",
+                "title": "兜底扫描发现的机器人建单",
+                "labels": ["缺陷", "状态:待开始"],
+                "author": {"username": "pjhagent"},
+                "web_url": "https://git.example/frontend/web-v1/-/work_items/672",
+            },
+            {
+                "iid": 674,
+                "project_id": 10,
+                "state": "opened",
+                "title": "顺手记的备忘轻单",
+                "labels": ["备忘"],
+                "author": {"username": "pjhagent"},
+                "web_url": u_memo,
+            },
+        ]
+
+        def fake_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["glab", "api"]:
+                path = cmd[-1]
+                env = kw.get("env") or {}
+                if env.get("GITLAB_TOKEN") == "tok-user" and path.startswith("todos?"):
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(user_todos), "")
+                if env.get("GITLAB_TOKEN") == "tok-user" and path.startswith("issues?scope=all&state=opened&assignee_username="):
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(assigned_fallback_issues), "")
+                if path == "projects/frontend%2Fweb-v1":
+                    return subprocess.CompletedProcess(
+                        cmd, 0, json.dumps({"id": 10, "path_with_namespace": "frontend/web-v1", "archived": False}), ""
+                    )
+            return subprocess.CompletedProcess(cmd, 0, "[]", "")
+
+        cfg = {
+            "host": "git.example",
+            "allowed_users": ["pengjh"],
+            "label": "herdr-auto",
+            "projects": {"frontend/web-v1": str(self.tmp / "web-v1")},
+            "dynamic_projects": False,
+            "code_root": str(self.tmp),
+            "local_config_path": str(self.tmp / "local_self_assign.json"),
+            "user_token": "tok-user",
+        }
+        state: dict[str, Any] = {
+            "user_todo_watermark": 6200,
+            "user_assigned_since": "2026-12-14T06:00:00Z",
+            "user_assigned_checked_at": 1000.0,
+        }
+        inbox = INBOX.Inbox(cfg, state, run=fake_run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.now = lambda: 2000.0  # type: ignore[method-assign]
+        inbox.poll_user_items()
+
+        watched = state["watched_issues"]
+        self.assertEqual(set(watched), {u_req, u_fallback})
+        self.assertEqual(watched[u_req]["status"], "standby")
+        self.assertEqual(watched[u_req]["kind"], "assigned_user")
+        self.assertEqual(watched[u_req]["actor"], "pjhagent")
+        self.assertEqual(watched[u_req]["event_key"], "user-todo:6201")
+        self.assertEqual(watched[u_fallback]["status"], "standby")
+        self.assertEqual(watched[u_fallback]["event_key"], f"user-assigned:{u_fallback}")
+        self.assertNotIn(u_mention, watched)
+        self.assertNotIn(u_memo, watched)
+        self.assertNotIn(u_subtask, watched)
+
 
 
 

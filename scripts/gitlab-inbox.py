@@ -443,7 +443,11 @@ def _stale_fol(b, url: str, iss, now: float) -> bool:
 
 def _watch_standby(b, skip_u, iss, url, proj, kind, actor, ekey, *, note_url="", excerpt="", skip_ex=False) -> bool:
     w = b.state["watched_issues"]
-    if (not url or url in skip_u or actor == b.me or not _isi(iss.get("iid")) or not b.is_project_allowed(proj)
+    lbs = {str(x).strip() for x in (iss.get("labels") or ()) if str(x).strip()}
+    # 本机机器人新建并指派给白名单本人的正式议题应正常登记 standby 提醒（跳过「备忘」轻单与编排「子任务」）；
+    # 机器人自己发评论 @本人 仍保持跳过，避免和正常回执/提问重复弹卡。
+    self_blocked = actor == b.me and (kind != "assigned_user" or bool(lbs & {MEMO_LABEL, SUBTASK_LABEL}))
+    if (not url or url in skip_u or self_blocked or not _isi(iss.get("iid")) or not b.is_project_allowed(proj)
             or (url in w if skip_ex else _d(w.get(url)).get("status") == "active")):
         return False
     _watch_iss(b, iss, url, proj, kind, actor, ekey, "standby", note_url=note_url, excerpt=excerpt)

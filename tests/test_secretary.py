@@ -795,6 +795,12 @@ class SecretaryTest(unittest.TestCase):
         self.assertIsNotNone(text)
         self.assertIn("等你处理", text)
         self.assertIn("卡在确认界面", text)
+        self.w.agent_status = "error"
+        self.w.issues[7]["labels"] = ["状态:测试中"]
+        self.now += 1800
+        err_text = self.sec.patrol()
+        self.assertIsNotNone(err_text)
+        self.assertIn("报错停住", err_text)
 
     def test_waiting_label_after_user_reply_is_not_an_alert(self) -> None:
         self.w.issues[7]["labels"] = ["状态:等你处理"]

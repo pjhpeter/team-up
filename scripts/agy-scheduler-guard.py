@@ -115,7 +115,7 @@ def parse_state_top(text: str) -> dict[str, str]:
 
 find_unwatched_members = lambda fully_idle, agents, self_pane, registry, self_scheduler: [
     {"name": _s(ag, "name") or p, "status": st} for ag in (agents or () if fully_idle else ())
-    if ag and (p := _s(ag, "pane_id")) != self_pane and (st := _s(ag, "agent_status")) in ("working", "blocked")
+    if ag and (p := _s(ag, "pane_id")) != self_pane and (st := _s(ag, "agent_status")) in ("working", "blocked", "error")
     and isinstance(e := registry.get(p), dict) and (not self_scheduler or e.get("scheduler") == self_scheduler)]
 
 

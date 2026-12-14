@@ -146,7 +146,7 @@ export function findUnwatched({ prompted, watched }, agents, selfPane, registry 
       const prefix = issuePrefixOf(agentName);
       if (prefix && foreignIssuePrefixes.has(prefix) && !ownIssuePrefixes.has(prefix)) continue;
     }
-    if (agent.agent_status !== "working" && agent.agent_status !== "blocked") continue;
+    if (agent.agent_status !== "working" && agent.agent_status !== "blocked" && agent.agent_status !== "error") continue;
     if (watched.has(targetStr) || watched.has(agentName) || watched.has(agent.pane_id)) continue;
     seenPanes.add(agent.pane_id);
     result.push({ name: agentName || targetStr, pane: agent.pane_id, status: agent.agent_status });
@@ -158,7 +158,9 @@ export function buildReason(unwatched) {
   const lines = unwatched.map((u) =>
     u.status === "blocked"
       ? `- ${u.name}（blocked，卡在审批/提问界面）：已通知用户的前提下，后台挂 \`python3 ~/.hwf/scripts/member-wait.py ${u.name} --until working --until idle --until done --repo <主仓库> --task <任务标识>\``
-      : `- ${u.name}（working）：后台挂 \`python3 ~/.hwf/scripts/member-wait.py ${u.name} --repo <主仓库> --task <任务标识>\``,
+      : u.status === "error"
+        ? `- ${u.name}（error，报错停住）：后台挂 \`python3 ~/.hwf/scripts/member-wait.py ${u.name} --repo <主仓库> --task <任务标识>\`（自动尝试续跑或升级处理）`
+        : `- ${u.name}（working）：后台挂 \`python3 ~/.hwf/scripts/member-wait.py ${u.name} --repo <主仓库> --task <任务标识>\``,
   );
   return [
     "[hwf 监听守卫] 你准备结束回合，但下面这些成员还在干活或卡住，却没有任何后台 member-wait.py 在盯：",
@@ -239,7 +241,7 @@ export function findSilentStall(
 
   for (const agent of agents ?? []) {
     if (!agent || agent.pane_id === selfPane) continue;
-    if (agent.agent_status !== "working" && agent.agent_status !== "blocked") continue;
+    if (agent.agent_status !== "working" && agent.agent_status !== "blocked" && agent.agent_status !== "error") continue;
     if (registry?.[agent.pane_id]?.scheduler === selfName) return null;
   }
 

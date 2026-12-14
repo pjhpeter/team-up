@@ -136,6 +136,24 @@ class AgyStopGuardTests(unittest.TestCase):
         )
         self.assertIsNone(reason_bg)
 
+    def test_blocks_when_owned_member_is_in_error_state(self) -> None:
+        agents = [
+            {"pane_id": "p-sched", "name": "delivery-scheduler-w1", "agent_status": "working"},
+            {"pane_id": "p-test", "name": "i672-test", "agent_status": "error"},
+        ]
+        registry = {"p-test": {"scheduler": "delivery-scheduler-w1", "profile": "test"}}
+        reason, sig = GUARD.evaluate_stop(
+            {"fullyIdle": True, "continuationActive": False, "terminationReason": "NO_TOOL_CALL"},
+            agents=agents,
+            self_pane="p-sched",
+            self_scheduler="delivery-scheduler-w1",
+            registry=registry,
+            repo_dir="",
+        )
+        self.assertIsNotNone(reason)
+        self.assertIn("i672-test（error）", reason)
+        self.assertEqual(sig, "unwatched:i672-test:error")
+
     def test_blocks_silent_stall_when_in_progress_and_no_user_todo(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)

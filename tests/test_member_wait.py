@@ -282,6 +282,159 @@ class WaitTests(Case):
         self.assertGreaterEqual(self.clock.now - 1_000_000.0, MW.ERROR_GRACE_S)
         self.assertLessEqual(self.clock.now - 1_000_000.0, MW.ERROR_GRACE_S + MW.POLL_S)
 
+    def test_verification_required_auto_resumes_and_ignores_historical_banner(self) -> None:
+        # 2026-12-14 #672：agy 遇 Google 403 Verification Required 停机，自动发「继续」恢复；
+        # 恢复后旧报错仍留在可见屏上方，不能把历史报错再次当成当前中断。
+        err_screen = "\n".join([
+            "● Ran 3 commands (ego-browser nodejs <... ×3)",
+            "",
+            "⚠ Verification Required",
+            "Error ID: 27672e74-171c-44e4-bc1b-864dbb74ee23-16",
+            "",
+            _AGY_DIVIDER, ">", _AGY_DIVIDER,
+            "? for shortcuts    accept-edits · Gemini 4 Hydrogen · high",
+        ])
+        resumed_screen = "\n".join([
+            "⚠ Verification Required",
+            "Error ID: 27672e74-171c-44e4-bc1b-864dbb74ee23-16",
+            _AGY_DIVIDER,
+            "> 继续",
+            "○ Thought for 12s (Resuming verification)",
+            "● Ran 2 commands (ego-browser nodejs <...)",
+            _AGY_DIVIDER, ">", _AGY_DIVIDER,
+            "esc to cancel    accept-edits · Gemini 4 Hydrogen · high",
+        ])
+        sent: list[tuple[str, str]] = []
+        world = RawWorld(["error", "working", "working", "done"], [err_screen, resumed_screen, resumed_screen, AGY_FINAL_SCREEN])
+        with patch.object(MW.HR, "get_terminal", world.get_terminal), \
+             patch.object(MW.HR, "read_screen", world.read_screen), \
+             patch.object(MW.HR, "send_text", lambda pane, text, **_kw: sent.append((pane, text)) or {}):
+            code, text = MW.wait("i672-test", {"idle", "done", "blocked"}, self.repo, TASK, self.clock, self.clock.sleep)
+        self.assertEqual((code, text), (MW.EXIT_OK, "i47-code-review 已到 done"))
+        self.assertEqual(sent, [("w1:p9", MW.AUTO_RESUME_PROMPT)])
+
+    def test_verification_required_under_idle_status_still_auto_resumes(self) -> None:
+        err_screen = "\n".join([
+            "⚠ Verification Required",
+            "Error ID: 27672e74-171c-44e4-bc1b-864dbb74ee23-55",
+            _AGY_DIVIDER, ">", _AGY_DIVIDER,
+            "? for shortcuts    accept-edits · Gemini 4 Hydrogen · high",
+        ])
+        sent: list[tuple[str, str]] = []
+        world = RawWorld(["idle", "done"], [err_screen, AGY_FINAL_SCREEN])
+        with patch.object(MW.HR, "get_terminal", world.get_terminal), \
+             patch.object(MW.HR, "read_screen", world.read_screen), \
+             patch.object(MW.HR, "send_text", lambda pane, text, **_kw: sent.append((pane, text)) or {}):
+            code, text = MW.wait("i672-test", {"idle", "done", "blocked"}, self.repo, TASK, self.clock, self.clock.sleep)
+        self.assertEqual((code, text), (MW.EXIT_OK, "i47-code-review 已到 done"))
+        self.assertEqual(sent, [("w1:p9", MW.AUTO_RESUME_PROMPT)])
+
+    def test_verification_required_ineffective_resume_escalates_on_next_poll(self) -> None:
+        err_screen = "\n".join([
+            "⚠ Verification Required",
+            "Error ID: 27672e74-171c-44e4-bc1b-864dbb74ee23-99",
+            _AGY_DIVIDER, ">", _AGY_DIVIDER,
+            "? for shortcuts    accept-edits · Gemini 4 Hydrogen · high",
+        ])
+        sent: list[tuple[str, str]] = []
+        world = RawWorld(["error"], [err_screen])
+        with patch.object(MW.HR, "get_terminal", world.get_terminal), \
+             patch.object(MW.HR, "read_screen", world.read_screen), \
+             patch.object(MW.HR, "send_text", lambda pane, text, **_kw: sent.append((pane, text)) or {}):
+            code, text = MW.wait("i672-test", {"idle", "done", "blocked"}, self.repo, TASK, self.clock, self.clock.sleep)
+        self.assertEqual(code, MW.EXIT_USER)
+        self.assertIn("Verification Required", text)
+        self.assertIn("仍停在原处", text)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(self.clock.now - 1_000_000.0, MW.POLL_S)
+        self.assertIn("Verification Required", self.top()["待用户事项"])
+
+    def test_verification_required_caps_auto_resumes_in_window_then_escalates(self) -> None:
+        def make_err(step: int) -> str:
+            return "\n".join([
+                "⚠ Verification Required",
+                f"Error ID: 27672e74-171c-44e4-bc1b-864dbb74ee23-{step}",
+                _AGY_DIVIDER, ">", _AGY_DIVIDER,
+                "? for shortcuts    accept-edits · Gemini 4 Hydrogen · high",
+            ])
+
+        sent: list[tuple[str, str]] = []
+        world = RawWorld(
+            ["error", "working", "error", "working", "error"],
+            [make_err(16), "• step 17\n" + _AGY_DIVIDER + "\n>\n" + _AGY_DIVIDER + "\nfooter",
+             make_err(55), "• step 56\n" + _AGY_DIVIDER + "\n>\n" + _AGY_DIVIDER + "\nfooter",
+             make_err(190)],
+        )
+        with patch.object(MW.HR, "get_terminal", world.get_terminal), \
+             patch.object(MW.HR, "read_screen", world.read_screen), \
+             patch.object(MW.HR, "send_text", lambda pane, text, **_kw: sent.append((pane, text)) or {}):
+            code, text = MW.wait("i672-test", {"idle", "done", "blocked"}, self.repo, TASK, self.clock, self.clock.sleep)
+        self.assertEqual(code, MW.EXIT_USER)
+        self.assertIn("已自动续跑 2 次", text)
+        self.assertEqual(len(sent), MW.AUTO_RESUME_MAX)
+        self.assertIn("已自动续跑 2 次", self.top()["待用户事项"])
+
+    def test_verification_required_window_resets_after_cooldown(self) -> None:
+        def make_err(step: int) -> str:
+            return "\n".join([
+                "⚠ Verification Required",
+                f"Error ID: 27672e74-171c-44e4-bc1b-864dbb74ee23-{step}",
+                _AGY_DIVIDER, ">", _AGY_DIVIDER,
+                "? for shortcuts    accept-edits · Gemini 4 Hydrogen · high",
+            ])
+
+        # 先在状态文件写入 2 次已过期的续跑记录，验证超过滑动窗口后自动清零放行。
+        MW.remember("w1:p9", "old-digest", self.clock.now)
+        rec = MW.read_json_dict(MW.state_file("w1:p9"))
+        rec["auto_resumes"] = [self.clock.now - MW.AUTO_RESUME_WINDOW_S - 60, self.clock.now - MW.AUTO_RESUME_WINDOW_S - 10]
+        MW.atomic_write_json(MW.state_file("w1:p9"), rec, compact=True)
+
+        sent: list[tuple[str, str]] = []
+        world = RawWorld(["error", "done"], [make_err(301), AGY_FINAL_SCREEN])
+        with patch.object(MW.HR, "get_terminal", world.get_terminal), \
+             patch.object(MW.HR, "read_screen", world.read_screen), \
+             patch.object(MW.HR, "send_text", lambda pane, text, **_kw: sent.append((pane, text)) or {}):
+            code, text = MW.wait("i672-test", {"idle", "done", "blocked"}, self.repo, TASK, self.clock, self.clock.sleep)
+        self.assertEqual((code, text), (MW.EXIT_OK, "i47-code-review 已到 done"))
+        self.assertEqual(len(sent), 1)
+
+    def test_error_status_with_hard_auth_failure_escalates_immediately_without_resume(self) -> None:
+        sent: list[tuple[str, str]] = []
+        world = World(["error"], ["HTTP 401 Unauthorized: token has expired, please re-login"])
+        with patch.object(MW.HR, "get_terminal", world.get_terminal), \
+             patch.object(MW.HR, "read_screen", world.read_screen), \
+             patch.object(MW.HR, "send_text", lambda pane, text, **_kw: sent.append((pane, text)) or {}):
+            code, text = MW.wait("i672-test", {"idle", "done", "blocked"}, self.repo, TASK, self.clock, self.clock.sleep)
+        self.assertEqual(code, MW.EXIT_USER)
+        self.assertIn("401", text)
+        self.assertEqual(sent, [])
+        self.assertEqual(self.clock.now, 1_000_000.0)
+
+    def test_generic_error_status_auto_resumes_then_returns_stuck_if_unchanged(self) -> None:
+        sent: list[tuple[str, str]] = []
+        world = World(["error"], ["unexpected internal upstream error"])
+        with patch.object(MW.HR, "get_terminal", world.get_terminal), \
+             patch.object(MW.HR, "read_screen", world.read_screen), \
+             patch.object(MW.HR, "send_text", lambda pane, text, **_kw: sent.append((pane, text)) or {}):
+            code, text = MW.wait("i672-test", {"idle", "done", "blocked"}, self.repo, TASK, self.clock, self.clock.sleep)
+        self.assertEqual(code, MW.EXIT_STUCK)
+        self.assertIn("error", text)
+        self.assertEqual(len(sent), 1)
+
+    def test_unknown_status_quiet_screen_triggers_stuck_fallback(self) -> None:
+        world = World(["unknown"], ["• stalled output"])
+        self.assertEqual(self.run_wait(world, repo=False)[0], MW.EXIT_TIMEOUT)
+        code, text = self.run_wait(world, repo=False)
+        self.assertEqual(code, MW.EXIT_STUCK)
+        self.assertIn("分钟没有任何变化", text)
+
+    def test_explicit_until_error_returns_ok_immediately(self) -> None:
+        world = World(["error"], ["⚠ Verification Required"])
+        with patch.object(MW.HR, "get_terminal", world.get_terminal), \
+             patch.object(MW.HR, "read_screen", world.read_screen):
+            code, text = MW.wait("i672-test", {"error"}, None, None, self.clock, self.clock.sleep)
+        self.assertEqual((code, text), (MW.EXIT_OK, "i47-code-review 已到 error"))
+
 
 if __name__ == "__main__":
     unittest.main()

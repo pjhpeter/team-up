@@ -24,7 +24,7 @@ PATROL_NATURAL_HINTS = (
 )
 _NO_RES_CMD = frozenset("/status /免打扰 /quiet /详尽 /verbose".split())
 _PMARK = ("半小时巡检", "已暂停巡检", "移出巡检", "暂停巡检", "恢复巡检")
-_ST_TX = {"working": "正在干活", "idle": "空闲", "done": "空闲", "blocked": "卡在确认界面", "unknown": "状态不明"}
+_ST_TX = {"working": "正在干活", "idle": "空闲", "done": "空闲", "blocked": "卡在确认界面", "error": "报错停住", "unknown": "状态不明"}
 _ROLE = {
     "arch": "架构师", "arch-lite": "方案作者", "precheck": "取证", "code-review": "代码评审",
     "test-writer": "写用例", "test": "测试", "test-desktop": "桌面测试", "test-herdr": "测试",
@@ -771,6 +771,7 @@ class Secretary:
                 busy and ps.append(f"{'、'.join(busy)}正在干活")
                 sw["waiting"] and sw["summary"] and ps.append(sw["summary"])
                 st == "blocked" and add_a("调度者卡在确认界面，要到电脑上处理")
+                st == "error" and add_a("调度者报错停住，请检查终端或发送「继续」恢复")
                 if info.get("state") == "opened" and WAITING_LABEL not in ls and SHIP_LABEL not in ls:
                     stld, la = self._eval_idle_stall(iss, own, st, busy, now, url=url, subtask_wait=sw, background_work=bg)
                     if stld:

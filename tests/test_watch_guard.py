@@ -294,6 +294,34 @@ console.log(JSON.stringify({{ whileRunning, afterDone }}));
         self.assertEqual(len(out["afterDone"]), 1)
         self.assertEqual(out["afterDone"][0]["name"], "i484-dev")
 
+    def test_error_member_is_treated_as_unwatched(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mod = Path(tmp) / "hwf-scheduler-watch-guard.mjs"
+            shutil.copyfile(EXT, mod)
+            script = f"""
+import {{ analyzeSession, buildReason, findUnwatched }} from {json.dumps(mod.as_uri())};
+const promptLine = JSON.stringify({{
+  type: "message",
+  message: {{
+    role: "assistant",
+    content: [{{ type: "toolCall", id: "p1", arguments: {{ command: "hc send i672-test 'run'" }} }}],
+  }},
+}});
+const agents = [
+  {{ name: "delivery-scheduler-w18-p6z", pane_id: "w18:p6Z", agent_status: "idle" }},
+  {{ name: "i672-test", pane_id: "t1df", agent_status: "error" }},
+];
+const registry = {{ "t1df": {{ scheduler: "delivery-scheduler-w18-p6z", profile: "test" }} }};
+const unwatched = findUnwatched(analyzeSession(promptLine), agents, "w18:p6Z", registry, "delivery-scheduler-w18-p6z");
+console.log(JSON.stringify({{ unwatched, reason: buildReason(unwatched) }}));
+"""
+            res = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = json.loads(res.stdout.strip())
+        self.assertEqual(len(out["unwatched"]), 1)
+        self.assertEqual(out["unwatched"][0]["status"], "error")
+        self.assertIn("报错停住", out["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

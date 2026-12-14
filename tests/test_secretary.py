@@ -2286,6 +2286,103 @@ class SecretaryTest(unittest.TestCase):
         finally:
             self.b.run = orig_run
 
+    def test_boot_stall_alert_in_fast_check_and_patrol_for_unregistered_subtask_and_origin(self) -> None:
+        """回归 #671/#676：已派单但从未写 INDEX/STATE 的子单或普通单，快检与巡检不再静默漏检；正常建档与对话问答不误报。"""
+        url_sub = "https://git.example.com/frontend/web-v1/-/issues/676"
+        url_chat = "https://git.example.com/frontend/web-v1/-/issues/679"
+        repo = str(self.home / "repo")
+        self.w.issues[676] = {
+            "iid": 676, "title": "[父#671 · 子2] 子单C", "state": "opened",
+            "labels": ["子任务", "状态:待开始"], "author": {"username": "pjhagent"},
+        }
+        self.w.issues[679] = {
+            "iid": 679, "title": "对话排查问题", "state": "opened",
+            "labels": [], "author": {"username": "pengjh"},
+        }
+        self.w.owner = {"task": None, "pane": None, "live_pane": None, "scheduler": None, "status": None}
+        self.state["secretary"]["issues"].pop(URL7, None)
+        self.state["secretary"]["issues"][url_sub] = {
+            "project": "frontend/web-v1", "iid": 676, "repo": repo, "title": "[父#671 · 子2] 子单C",
+            "state": "opened", "labels": ["子任务", "状态:待开始"], "notify": "quiet",
+            "is_subtask": True, "parent_iid": 671, "parent_url": URL7, "release_mode": "shared",
+            "note_stamp": ["2026-12-14T07:32:15Z", 0, "opened"], "last_agent_at": self.now,
+        }
+        self.state["secretary"]["issues"][url_chat] = {
+            "project": "frontend/web-v1", "iid": 679, "repo": repo, "title": "对话排查问题",
+            "state": "opened", "labels": [], "note_stamp": ["2026-12-14T07:35:00Z", 2, "opened"],
+            "last_agent_at": self.now,
+        }
+
+        launch_at = self.now
+        inbox_path = self.home / "state/gitlab-inbox.json"
+        inbox_path.write_text(json.dumps({
+            "origins": {
+                url_sub: {"project": "frontend/web-v1", "iid": 676, "repo": repo, "mode": "deliver", "is_subtask": True, "parent_url": URL7},
+                url_chat: {"project": "frontend/web-v1", "iid": 679, "repo": repo, "mode": "chat"},
+            },
+            "subtasks": {
+                url_sub: {
+                    "parent_url": URL7, "parent_iid": 671, "child_iid": 676,
+                    "status": "running", "launched_at": launch_at,
+                    "pane_id": "t1d0", "scheduler": "delivery-scheduler-c1",
+                }
+            },
+            "launched_at": {"frontend-web-v1-676": launch_at, url_chat: launch_at},
+        }), encoding="utf-8")
+
+        # 1. 记录窗格正在 working：绝不误报；同时对话模式已有评论的 #679 也不误报
+        self.w.agents = [{"pane_id": "t1d0", "name": "delivery-scheduler-c1", "agent_status": "working"}]
+        self.now = launch_at + 12 * 60
+        self.assertEqual(self.sec.check_idle_stalls(force=True), [])
+
+        # 2. 记录窗格 t1d0 提前退出且无替代窗格 -> 快检立刻告警一次（去重），巡检同样标出 ⚠️
+        self.w.agents = []
+        alerts = self.sec.check_idle_stalls(force=True)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("调度者启动未开工", alerts[0])
+        self.assertIn("尚未建档就已退出", alerts[0])
+        self.assertEqual(self.sec.check_idle_stalls(force=True), [])  # 同一次 launch 不重复刷屏
+        patrol_txt = self.sec.patrol(force=True)
+        self.assertIsNotNone(patrol_txt)
+        self.assertIn("尚未建档就已退出", patrol_txt)
+        self.assertNotIn("仍未建档开工", patrol_txt)  # #679 对话模式已有评论，不误报
+
+        # 3. 遗留无 pane 记录但满 10 分钟仍未建档 -> 兜底超时告警
+        self.state["secretary"]["issues"][url_sub].pop("stall_alerted_activity", None)
+        inbox_path.write_text(json.dumps({
+            "origins": {url_sub: {"project": "frontend/web-v1", "iid": 676, "repo": repo, "mode": "deliver"}},
+            "subtasks": {url_sub: {"parent_url": URL7, "parent_iid": 671, "child_iid": 676, "status": "running", "launched_at": launch_at}},
+            "launched_at": {"frontend-web-v1-676": launch_at},
+        }), encoding="utf-8")
+        alerts_legacy = self.sec.check_idle_stalls(force=True)
+        self.assertEqual(len(alerts_legacy), 1)
+        self.assertIn("仍未建档开工", alerts_legacy[0])
+
+        # 4. 收件箱已熔断升级（split_step_failures.escalated_at）-> 直接透传熔断原因
+        esc_at = self.now + 60
+        self.now = esc_at + 10
+        inbox_path.write_text(json.dumps({
+            "origins": {url_sub: {"project": "frontend/web-v1", "iid": 676, "repo": repo, "mode": "deliver"}},
+            "subtasks": {url_sub: {"parent_url": URL7, "parent_iid": 671, "child_iid": 676, "status": "running", "launched_at": launch_at}},
+            "split_step_failures": {
+                f"{URL7}#2": {
+                    "parent_url": URL7, "parent_iid": 671, "step_index": 2, "child_iid": 676,
+                    "stage": "boot", "count": 2, "error": "Verification Required", "escalated_at": esc_at,
+                }
+            },
+        }), encoding="utf-8")
+        alerts_esc = self.sec.check_idle_stalls(force=True)
+        self.assertEqual(len(alerts_esc), 1)
+        self.assertIn("启动或编排已熔断阻塞", alerts_esc[0])
+        self.assertIn("Verification Required", alerts_esc[0])
+
+        # 5. 一旦落盘 STATE.md，立刻解除未建档告警
+        st_file = Path(repo) / ".hwf/tmp/frontend-web-v1-676/STATE.md"
+        st_file.parent.mkdir(parents=True, exist_ok=True)
+        st_file.write_text("# frontend-web-v1-676\n", encoding="utf-8")
+        self.state["secretary"]["issues"][url_sub].pop("stall_alerted_activity", None)
+        self.assertEqual(self.sec.check_idle_stalls(force=True), [])
+
 
 if __name__ == "__main__":
     unittest.main()

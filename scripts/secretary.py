@@ -14,6 +14,7 @@ from hwf_core.state_docs import NO_USER_TODO_RE as _NO_TD, TERMINAL_STATUS, is_n
 
 HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
 STALE_FOLLOW_DAYS = 14
+BOOT_ERROR_GRACE_S, BOOT_STALL_S = 60, 600
 WAITING_LABEL, SHIP_LABEL = "状态:等你处理", "状态:待上线"
 PATROL_PAUSE_COMMANDS = frozenset("/暂停巡检 /移出巡检 /暂停跟踪 /mute-patrol /patrol-pause".split())
 PATROL_RESUME_COMMANDS = frozenset("/恢复巡检 /加入巡检 /恢复跟踪 /unmute-patrol /patrol-resume".split())
@@ -614,7 +615,27 @@ class Secretary:
                 continue
             own = _try(lambda: (None if (r := self._stby_own(u, iss, _oc=obox))[0] else (
                 r[1] if r[1] is not None else self.owner(iss.get("repo") or "", u, _oc=obox))))
-            if not own or not own.get("task") or not (pane := own.get("live_pane")):
+            if not own:
+                continue
+            if not own.get("task"):
+                bf, banchor, bmsg = self._boot_stall_info(u, iss, now, _ac=sbox)
+                if not bf or iss.get("stall_alerted_activity") == banchor:
+                    continue
+                if (info := _try(lambda: b.api(_ip(iss["project"], iss["iid"])))) is None:
+                    continue
+                al = list(info.get("labels") or ())
+                iss.update(state=info.get("state") or iss.get("state", ""), labels=al, waiting_user=WAITING_LABEL in al)
+                if info.get("state") != "opened" or WAITING_LABEL in al or SHIP_LABEL in al:
+                    continue
+                ls, ref = [l for l in al if l.startswith("状态:")], self.ref(str(iss.get("project") or ""), int(iss["iid"]))
+                tx = (f"⚠️ **调度者启动未开工：[{ref}]({u}) {iss.get('title', '')}**\n标签：{'、'.join(ls) or '无'}；"
+                      f"{bmsg}。\n回复本条可重新拉起或排查。")
+                mid = self.say(tx, f"sec-boot-{hashlib.sha256(f'{u}:{int(banchor)}'.encode()).hexdigest()[:16]}")
+                iss["stall_alerted_activity"] = banchor
+                self.remember_message(mid, u)
+                alr.append(tx)
+                continue
+            if not (pane := own.get("live_pane")):
                 continue
             ast, busy, bg = self._inspect(pane, own, now, sbox, bg_if_nb=True)
             stld, la = self._eval_idle_stall(iss, own, ast, busy, now, url=u, background_work=bg)
@@ -736,6 +757,69 @@ class Secretary:
         la = max(float(iss.get("last_agent_at") or 0), float(iss.get("last_active_at") or 0), float(wi.get("anchor_at") or 0), mt)
         return (now - la >= 900), la
 
+    def _boot_stall_info(self, url, iss, now, *, _ac=None):
+        """已派单却从未建档（无 INDEX/STATE）的异常检测，避免启动即撞风控/退出时静默漏检。"""
+        if not _isd(iss) or iss.get("standby") or iss.get("state", "opened") != "opened":
+            return False, 0.0, ""
+        cu, inb = canon(url), self._inb()
+        proj, iid = str(iss.get("project") or ""), iss.get("iid")
+        tid = f"{proj.replace('/', '-')}-{iid}" if proj and iid is not None else ""
+        if (repo := _s(iss.get("repo"))) and tid and (Path(repo) / ".hwf/tmp" / tid / "STATE.md").is_file():
+            return False, 0.0, ""
+        subs = inb.get("subtasks") or {}
+        sm = subs.get(cu) if _isd(subs.get(cu)) else next(
+            (m for k, m in subs.items() if _isd(m) and canon(str(k)) == cu), {})
+        if _s(sm.get("status")).lower() == "done":
+            return False, 0.0, ""
+        # 优先呈现收件箱已熔断升级的子单阻塞信息
+        pu = canon(str(iss.get("parent_url") or ""))
+        for fl in (inb.get("split_step_failures") or {}).values():
+            if not (_isd(fl) and fl.get("escalated_at") and iid is not None and fl.get("child_iid") == iid):
+                continue
+            fpu = canon(str(fl.get("parent_url") or ""))
+            if (pu and fpu and fpu != pu) or (not pu and proj and fpu and f"/{proj}/-/" not in fpu):
+                continue
+            ea, err = float(fl["escalated_at"]), _s(fl.get("error"))[:120]
+            return True, ea, (f"启动或编排已熔断阻塞：{err}" if err else "启动或编排已熔断阻塞，请检查终端")
+        origs = inb.get("origins") or {}
+        orig = origs.get(cu) if _isd(origs.get(cu)) else next(
+            (o for k, o in origs.items() if _isd(o) and canon(str(k)) == cu), {})
+        la_map = inb.get("launched_at") or {}
+        lt = max((float(x) for x in (sm.get("launched_at"), la_map.get(cu), la_map.get(tid) if tid else 0)
+                  if isinstance(x, (int, float)) and not isinstance(x, bool) and float(x) > 0), default=0.0)
+        if lt <= 0 or now - lt < BOOT_ERROR_GRACE_S:
+            return False, 0.0, ""
+        # 纯对话模式且 issue 已有非系统评论时，不把轻量问答误报为未建档开工
+        ns_cnt = iss.get("note_stamp")[1] if isinstance(iss.get("note_stamp"), list) and len(iss["note_stamp"]) > 1 else 0
+        if _s(orig.get("mode")).lower() == "chat" and not iss.get("is_subtask") and isinstance(ns_cnt, int) and ns_cnt > 0:
+            return False, 0.0, ""
+        lpane = _s(sm.get("pane_id")) or _s(orig.get("launch_pane"))
+        ltgt = _s(sm.get("scheduler")) or _s(sm.get("launch_target")) or _s(orig.get("launch_target"))
+        if lpane or ltgt:
+            _ac is not None and _ac[0] is _UNSET and _ac.__setitem__(0, self._asnap())
+            sn = _ac[0] if _ac is not None else self._asnap()
+            if sn is not None:
+                lp = next((a for a in sn if (lpane and a.get("pane_id") == lpane)
+                           or (ltgt and ltgt in (a.get("pane_id"), a.get("name")))), None)
+                if lp is not None:
+                    ast = str(lp.get("agent_status") or "")
+                    if ast == "working":
+                        return False, 0.0, ""
+                    if ast == "error":
+                        return True, lt, "已派单但调度者启动报错停住（未建档），请检查终端或重派"
+                    if ast == "blocked":
+                        return True, lt, "已派单但调度者启动时卡在确认界面（未建档），请到电脑上处理"
+                else:
+                    cis = str(iid) if iid is not None else ""
+                    rep = any(cis and _s((a.get("labels") or {}).get("hwf.issue")) == cis
+                              and str(a.get("agent_status") or "") == "working" for a in sn)
+                    if not rep:
+                        return True, lt, "已派单但调度者尚未建档就已退出，请重新拉起"
+        if now - lt >= BOOT_STALL_S:
+            mins = max(1, int((now - lt) // 60))
+            return True, lt, f"已派单 {mins} 分钟仍未建档开工（调度者可能启动失败、撞风控或已退出）"
+        return False, 0.0, ""
+
     def _task_status(self, url, iss, *, act=True, _ac=None, _oc=None):
         b = self.bridge
         info = b.api(_ip(iss["project"], iss["iid"]))
@@ -791,6 +875,9 @@ class Secretary:
             mt = _try(lambda: (Path(iss.get("repo") or "") / ".hwf/tmp" / task / "STATE.md").stat().st_mtime, 0.0)
             lt = max(float(iss.get("last_agent_at") or 0), float(iss.get("patrol_resumed_at") or 0), float(sw.get("anchor_at") or 0), mt)
             info.get("state") == "opened" and WAITING_LABEL not in ls and not sw["waiting"] and b.now() - lt > 10800 and als.append("超过 3 小时没有动静")
+        elif info.get("state") == "opened" and WAITING_LABEL not in ls and SHIP_LABEL not in ls:
+            bf, _, bmsg = self._boot_stall_info(url, iss, b.now(), _ac=_ac)
+            bf and als.append(bmsg)
         return done(ps, als, task)
 
     def status_facts(self, text, candidates, *, linked_issue=None, recent=None, linked_issues=None):

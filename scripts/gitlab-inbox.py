@@ -29,6 +29,8 @@ START_SCHEDULER, CLEAN_TMP, TASK_RECORD = (
     _HERE / "start-scheduler.py", _HERE / "clean-tmp.py", _HERE / "task-record.py",
 )
 DEFAULT_MAX_IDLE_SCHEDULERS_PER_REPO, SCHEDULER_MAX_DISPATCHES = 0, 8
+SUBTASK_DEAD_PANE_GRACE_S, SUBTASK_BOOT_IDLE_GRACE_S, SUBTASK_LEGACY_BOOT_GRACE_S = 60, 300, 600
+_BOOT_ERR_RE = re.compile(r"Verification Required|VALIDATION_REQUIRED|Eligibility check failed|Verify your account", re.I)
 READY_TO_SHIP_LABEL, TODO_STAGE_LABEL = GP.READY_TO_SHIP_LABEL, GP.TODO_STAGE_LABEL
 DEMAND_LABEL, SUBTASK_LABEL, MEMO_LABEL = GP.DEMAND_LABEL, GP.SUBTASK_LABEL, GP.MEMO_LABEL
 STAGE_PREFIX, WAITING_LABEL = GP.STAGE_PREFIX, GP.WAITING_LABEL
@@ -131,10 +133,41 @@ _py = lambda b, sc, *a, **kw: b._exec([sys.executable, str(sc), *a], **kw)
 _mode = lambda b, u: str(o.get("mode", DELIVER)) if (o := b.state["origins"].get(u)) is not None else CHAT
 _drop_urls = lambda b, u, *bs: any(
     [_isd(d := b.state.get(k)) and any([d.pop(x, None) is not None for x in (u, _canon(u))]) for k in bs])
-_clear_fails = lambda b, pu, idx=None: any([
-    b.state["split_step_failures"].pop(k, None) is not None
-    for k in ([f"{_canon(pu)}#{idx}"] if idx is not None
-              else [k for k in b.state["split_step_failures"] if k.startswith(f"{_canon(pu)}#")])])
+def _clear_fails(b, pu, idx=None, *, keep_stages=()):
+    ks = ([f"{_canon(pu)}#{idx}"] if idx is not None
+          else [k for k in b.state["split_step_failures"] if k.startswith(f"{_canon(pu)}#")])
+    return any([
+        b.state["split_step_failures"].pop(k, None) is not None
+        for k in ks
+        if not keep_stages or _d(b.state["split_step_failures"].get(k)).get("stage") not in keep_stages
+    ])
+
+
+def _launch_target_fields(meta) -> dict[str, str]:
+    m, out = _d(meta), {}
+    if pn := _s(m, "pane_id"):
+        out["pane_id"] = pn
+    if tg := _s(m, "target"):
+        out["launch_target"] = tg
+        if tg.startswith(_C["sched"]):
+            out["scheduler"] = tg
+        elif not out.get("pane_id"):
+            out["pane_id"] = tg
+    return out
+
+
+def _subtask_prompt(po, plan, pp: Path, sp: dict, idx: int, ci: int, cu: str) -> tuple[str, str]:
+    pu, rm, mb, pi = _s(plan, "issue"), _s(plan, "release_mode", "shared"), _s(plan, "main_branch", "main"), po["iid"]
+    ctk = _def_tid({"project": po.get("project"), "iid": ci}) or str(ci)
+    rl = (f"共用 release-{pi}，合回更新 {pp} 并 --kind step-done。"
+          + ("单独进 develop 录屏。" if sp.get("deploy_develop", rm == "independent")
+             else "免单独合 develop 录屏，由父单全链路真机录屏验收。")
+          if rm == "shared" else f"分开上线（独立 release-{ci}），基于 origin/{mb} 开 MR。")
+    pt = (f"[子任务自动派单] {cu}（父单 {pu} #{pi} 子{idx}，已批：{plan.get('approved_by')}，免重复走门槛 1）\n"
+          f"任务标识：{ctk}（登记 INDEX.md、STATE.md 与收尾时 --task 固定传此值）\n目标：{sp.get('title')}\n"
+          f"可写：{', '.join(_str_list(sp.get('writable_files'))) or '按范围'}\n"
+          f"验收条目：{'; '.join(_str_list(sp.get('acceptance'))) or '见父单'}\n角色经 member-start.py 领取。\n{rl}")
+    return ctk, pt
 _watch_iss = lambda b, iss, u, pj, kd, ac, ek, st, **kw: b.register_watched_issue(
     url=u, project=pj, project_id=iss.get("project_id", ""), iid=iss["iid"],
     title=_s(iss, "title"), kind=kd, actor=ac, event_key=ek, status=st, **kw)
@@ -468,6 +501,7 @@ def _record_step_fail(b, po, plan, pp: Path, sp, idx: int, stg: str, err: str) -
         return False
     cid = sp.get("child")
     why = ("命中已有同标题子单，已阻止重复建单" if stg == "duplicate"
+           else f"启动子单 #{cid} 后连续 {cnt} 次未建档开工（已自动重试并熔断）" if stg == "boot"
            else f"连续 {cnt} 次{'创建子单' if stg == 'create' else f'拉起子单 #{cid} 独立调度者'}失败")
     msg = (f"[子任务编排阻塞] 父单 #{pi} 第 {idx} 号子单「{_s(sp, 'title', f'子任务 {idx}')}」{why}：\n"
            f"- 失败阶段：{stg}\n- 错误：{br}\n- 进度：{pp}")
@@ -484,7 +518,7 @@ class Inbox:
         self.label, self.projects = str(config.get("label", "herdr-auto")), dict(config.get("projects") or {})
         self.dynamic_projects = bool(config["dynamic_projects"]) if "dynamic_projects" in config else not self.projects
         self.state, self.run, self.sleep, self.now = state, run, time.sleep, time.time
-        self.me, self.me_id, self._snap = "", None, None
+        self.me, self.me_id, self._snap, self._last_launch = "", None, None, {}
         for k, v in _C["skeys"]:
             state.setdefault(k, dict(v) if isinstance(v, dict) else (list(v) if isinstance(v, list) else v))
         for a, lo, df in (
@@ -733,8 +767,9 @@ class Inbox:
         return clr
 
     def launch(self, repo: str, task: str, key: str, url=None) -> bool:
-        st = self.state
-        if time.time() - st["launched_at"].get(key, 0) < 600:
+        st, now = self.state, float(self.now())
+        self._last_launch = {}
+        if now - st["launched_at"].get(key, 0) < 600:
             return _log_ret(f"{key}: recent", False)
         self.rotate_oversized_idle_schedulers()
         o = st["origins"].get(url or "") or {}
@@ -742,7 +777,14 @@ class Inbox:
                 *(x for k in ("model", "thinking") if o.get(k) for x in (f"--{k}", str(o[k]))))
         if (res := _py(self, START_SCHEDULER, *args, cwd=repo, timeout=60)).returncode != 0:
             raise InboxError(f"start-scheduler: {res.stderr.strip() or res.stdout.strip()}")
-        st["launched_at"][key] = time.time()
+        meta = _d(_try(lambda: json.loads(res.stdout), None))
+        self._last_launch = _launch_target_fields(meta)
+        if url and _isd(orig := st["origins"].get(url)) and self._last_launch:
+            if lt := self._last_launch.get("launch_target"):
+                orig["launch_target"] = lt
+            if lp := self._last_launch.get("pane_id"):
+                orig["launch_pane"] = lp
+        st["launched_at"][key] = now
         save_state(st)
         return True
 
@@ -1415,6 +1457,69 @@ class Inbox:
             {"iid": ci, "state": _s(cr, "state", "opened"), "title": _s(cr, "title", ti), "web_url": cu})
         return ci, cu
 
+    def _subtask_booted(self, repo: str, ctk: str, fs) -> bool:
+        if not (repo and ctk):
+            return False
+        if (Path(repo) / ".hwf/tmp" / ctk / "STATE.md").is_file():
+            return True
+        return any(fs.is_same_issue_task(r.task, ctk) for r in _try(lambda: fs.read_index(repo), ()))
+
+    def _boot_screen_hint(self, pane: str) -> str:
+        if not pane or not (txt := _try(lambda: self.read_screen(pane, lines=20))):
+            return ""
+        hit = next((ln.strip() for ln in reversed(txt.splitlines()) if _BOOT_ERR_RE.search(ln)), "")
+        return f" ({hit[:120]})" if hit else ""
+
+    def _subtask_boot_issue(self, po, sp: dict, sm, ctk: str, ci, ags, fs, now: float) -> tuple[str, dict | None]:
+        repo = _s(po, "repo")
+        if ags is None or self._subtask_booted(repo, ctk, fs):
+            return "", None
+        lt = float(_d(sm).get("launched_at") or self.state["launched_at"].get(ctk) or 0.0)
+        if lt <= 0 or (age := now - lt) < SUBTASK_DEAD_PANE_GRACE_S:
+            return "", None
+        cis = str(ci)
+        # 调度者若已通过 name-tab.py 标出 hwf.issue 且仍在运行或阻塞交互，说明已在推进，不误判。
+        for a in ags:
+            if (_is_sc(a) and _s(_d(a.get("labels")), "hwf.issue") == cis
+                    and _s(a, "agent_status") in ("working", "blocked")):
+                return "", None
+        lp_id, lp_nm, lp_tg = _s(_d(sm), "pane_id"), _s(_d(sm), "scheduler"), _s(_d(sm), "launch_target")
+        if lp_id or lp_nm or lp_tg:
+            lp = next((
+                a for a in ags
+                if (lp_id and _s(a, "pane_id") == lp_id)
+                or (lp_nm and _s(a, "name") == lp_nm)
+                or (lp_tg and lp_tg in (_s(a, "pane_id"), _s(a, "name")))
+            ), None)
+            if lp is None:
+                return f"scheduler {lp_nm or lp_tg or lp_id} exited before registering {ctk} ({int(age)}s)", None
+            ast, pn, nm = _s(lp, "agent_status"), _s(lp, "pane_id"), _s(lp, "name")
+            if ast == "error":
+                return f"scheduler {nm or pn} entered error before registering {ctk}{self._boot_screen_hint(pn)}", lp
+            if (ast in ("idle", "done") and age >= SUBTASK_BOOT_IDLE_GRACE_S
+                    and not self._scheduler_has_active_members(nm, pn, ags, task=ctk)):
+                return (f"scheduler {nm or pn} stayed {ast} for {int(age)}s without registering {ctk}"
+                        f"{self._boot_screen_hint(pn)}"), lp
+            return "", None
+        if age >= SUBTASK_LEGACY_BOOT_GRACE_S:
+            return f"subtask #{ci} ({ctk}) still unregistered {int(age)}s after launch", None
+        return "", None
+
+    def _close_unbooted_pane(self, pane_info: dict, ags, fs) -> None:
+        pn, nm, rp = _s(pane_info, "pane_id"), _s(pane_info, "name"), _s(pane_info, "cwd")
+        if (not pn or not _is_sc(pane_info) or int(pane_info.get("turn") or 0) > 0
+                or _s(pane_info, "agent_status") not in ("idle", "done", "error")):
+            return
+        if rp and any(r.open and r.scheduler == nm for r in _try(lambda: fs.latest_rows(rp), ())):
+            return
+        if self._scheduler_has_active_members(nm, pn, ags):
+            return
+        if self._exec(["hc", "kill", "--json", pn]).returncode == 0:
+            self._exec(["hc", "rm", "--json", pn])
+            _try(lambda: fs.release_claim(pn), None)
+            self._snap and [self._snap.__setitem__(k, [x for x in self._snap[k] if _s(x, "pane_id") != pn])
+                            for k in ("panes", "agents") if k in self._snap]
+
     def orchestrate_split_plans(self) -> int:
         st, og, subs, raw_c = self.state, self.state["origins"], self.state["subtasks"], []
         if (rp := _sdir() / "split-plans.json").is_file():
@@ -1426,7 +1531,8 @@ class Inbox:
         raw_c += [(p, u, str(o["repo"]), tid) for u, o in og.items()
                   if _isd(o) and not o.get("is_subtask") and o.get("repo") and (tid := _def_tid(o))
                   and (p := Path(str(o["repo"])) / ".hwf/tmp" / tid / "progress.json").is_file()]
-        plans, chg, act, mr_c, ex_c = [], False, 0, {}, {}
+        plans, chg, act, mr_c, ex_c, unbooted = [], False, 0, {}, {}, []
+        fs, now = find_scheduler_module(), float(self.now())
         for path, pu, repo, tk in list({str(c[0]): c for c in reversed(raw_c)}.values())[::-1]:
             rt = _try(lambda p=path: p.read_text("utf-8"), "")
             pl = _try(lambda r=rt: json.loads(r), None) if rt else None
@@ -1450,24 +1556,82 @@ class Inbox:
             dirty, upds = False, []
             for idx, sp in enumerate(pl["steps"], 1):
                 sv, rc, ci = _s(sp, "state", "pending"), _s(sp, "child_url").strip(), sp.get("child")
-                chg = (sv in ("running", "done") and _clear_fails(self, cp, idx)) or chg
                 sk = next((k for k in (rc, _canon(rc) if rc else "") if k and k in subs), "") or next(
                     (k for k, m in subs.items() if ci is not None and _canon(_s(_d(m), "parent_url")) == cp
                      and str(_d(m).get("child_iid")) == str(ci)), "")
                 sm = subs.get(sk) if sk else None
-                if sv == "done" and _isd(sm) and sm.get("status") != "done":
-                    sm["status"], chg, act = "done", True, act + 1
+                if sv == "done":
+                    chg = _clear_fails(self, cp, idx) or chg
+                    if _isd(sm) and sm.get("status") != "done":
+                        sm["status"], chg, act = "done", True, act + 1
                 elif sv == "running" and self._step_merged_in_gitlab(o, pl, sp, mr_c):
                     fk = "merged_to_release" if pl.get("release_mode") == "shared" else "merged_to_main"
                     sp.update({"state": "done", "status": "已完成", fk: True})
                     upds.append({"kind": "mark_done", "step_index": idx, "title": sp.get("title"), "child": ci, fk: True})
                     _isd(sm) and sm.__setitem__("status", "done")
+                    _clear_fails(self, cp, idx)
                     chg = dirty = True
                     act += 1
+                elif sv == "running":
+                    ctk = _def_tid({"project": o.get("project"), "iid": ci}) if ci is not None else ""
+                    if ctk and self._subtask_booted(_s(o, "repo"), ctk, fs):
+                        chg = _clear_fails(self, cp, idx) or chg
+                    else:
+                        chg = _clear_fails(self, cp, idx, keep_stages=("boot",)) or chg
+                        lt = float(_d(sm).get("launched_at") or st["launched_at"].get(ctk) or 0.0) if ctk else 0.0
+                        if ci is not None and ctk and lt > 0 and now - lt >= SUBTASK_DEAD_PANE_GRACE_S:
+                            cu = _canon(rc or sk or f"{_ubase(cp, self.host, _s(o, 'project'))}/-/issues/{ci}")
+                            unbooted.append((path, pl, o, sp, sm, idx, int(ci), cu, ctk))
             plans.append((path, pl, o, rt, dirty, upds))
         if not plans:
             chg and save_state(st)
             return act
+        if unbooted and (ags := _tail_panes(self, agents_only=True)) is not None:
+            for pp, pl, po, sp, sm, idx, ci, cu, ctk in unbooted:
+                reason, bad_pane = self._subtask_boot_issue(po, sp, sm, ctk, ci, ags, fs, now)
+                if not reason:
+                    continue
+                cp, fkey = _canon(_s(pl, "issue")), f"{_canon(_s(pl, 'issue'))}#{idx}"
+                pv = _d(st["split_step_failures"].get(fkey))
+                if pv.get("stage") == "boot" and pv.get("escalated_at"):
+                    continue
+                if pv.get("stage") == "boot" and int(pv.get("count") or 0) >= 1:
+                    # 自动重试 1 次后仍未建档开工，直接熔断并升级父调度者，避免在账号/网络故障期无限刷窗格。
+                    act += int(_record_step_fail(self, po, pl, pp, sp, idx, "boot", reason))
+                    chg = True
+                    continue
+                pid = po.get("project_id") or _q(_s(po, "project"))
+                if _isd(ciss := _try_api(self, f"projects/{pid}/issues/{ci}")) and ciss.get("state") == "closed":
+                    continue
+                _record_step_fail(self, po, pl, pp, sp, idx, "boot", reason)
+                bad_pane and self._close_unbooted_pane(bad_pane, ags, fs)
+                rm, pi = _s(pl, "release_mode", "shared"), po["iid"]
+                co = og.setdefault(cu, _mk_origin(
+                    po["project"], pid, ci, str(po["repo"]),
+                    po.get("initiator") or next(iter(self.allowed), ""), mode=DELIVER, notify=po.get("notify", QUIET),
+                    model=po.get("model", ""), thinking=po.get("thinking", ""), is_subtask=True, parent_url=cp,
+                    parent_iid=pi, parent_task=_s(pl, "task"), release_mode=rm, step_index=idx, step_title=_s(sp, "title")))
+                _, pt = _subtask_prompt(po, pl, pp, sp, idx, ci, cu)
+                st["launched_at"].pop(ctk, None)
+                self._last_launch = {}
+                try:
+                    ok, lerr = self.launch(str(po["repo"]), pt, _def_tid(co) or cu, cu), ""
+                except InboxError as exc:
+                    ok, lerr = _log_ret(f"relaunch child #{ci}: {exc}", False), str(exc)
+                if ok:
+                    rec = subs.get(cu) if _isd(subs.get(cu)) else {
+                        "parent_url": cp, "parent_iid": pi, "child_iid": ci, "step_index": idx, "release_mode": rm,
+                    }
+                    for k in ("pane_id", "scheduler", "launch_target"):
+                        rec.pop(k, None)
+                    rec.update(status="running", launched_at=float(self.now()), **self._last_launch)
+                    subs[cu] = rec
+                    log(f"relaunched unbooted child #{ci} (parent #{pi} step {idx}): {reason}")
+                    chg, act = True, act + 1
+                else:
+                    act += int(_record_step_fail(self, po, pl, pp, sp, idx, "boot",
+                                                 f"{reason}; relaunch failed: {lerr or f'launch #{ci} False'}"))
+                    chg = True
         slots = sum(
             (not _isd(iss := _try_api(self, _ep(o))))
             or (iss.get("state") != "closed" and READY_TO_SHIP_LABEL not in set(iss.get("labels") or ()))
@@ -1494,15 +1658,8 @@ class Inbox:
                     po.get("initiator") or next(iter(self.allowed), ""), mode=DELIVER, notify=po.get("notify", QUIET),
                     model=po.get("model", ""), thinking=po.get("thinking", ""), is_subtask=True, parent_url=pu,
                     parent_iid=pi, parent_task=_s(pl, "task"), release_mode=rm, step_index=idx, step_title=_s(sp, "title")))
-                ctk = _def_tid({"project": po.get("project"), "iid": ci}) or str(ci)
-                rl = (f"共用 release-{pi}，合回更新 {pp} 并 --kind step-done。"
-                      + ("单独进 develop 录屏。" if sp.get("deploy_develop", rm == "independent")
-                         else "免单独合 develop 录屏，由父单全链路真机录屏验收。")
-                      if rm == "shared" else f"分开上线（独立 release-{ci}），基于 origin/{mb} 开 MR。")
-                pt = (f"[子任务自动派单] {cu}（父单 {pu} #{pi} 子{idx}，已批：{pl.get('approved_by')}，免重复走门槛 1）\n"
-                      f"任务标识：{ctk}（登记 INDEX.md、STATE.md 与收尾时 --task 固定传此值）\n目标：{sp.get('title')}\n"
-                      f"可写：{', '.join(_str_list(sp.get('writable_files'))) or '按范围'}\n"
-                      f"验收条目：{'; '.join(_str_list(sp.get('acceptance'))) or '见父单'}\n角色经 member-start.py 领取。\n{rl}")
+                _, pt = _subtask_prompt(po, pl, pp, sp, idx, ci, cu)
+                self._last_launch = {}
                 try:
                     ok, lerr = self.launch(str(po["repo"]), pt, _def_tid(co) or cu, cu), ""
                 except InboxError as exc:
@@ -1513,7 +1670,8 @@ class Inbox:
                 if ok:
                     sp.update(state="running", status="进行中")
                     subs[cu] = {"parent_url": pu, "parent_iid": pi, "child_iid": ci, "step_index": idx,
-                                "release_mode": rm, "status": "running", "launched_at": float(self.now())}
+                                "release_mode": rm, "status": "running", "launched_at": float(self.now()),
+                                **self._last_launch}
                     _clear_fails(self, pu, idx)
                     slots, act = slots + 1, act + 1
                 else:

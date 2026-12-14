@@ -33,6 +33,7 @@ def __getattr__(name):
 
 
 _fs = lambda: globals().get("_FS") or __getattr__("_FS")
+_LAST_PANE_BY_NAME: dict[str, str] = {}
 handle = lambda pane: re.sub(r"[^a-z0-9]+", "-", pane.lower()).strip("-")
 build_scheduler_prompt = lambda repo, task: SCHEDULER_PROMPT_TEMPLATE.format(task=task, repo=repo)
 
@@ -83,6 +84,7 @@ def start(repo, model, thinking, prompt):
         HR.rename_tab(tab_id, tab_label)
         HR.wait_until_ready(tid, timeout_s=START_TIMEOUT_S, kind=kind)
         HR.send_text(tid, f"（入口已用 {name} 启动你，工具 {kind}、模型 {lm}、思考 {lt or '默认'}；已登记不要改名。）\n" + prompt)
+        _LAST_PANE_BY_NAME[name] = tid
         return name
     except (RuntimeError, ValueError, KeyError, OSError, subprocess.SubprocessError):
         for fn in (lambda: HR.close_terminal(tid), lambda: fs.release_claim(tid)):
@@ -103,10 +105,12 @@ def launch_team_up(repo, task, model="", thinking=""):
                                  capture_output=True, text=True, timeout=45)
             if res.returncode == 0:
                 HR.send_text(reused, prompt)
-                return {"action": "reused", "target": reused, "session": res.stdout.strip()}
+                return {"action": "reused", "target": reused, "pane_id": reused, "session": res.stdout.strip()}
             with suppress(OSError):
                 _fs().release_claim(reused)
-    return {"action": "created", "target": start(repo, model, thinking, prompt)}
+    name = start(repo, model, thinking, prompt)
+    pane_id = _LAST_PANE_BY_NAME.pop(name, "")
+    return {"action": "created", "target": name, **({"pane_id": pane_id} if pane_id else {})}
 
 
 def main(argv):

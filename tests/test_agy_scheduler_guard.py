@@ -374,6 +374,38 @@ class ResetAndStartSchedulerAgyTests(unittest.TestCase):
             mock_close.assert_called_once()
             self.assertEqual(mock_close.call_args[0][0], "t_sched2")
 
+    def test_launch_team_up_returns_pane_id_for_created_and_reused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "my-repo"
+            state_dir = Path(tmp) / "state"
+            repo.mkdir()
+            state_dir.mkdir()
+
+            with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir)}), \
+                 patch.object(START.subprocess, "run", return_value=START.subprocess.CompletedProcess(["find-scheduler.py"], 0, "", "")), \
+                 patch.object(START, "resolve_scheduler_launch", return_value=("agy", ["--model", "m"])), \
+                 patch.object(START.HR, "list_agents", return_value=[]), \
+                 patch.object(START.HR, "find_space_for_scheduler", return_value="sp-1"), \
+                 patch.object(START.HR, "new_tab_id", return_value="tab-c"), \
+                 patch.object(START.HR, "start_terminal", return_value={"address": "t_new1", "pane_id": "t_new1"}), \
+                 patch.object(START.HR, "wait_until_ready", return_value={"pane_id": "t_new1", "agent_status": "idle"}), \
+                 patch.object(START.HR, "rename_tab"), \
+                 patch.object(START.HR, "send_text"):
+                created = START.launch_team_up(str(repo), "task-a")
+            self.assertEqual(created["action"], "created")
+            self.assertTrue(created["target"].startswith("delivery-scheduler-"))
+            self.assertEqual(created["pane_id"], "t_new1")
+
+            def fake_reuse_run(cmd, **_kw):
+                if str(cmd[1]).endswith("find-scheduler.py"):
+                    return START.subprocess.CompletedProcess(cmd, 0, "t_old1\n", "")
+                return START.subprocess.CompletedProcess(cmd, 0, "sess-2\n", "")
+
+            with patch.object(START.subprocess, "run", side_effect=fake_reuse_run), \
+                 patch.object(START.HR, "send_text"):
+                reused = START.launch_team_up(str(repo), "task-b")
+            self.assertEqual(reused, {"action": "reused", "target": "t_old1", "pane_id": "t_old1", "session": "sess-2"})
+
 
 if __name__ == "__main__":
     unittest.main()

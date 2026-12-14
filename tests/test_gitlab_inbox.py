@@ -4953,6 +4953,249 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         self.assertNotIn(u_memo, watched)
         self.assertNotIn(u_subtask, watched)
 
+    def test_subtask_boot_failure_auto_relaunch_once_then_circuit_break_and_clear(self) -> None:
+        """回归 #671/#676：子单派单后若首轮撞风控/未建档停摆，自动清理空窗格重试 1 次；再失败则熔断唤醒父单，外部建档后自动清零。"""
+        parent_url = "https://git.example/frontend/web-v1/-/issues/671"
+        child_url = "https://git.example/frontend/web-v1/-/issues/676"
+        task = "frontend-web-v1-671"
+        self._write_plan(task, {
+            "issue": parent_url,
+            "repo": str(self.repo),
+            "task": task,
+            "release_mode": "shared",
+            "max_concurrency": 2,
+            "approved_by": f"{parent_url}#note_1",
+            "steps": [
+                {"title": "子单B", "state": "done", "child": 675, "blocked_by": []},
+                {"title": "子单C", "state": "pending", "blocked_by": []},
+                {"title": "子单A", "state": "pending", "blocked_by": [2]},
+            ],
+        })
+        now_box = [1000.0]
+        launch_seq = [
+            {"action": "created", "target": "delivery-scheduler-c1", "pane_id": "t1d0"},
+            {"action": "created", "target": "delivery-scheduler-c2", "pane_id": "t1d1"},
+        ]
+        launch_calls: list[list[str]] = []
+        killed: list[str] = []
+        removed: list[str] = []
+        parent_wakeups: list[str] = []
+        live_panes: list[dict[str, Any]] = []
+        screen_by_pane: dict[str, str] = {
+            "t1d0": "Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.",
+            "t1d1": "⚠ Verification Required\nError ID: abc",
+        }
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["glab", "api"]:
+                method, endpoint = cmd[5], cmd[6]
+                if method == "POST" and endpoint == "projects/10/issues":
+                    return subprocess.CompletedProcess(
+                        cmd, 0, json.dumps({
+                            "iid": 676, "state": "opened", "labels": ["子任务", "状态:待开始"], "web_url": child_url,
+                        }), ""
+                    )
+                if method == "GET" and endpoint == "projects/10/issues/676":
+                    return subprocess.CompletedProcess(
+                        cmd, 0, json.dumps({"iid": 676, "state": "opened", "labels": ["子任务", "状态:待开始"]}), ""
+                    )
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            if len(cmd) >= 3 and cmd[1].endswith("start-scheduler.py") and "--launch" in cmd:
+                launch_calls.append(cmd)
+                payload = launch_seq[len(launch_calls) - 1]
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+            if cmd[:3] == ["hc", "ls", "--json"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"terminals": list(live_panes)}), "")
+            if cmd[:3] == ["hc", "get", "--json"]:
+                tgt = cmd[3]
+                hit = next((p for p in live_panes if p["address"] == tgt), None)
+                return subprocess.CompletedProcess(cmd, 0 if hit else 1, json.dumps(hit or {}), "" if hit else "not_found")
+            if cmd[:3] == ["hc", "read", "--json"]:
+                tgt = cmd[-1]
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"text": screen_by_pane.get(tgt, "")}), "")
+            if cmd[:3] == ["hc", "kill", "--json"]:
+                killed.append(cmd[3])
+                live_panes[:] = [p for p in live_panes if p["address"] != cmd[3]]
+                return subprocess.CompletedProcess(cmd, 0, "{}", "")
+            if cmd[:3] == ["hc", "rm", "--json"]:
+                removed.append(cmd[3])
+                return subprocess.CompletedProcess(cmd, 0, "{}", "")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        state: dict[str, Any] = {
+            "origins": {
+                parent_url: {
+                    "project": "frontend/web-v1", "project_id": 10, "iid": 671,
+                    "repo": str(self.repo), "initiator": "pengjh", "last_note_id": 1,
+                    "mode": INBOX.DELIVER, "notify": INBOX.QUIET,
+                }
+            }
+        }
+        inbox = INBOX.Inbox(CONFIG, state, run=fake_run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.now = lambda: now_box[0]  # type: ignore[method-assign]
+        inbox.deliver = lambda repo, url, text, mode=INBOX.CHAT: (parent_wakeups.append(text) or "sent")  # type: ignore[method-assign]
+
+        # 1. 首次派单成功并记录 pane_id / scheduler
+        inbox.orchestrate_split_plans()
+        self.assertEqual(len(launch_calls), 1)
+        self.assertEqual(state["subtasks"][child_url]["pane_id"], "t1d0")
+        self.assertEqual(state["subtasks"][child_url]["scheduler"], "delivery-scheduler-c1")
+        self.assertEqual(state["origins"][child_url]["launch_pane"], "t1d0")
+
+        # 2. 窗格仍在 working 时绝不误重派；idle 未满 300s 也不误重派
+        live_panes.append({
+            "address": "t1d0", "name": "delivery-scheduler-c1", "state": "live", "turn": 0,
+            "cwd": str(self.repo), "status": {"state": "working"}, "labels": {"hwf.role": "scheduler"},
+        })
+        now_box[0] = 1400.0
+        inbox.orchestrate_split_plans()
+        self.assertEqual(len(launch_calls), 1)
+
+        live_panes[0]["status"] = {"state": "idle"}
+        now_box[0] = 1200.0  # 仅过 200s < 300s
+        inbox.orchestrate_split_plans()
+        self.assertEqual(len(launch_calls), 1)
+
+        # 3. 满 300s 仍 idle 且无 INDEX/STATE -> 清理空窗格 t1d0 并自动重试 1 次（不唤醒父单）
+        now_box[0] = 1310.0
+        inbox.orchestrate_split_plans()
+        self.assertEqual(killed, ["t1d0"])
+        self.assertEqual(removed, ["t1d0"])
+        self.assertEqual(len(launch_calls), 2)
+        self.assertEqual(parent_wakeups, [])
+        self.assertEqual(state["subtasks"][child_url]["pane_id"], "t1d1")
+        self.assertEqual(state["subtasks"][child_url]["scheduler"], "delivery-scheduler-c2")
+        fkey = f"{parent_url}#2"
+        self.assertEqual(state["split_step_failures"][fkey]["stage"], "boot")
+        self.assertEqual(state["split_step_failures"][fkey]["count"], 1)
+        self.assertIsNone(state["split_step_failures"][fkey]["escalated_at"])
+        self.assertIn("Eligibility check failed", state["split_step_failures"][fkey]["error"])
+
+        # 4. 重试窗格 t1d1 在 70s 后进入 error 且仍未建档 -> 连续 2 次失败，熔断并唤醒父单，后续不再重派
+        live_panes.append({
+            "address": "t1d1", "name": "delivery-scheduler-c2", "state": "live", "turn": 0,
+            "cwd": str(self.repo), "status": {"state": "error"}, "labels": {"hwf.role": "scheduler"},
+        })
+        now_box[0] = 1380.0
+        inbox.orchestrate_split_plans()
+        self.assertEqual(len(launch_calls), 2)
+        self.assertEqual(len(parent_wakeups), 1)
+        self.assertIn("[子任务编排阻塞]", parent_wakeups[0])
+        self.assertIn("失败阶段：boot", parent_wakeups[0])
+        self.assertIn("Verification Required", parent_wakeups[0])
+        self.assertIsNotNone(state["split_step_failures"][fkey]["escalated_at"])
+
+        # 再次轮询：熔断保持，绝不刷第 3 次重派也不重复唤醒父单
+        now_box[0] = 2500.0
+        inbox.orchestrate_split_plans()
+        self.assertEqual(len(launch_calls), 2)
+        self.assertEqual(len(parent_wakeups), 1)
+
+        # 5. 合法外部解锁退路：人工恢复建档（落盘 STATE.md）后，下一轮自动清零失败记录
+        st_file = self.repo / ".hwf/tmp/frontend-web-v1-676/STATE.md"
+        st_file.parent.mkdir(parents=True, exist_ok=True)
+        st_file.write_text("# frontend-web-v1-676\n", encoding="utf-8")
+        now_box[0] = 2600.0
+        inbox.orchestrate_split_plans()
+        self.assertNotIn(fkey, state["split_step_failures"])
+
+    def test_subtask_boot_recovery_clears_on_retry_success_and_skips_when_hc_unavailable(self) -> None:
+        """工具解析失败（hc ls 失败）安全放行；窗格提前退出时自动重派一次，建档后清零；遗留无 pane 记录满 600s 兜底。"""
+        parent_url = "https://git.example/frontend/web-v1/-/issues/680"
+        child_url = "https://git.example/frontend/web-v1/-/issues/681"
+        task = "frontend-web-v1-680"
+        self._write_plan(task, {
+            "issue": parent_url,
+            "repo": str(self.repo),
+            "task": task,
+            "release_mode": "shared",
+            "max_concurrency": 2,
+            "approved_by": f"{parent_url}#note_1",
+            "steps": [
+                {"title": "子单1", "state": "running", "child": 681, "child_url": child_url, "blocked_by": []},
+                {"title": "子单2", "state": "pending", "blocked_by": [1]},
+            ],
+        })
+        now_box = [1100.0]
+        hc_ok = False
+        live_panes: list[dict[str, Any]] = []
+        relaunched: list[str] = []
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["glab", "api"]:
+                if cmd[6] == "projects/10/issues/681":
+                    return subprocess.CompletedProcess(
+                        cmd, 0, json.dumps({"iid": 681, "state": "opened", "labels": ["子任务", "状态:待开始"]}), ""
+                    )
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            if cmd[:3] == ["hc", "ls", "--json"]:
+                if not hc_ok:
+                    return subprocess.CompletedProcess(cmd, 1, "", "herdr unavailable")
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"terminals": list(live_panes)}), "")
+            if cmd[:3] == ["hc", "get", "--json"]:
+                hit = next((p for p in live_panes if p["address"] == cmd[3]), None)
+                return subprocess.CompletedProcess(cmd, 0 if hit else 1, json.dumps(hit or {}), "" if hit else "not_found")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        state: dict[str, Any] = {
+            "origins": {
+                parent_url: {
+                    "project": "frontend/web-v1", "project_id": 10, "iid": 680,
+                    "repo": str(self.repo), "initiator": "pengjh", "last_note_id": 1,
+                    "mode": INBOX.DELIVER, "notify": INBOX.QUIET,
+                },
+                child_url: {
+                    "project": "frontend/web-v1", "project_id": 10, "iid": 681,
+                    "repo": str(self.repo), "initiator": "pengjh", "last_note_id": 1,
+                    "mode": INBOX.DELIVER, "notify": INBOX.QUIET, "is_subtask": True,
+                    "parent_url": parent_url, "parent_iid": 680, "release_mode": "shared",
+                },
+            },
+            "subtasks": {
+                child_url: {
+                    "parent_url": parent_url, "parent_iid": 680, "child_iid": 681,
+                    "step_index": 1, "release_mode": "shared", "status": "running",
+                    "launched_at": 1000.0, "pane_id": "t_gone", "scheduler": "delivery-scheduler-gone",
+                }
+            },
+        }
+        inbox = INBOX.Inbox(CONFIG, state, run=fake_run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.now = lambda: now_box[0]  # type: ignore[method-assign]
+        inbox.launch = lambda repo, prompt, key, url=None: (relaunched.append(url or "") or True)  # type: ignore[method-assign]
+
+        # 1. hc ls 不可用时安全跳过，不误重派
+        inbox.orchestrate_split_plans()
+        self.assertEqual(relaunched, [])
+        self.assertEqual(state["split_step_failures"], {})
+
+        # 2. 若其他窗格已打 hwf.issue=681 且正在 working，不误重派
+        hc_ok = True
+        live_panes.append({
+            "address": "t_alt", "name": "delivery-scheduler-alt", "state": "live", "turn": 0,
+            "cwd": str(self.repo), "status": {"state": "working"},
+            "labels": {"hwf.role": "scheduler", "hwf.issue": "681"},
+        })
+        inbox.orchestrate_split_plans()
+        self.assertEqual(relaunched, [])
+
+        # 3. 无活跃窗格且原 pane t_gone 已退出（100s >= 60s）-> 自动重派 1 次
+        live_panes.clear()
+        inbox.orchestrate_split_plans()
+        self.assertEqual(relaunched, [child_url])
+        fkey = f"{parent_url}#1"
+        self.assertEqual(state["split_step_failures"][fkey]["stage"], "boot")
+        self.assertEqual(state["split_step_failures"][fkey]["count"], 1)
+
+        # 4. 重派成功并建档 STATE.md -> 下一轮自动清零 boot 失败记录
+        st_file = self.repo / ".hwf/tmp/frontend-web-v1-681/STATE.md"
+        st_file.parent.mkdir(parents=True, exist_ok=True)
+        st_file.write_text("# frontend-web-v1-681\n", encoding="utf-8")
+        now_box[0] = 1200.0
+        inbox.orchestrate_split_plans()
+        self.assertNotIn(fkey, state["split_step_failures"])
+
 
 
 

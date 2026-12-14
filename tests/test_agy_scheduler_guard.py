@@ -221,6 +221,72 @@ class AgyStopGuardTests(unittest.TestCase):
             )
             self.assertIsNone(reason2)
 
+    def test_chinese_active_status_catches_stall_and_exempts_parent_waiting_subtasks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            state_dir = root / "state"
+            (repo / ".hwf/tmp/demo-671").mkdir(parents=True)
+            state_dir.mkdir(parents=True)
+            (repo / ".hwf/tmp/INDEX.md").write_text(
+                "| 任务标识 | 输入原文 | 调度者 | 状态 |\n"
+                "| --- | --- | --- | --- |\n"
+                "| `demo-671` | #671 | `delivery-scheduler-w1` | 进行中 |\n",
+                encoding="utf-8",
+            )
+            (repo / ".hwf/tmp/demo-671/STATE.md").write_text(
+                "<!-- hwf:top 本段只由 task-record.py 改 -->\n"
+                "- 当前阶段：开发中（已登记 4 子单 shared 拆单计划，等待子单合回 release-671）\n"
+                "- 待用户事项：无\n"
+                "<!-- /hwf:top -->\n",
+                encoding="utf-8",
+            )
+            agents = [{"pane_id": "p-sched", "name": "delivery-scheduler-w1", "agent_status": "working"}]
+            payload = {"fullyIdle": True, "continuationActive": False, "terminationReason": "NO_TOOL_CALL"}
+
+            with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir)}):
+                # 1. 中文「进行中」且无拆单计划：同样拦下静默停止
+                reason_cn, sig_cn = GUARD.evaluate_stop(
+                    payload, agents=agents, self_pane="p-sched",
+                    self_scheduler="delivery-scheduler-w1", registry={}, repo_dir=str(repo),
+                )
+                self.assertIsNotNone(reason_cn)
+                self.assertEqual(sig_cn, "stall:demo-671")
+
+                # 2. 有已批准且未完结的拆单计划：父单正常结束回合等子单，放行
+                prog = repo / ".hwf/tmp/demo-671/progress.json"
+                plan = {
+                    "issue": "https://git.example.com/frontend/web-v1/-/issues/671",
+                    "release_mode": "shared",
+                    "approved_by": "https://git.example.com/frontend/web-v1/-/issues/671#note_1",
+                    "steps": [
+                        {"id": 1, "title": "子1", "state": "done", "child": 675},
+                        {"id": 2, "title": "子2", "state": "running", "child": 680},
+                    ],
+                }
+                prog.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+                reason_wait, _ = GUARD.evaluate_stop(
+                    payload, agents=agents, self_pane="p-sched",
+                    self_scheduler="delivery-scheduler-w1", registry={}, repo_dir=str(repo),
+                )
+                self.assertIsNone(reason_wait)
+
+                # 3. 子单编排熔断升级到父单后，恢复拦截，不能静默躺平
+                (state_dir / "gitlab-inbox.json").write_text(json.dumps({
+                    "split_step_failures": {
+                        "https://git.example.com/frontend/web-v1/-/issues/671#2": {
+                            "parent_url": "https://git.example.com/frontend/web-v1/-/issues/671",
+                            "escalated_at": 1797240000.0,
+                        }
+                    }
+                }), encoding="utf-8")
+                reason_esc, sig_esc = GUARD.evaluate_stop(
+                    payload, agents=agents, self_pane="p-sched",
+                    self_scheduler="delivery-scheduler-w1", registry={}, repo_dir=str(repo),
+                )
+                self.assertIsNotNone(reason_esc)
+                self.assertEqual(sig_esc, "stall:demo-671")
+
     def test_install_hooks_preserves_existing_groups(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             hooks_file = Path(tmp) / "hooks.json"

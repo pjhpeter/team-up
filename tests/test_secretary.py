@@ -1964,7 +1964,8 @@ class SecretaryTest(unittest.TestCase):
         self.assertEqual(self.sec.check_idle_stalls(force=True), [])
         patrol_text = self.sec.patrol(force=True)
         self.assertIsNotNone(patrol_text)
-        self.assertIn("等待子单（0/4 已完成，进行中：#565）", patrol_text)
+        self.assertIn("调度者等待子单（0/4 已完成，进行中：#565）", patrol_text)
+        self.assertNotIn("调度者空闲", patrol_text)
         self.assertNotIn("进行中但调度者空闲且无活跃成员", patrol_text)
         self.assertNotIn("超过 3 小时没有动静", patrol_text)
 
@@ -1980,7 +1981,8 @@ class SecretaryTest(unittest.TestCase):
         self.now += 20 * 60
         self.assertEqual(self.sec.check_idle_stalls(force=True), [])
         patrol_pending = self.sec.patrol(force=True)
-        self.assertIn("等待子单（0/2 已完成，待拉起 2 个）", patrol_pending)
+        self.assertIn("调度者等待子单（0/2 已完成，待拉起 2 个）", patrol_pending)
+        self.assertNotIn("调度者空闲", patrol_pending)
         self.assertNotIn("进行中但调度者空闲且无活跃成员", patrol_pending)
 
         # 3. 全部子单已完成并唤醒父单：以 parent_notified_at 为新起点，5 分钟内不误报，满 15 分钟才报空转且不立刻报 3 小时无动静
@@ -2072,7 +2074,8 @@ class SecretaryTest(unittest.TestCase):
         self.now += 30 * 60
         self.assertEqual(self.sec.check_idle_stalls(force=True), [])
         patrol_fallback = self.sec.patrol(force=True)
-        self.assertIn("等待子单（进行中：#101）", patrol_fallback)
+        self.assertIn("调度者等待子单（进行中：#101）", patrol_fallback)
+        self.assertNotIn("调度者空闲", patrol_fallback)
         self.assertNotIn("进行中但调度者空闲且无活跃成员", patrol_fallback)
 
         # 子单标记 done 后，再静默 16 分钟恢复空转告警
@@ -2129,6 +2132,82 @@ class SecretaryTest(unittest.TestCase):
         alerts = self.sec.check_idle_stalls(force=True)
         self.assertEqual(len(alerts), 1)
         self.assertIn("调度者疑似空转", alerts[0])
+
+    def test_parent_subtask_wait_supports_chinese_index_status_and_preserves_abnormal_states(self) -> None:
+        self.w.nudge_unreachable = True
+        import os
+
+        task_dir = self.home / "repo/.hwf/tmp/frontend-web-v1-7"
+        task_dir.mkdir(parents=True, exist_ok=True)
+        state_file = task_dir / "STATE.md"
+        state_file.write_text(
+            "# #7\n\n<!-- hwf:top 本段只由 task-record.py 改 -->\n"
+            "- 当前阶段：开发中（已登记 4 子单 shared 拆单计划，等待子单合回 release-7）\n"
+            "- 待用户事项：无\n"
+            "<!-- /hwf:top -->\n",
+            encoding="utf-8",
+        )
+        os.utime(state_file, (self.now, self.now))
+        progress_file = task_dir / "progress.json"
+        progress_file.write_text(json.dumps({
+            "release_mode": "shared",
+            "approved_by": f"{URL7}#note_37914",
+            "issue": URL7,
+            "steps": [
+                {"title": "子单B", "state": "done", "child": 675},
+                {"title": "子单C", "state": "done", "child": 676},
+                {"title": "子单A", "state": "running", "child": 680},
+                {"title": "子单D", "state": "running", "child": 681},
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+
+        self.w.agent_status = "done"
+        self.w.agents = [{"pane_id": "w1:p1", "name": "delivery-scheduler-w1-p1", "agent_status": "done"}]
+        self.now += 4 * 3600
+
+        # 1. INDEX 状态为中文「进行中 / 开发中 / 待汇总」时，等待子单均不误报「调度者空闲」或「超过 3 小时没有动静」
+        for idx_status in ("进行中", "开发中", "待汇总"):
+            with self.subTest(idx_status=idx_status):
+                self.w.owner = {"task": "frontend-web-v1-7", "live_pane": "w1:p1", "status": idx_status}
+                self.assertEqual(self.sec.check_idle_stalls(force=True), [])
+                patrol = self.sec.patrol(force=True)
+                self.assertIsNotNone(patrol)
+                self.assertIn("调度者等待子单（2/4 已完成，进行中：#680、#681）", patrol)
+                self.assertNotIn("调度者空闲", patrol)
+                self.assertNotIn("超过 3 小时没有动静", patrol)
+                self.assertNotIn("进行中但调度者空闲且无活跃成员", patrol)
+
+        # 2. 调度者处于 working / error 等非空闲态时，保留真实状态与告警，并附加等待子单进度
+        self.w.owner = {"task": "frontend-web-v1-7", "live_pane": "w1:p1", "status": "进行中"}
+        self.w.agent_status = "working"
+        self.w.agents = [{"pane_id": "w1:p1", "name": "delivery-scheduler-w1-p1", "agent_status": "working"}]
+        patrol_work = self.sec.patrol(force=True)
+        self.assertIn("调度者正在干活；等待子单（2/4 已完成，进行中：#680、#681）", patrol_work)
+
+        self.w.agent_status = "error"
+        self.w.agents = [{"pane_id": "w1:p1", "name": "delivery-scheduler-w1-p1", "agent_status": "error"}]
+        overview_err = "\n".join(self.sec.overview())
+        self.assertIn("调度者报错停住；等待子单（2/4 已完成，进行中：#680、#681）", overview_err)
+        patrol_err = self.sec.patrol(force=True)
+        self.assertIn("等你处理 1 件", patrol_err)
+        self.assertIn("调度者报错停住，请检查终端或发送「继续」恢复", patrol_err)
+
+        # 3. 普通中文在途单（无子单）真静默超 15 分钟仍检出空转；中文「待上线」仍豁免
+        progress_file.unlink()
+        self.w.agent_status = "idle"
+        self.w.agents = [{"pane_id": "w1:p1", "name": "delivery-scheduler-w1-p1", "agent_status": "idle"}]
+        for active_status in ("进行中", "开发中"):
+            with self.subTest(active_status=active_status):
+                self.state["secretary"]["issues"][URL7].pop("stall_alerted_activity", None)
+                self.state["secretary"]["issues"][URL7]["last_active_at"] = self.now - 1800
+                self.w.owner = {"task": "frontend-web-v1-7", "live_pane": "w1:p1", "status": active_status}
+                alerts = self.sec.check_idle_stalls(force=True)
+                self.assertEqual(len(alerts), 1)
+                self.assertIn("调度者疑似空转", alerts[0])
+
+        self.state["secretary"]["issues"][URL7].pop("stall_alerted_activity", None)
+        self.w.owner = {"task": "frontend-web-v1-7", "live_pane": "w1:p1", "status": "待上线（等用户合并）"}
+        self.assertEqual(self.sec.check_idle_stalls(force=True), [])
 
     def test_closed_origin_filters_stale_opened_candidate_and_unrefreshed_thread(self) -> None:
         closed_url = "https://git.example.com/frontend/web-v1/-/issues/566"

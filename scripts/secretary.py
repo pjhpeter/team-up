@@ -10,7 +10,10 @@ if (_SD := str(Path(__file__).resolve().parent)) not in sys.path:
 
 import herdr_runtime as _HR
 from hwf_core.io import JSON_CACHE, load_script
-from hwf_core.state_docs import NO_USER_TODO_RE as _NO_TD, TERMINAL_STATUS, is_no_user_todo, read_state_top
+from hwf_core.state_docs import (
+    NO_USER_TODO_RE as _NO_TD, TERMINAL_STATUS, is_active_delivery_status,
+    is_no_user_todo, is_terminal_status, parent_subtask_wait, read_state_top,
+)
 
 HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
 STALE_FOLLOW_DAYS = 14
@@ -83,7 +86,7 @@ _s = lambda v: str(v or "").strip()
 _uref = lambda u: (m.group(1), int(m.group(2))) if (m := _UTAIL.match(u)) else None
 strip_kind_tag = lambda t: (KIND_TAG.sub("", t).strip(), m.group(1) if (m := KIND_TAG.search(t)) else None)
 _ip = lambda p, i, tail="": f"projects/{quote(p, safe='')}/issues/{i}{tail}"
-_act_own = lambda o: bool(o.get("task")) and _s(o.get("status")).lower().startswith(("in-progress", "active"))
+_act_own = lambda o: bool(o.get("task")) and is_active_delivery_status(o.get("status"))
 _ago = lambda s: (
     "刚刚" if s < 90 else f"{int(s // 60)} 分钟前" if s < 5400
     else f"{int(s // 3600)} 小时前" if s < 172800 else f"{int(s // 86400)} 天前"
@@ -681,7 +684,7 @@ class Secretary:
         if not iss.get("standby") or not (r := iss.get("repo") or ""):
             return bool(iss.get("standby")), None
         own = self.owner(r, u, _oc=_oc)
-        lv = bool(own.get("task")) and (bool(own.get("live_pane")) or not _s(own.get("status")).lower().startswith(TERMINAL_STATUS))
+        lv = bool(own.get("task")) and (bool(own.get("live_pane")) or not is_terminal_status(own.get("status")))
         lv and _isd(iss) and iss.__setitem__("standby", False)
         return (not lv), own
 
@@ -700,44 +703,19 @@ class Secretary:
         return self.brief(td) if not is_no_user_todo(td) else str(iss.get("last_question") or "")
 
     def _parent_subtask_wait(self, u, iss, own):
-        b, inb = self.bridge, self._inb()
+        b = self.bridge
         cu = canon(u) if u else (canon(b.issue_url(str(iss["project"]), int(iss["iid"])))
                                  if iss.get("project") and isinstance(iss.get("iid"), int) and hasattr(b, "issue_url") else "")
-        ea = max((_try(lambda f=fl: float(f.get("escalated_at") or 0), 0.0)
-                  for rk, fl in (inb.get("split_step_failures") or {}).items()
-                  if _isd(fl) and cu and canon(str(fl.get("parent_url") or str(rk).split("#", 1)[0])) == cu), default=0.0)
-        reg = JSON_CACHE.get(self.home / "state" / "split-plans.json", default={}, copy=False)
-        cs = [Path(r) / ".hwf/tmp" / t / "progress.json"] if (r := _s(iss.get("repo"))) and (t := _s(own.get("task"))) else []
-        cu and _isd(reg) and [cs.append(pf) for ru, it in reg.items() if _isd(it) and canon(str(ru)) == cu
-                              and (rpf := _s(it.get("progress_file") or it.get("progress_path"))) and (pf := Path(rpf)) not in cs]
-        for pf in cs:
-            ld = _try(lambda p=pf: json.loads(p.read_text(encoding="utf-8")))
-            if (_isd(ld) and _s(ld.get("release_mode")).lower() in ("shared", "independent") and _s(ld.get("approved_by"))
-                    and isinstance(stps := ld.get("steps"), list) and len(stps) >= 2
-                    and not (_s(ld.get("issue")) and cu and canon(_s(ld["issue"])) != cu)):
-                svs = [_s(s.get("state") or "pending").lower() if _isd(s) else "pending" for s in stps]
-                dn, rn, anc = svs.count("done"), svs.count("running"), max(_ts(ld.get("parent_notified_at")), ea)
-                if dn >= len(stps) or ea != 0.0:
-                    return {"waiting": False, "summary": "", "anchor_at": anc}
-                rids = list(dict.fromkeys(
-                    c if type(c) is int and c > 0 else int(c.strip())
-                    for s, sv in zip(stps, svs) if sv == "running" and _isd(s) for c in (s.get("child"),)
-                    if (type(c) is int and c > 0) or (isinstance(c, str) and c.strip().isdigit())))
-                tl = f"进行中：{'、'.join(f'#{c}' for c in rids)}" if rids else (f"进行中 {rn} 个" if rn else f"待拉起 {len(stps) - dn - rn} 个")
-                return {"waiting": True, "summary": f"等待子单（{dn}/{len(stps)} 已完成，{tl}）", "anchor_at": anc}
-        an, aids, p, i = 0, [], str(iss.get("project") or ""), iss.get("iid")
-        for rcu, m in (inb.get("subtasks") or {}).items():
-            if not _isd(m) or _s(m.get("status")).lower() == "done":
-                continue
-            if ((cu and (mp := canon(str(m.get("parent_url") or ""))) and mp == cu)
-                    or (p and isinstance(i, int) and m.get("parent_iid") == i
-                        and _try(lambda x=rcu: _mod("_GP").parse_issue_url(b.host, canon(str(x)))[0] == p, False))):
-                an += 1
-                type(cid := m.get("child_iid")) is int and cid > 0 and cid not in aids and aids.append(cid)
-        if an and ea == 0.0:
-            ds = f"进行中：{'、'.join(f'#{c}' for c in sorted(aids))}" if aids else f"进行中 {an} 个"
-            return {"waiting": True, "summary": f"等待子单（{ds}）", "anchor_at": 0.0}
-        return {"waiting": False, "summary": "", "anchor_at": ea}
+        return parent_subtask_wait(
+            cu,
+            repo=_s(iss.get("repo")),
+            task=_s(own.get("task")),
+            project=str(iss.get("project") or ""),
+            iid=iss.get("iid") if type(iss.get("iid")) is int else None,
+            host=str(getattr(b, "host", "") or ""),
+            inbox=self._inb(),
+            state_dir=self.home / "state",
+        )
 
     def _eval_idle_stall(self, iss, own, status, busy, now, *, url="", subtask_wait=None, background_work=None):
         def _clr(tc=False):
@@ -848,12 +826,22 @@ class Secretary:
         wa and asks.insert(0, self.user_todo(iss, task) or "看最新评论并答复")
         sa and asks.append(self.user_todo(iss, task) or "验收后授权合并上线")
         if task:
-            sw = self._parent_subtask_wait(url, iss, own) if _act_own(own) else {"waiting": False, "summary": "", "anchor_at": 0.0}
+            sw = (
+                self._parent_subtask_wait(url, iss, own)
+                if not is_terminal_status(own.get("status"))
+                else {"waiting": False, "summary": "", "anchor_at": 0.0}
+            )
             if pane := own.get("live_pane"):
                 st, busy, bg = self._inspect(pane, own, now := b.now(), _ac)
-                ps.append(f"调度者{_mod('_AL').describe_background_work(bg)}" if bg else f"调度者{_ST_TX.get(st, st)}")
+                if bg:
+                    ps.append(f"调度者{_mod('_AL').describe_background_work(bg)}")
+                elif sw["waiting"] and sw["summary"] and st in ("idle", "done"):
+                    ps.append(f"调度者{sw['summary']}")
+                else:
+                    ps.append(f"调度者{_ST_TX.get(st, st)}")
                 busy and ps.append(f"{'、'.join(busy)}正在干活")
-                sw["waiting"] and sw["summary"] and ps.append(sw["summary"])
+                if sw["waiting"] and sw["summary"] and (bg or st not in ("idle", "done")):
+                    ps.append(sw["summary"])
                 st == "blocked" and add_a("调度者卡在确认界面，要到电脑上处理")
                 st == "error" and add_a("调度者报错停住，请检查终端或发送「继续」恢复")
                 if info.get("state") == "opened" and WAITING_LABEL not in ls and SHIP_LABEL not in ls:
@@ -869,7 +857,7 @@ class Secretary:
                         else:
                             at = time.strftime("%H:%M", time.localtime(float(iss.get("stall_nudged_at") or now)))
                             ps.append(f"停了超过 15 分钟，我 {at} 已催它一次" if ph == "waiting" else "没有成员在干活，已超过 15 分钟没有动静")
-            elif not _s(own.get("status")).lower().startswith(TERMINAL_STATUS):
+            elif not is_terminal_status(own.get("status")):
                 sw["waiting"] and sw["summary"] and ps.append(sw["summary"])
                 als.append("调度者已退出，任务还没做完")
             mt = _try(lambda: (Path(iss.get("repo") or "") / ".hwf/tmp" / task / "STATE.md").stat().st_mtime, 0.0)

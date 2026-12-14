@@ -224,6 +224,32 @@ writeFileSync(indexPath, [
 ].join("\\n"));
 const stallChat = findSilentStall(emptyParsed, agentsIdle, selfPane, registry, selfName, repo);
 
+// 场景 G：INDEX 为中文「进行中」无拆单 -> 检出静默停止；有未完结拆单 progress.json -> 放行
+writeFileSync(statePath, [
+  "# #514",
+  "<!-- hwf:top 本段只由 task-record.py 改 -->",
+  "- 当前阶段：开发中",
+  "- 待用户事项：无",
+  "<!-- /hwf:top -->",
+].join("\\n"));
+writeFileSync(indexPath, [
+  "# 任务索引",
+  "| 任务标识 | 输入原文 | 调度者 | 状态 |",
+  "|---|---|---|---|",
+  "| `frontend-web-v1-514` | #514 | `delivery-scheduler-w18-phq` / `w18:pHQ` | 进行中 |",
+].join("\\n"));
+const stallCn = findSilentStall(emptyParsed, agentsIdle, selfPane, registry, selfName, repo);
+writeFileSync({json.dumps(str(task_dir / "progress.json"))}, JSON.stringify({{
+  issue: "https://git.example.com/frontend/web-v1/-/issues/514",
+  release_mode: "shared",
+  approved_by: "https://git.example.com/frontend/web-v1/-/issues/514#note_1",
+  steps: [
+    {{ id: 1, title: "子1", state: "done", child: 601 }},
+    {{ id: 2, title: "子2", state: "running", child: 602 }},
+  ],
+}}));
+const stallParentWait = findSilentStall(emptyParsed, agentsIdle, selfPane, registry, selfName, repo);
+
 console.log(JSON.stringify({{
   stallA,
   reasonA,
@@ -233,6 +259,8 @@ console.log(JSON.stringify({{
   stallWithTodo,
   stallShipping,
   stallChat,
+  stallCn,
+  stallParentWait,
 }}));
 """
             res = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
@@ -247,6 +275,8 @@ console.log(JSON.stringify({{
         self.assertIsNone(out["stallWithTodo"])
         self.assertIsNone(out["stallShipping"])
         self.assertIsNone(out["stallChat"])
+        self.assertEqual(out["stallCn"]["task"], "frontend-web-v1-514")
+        self.assertIsNone(out["stallParentWait"])
 
     def test_dev_review_loop_background_job_covers_members_until_done(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

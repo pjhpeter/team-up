@@ -19,7 +19,8 @@ from hwf_core.io import (
     file_lock, iso_utc, load_script, locked_json, parse_iso_ts, read_json, read_json_dict,
 )
 from hwf_core.state_docs import (
-    IndexRow, ROLE_LEDGER_INDEX, normalize_step_commits, strip_kind_tag, task_id_candidates,
+    IndexRow, ROLE_LEDGER_INDEX, is_terminal_status, normalize_step_commits,
+    parent_subtask_wait, strip_kind_tag, task_id_candidates,
 )
 
 HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
@@ -421,7 +422,25 @@ def _status_reply(b, url: str, repo: str, where) -> str:
             return txt + f"会话状态：调度者 `{info['scheduler']}` 已退出。"
         ast = b.agent_state(pn)
         bg = _blocking(b, _s(info, "scheduler"), pn, task=_s(info, "task")) if ast in ("idle", "done") else None
-        word = AL.describe_background_work(bg) if bg else _C["stw"].get(ast, ast)
+        sw = (
+            parent_subtask_wait(
+                url,
+                repo=repo,
+                task=_s(info, "task"),
+                project=str(where.get("project") or _proj_of(url)),
+                iid=where.get("iid") if type(where.get("iid")) is int else None,
+                host=str(getattr(b, "host", "") or ""),
+                inbox=b.state,
+                state_dir=_sdir(),
+            )
+            if not bg and ast in ("idle", "done") and not is_terminal_status(info.get("status"))
+            else None
+        )
+        word = (
+            AL.describe_background_work(bg) if bg
+            else sw["summary"] if sw and sw.get("waiting") and sw.get("summary")
+            else _C["stw"].get(ast, ast)
+        )
         return txt + f"会话状态：调度者 `{info['scheduler']}` {word}{'（忙他单）' if info['pane'] is None else ''}。"
     except InboxError as exc:
         return _log_ret(f"status {url}: {exc}", f"目标 issue {url} 查询失败，请重试。")

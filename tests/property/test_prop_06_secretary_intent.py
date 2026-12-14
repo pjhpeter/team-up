@@ -366,6 +366,7 @@ class TestSecretaryCoreProperties(unittest.TestCase):
         pbt.integers(0, 5),
         pbt.booleans(),
         pbt.booleans(),
+        pbt.sampled_from(["in-progress", "进行中", "开发中"]),
         examples=60,
     )
     def test_parent_subtask_wait_and_background_work_stall_exemption(
@@ -374,6 +375,7 @@ class TestSecretaryCoreProperties(unittest.TestCase):
         done_raw: int,
         has_escalation: bool,
         has_bg_work: bool,
+        index_status: str,
     ) -> None:
         done_steps = min(done_raw, total_steps)
         with tempfile.TemporaryDirectory(prefix="hwf-pbt-stall-") as td:
@@ -419,7 +421,7 @@ class TestSecretaryCoreProperties(unittest.TestCase):
 
             _, sec = _make_secretary(home, now_val=1_796_000_000.0)
             issue = {"project": "frontend/web-v1", "iid": 500, "repo": str(repo), "mode": "delivery"}
-            owner = {"task": task, "pane": "p-parent", "scheduler": "delivery-scheduler-1", "status": "in-progress"}
+            owner = {"task": task, "pane": "p-parent", "scheduler": "delivery-scheduler-1", "status": index_status}
 
             wait_info = sec._parent_subtask_wait(url, issue, owner)
             # Parent is exempt ONLY when unfinished subtasks remain AND no escalated orchestration failure!

@@ -3,16 +3,25 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
-from typing import Any, NamedTuple, Optional, Sequence
+from typing import Any, Callable, Mapping, NamedTuple, Optional, Sequence
 
-from .io import IncrementalJsonlIndex, StatCache, atomic_write_text, file_lock, parse_iso_ts
+from .io import JSON_CACHE, IncrementalJsonlIndex, StatCache, atomic_write_text, file_lock, parse_iso_ts
 from .io import read_json_dict, register_cache_clearer
 
 NAME_PREFIX = "delivery-scheduler-"
 TERMINAL_STATUS = ("done", "delivered", "closed", "cancelled")
+ACTIVE_DELIVERY_STATUS = (
+    "in-progress", "active", "running", "delivering", "developing",
+    "testing", "reviewing", "fixing", "debugging",
+    "进行中", "开发中", "测试中", "方案中", "评审中", "验收中",
+    "修复中", "排障中", "排查中", "调试中", "交付中", "推进中",
+    "实现中", "联调中", "收尾中", "合入中", "拆单中", "处理中",
+    "执行中", "等待子单", "等子单", "子单推进中", "交付模式",
+)
 INDEX_RELATIVE = Path(".hwf/tmp/INDEX.md")
 INDEX_HEADER = "# 任务索引\n\n| 任务标识 | 输入原文 | 调度者 | 状态 |\n|---|---|---|---|\n"
 TOP_OPEN, TOP_CLOSE = "<!-- hwf:top 本段只由 task-record.py 改 -->", "<!-- /hwf:top -->"
@@ -46,6 +55,22 @@ STEP_STATE_TO_LABEL: dict[str, str] = {
 }
 
 
+def clean_index_status(status: Any) -> str:
+    return str(status or "").strip().lstrip("*`_~").strip().lower()
+
+
+def is_terminal_status(status: Any) -> bool:
+    return clean_index_status(status).startswith(TERMINAL_STATUS)
+
+
+def is_active_delivery_status(status: Any) -> bool:
+    return clean_index_status(status).startswith(ACTIVE_DELIVERY_STATUS)
+
+
+def canon_issue_url(url: Any) -> str:
+    return str(url or "").strip().split("#", 1)[0].split("?", 1)[0].rstrip("/").replace("/-/work_items/", "/-/issues/")
+
+
 class IndexRow(NamedTuple):
     task: str
     scheduler: str
@@ -53,7 +78,7 @@ class IndexRow(NamedTuple):
 
     @property
     def open(self) -> bool:
-        return not self.status.strip().lstrip("*`_~").strip().lower().startswith(TERMINAL_STATUS)
+        return not is_terminal_status(self.status)
 
 
 def sanitize_cell(text: str) -> str:
@@ -367,3 +392,110 @@ def is_no_user_todo(text: object) -> bool:
 
 def read_progress_json(repo: str | Path, task: str) -> dict[str, Any]:
     return read_json_dict(Path(repo) / ".hwf/tmp" / task / "progress.json", strict=False)
+
+
+def _split_escalated_at(inbox: Mapping[str, Any], parent_cu: str) -> float:
+    if not parent_cu:
+        return 0.0
+    ea = 0.0
+    for rk, fl in (inbox.get("split_step_failures") or {}).items():
+        if not isinstance(fl, Mapping):
+            continue
+        fpu = canon_issue_url(fl.get("parent_url") or str(rk).split("#", 1)[0])
+        if fpu != parent_cu:
+            continue
+        try:
+            esc = float(fl.get("escalated_at") or 0)
+        except (TypeError, ValueError):
+            esc = 0.0
+        if esc > ea:
+            ea = esc
+    return ea
+
+
+def parent_subtask_wait(
+    url: str = "",
+    *,
+    repo: str = "",
+    task: str = "",
+    project: str = "",
+    iid: Optional[int] = None,
+    host: str = "",
+    inbox: Optional[Mapping[str, Any]] = None,
+    state_dir: Optional[Path] = None,
+    read_file: Optional[Callable[[Path], str]] = None,
+) -> dict[str, Any]:
+    """判断父单是否处于等待子单编排/执行阶段（progress.json 优先，回退 gitlab-inbox.json subtasks）。"""
+    cu = canon_issue_url(url)
+    inb: Mapping[str, Any] = inbox if isinstance(inbox, Mapping) else {}
+    if not inb and state_dir is not None:
+        raw_inb = JSON_CACHE.get(Path(state_dir) / "gitlab-inbox.json", default={}, copy=False)
+        inb = raw_inb if isinstance(raw_inb, Mapping) else {}
+    ea = _split_escalated_at(inb, cu)
+
+    cands: list[Path] = [Path(repo) / ".hwf/tmp" / task / "progress.json"] if repo and task else []
+    if cu and state_dir is not None:
+        reg = JSON_CACHE.get(Path(state_dir) / "split-plans.json", default={}, copy=False)
+        if isinstance(reg, Mapping):
+            for ru, it in reg.items():
+                if isinstance(it, Mapping) and canon_issue_url(ru) == cu:
+                    if rpf := str(it.get("progress_file") or it.get("progress_path") or "").strip():
+                        if (pf := Path(rpf)) not in cands:
+                            cands.append(pf)
+
+    for pf in cands:
+        try:
+            raw_txt = read_file(pf) if read_file is not None else pf.read_text(encoding="utf-8")
+            ld = json.loads(raw_txt) if raw_txt else None
+        except (OSError, ValueError, TypeError):
+            ld = None
+        if not (
+            isinstance(ld, dict)
+            and str(ld.get("release_mode") or "").strip().lower() in ("shared", "independent")
+            and str(ld.get("approved_by") or "").strip()
+            and isinstance(stps := ld.get("steps"), list)
+            and len(stps) >= 2
+        ):
+            continue
+        ld_cu = canon_issue_url(ld.get("issue"))
+        if ld_cu and cu and ld_cu != cu:
+            continue
+        if not cu and ld_cu:
+            cu = ld_cu
+            ea = _split_escalated_at(inb, cu)
+        svs = [str(s.get("state") or "pending").strip().lower() if isinstance(s, Mapping) else "pending" for s in stps]
+        dn, rn = svs.count("done"), svs.count("running")
+        pna = parse_iso_ts(ld.get("parent_notified_at"))
+        anc = max(0.0 if pna is None else pna, ea)
+        if dn >= len(stps) or ea != 0.0:
+            return {"waiting": False, "summary": "", "anchor_at": anc}
+        rids = list(dict.fromkeys(
+            c if type(c) is int and c > 0 else int(c.strip())
+            for s, sv in zip(stps, svs) if sv == "running" and isinstance(s, Mapping)
+            for c in (s.get("child"),)
+            if (type(c) is int and c > 0) or (isinstance(c, str) and c.strip().isdigit())
+        ))
+        tl = (
+            f"进行中：{'、'.join(f'#{c}' for c in rids)}" if rids
+            else (f"进行中 {rn} 个" if rn else f"待拉起 {len(stps) - dn - rn} 个")
+        )
+        return {"waiting": True, "summary": f"等待子单（{dn}/{len(stps)} 已完成，{tl}）", "anchor_at": anc}
+
+    an, aids, p_low, h_low = 0, [], str(project or "").strip("/").lower(), str(host or "").strip().lower()
+    for rcu, m in (inb.get("subtasks") or {}).items():
+        if not isinstance(m, Mapping) or str(m.get("status") or "").strip().lower() == "done":
+            continue
+        mp = canon_issue_url(m.get("parent_url"))
+        matched = bool(cu and mp and mp == cu)
+        if not matched and p_low and type(iid) is int and m.get("parent_iid") == iid:
+            tr = parse_issue_triple(canon_issue_url(rcu))
+            matched = tr is not None and (not h_low or tr[0] == h_low) and tr[1] == p_low
+        if matched:
+            an += 1
+            cid = m.get("child_iid")
+            if type(cid) is int and cid > 0 and cid not in aids:
+                aids.append(cid)
+    if an and ea == 0.0:
+        ds = f"进行中：{'、'.join(f'#{c}' for c in sorted(aids))}" if aids else f"进行中 {an} 个"
+        return {"waiting": True, "summary": f"等待子单（{ds}）", "anchor_at": 0.0}
+    return {"waiting": False, "summary": "", "anchor_at": ea}

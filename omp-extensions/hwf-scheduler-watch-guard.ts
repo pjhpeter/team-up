@@ -203,9 +203,52 @@ export function parseStateTop(stateText) {
   return fields;
 }
 
+const ACTIVE_DELIVERY_STATUS = [
+  "in-progress", "active", "running", "delivering", "developing",
+  "testing", "reviewing", "fixing", "debugging",
+  "进行中", "开发中", "测试中", "方案中", "评审中", "验收中",
+  "修复中", "排障中", "排查中", "调试中", "交付中", "推进中",
+  "实现中", "联调中", "收尾中", "合入中", "拆单中", "处理中",
+  "执行中", "等待子单", "等子单", "子单推进中", "交付模式",
+];
+
+function canonIssueUrl(url) {
+  return String(url ?? "").trim().split("#", 1)[0].split("?", 1)[0].replace(/\/+$/, "").replace("/-/work_items/", "/-/issues/");
+}
+
 export function isActiveDeliveryStatus(status) {
-  const clean = String(status ?? "").trim().toLowerCase();
-  return clean.startsWith("in-progress") || clean.startsWith("active");
+  const clean = String(status ?? "").trim().replace(/^[*`_~]+/, "").trim().toLowerCase();
+  return ACTIVE_DELIVERY_STATUS.some((prefix) => clean.startsWith(prefix));
+}
+
+function isParentWaitingSubtasks(repoDir, task, readFile) {
+  const raw = readFile(path.join(repoDir, ".hwf", "tmp", task, "progress.json"));
+  if (!raw) return false;
+  let plan;
+  try {
+    plan = JSON.parse(raw);
+  } catch {
+    return false;
+  }
+  const mode = String(plan?.release_mode ?? "").trim().toLowerCase();
+  const approvedBy = String(plan?.approved_by ?? "").trim();
+  const steps = Array.isArray(plan?.steps) ? plan.steps : [];
+  if ((mode !== "shared" && mode !== "independent") || !approvedBy || steps.length < 2) return false;
+  const doneCount = steps.filter((s) => String(s?.state ?? "pending").trim().toLowerCase() === "done").length;
+  if (doneCount >= steps.length) return false;
+  const cu = canonIssueUrl(plan?.issue);
+  if (cu) {
+    try {
+      const inboxRaw = readFile(path.join(process.env.HWF_STATE_DIR || STATE_DIR, "gitlab-inbox.json"));
+      const inbox = inboxRaw ? JSON.parse(inboxRaw) : null;
+      for (const [rk, fl] of Object.entries(inbox?.split_step_failures ?? {})) {
+        if (!fl || typeof fl !== "object") continue;
+        const fpu = canonIssueUrl(fl.parent_url || String(rk).split("#", 1)[0]);
+        if (fpu === cu && Number(fl.escalated_at || 0) > 0) return false;
+      }
+    } catch {}
+  }
+  return true;
 }
 
 export function isNoUserTodo(value) {
@@ -258,7 +301,7 @@ export function findSilentStall(
     const stateText = readFile(path.join(repoDir, ".hwf", "tmp", row.task, "STATE.md"));
     const top = parseStateTop(stateText);
     if (Object.keys(top).length === 0) continue;
-    if (!isNoUserTodo(top["待用户事项"]) || isWaitingStage(top["当前阶段"])) {
+    if (!isNoUserTodo(top["待用户事项"]) || isWaitingStage(top["当前阶段"]) || isParentWaitingSubtasks(repoDir, row.task, readFile)) {
       anyLegitimatelyWaiting = true;
       continue;
     }

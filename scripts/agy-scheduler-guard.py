@@ -124,12 +124,16 @@ def find_silent_stall(fully_idle, agents, self_pane, registry, self_scheduler, r
         True, agents, self_pane, registry, self_scheduler
     ):
         return None
-    st, rd = None, Path(repo_dir) / ".hwf/tmp"
+    from hwf_core.state_docs import is_active_delivery_status, is_no_user_todo, parent_subtask_wait
+    st, rd, sdir = None, Path(repo_dir) / ".hwf/tmp", Path(os.environ.get("HWF_STATE_DIR", STATE_DIR))
     for r in parse_index_last_rows(read_file(rd / "INDEX.md")):
-        if r["scheduler"] == self_scheduler and r["status"].strip().lower().startswith(("in-progress", "active")):
+        if r["scheduler"] == self_scheduler and is_active_delivery_status(r["status"]):
             if top := parse_state_top(read_file(rd / r["task"] / "STATE.md")):
-                from hwf_core.state_docs import is_no_user_todo
                 if not is_no_user_todo(top.get("待用户事项")) or WAITING_STAGE_RE.search(top.get("当前阶段") or ""):
+                    return None
+                if parent_subtask_wait(
+                    repo=str(repo_dir), task=r["task"], state_dir=sdir, read_file=read_file,
+                ).get("waiting"):
                     return None
                 st = {"task": r["task"], "stage": top.get("当前阶段", ""), "nextAction": top.get("下一动作", "")}
     return st

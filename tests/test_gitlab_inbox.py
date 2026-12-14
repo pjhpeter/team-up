@@ -801,6 +801,34 @@ class InboxTests(unittest.TestCase):
         self.assertIn("delivery-scheduler-w1-p1", world.comments[0])
         self.assertIn("todos/1/mark_as_done", world.done)
 
+    def test_status_reports_waiting_subtasks_instead_of_idle_for_parent_task(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            task_dir = repo / ".hwf/tmp/frontend-web-v1-7"
+            task_dir.mkdir(parents=True)
+            (task_dir / "progress.json").write_text(json.dumps({
+                "issue": URL,
+                "release_mode": "shared",
+                "approved_by": f"{URL}#note_1",
+                "steps": [
+                    {"id": 1, "title": "子1", "state": "done", "child": 675},
+                    {"id": 2, "title": "子2", "state": "done", "child": 676},
+                    {"id": 3, "title": "子3", "state": "running", "child": 680},
+                    {"id": 4, "title": "子4", "state": "running", "child": 681},
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+            world = FakeWorld([todo("mentioned", url=f"{URL}#note_6")], notes=[note(6, body="/status")])
+            world.index_status = "进行中"
+            world.agent_status = "done"
+            state = self.origin_state()
+            state["origins"][URL]["repo"] = str(repo)
+            bridge = make(world, state)
+            bridge.projects["frontend/web-v1"] = str(repo)
+            bridge.poll()
+            self.assertEqual(len(world.comments), 1)
+            self.assertIn("等待子单（2/4 已完成，进行中：#680、#681）", world.comments[0])
+            self.assertNotIn("空闲", world.comments[0])
+
     def test_status_uses_gitlab_labels_instead_of_delivered_index_and_shared_title(self) -> None:
         world = FakeWorld([todo("mentioned", url=f"{URL}#note_6")], notes=[note(6, body="/status")])
         world.index_status = "delivered"

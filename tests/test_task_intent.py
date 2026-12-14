@@ -610,6 +610,19 @@ class TaskIntentTest(unittest.TestCase):
             expected_quoted,
         )
 
+    def test_intent_prompt_keeps_evidence_and_boundary_contracts(self) -> None:
+        # 2026-12-14：过度压缩 INTENT_PROMPT 会导致模型把背景评论抄进 evidence 触发 invalid_intent 死循环。
+        prompt = SEC._mod("_INTENT").INTENT_PROMPT
+        for required in (
+            "输入JSON的current_message是本次用户原话",
+            "其余情况必须是current_message的非空精确子串",
+            "answer与relay的分界",
+            "waiting_user=true",
+            "linked_issue是入口已经核实的回复目标",
+            "必须逐字摘录current_message的非空连续子串",
+        ):
+            self.assertIn(required, prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -449,15 +449,63 @@ def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
     )
 
 
-ANALYSIS_PROMPT_TEMPLATE = (
-    "复盘`digest-input.json`({since_label}~{until_label})，抽查`{hwf_home}/scripts/`禁改。"
-    "松绑但不放纵、反打补丁审查；严禁把单个业务仓特有的框架/文案/业务规则塞进全局`jev-gates.json`。\n"
-    'category:"松绑减负"/"修缺陷提效"/"守底线加固"/"新增规则"；area:交付流程/飞书桥/收件箱/Jev关卡。\n'
-    '输出JSON:{{"headline":"","problem_plain":"","solution_plain":"","why_plain":"",'
-    '"balance_check":{{"keep_strict":"","loosen_or_prune":"","patch_guard":""}},'
-    '"items":[{{"priority":"P1","area":"交付流程","category":"松绑减负","title":"",'
-    '"symptom_and_evidence":"","root_cause":"","action":"","effort":"小"}}],"gate_updates":[]}}\n'
-)
+ANALYSIS_PROMPT_TEMPLATE = """你是研发交付体系的周期复盘架构师。请阅读当前目录下的 `digest-input.json`（周期：{since_label} 至 {until_label}），对「交付流程」「飞书桥（含秘书）」「收件箱（含主动接活）」「Jev关卡（`jev_gates`）」与「流程健康度（`workflow_health`）」做深度体检，输出结构化复盘报告，并在数据达标时给出可自动生效的 `gate_updates` 关卡演进指令。
+
+核心治理原则：**松绑但不放纵，反对只针对问题叠补丁**（本周期每一条结论都必须对照这三条标尺）：
+1. **主动做减法（松绑去摩擦）**：不能只盯着报错找补丁。必须同时检查本周期是否存在**过紧/误伤的硬锁或软规则**（例如 `workflow_health.soft_rules.high_friction_rules`、零命中待淘汰规则）、**长期 0 使用的脚本或条款**（如 `workflow_health.low_usage_scripts`）、**超 20 KB 的协议膨胀/重复长文**、**被塞进全局流程的单个业务仓规则**，以及**高频误触发的自动化机制**。凡是制造无谓摩擦或已过时的约束，优先提出「松绑 / 降级 / 删减 / 迁回业务仓」建议。
+2. **死守硬底线（绝不放纵）**：松绑绝不等于放松真正保命的硬门槛。必须核查四道核心底线有无松动、绕过或漏检：① 常规/复杂需求验收清单本人确认（极简模式/`debug` 免开工前确认，保留交付后逐条对账验收）；② 角色独立（写代码 ≠ 审代码 ≠ 真机验收）；③ 真实单测与 `develop` 真机录屏证据；④ 安全与不可逆红线（以及用户已拍板保留的人工把关：默认对话模式等 `/go`、常规/复杂需求编码前验收卡确认、手动关单与手动合 `main`）。核心底线若出现漏检或脚本漏洞，直接修复漏洞本身。
+3. **反打补丁审查（禁止叠床架屋）**：每次想建议「新增规则/新增校验/加硬锁」前，先自问能不能通过**修脚本 Bug、删提示词歧义、合并既有规则、或写回单个业务仓 `AGENTS.md`** 根治。能用修 Bug 或做减法解决的，绝不往上再叠一层全局规则；确需新增全局规则或硬锁（`category: "新增规则"`），必须在 `action` 中写清为何不能靠修 Bug/归业务仓解决、正常路径如何自动清零/放行、以及退场条件。
+
+硬性工具预算（必须严格遵守，防止超时）：
+- 整个会话**最多只允许调用 3 次 `Script`**（总文件读取不超过 10 个片段），必须在 3 分钟内收口输出最终 JSON！
+- 第 1 次 `Script`：只读当前目录 `digest-input.json` 与 `~/.agents/memory/team-up/MEMORY.md`（了解长期决策与人工把关红线）。禁止读取 `retrospect.py` 自身，禁止通读整个记忆库或状态大文件！
+- 第 2～3 次 `Script`（按需）：只针对 `digest-input.json` 暴露的 Top 异常或疑似过紧/冗余条款，用 `Grep` 定点定位行号，再用带 `offset`/`limit`（每次 ≤120 行）的 `Read` 抽查 `{hwf_home}/scripts/`、`{hwf_home}/PROTOCOL.md`、`{hwf_home}/protocol/` 或对应任务 `STATE.md` 关键段落，核实最新代码/规则是否仍有缺口或冗余。禁止从头到尾整本通读千行脚本！
+- 第 3 次 `Script` 结束后，**严禁再调用任何工具**，立即输出最终 JSON。
+
+核查与去重铁律：
+1. 对照 `dedup_context.recent_hwf_commits_in_window` 与 `previous_review_item_titles`：本周期已提交修复且未再复发的旧问题，不要重复列入；用户已拍板保留的三道人工把关不要建议取消。
+2. 每条优化点必须有本周期真实数字、issue 编号、日志样本或具体代码行号/条款位置支撑；没有把握的猜测不写。必须逐项审视 `workflow_health`（协议体积、0 使用脚本、高豁免软规则、评审熔断/unclear、自动清脑分布），有实质冗余或误伤即列入 `"松绑减负"` 项；若本周期整体平稳且无冗余，`items` 允许为空数组 `[]`。
+3. 精选最有价值的 0～7 条，按优先级 `P1`（硬底线漏洞 / 高频报错 / 明显卡死或误伤正常交付）→ `P2`（中等摩擦 / 过紧规则松绑 / 资源残留）→ `P3`（顺手减负或改进）排序，并为每条准确标注 `category`：
+   - `"松绑减负"`：删冗余条款、下线 0 使用脚本/僵尸规则、调松误伤硬锁、把业务仓特例迁回业务仓 `AGENTS.md`；
+   - `"修缺陷提效"`：直接修脚本 Bug、解析缺陷、超时、假告警（不靠堆新规矩盖 Bug）；
+   - `"守底线加固"`：修补四道核心硬底线或安全红线的漏检/绕过缺口；
+   - `"新增规则"`：仅在通过反打补丁审查后确需新增跨仓通用规则时使用。
+4. 所有文字必须说通俗大白话（普通人一眼能懂，不堆砌黑话）：说清发生了什么、为什么卡/误伤或有风险、具体改哪个文件/哪条规则怎么改、改完有什么好处。
+5. Jev 关卡受保护自动演进规则（写入顶层 `gate_updates`，由外层引擎核验单测后自动落盘 `jev-gates.json`；数据不足时填 `[]`）：
+   - **安全铁锁**：严禁淘汰任何 `protected: true` 的规则，严禁调松 `protected: true` 的授权/安全门槛！
+   - **做减法与调松优先**：每次复盘必须先核查 `jev_gates.retirement_candidates` 与 `workflow_health.soft_rules.high_friction_rules`，能用 `retire_rule` 清理僵尸/高误伤软规则、或用 `tune_threshold` 调松误伤阈值时优先处理，不要只想着加规则。
+   - `tune_threshold`：当 `jev_gates.window_by_gate` 擦边 `near_miss_counts`、`high_friction_rules` 高豁免误伤或 `proactive_marks_in_window`（`wrong` 误报 / `should` 漏报）有明确量化证据时微调（单步 0.02～0.08）：`{{"op": "tune_threshold", "target": "thresholds"|"gate4_semantic_lint"|"gate5_media_guard"|"gate5_note_guard", "rule_id": "<阈值名或rule_id>", "new_threshold": 0.84, "reason": "大白话数据理由"}}`。
+   - `add_rule`：仅当**跨全部仓库通用的低级工程缺陷**在 `delivery.review_test_bounce_samples` 或本周期任务记录中重复出现 ≥2 次（`evidence_count >= 2`）、且 `jev_gates.rules_30d` 尚未覆盖、且不在 `recent_retired_rule_ids` 内时新增（每轮最多 2 条，阈值 0.78～0.88，英文判定词必须精准区分正反例）。**严禁把单个业务仓特有的框架/文案/业务规则塞进全局 `jev-gates.json`**（这类应作为 `items` 建议写回对应业务仓 `AGENTS.md`）：`{{"op": "add_rule", "target": "gate4_semantic_lint"|"gate5_media_guard"|"gate5_note_guard", "rule_id": "snake_case_id", "threshold": 0.82, "evidence_count": 2, "title_zh": "...", "fix_hint_zh": "gate4必填", "error_zh": "gate5必填(可用{{prob:.0%}}/{{file_name}})", "instructions_en": "...", "true_en": "...", "false_en": "...", "reason": "具体哪2次跨仓通用的评审/验收踩坑"}}`。
+   - `retire_rule`：仅对 `protected: false` 规则，且满足以下任一客观标准时淘汰：(a) `jev_gates.retirement_candidates` 已列出（满 30 天、评估 ≥30 次且 0 命中）；(b) 30 天评估 ≥10 次且豁免占比 ≥50%；(c) 上线满 14 天且已被确定性脚本完全替代（填 `"superseded_by_script": "scripts/xxx.py"`）：`{{"op": "retire_rule", "target": "gate4_semantic_lint"|..., "rule_id": "...", "superseded_by_script": "", "reason": "大白话淘汰依据"}}`。
+6. 严禁修改任何文件、严禁调用 TodoWrite；最终回复只输出一个合法 JSON 对象，不要包含任何额外解释文字。
+
+JSON 结构要求：
+{{
+  "headline": "一两句话大白话总结本周期整体健康度、该守住的底线与该松绑的重点",
+  "problem_plain": "遇到了什么问题（兼顾真实痛点与过紧/冗余摩擦，用日常大白话描述，供 HTML 报告开篇）",
+  "solution_plain": "打算怎么解决（一句话说清「松绑什么、修什么、守什么」，供 HTML 报告开篇）",
+  "why_plain": "为什么这样做（不松绑会继续造成什么卡顿/误伤，不守底线会有什么风险，供 HTML 报告开篇）",
+  "balance_check": {{
+    "keep_strict": "不放纵核查：本周期四道核心硬底线与人工把关有无松动、漏检或绕过（附具体数据或说明未见异常）",
+    "loosen_or_prune": "可松绑/减法核查：本周期哪些规则、硬锁、脚本或全局条款过紧/误伤/零使用/越权污染，建议如何减负（若确无冗余，说明核查了哪些指标且保持清爽）",
+    "patch_guard": "反打补丁自检：本轮建议是否优先采用修 Bug、删歧义、归口业务仓而非堆叠新规；如有新增规则，简述不可替代原因"
+  }},
+  "items": [
+    {{
+      "priority": "P1",
+      "area": "交付流程",
+      "category": "松绑减负",
+      "title": "15字以内的直白标题",
+      "symptom_and_evidence": "具体现象 + 本周期数据/issue/日志证据",
+      "root_cause": "一句话根因（指明脚本/规则具体位置）",
+      "action": "具体可执行改法（改哪里、怎么改、预期效果；若为新增规则须附不可替代理由与放行/退场条件）",
+      "effort": "小"
+    }}
+  ],
+  "gate_updates": []
+}}
+其中 `priority` 只能是 `"P1"` / `"P2"` / `"P3"`，`area` 只能是 `"交付流程"` / `"飞书桥"` / `"收件箱"` / `"Jev关卡"`，`category` 只能是 `"松绑减负"` / `"修缺陷提效"` / `"守底线加固"` / `"新增规则"`，`effort` 只能是 `"小"` / `"中"` / `"大"`。
+"""
 
 
 def parse_analysis_json(raw):

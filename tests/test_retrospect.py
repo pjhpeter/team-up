@@ -570,6 +570,10 @@ class RetrospectTests(unittest.TestCase):
         self.assertIn("严禁把单个业务仓特有的框架/文案/业务规则塞进全局", prompt)
         self.assertIn("balance_check", prompt)
         self.assertIn('"松绑减负"', prompt)
+        self.assertIn("最多只允许调用 3 次", prompt)
+        self.assertIn("protected: true", prompt)
+        self.assertIn("tune_threshold", prompt)
+        self.assertIn("MEMORY.md", prompt)
 
         # 2) _collect_workflow_health 识别高豁免软规则与高频 unclear
         fake_hwf = self.root / "hwf_friction"

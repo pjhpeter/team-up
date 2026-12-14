@@ -395,7 +395,9 @@ class Bridge:
             k, msg, prev, linked_issue=li, linked_project=lp, status=st,
             question=q if st == "clarify" else "", rejected_closed_url=rcu)
         self.persist()
-        (rid := self._r(msg["message_id"], q, ik, it)) and e["reply_ids"].append(rid)
+        if rid := self._r(msg["message_id"], q, ik, it):
+            e["reply_ids"].append(rid)
+            self.persist()
 
     def _rambig(self, k, msg, prev, iid, cands, *, li, lp, it):
         ps = "、".join(sorted({self._pj(c) for c in cands if c.get("iid") == iid}))
@@ -407,6 +409,13 @@ class Bridge:
         if not self.is_project_allowed(pu[0]):
             return self._r(mid, f"项目 {pu[0]} 已归档或机器人没有权限{sfx}", "wrong-project", it) and None
         return pu
+
+    def _bind_ref(self, m):
+        if m.group(4):
+            return self._purl(next(iter(GP.find_issue_urls(m.group(0))), m.group(0).strip()))
+        if m.group(2) and m.group(3):
+            return m.group(2), int(m.group(3))
+        return self.project, int(m.group(1))
 
     def _rem_c(self, msg, cands, p, i, fb=""):
         self.remember_target(
@@ -443,7 +452,8 @@ class Bridge:
         c = _CRE_RE.match(cmd)
         cand = cmd[c.end():] if c else cmd
         m = _BIND_RE.match(cand)
-        if m and not c and (self.pending_keys(msg) or len(set(_INUM_RE.findall(cmd))) > 1
+        if m and not c and (self.pending_keys(msg, target_ref=self._bind_ref(m), allow_unlinked=True)
+                            or len(set(_INUM_RE.findall(cmd))) > 1
                             or any(tok in cand[m.end():] for tok in secretary_module().PATROL_NATURAL_HINTS)):
             return self.natural_entry(msg, text, user, linked=lk, target=self._rtgt(msg, lk, tg))
         if m:
@@ -678,8 +688,8 @@ class Bridge:
     def reject_closed_target(self, msg, p, i, *, key=None, previous=None, in_thread=False):
         self._forget_closed(msg, p, i)
         if key is None:
-            ms = self.pending_keys(msg)
-            key = ms[0] if len(ms) == 1 else self.intent_scope(msg)
+            ms = self.pending_keys(msg, target_ref=(p, i))
+            key = ms[0] if len(ms) == 1 else self._pending_scope(msg, p, i)
             previous = self.state["pending_intents"].get(key) if previous is None and len(ms) == 1 else previous
         q = f"这张任务（{self.issue_ref(p, i)}）已关闭，未转交。请明确要继续处理的未关闭任务，或回复「独立新需求」按原内容新建任务。"
         self._rpend(key, msg, previous, q, li=None, lp=None, ik="closed", it=in_thread, rcu=secretary_module().canon(self.issue_url(p, i)))
@@ -703,17 +713,39 @@ class Bridge:
             text, "\n\n".join(ps), candidates=candidates, linked_issue=linked_issue,
             recent=recent, **({"linked_issues": linked_issues} if linked_issues else {}))
 
-    def pending_keys(self, msg):
+    def _pending_scope(self, msg, lp=None, li=None):
+        if msg.get("thread_id") or li is None:
+            return self.intent_scope(msg)
+        return json.dumps([msg.get("chat_id", ""), msg.get("sender_id"), f"issue:{lp or self.project}#{li}"])
+
+    def _pending_matches_target(self, it, target_refs, *, allow_unlinked=False):
+        if not target_refs:
+            return True
+        li = it.get("linked_issue")
+        if li is not None:
+            return (it.get("linked_project") or self.project, li) in target_refs
+        if rcu := it.get("rejected_closed_url"):
+            canon = secretary_module().canon
+            return any(canon(self.issue_url(p, i)) == rcu for p, i in target_refs)
+        return allow_unlinked
+
+    def pending_keys(self, msg, *, target_ref=None, target_refs=None, allow_unlinked=False):
         now, pend = self.now(), self.state["pending_intents"]
         for k in [k for k, it in pend.items() if now - self._pending_ts(it) > PENDING_INTENT_MAX_S]:
             del pend[k]
-        sc, dr = [], []
+        trefs = set(target_refs or ())
+        target_ref is not None and trefs.add(target_ref)
+        sc, dr, rto = [], [], msg.get("reply_to") or ""
         for k, it in pend.items():
             if it["chat"] != msg.get("chat_id", "") or it["sender"] != msg.get("sender_id"):
                 continue
-            (it.get("thread") or "") == (msg.get("thread_id") or "") and now - self._pending_ts(it) <= PENDING_INTENT_TTL_S and sc.append(k)
             orig = {m["message_id"] for m in it["messages"]}
-            msg.get("reply_to") and msg["reply_to"] in it["reply_ids"] and msg["reply_to"] not in orig and dr.append(k)
+            if rto and rto in it["reply_ids"] and rto not in orig:
+                dr.append(k)
+            if ((it.get("thread") or "") == (msg.get("thread_id") or "")
+                    and now - self._pending_ts(it) <= PENDING_INTENT_TTL_S
+                    and self._pending_matches_target(it, trefs, allow_unlinked=allow_unlinked)):
+                sc.append(k)
         return dr or sc
 
     def save_pending_intent(self, key, msg, prev, *, linked_issue, status, question="", linked_project=None, rejected_closed_url=None):
@@ -730,7 +762,13 @@ class Bridge:
 
     def natural_entry(self, msg, text, user, *, linked=None, target=None):
         mid, ch, pend, in_th = msg["message_id"], msg.get("chat_id", ""), self.state["pending_intents"], bool(msg.get("thread_id"))
-        key, ms = self.intent_scope(msg), self.pending_keys(msg)
+        pu = self.secretary.patrol_targets(msg) if not linked else []
+        pp = [x for u in pu if (x := self._purl(u))]
+        tref = ((self._pj(self.state["threads"][linked]), int(self.state["threads"][linked]["iid"])) if linked
+                else (GP.parse_issue_url(self.host, target) if target else (pp[0] if len(pp) == 1 else None)))
+        trefs = {tref} if tref is not None else (set(pp) if len(pp) >= 2 else None)
+        key = self._pending_scope(msg, *(tref or (None, None)))
+        ms = self.pending_keys(msg, target_refs=trefs)
         if len(ms) > 1:
             return self.reply(mid, "这里还有多项未完成请求，请直接回复你想继续的那条消息。尚未新建或转交。", f"pending-choice-{mid}", in_thread=in_th)
         key = ms[0] if ms else (pend.pop(key, None), key)[1]
@@ -760,8 +798,6 @@ class Bridge:
         for u in GP.find_issue_urls(text):
             if not self._ok_url(mid, u, "，这条消息未转发。", it=in_th):
                 return
-        pu = self.secretary.patrol_targets(msg) if not linked else []
-        pp = [x for u in pu if (x := self._purl(u))]
         liids, lpbi = set(), {}
         if li is None and len(pp) == 1:
             lp, li = pp[0]

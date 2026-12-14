@@ -739,5 +739,66 @@ class NaturalEntryTest(unittest.TestCase):
                 recent = self.b.recent_targets(followup)
                 self.assertEqual(recent[-1]["title"], "编辑文本后预览视频不生效")
 
+    def test_private_failed_pending_intent_does_not_leak_to_other_task_reply_or_bind(self):
+        # 2026-12-14 #673/#671：私聊里 #673 失败挂起后，回复 #671 或发 #671 补充不能拼入 #673 原话，也不能清掉 #673 重试队列。
+        url673 = self.b.issue_url(self.b.project, 673)
+        url671 = self.b.issue_url(self.b.project, 671)
+        self.w.issues[673] = {"iid": 673, "title": "画布拖拽被拉回", "state": "opened", "notes": []}
+        self.w.issues[671] = {"iid": 671, "title": "全仓样式错杀", "state": "opened", "notes": []}
+        self.state["secretary"]["msgs"]["om_card_673"] = url673
+        self.state["secretary"]["msgs"]["om_card_671"] = url671
+        self.w.messages["om_card_673"] = f"新登记待你处理：[#{673}]({url673}) 画布拖拽被拉回"
+        self.w.messages["om_card_671"] = f"[#{671}]({url671}) 开工前请确认验收卡"
+
+        # 1. 回复 #673 发「分析」时模型返回非法 evidence 失败，原请求挂起
+        self.unified_decision("relay", issue=673, reference="linked", evidence="背景里的无关历史评论")
+        self.b.handle(msg("om_673_analyze", "分析", reply_to="om_card_673", root="om_card_673"))
+        self.assertEqual(self.w.writes, [])
+        self.assertEqual(len(self.state["pending_intents"]), 1)
+        err_mid_673 = next(iter(self.state["pending_intents"].values()))["reply_ids"][-1]
+
+        # 2. 在同一私聊里回复 #671 发「同意」：只转给 #671，绝不混入 #673 的「分析」或卡片，且保留 #673 挂起项
+        self.unified_decision("relay", issue=671, reference="linked", evidence="同意")
+        self.b.handle(msg("om_671_ok", "同意", reply_to="om_card_671", root="om_card_671"))
+        self.assertEqual(len(self.w.issues[671]["notes"]), 1)
+        note_671 = self.w.issues[671]["notes"][0]["body"]
+        self.assertIn("同意", note_671)
+        self.assertNotIn("分析", note_671)
+        self.assertNotIn("画布拖拽被拉回", note_671)
+        self.assertEqual(len(self.state["pending_intents"]), 1)
+        self.assertEqual(next(iter(self.state["pending_intents"].values()))["linked_issue"], 673)
+
+        # 3. 同一私聊直接发「#671 补充说明」：也不受 #673 挂起项干扰，仍保留 #673 挂起项
+        self.b.handle(msg("om_671_bind", "#671 补充说明"))
+        self.assertEqual(len(self.w.issues[671]["notes"]), 2)
+        self.assertIn("补充说明", self.w.issues[671]["notes"][1]["body"])
+        self.assertNotIn("分析", self.w.issues[671]["notes"][1]["body"])
+        self.assertEqual(len(self.state["pending_intents"]), 1)
+
+        # 4. 回到 #673 的失败提示回复「重试」：原「分析」仍在并成功转给 #673，随后清空队列
+        self.unified_decision("relay", issue=673, reference="linked", evidence="分析")
+        self.b.handle(msg("om_673_retry", "重试", reply_to=err_mid_673, root="om_card_673"))
+        self.assertEqual(len(self.w.issues[673]["notes"]), 1)
+        note_673 = self.w.issues[673]["notes"][0]["body"]
+        self.assertIn("分析", note_673)
+        self.assertEqual(self.state["pending_intents"], {})
+
+    def test_private_unlinked_pending_intent_does_not_leak_into_task_card_reply(self):
+        url671 = self.b.issue_url(self.b.project, 671)
+        self.w.issues[671] = {"iid": 671, "title": "全仓样式错杀", "state": "opened", "notes": []}
+        self.state["secretary"]["msgs"]["om_card_671"] = url671
+
+        # 无关联任务的待澄清请求挂在主聊
+        self.unified_decision("clarify", reply="要暂停哪张任务？")
+        self.b.handle(msg("om_unlinked", "先暂停测试"))
+        self.assertEqual(len(self.state["pending_intents"]), 1)
+
+        # 点回复另一张任务的卡片发「同意」：只发给 #671，不混入「先暂停测试」，也不删掉主聊待澄清项
+        self.unified_decision("relay", issue=671, reference="linked", evidence="同意")
+        self.b.handle(msg("om_671_agree", "同意", reply_to="om_card_671", root="om_card_671"))
+        self.assertEqual(len(self.w.issues[671]["notes"]), 1)
+        self.assertNotIn("先暂停测试", self.w.issues[671]["notes"][0]["body"])
+        self.assertEqual(len(self.state["pending_intents"]), 1)
+
 if __name__ == "__main__":
     unittest.main()

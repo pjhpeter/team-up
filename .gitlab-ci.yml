@@ -6,8 +6,8 @@ variables:
 test:
   image: python:3.11-slim
   before_script:
-    # 留证测试使用真实临时仓库，omp 扩展测试调用 node，均不用 mock 掩盖运行时行为。
-    - apt-get update -qq && apt-get install -y --no-install-recommends git nodejs
+    # 留证测试使用真实临时仓库，omp 扩展测试调用 node，停服测试调用 ps，均不用 mock 掩盖运行时行为。
+    - apt-get update -qq && apt-get install -y --no-install-recommends git nodejs procps
   script:
     # 国内 runner 直连 files.pythonhosted.org 易读超时，优先走国内镜像源并按顺序兜底。
     - |

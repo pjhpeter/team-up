@@ -14,7 +14,7 @@ if (p := str(Path(__file__).resolve().parent)) not in sys.path:
 
 from hwf_core.io import (
     IncrementalJsonlIndex, append_jsonl, atomic_write_text, clone_plain,
-    iso_local, parse_iso_ts, read_jsonl, register_cache_clearer,
+    file_cache_key, iso_local, parse_iso_ts, read_jsonl, register_cache_clearer,
 )
 from hwf_core.proc import git as run_git
 
@@ -84,12 +84,10 @@ def validate_gates_schema(data: Mapping[str, Any]) -> None:
 
 def _load_gates_readonly(hwf_home: Path = HWF_HOME) -> dict[str, Any]:
     path = hwf_home / DEFAULT_GATES_FILENAME
-    try:
-        st = os.stat(path)
-    except OSError:
+    if (sig := file_cache_key(path)) is None:
         path = REPO_ROOT / DEFAULT_GATES_FILENAME
-        st = os.stat(path)
-    sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        if (sig := file_cache_key(path)) is None:
+            raise FileNotFoundError(path)
     if (hit := _CONFIG_CACHE.get(path)) is not None and hit[0] == sig:
         return hit[1]
     parsed = json.loads(path.read_text(encoding="utf-8"))

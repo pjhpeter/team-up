@@ -13,7 +13,7 @@ if (_sd := str(Path(__file__).resolve().parent)) not in sys.path:
     sys.path.insert(0, _sd)
 
 import herdr_runtime as HR
-from hwf_core.io import atomic_write_json, file_lock, file_stat_key, read_json, register_cache_clearer
+from hwf_core.io import atomic_write_json, file_cache_key, file_lock, read_json, register_cache_clearer
 from hwf_core.state_docs import (
     BARE_ISSUE_TASK_RE, CELL_SPLIT_RE as CELL_SPLIT, INDEX_RELATIVE, INDEX_STORE,
     ISSUE_URL_RE as ISSUE_URL, IndexRow, NAME_PREFIX, ROLE_LEDGER_INDEX,
@@ -26,7 +26,7 @@ INBOX_STATE = HWF_HOME / "state" / "gitlab-inbox.json"
 CLAIMS_PATH = _DEFAULT_CLAIMS_PATH = INBOX_STATE.parent / "scheduler-claims.json"
 CLAIM_TTL_S, EXIT_OK, EXIT_ERROR = 600, 0, 1
 _ROW_RE = re.compile(r"^\|[ \t]*`*([A-Za-z0-9][A-Za-z0-9._-]*)`*[ \t]*\|[^|\n]*\|([^|\n]*)\|([^|\n]*)", re.M)
-_IDX_C, _ORG_C, _ST_C, _LEDGER_G, Selection = {}, {}, {}, {}, namedtuple("Selection", "candidates skipped")
+_IDX_C, _ORG_C, _ST_C, Selection = {}, {}, {}, namedtuple("Selection", "candidates skipped")
 
 
 @lru_cache(maxsize=256)
@@ -42,7 +42,7 @@ def _pids(proj: str) -> tuple[str, str]:
 
 
 register_cache_clearer(lambda: (
-    _IDX_C.clear(), _ORG_C.clear(), _ST_C.clear(), _LEDGER_G.clear(), _rp.cache_clear(), _pids.cache_clear()
+    _IDX_C.clear(), _ORG_C.clear(), _ST_C.clear(), _rp.cache_clear(), _pids.cache_clear()
 ))
 bare_issue_iid = lambda t: m[1] if (m := BARE_ISSUE_TASK_RE.fullmatch(t.strip())) else None
 task_of = lambda c: c[1].strip().strip("`")
@@ -56,33 +56,12 @@ claims_path = lambda: (
 
 
 def sync_role_ledger(ledger: Path) -> None:
-    """检测小文件原位覆写并重置 ROLE_LEDGER_INDEX（供收件箱与任务记录共用）。"""
-    key, skey = os.path.abspath(str(ledger)), file_stat_key(ledger)
-    if skey is None:
-        _LEDGER_G.pop(key, None) is not None and ROLE_LEDGER_INDEX.clear()
-        return
-    if (prev := _LEDGER_G.get(key)) and prev[0] == skey:
-        return
-    head = b""
-    if 0 < skey[2] <= 32768:
-        try:
-            with ledger.open("rb") as fh:
-                head = fh.read(min(skey[2], 4096))
-        except OSError:
-            pass
-    if prev and (
-        prev[0][:2] != skey[:2] or skey[2] <= prev[0][2] or (prev[1] and not head.startswith(prev[1]))
-    ):
-        ROLE_LEDGER_INDEX.clear()
-    _LEDGER_G[key] = (skey, head)
+    """触发 ROLE_LEDGER_INDEX 增量同步与原位覆写重置（供收件箱与任务记录共用）。"""
+    ROLE_LEDGER_INDEX._sync(ledger)
 
 
 def _stat(p: str):
-    try:
-        st = os.stat(p)
-        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-    except OSError:
-        return None
+    return file_cache_key(Path(p))
 
 
 def _load_idx(repo: str):
@@ -125,7 +104,7 @@ def is_same_issue_task(task, expected_task) -> bool:
 
 
 def open_origin_tasks(repo: str) -> frozenset[str]:
-    if (skey := file_stat_key(p := Path(INBOX_STATE))) is None:
+    if (skey := file_cache_key(p := Path(INBOX_STATE))) is None:
         return (_ORG_C.pop(str(p), None), frozenset())[1]
     if (hit := _ORG_C.get(str(p))) is None or hit[0] != skey:
         raw = json.loads(p.read_bytes())

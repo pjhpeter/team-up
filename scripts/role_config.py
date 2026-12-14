@@ -12,7 +12,7 @@ if (p := str(Path(__file__).resolve().parent)) not in sys.path:
     sys.path.insert(0, p)
 
 from hwf_core.io import (
-    atomic_write_text, clear_all_caches, clone_plain, file_stat_key, register_cache_clearer,
+    atomic_write_text, clear_all_caches, clone_plain, file_cache_key, register_cache_clearer,
 )
 from hwf_core.proc import find_executable as _find_exec
 
@@ -190,10 +190,10 @@ def merge_roles_data(base_raw: Any, local_raw: Any) -> tuple[dict[str, Any], dic
 def load_roles_with_sources(
     hwf_home: Any = None, *, path: Any = None, include_local: bool = True, local_path: Any = None,
 ) -> tuple[dict[str, Any], dict[str, set[str]]] | None:
-    if (bsig := file_stat_key(cfg_path := roles_path(hwf_home, path=path))) is None:
+    if (bsig := file_cache_key(cfg_path := roles_path(hwf_home, path=path))) is None:
         return None
     eff_local = local_roles_path(hwf_home, path=path, local_path=local_path) if include_local else None
-    lsig, key = (file_stat_key(eff_local) if eff_local is not None else None), (cfg_path, eff_local)
+    lsig, key = (file_cache_key(eff_local) if eff_local is not None else None), (cfg_path, eff_local)
     if (hit := _ROLES_CACHE.get(key)) is not None and hit[0] == bsig and hit[1] == lsig:
         return clone_plain(hit[2]), {k: set(v) for k, v in hit[3].items()}
     try:

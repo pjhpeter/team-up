@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import jev_client as JC, jev_gates as JG
-from hwf_core.io import atomic_write_text, file_stat_key, register_cache_clearer
+from hwf_core.io import atomic_write_text, file_cache_key, register_cache_clearer
 
 EXIT_OK, EXIT_USAGE, EXIT_CRITICAL = 0, 1, 2
 DEFAULT_THRESHOLD, MAX_DIFF_CHARS, CHUNK_DIFF_CHARS, MAX_CACHE_ENTRIES = 0.80, 240_000, 32_000, 2000
@@ -160,7 +160,7 @@ def _rule_sig(r):
 
 
 def _load_lint_cache(path):
-    if path is None or (sig := file_stat_key(path)) is None:
+    if path is None or (sig := file_cache_key(path)) is None:
         return {}
     if (hit := _LINT_CACHE.get(path)) is not None and hit[0] == sig:
         return hit[1]
@@ -264,7 +264,7 @@ def run_semantic_lint(diff_text, *, threshold=None, jev=None, hwf_home=JG.HWF_HO
             mrg = dict(sorted(mrg.items(), key=lambda kv: kv[1][2], reverse=True)[:MAX_CACHE_ENTRIES])
         with suppress(OSError):
             atomic_write_text(cache_path, json.dumps({"version": 1, "updated_at": now_ts, "entries": mrg}, separators=(",", ":")))
-            if sig := file_stat_key(cache_path):
+            if sig := file_cache_key(cache_path):
                 _LINT_CACHE[cache_path] = (sig, mrg)
     by_p, crit, adv, trig, near = {b[0]: b[4] for b in non_lock}, [], [], {}, {}
     for r in rules:

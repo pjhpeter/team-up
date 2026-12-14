@@ -22,6 +22,7 @@ import zlib
 from . import SCRIPTS_DIR
 
 _RACY_NS = 50_000_000
+_SMALL_JSONL_CRC_LIMIT = 65536
 _CACHE_CLEARERS: list[Callable[[], None]] = []
 _FRAC_RE = re.compile(r"\.(\d+)")
 
@@ -77,6 +78,17 @@ def _file_crc(path: Path) -> Optional[int]:
         return zlib.crc32(path.read_bytes())
     except OSError:
         return None
+
+
+def file_cache_key(path: Path) -> Optional[tuple[int, ...]]:
+    """带 racy-clean 防护的缓存指纹：刚写入窗口内附加 CRC32，过窗口退回零读盘 4 元组。"""
+    skey = file_stat_key(path)
+    if skey is None:
+        return None
+    if abs(time.time_ns() - skey[3]) < _RACY_NS:
+        crc = _file_crc(path)
+        return (*skey, crc) if crc is not None else None
+    return skey
 
 
 class StatCache:
@@ -284,18 +296,22 @@ class BoundedListIndex:
 
 class IncrementalJsonlIndex:
     def __init__(self) -> None:
-        self._cursors: dict[str, tuple[int, int, int, int, bytes, bytes, bool]] = {}
+        self._cursors: dict[str, tuple[int, int, int, int, tuple[int, int, bytes], bool]] = {}
 
     @staticmethod
-    def _sigs(fh: Any, end_offset: int) -> tuple[bytes, bytes]:
+    def _prefix_sig(fh: Any, end_offset: int) -> tuple[int, int, bytes]:
         if end_offset <= 0:
-            return b"", b""
+            return (0, 0, b"")
+        if end_offset <= _SMALL_JSONL_CRC_LIMIT:
+            fh.seek(0)
+            return (1, zlib.crc32(fh.read(end_offset)), b"")
         fh.seek(0)
-        head = fh.read(min(64, end_offset))
-        tail_start = max(0, end_offset - 64)
-        fh.seek(tail_start)
-        tail = fh.read(end_offset - tail_start)
-        return head, tail
+        head = fh.read(64)
+        fh.seek(end_offset // 2)
+        mid = fh.read(64)
+        fh.seek(end_offset - 64)
+        tail = fh.read(64)
+        return (2, 0, head + mid + tail)
 
     def sync(
         self, path: Path, on_record: Callable[[dict[str, Any], str], None],
@@ -311,34 +327,34 @@ class IncrementalJsonlIndex:
         racy_now = abs(time.time_ns() - mtime_ns) < _RACY_NS
         if (
             prev and prev[:2] == (dev, ino) and size == prev[2] and mtime_ns == prev[3]
-            and not prev[6] and not racy_now
+            and not prev[5] and not racy_now
         ):
             return 0
         same = bool(prev and prev[:2] == (dev, ino) and size >= prev[2])
         offset = prev[2] if same else 0
         with path.open("rb") as fh:
             if same and offset > 0:
-                if self._sigs(fh, offset) != (prev[4], prev[5]):
+                if self._prefix_sig(fh, offset) != prev[4]:
                     same, offset = False, 0
             if not same and on_reset:
                 on_reset()
             if offset == size:
-                head, tail = self._sigs(fh, offset)
-                self._cursors[key] = (dev, ino, offset, mtime_ns, head, tail, racy_now)
+                sig = self._prefix_sig(fh, offset)
+                self._cursors[key] = (dev, ino, offset, mtime_ns, sig, racy_now)
                 return 0
             fh.seek(offset)
             chunk = fh.read()
             if (last_nl := chunk.rfind(b"\n")) < 0:
-                head, tail = self._sigs(fh, offset)
-                self._cursors[key] = (dev, ino, offset, mtime_ns, head, tail, racy_now)
+                sig = self._prefix_sig(fh, offset)
+                self._cursors[key] = (dev, ino, offset, mtime_ns, sig, racy_now)
                 return 0
             usable = chunk[: last_nl + 1]
             new_off = offset + len(usable)
-            head, tail = self._sigs(fh, new_off)
+            sig = self._prefix_sig(fh, new_off)
         recs = list(_iter_jsonl_dicts(usable.decode("utf-8", errors="replace"), line_filter=line_filter))
         for obj, s in recs:
             on_record(obj, s)
-        self._cursors[key] = (dev, ino, new_off, mtime_ns, head, tail, racy_now)
+        self._cursors[key] = (dev, ino, new_off, mtime_ns, sig, racy_now)
         return len(recs)
 
     def clear(self) -> None:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""清理仓库 `.hwf/tmp/` 过期已收尾目录，并回收安全过期 worktree 与孤儿临时依赖目录。"""
+"""清理仓库 `.hwf/tmp/` 过期已收尾目录，并回收安全过期 worktree、残留/孤儿 worktree 进程与孤儿临时依赖目录。"""
 
 from __future__ import annotations
 
@@ -21,9 +21,16 @@ _CD = _fs(".cache .vite .nuxt .output .next .turbo __pycache__ .pytest_cache .my
 _CF = _fs(".eslintcache .stylelintcache .DS_Store Thumbs.db")
 
 
+_LAZY_MODS = {
+    "DISCOVERY": ("find-scheduler.py", "find_scheduler"),
+    "_WR": ("wrapup.py", "wrapup"),
+    "_STS": ("stop-test-services.py", "stop_test_services"),
+}
+
+
 def __getattr__(name: str):
-    if name in ("DISCOVERY", "_WR"):
-        fn, mn = ("find-scheduler.py", "find_scheduler") if name == "DISCOVERY" else ("wrapup.py", "wrapup")
+    if name in _LAZY_MODS:
+        fn, mn = _LAZY_MODS[name]
         return globals().setdefault(name, load_script(fn, module_name=mn))
     raise AttributeError(name)
 
@@ -238,9 +245,18 @@ def main(argv=None) -> int:
         orph, osk = inspect_orphan_temp_dirs(args.days, now)
         skip += osk
         pruned = set()
+        sts = _mod("_STS") if (wts or wr.worktree_root().is_dir()) else None
         for wp, wrp in wts:
             if args.dry_run:
+                _, stop_lns = sts.stop_roots([str(wp)], dry_run=True, quiet_empty=True)
+                [print(ln) for ln in stop_lns]
                 print(f"would remove worktree {wp}")
+                continue
+            ok_s, stop_lns = sts.stop_roots([str(wp)], dry_run=False, quiet_empty=True)
+            [print(ln) for ln in stop_lns]
+            if not ok_s:
+                fail = True
+                print(f"failed worktree {wp}: 残留进程未退出，暂不删除", file=sys.stderr)
             elif (res := wr.git(wrp, "worktree", "remove", "--force", str(wp))).returncode == 0:
                 pruned.add(wrp)
                 print(f"removed worktree {wp}")
@@ -248,6 +264,11 @@ def main(argv=None) -> int:
                 fail = True
                 print(f"failed worktree {wp}: {res.stderr.strip()}", file=sys.stderr)
         [wr.git(wrp, "worktree", "prune") for wrp in sorted(pruned)]
+        if sts is not None and (wt_root := wr.worktree_root()).is_dir():
+            ok_o, orph_lns = sts.prune_orphan_worktrees(str(wt_root), dry_run=args.dry_run)
+            [print(ln) for ln in orph_lns]
+            if not ok_o:
+                fail = True
         tgts += [(op, "orphan dir ") for op in orph]
     for path, tag in tgts:
         if args.dry_run:

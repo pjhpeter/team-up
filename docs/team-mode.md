@@ -182,8 +182,8 @@ flowchart TD
 ## 子代理生命周期、收尾与 worktree 清理
 
 - **阶段中用完即释**：结果交接完且无下一项明确工作就释放子代理。同一任务同角色默认最多保留 1 个空闲候补（跨目录派活时 `member-start.py` 自动切目录重启并回收多余空闲副本）；进入 `状态:待上线` 或长阻塞等待前，统一跑 `member-release.py --issue <编号> --all-idle` 释放本单全部空闲子代理（不删 worktree、分支和证据）。
-- **整单收尾核对**：`member-start.py` 通过 `hc` 标签（`hwf.role`、`hwf.issue`、`hwf.scheduler`、`hwf.session`）与 `state/members.json` 精确跟踪成员归属；`wrapup.py` 核对原 issue 无未答用户留言、停止测试服务、用 `hc kill` + `hc rm` 回收本单全部空闲子代理并回读校验（仍有活跃工作或身份不明成员时保留并报未完成，绝不误关）、清理干净且已推送远端的本单临时 worktree、更新 `INDEX.md` 并留下收尾回执。
-- **跨仓历史清理**：收件箱每日例行跑 `clean-tmp.py` 回收超过 10 天、干净且已推送远端的历史 worktree（自动清掉 `.vite`、`__pycache__`、`coverage` 等可再生缓存后回收；保留目录按原因分类汇报）。
+- **整单收尾核对**：`member-start.py` 通过 `hc` 标签（`hwf.role`、`hwf.issue`、`hwf.scheduler`、`hwf.session`）与 `state/members.json` 精确跟踪成员归属；`wrapup.py` 核对原 issue 无未答用户留言、通过 `stop-test-services.py` 停止本地测试服务及已脱离编码 Agent 的非监听残留进程（如单测、构建器、Electron，同时保护活跃编码 Agent 及其子进程、交互式 Shell 与桌面应用）、用 `hc kill` + `hc rm` 回收本单全部空闲子代理并回读校验（仍有活跃工作或身份不明成员时保留并报未完成，绝不误关）、清理干净且已推送远端的本单临时 worktree、更新 `INDEX.md` 并留下收尾回执。
+- **跨仓历史清理**：收件箱每日例行跑 `clean-tmp.py` 回收超过 10 天、干净且已推送远端的历史 worktree（自动清掉 `.vite`、`__pycache__`、`coverage` 等可再生缓存，删 worktree 前先清其残留进程，并巡检回收指向已删除 worktree 目录的孤儿进程；保留目录按原因分类汇报）。
 
 ## 飞书指挥、主动接活与周期复盘
 

@@ -432,6 +432,85 @@ class ExpiredWorktreesTest(unittest.TestCase):
         self.assertNotIn(other_non_git, rm)
         self.assertNotIn(other_non_git, [p for p, _, _ in skipped])
 
+    def test_main_stops_worktree_processes_before_remove_and_prunes_orphans(self) -> None:
+        import contextlib, io
+
+        wt_ok = self._make_wt("frontend-web-v1-110-ok", age_days=20)
+        wt_stuck = self._make_wt("frontend-web-v1-111-stuck", age_days=20)
+        removed_cmds: list[tuple[str, ...]] = []
+        stop_calls: list[tuple[list[str], bool]] = []
+        orphan_calls: list[tuple[str, bool]] = []
+
+        def fake_stop_roots(roots, ports=(), *, dry_run=False, quiet_empty=False):
+            stop_calls.append((list(roots), dry_run))
+            if str(wt_stuck) in roots:
+                return False, ["RESIDUE: pid=999 ports=[] still running"]
+            return True, ["stop: pid=888 ports=[] cmd=node --test"]
+
+        def fake_prune_orphans(root, *, dry_run=False):
+            orphan_calls.append((root, dry_run))
+            return True, ["stop orphan: pid=777 missing_worktree=/tmp/gone cmd=node --test"]
+
+        def fake_git(_repo: str, *args: str):
+            removed_cmds.append(args)
+            return subprocess.CompletedProcess([], 0, "", "")
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            patch.object(CLEAN, "expired_dirs", return_value=[]),
+            patch.object(CLEAN, "inspect_worktrees", return_value=([(wt_ok, str(self.repo)), (wt_stuck, str(self.repo))], [])),
+            patch.object(CLEAN, "inspect_orphan_temp_dirs", return_value=([], [])),
+            patch.object(CLEAN._WR, "git", side_effect=fake_git),
+            patch.object(CLEAN._STS, "stop_roots", side_effect=fake_stop_roots),
+            patch.object(CLEAN._STS, "prune_orphan_worktrees", side_effect=fake_prune_orphans),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            rc = CLEAN.main([str(self.repo)])
+
+        # wt_ok 停进程成功并删除；wt_stuck 残留进程未退出，拒绝删除并令整体退出码为 1
+        self.assertEqual(rc, 1)
+        self.assertEqual(stop_calls, [([str(wt_ok)], False), ([str(wt_stuck)], False)])
+        self.assertIn(("worktree", "remove", "--force", str(wt_ok)), removed_cmds)
+        self.assertNotIn(("worktree", "remove", "--force", str(wt_stuck)), removed_cmds)
+        self.assertEqual(orphan_calls, [(str(self.wt_root), False)])
+        self.assertIn("stop orphan: pid=777", stdout.getvalue())
+        self.assertIn("残留进程未退出", stderr.getvalue())
+
+    def test_main_dry_run_previews_worktree_and_orphan_process_cleanup(self) -> None:
+        import contextlib, io
+
+        wt_ok = self._make_wt("frontend-web-v1-112-dry", age_days=20)
+        stop_calls: list[tuple[list[str], bool]] = []
+        orphan_calls: list[tuple[str, bool]] = []
+
+        def fake_stop_roots(roots, ports=(), *, dry_run=False, quiet_empty=False):
+            stop_calls.append((list(roots), dry_run))
+            return True, ["would stop: pid=888 ports=[] cmd=node --test"]
+
+        def fake_prune_orphans(root, *, dry_run=False):
+            orphan_calls.append((root, dry_run))
+            return True, ["would stop orphan: pid=777 missing_worktree=/tmp/gone cmd=node --test"]
+
+        stdout = io.StringIO()
+        with (
+            patch.object(CLEAN, "expired_dirs", return_value=[]),
+            patch.object(CLEAN, "inspect_worktrees", return_value=([(wt_ok, str(self.repo))], [])),
+            patch.object(CLEAN, "inspect_orphan_temp_dirs", return_value=([], [])),
+            patch.object(CLEAN._WR, "git") as mock_git,
+            patch.object(CLEAN._STS, "stop_roots", side_effect=fake_stop_roots),
+            patch.object(CLEAN._STS, "prune_orphan_worktrees", side_effect=fake_prune_orphans),
+            contextlib.redirect_stdout(stdout),
+        ):
+            rc = CLEAN.main([str(self.repo), "--dry-run"])
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(stop_calls, [([str(wt_ok)], True)])
+        self.assertEqual(orphan_calls, [(str(self.wt_root), True)])
+        mock_git.assert_not_called()
+        self.assertIn("would stop: pid=888", stdout.getvalue())
+        self.assertIn("would stop orphan: pid=777", stdout.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2248,6 +2248,38 @@ class SecretaryTest(unittest.TestCase):
         # 5. feishu-bridge 热重载监视列表包含 active_locks.py
         self.assertIn("active_locks.py", {p.name for p in FB.watched_scripts()})
 
+    def test_owner_in_process_fast_path_passes_url_repo_and_agents_and_reuses_batch_cache(self) -> None:
+        repo = self.home / "repo-fast-owner"
+        (repo / ".hwf" / "tmp").mkdir(parents=True, exist_ok=True)
+        (repo / ".hwf" / "tmp" / "INDEX.md").write_text(
+            "# 任务索引\n\n| 任务标识 | 输入原文 | 调度者 | 状态 |\n|---|---|---|---|\n"
+            f"| `frontend-web-v1-7` | {URL7} | `delivery-scheduler-fast` | 开发中 |\n"
+            "| `frontend-web-v1-8` | https://git.bootingai.net/frontend/web-v1/-/issues/8 | `delivery-scheduler-fast` | 测试中 |\n",
+            encoding="utf-8",
+        )
+        agents = [{"name": "delivery-scheduler-fast", "pane_id": "t99"}]
+        orig_run = self.b.run
+        self.b.run = subprocess.run
+        try:
+            with unittest.mock.patch.object(SEC._HR, "list_agents", return_value=agents) as mock_ls:
+                info = self.sec.owner(str(repo), URL7)
+                self.assertEqual(info["task"], "frontend-web-v1-7")
+                self.assertEqual(info["pane"], "t99")
+                self.assertEqual(info["live_pane"], "t99")
+                self.assertEqual(info["scheduler"], "delivery-scheduler-fast")
+                self.assertEqual(mock_ls.call_count, 1)
+                self.assertFalse(mock_ls.call_args.kwargs.get("detailed"))
+
+                # 同一轮巡检传入 _oc 缓存槽位时，多任务只调用一次 hc ls
+                oc = [SEC._UNSET]
+                r1 = self.sec.owner(str(repo), URL7, _oc=oc)
+                r2 = self.sec.owner(str(repo), "https://git.bootingai.net/frontend/web-v1/-/issues/8", _oc=oc)
+                self.assertEqual(r1["task"], "frontend-web-v1-7")
+                self.assertEqual(r2["task"], "frontend-web-v1-8")
+                self.assertEqual(mock_ls.call_count, 2)
+        finally:
+            self.b.run = orig_run
+
 
 if __name__ == "__main__":
     unittest.main()

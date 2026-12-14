@@ -1910,6 +1910,43 @@ class StageLabelSyncTests(Case):
         TR.state_set(self.repo, TASK, "当前阶段", "交付模式-开发中")
         self.assertIn("交付模式-开发中", self.state())
 
+    def test_state_set_parenthesized_no_user_todo_syncs_delivery_stage_not_waiting(self) -> None:
+        TR.index_add(self.repo, TASK, f"{ISSUE} 括号无待办", "in-progress", False, None)
+        self.glab.issue_labels = ["需求", "状态:待开始"]
+        TR.state_set(self.repo, TASK, "当前阶段", "开发中(i47-dev-fe)")
+        self.assertEqual(self.glab.issue_labels, ["需求", "状态:开发中"])
+
+        # 带括号说明的「无（交付进行中）」等空语义写法，不得误切为「状态:等你处理」
+        for empty_val in ("无（交付进行中）", "无 (已恢复)", "暂无（推进中）；", "没有", "N/A", "—"):
+            TR.state_set(self.repo, TASK, "待用户事项", empty_val)
+            self.assertEqual(self.glab.issue_labels, ["需求", "状态:开发中"], msg=f"failed for {empty_val!r}")
+
+        # CLI state-set 写入「无（交付进行中）」即使有未答用户留言，也不应触发「不能切入等待态」拦截
+        self.glab.issue_notes = [
+            {"id": 9001, "body": "请顺便看下日志", "system": False, "author": {"username": "alice"}},
+        ]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = TR.main([
+                "state-set", "--repo", self.repo, "--task", TASK,
+                "--field", "待用户事项", "--value", "无（交付进行中）",
+            ])
+        self.assertEqual(rc, TR.EXIT_OK)
+        self.assertEqual(self.glab.issue_labels, ["需求", "状态:开发中"])
+
+        # CLI 写入含实质待办的「无，但...」时，有未答用户留言则应正确拦下
+        with redirect_stdout(out):
+            rc_held = TR.main([
+                "state-set", "--repo", self.repo, "--task", TASK,
+                "--field", "待用户事项", "--value", "无，但请确认开关",
+            ])
+        self.assertEqual(rc_held, TR.EXIT_HELD)
+
+        # 含实质待办的「无，但...」「无权限...」仍必须切为「状态:等你处理」
+        for real_todo in ("无，但请确认开关", "无权限访问库，请授权"):
+            TR.state_set(self.repo, TASK, "待用户事项", real_todo)
+            self.assertEqual(self.glab.issue_labels, ["需求", "状态:等你处理"], msg=f"failed for {real_todo!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

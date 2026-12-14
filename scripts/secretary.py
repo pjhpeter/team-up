@@ -10,7 +10,7 @@ if (_SD := str(Path(__file__).resolve().parent)) not in sys.path:
 
 import herdr_runtime as _HR
 from hwf_core.io import JSON_CACHE, load_script
-from hwf_core.state_docs import TERMINAL_STATUS, read_state_top
+from hwf_core.state_docs import NO_USER_TODO_RE as _NO_TD, TERMINAL_STATUS, is_no_user_todo, read_state_top
 
 HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
 STALE_FOLLOW_DAYS = 14
@@ -50,7 +50,6 @@ QUIET_ARCHIVE_NOTE = re.compile(
 )
 _UACT = re.compile(r"需要你决定|等你确认|待你确认|请确认|请回复|请授权|请合并|请测试|请处理|选一个")
 _ST_VB = re.compile(r"^- 通知模式：详尽", re.M)
-_NO_TD = re.compile(r"^(?:无|暂无|none|n/a|-)(?:[。.;；\s]|（[^）]*）|\([^)]*\))*$", re.I)
 _WSTAGE = re.compile(r"待上线|等待?(?:用户|发起人)|等你处理|待用户|对话模式|只读分析|已交付|已关闭|已取消|收尾完成")
 _FOLD, _BARE = re.compile(r"<details>.*?</details>", re.S), re.compile(r"(?<![\[\w/&])#(\d+)(?!\d)")
 _MDLNK = re.compile(r"\[([^\]]*)\]\(https?://[^)\s]+\)")
@@ -609,11 +608,12 @@ class Secretary:
         b, st = self.bridge, self.state
         if not self.chat or (not force and (self.is_patrol_quiet_hours(now := b.now()) or now - float(st.get("last_stall_check") or 0) < 300)):
             return []
-        st["last_stall_check"], alr, sbox = (now := b.now()), [], [_UNSET]
+        st["last_stall_check"], alr, sbox, obox = (now := b.now()), [], [_UNSET], [_UNSET]
         for u, iss in sorted(st["issues"].items(), key=lambda kv: (kv[1].get("project", ""), kv[1]["iid"])):
             if iss.get("state") == "closed" or not iss.get("repo") or self.is_patrol_paused(u):
                 continue
-            own = _try(lambda: (None if (r := self._stby_own(u, iss))[0] else (r[1] if r[1] is not None else self.owner(iss.get("repo") or "", u))))
+            own = _try(lambda: (None if (r := self._stby_own(u, iss, _oc=obox))[0] else (
+                r[1] if r[1] is not None else self.owner(iss.get("repo") or "", u, _oc=obox))))
             if not own or not own.get("task") or not (pane := own.get("live_pane")):
                 continue
             ast, busy, bg = self._inspect(pane, own, now, sbox, bg_if_nb=True)
@@ -638,13 +638,13 @@ class Secretary:
         return alr
 
     def overview(self, *, include_paused=False):
-        ls, us, ents, sbox = [], [], [], [_UNSET]
+        ls, us, ents, sbox, obox = [], [], [], [_UNSET], [_UNSET]
         for u, it in sorted(self.state["issues"].items(), key=lambda kv: (kv[1].get("project", ""), kv[1]["iid"])):
             if not include_paused and self.is_patrol_paused(u):
                 continue
             ref = self.ref(str(it.get("project") or ""), int(it["iid"]))
             try:
-                st = self._task_status(u, it, _ac=sbox)
+                st = self._task_status(u, it, _ac=sbox, _oc=obox)
             except Exception as e:
                 st = dict(url=canon(u), ref=ref, title=str(it.get("title") or ""), asks=[], alerts=["这次没查到"],
                           other_alerts=[], line=f"- [{ref}]({u}) {it.get('title', '')}：这次没查到（{str(e)[:80]}）")
@@ -656,10 +656,10 @@ class Secretary:
         self._lo_u, self._lo_e = us, ents
         return ls
 
-    def _stby_own(self, u, iss):
+    def _stby_own(self, u, iss, *, _oc=None):
         if not iss.get("standby") or not (r := iss.get("repo") or ""):
             return bool(iss.get("standby")), None
-        own = self.owner(r, u)
+        own = self.owner(r, u, _oc=_oc)
         lv = bool(own.get("task")) and (bool(own.get("live_pane")) or not _s(own.get("status")).lower().startswith(TERMINAL_STATUS))
         lv and _isd(iss) and iss.__setitem__("standby", False)
         return (not lv), own
@@ -676,7 +676,7 @@ class Secretary:
     def user_todo(self, iss, task=""):
         td = self._sttop(str(iss.get("repo") or ""),
                          task or f"{str(iss.get('project') or '').replace('/', '-')}-{iss.get('iid')}").get("待用户事项", "").strip()
-        return self.brief(td) if td and not _NO_TD.match(td) else str(iss.get("last_question") or "")
+        return self.brief(td) if not is_no_user_todo(td) else str(iss.get("last_question") or "")
 
     def _parent_subtask_wait(self, u, iss, own):
         b, inb = self.bridge, self._inb()
@@ -727,7 +727,7 @@ class Secretary:
         if not _act_own(own) or status not in ("idle", "done") or busy is None:
             return False, 0.0
         f = self._sttop(iss.get("repo") or "", str(own["task"]))
-        if ((td := _s(f.get("待用户事项"))) and not _NO_TD.match(td)) or _WSTAGE.search(f.get("当前阶段", "")):
+        if not is_no_user_todo(_s(f.get("待用户事项"))) or _WSTAGE.search(f.get("当前阶段", "")):
             return _clr()
         wi = subtask_wait if subtask_wait is not None else self._parent_subtask_wait(url, iss, own)
         if wi.get("waiting"):
@@ -736,7 +736,7 @@ class Secretary:
         la = max(float(iss.get("last_agent_at") or 0), float(iss.get("last_active_at") or 0), float(wi.get("anchor_at") or 0), mt)
         return (now - la >= 900), la
 
-    def _task_status(self, url, iss, *, act=True, _ac=None):
+    def _task_status(self, url, iss, *, act=True, _ac=None, _oc=None):
         b = self.bridge
         info = b.api(_ip(iss["project"], iss["iid"]))
         al = list(info.get("labels") or ())
@@ -750,7 +750,7 @@ class Secretary:
             url=canon(url), ref=ref, title=ttl, parts=ps, alerts=als, asks=asks, task=t,
             other_alerts=[a for a in als if a not in aal],
             line=f"- [{ref}]({url}) {ttl}：{'；'.join(ps)}" + (f"\n  ⚠️ {'；'.join(als)}" if als else ""))
-        sb, own = self._stby_own(url, iss)
+        sb, own = self._stby_own(url, iss, _oc=_oc)
         if sb:
             return done(["、".join(ls) or "待你发话启动", *(["暂未拉起 Agent"] if info.get("state") == "opened" else [])], [])
         ps, als, wa, sa = ["、".join(ls) or "没有进度标签"], [], False, False
@@ -759,7 +759,7 @@ class Secretary:
             ps.append("你已回复，等调度者接着处理") if self._uspk(iss) else (als.append("等你处理"), aal.append("等你处理"), (wa := True))
         if SHIP_LABEL in ls and info.get("state") == "opened" and not self._uspk(iss):
             add_a("已待上线，但调度者没 @你 请求授权合并") if self._ship_nr(iss, info) else (sa := True)
-        own = own if own is not None else self.owner(iss.get("repo") or "", url)
+        own = own if own is not None else self.owner(iss.get("repo") or "", url, _oc=_oc)
         task = str(own.get("task") or "")
         wa and asks.insert(0, self.user_todo(iss, task) or "看最新评论并答复")
         sa and asks.append(self.user_todo(iss, task) or "验收后授权合并上线")
@@ -804,7 +804,7 @@ class Secretary:
         if not trk:
             return ""
         fu = [u for u, _, f in trk if f][:3] or ([u for u, _, _ in trk] if len(trk) <= 3 else [])
-        sn, fr, stl, sbox = st.get("status_snapshot") or {}, [], [], [_UNSET]
+        sn, fr, stl, sbox, obox = st.get("status_snapshot") or {}, [], [], [_UNSET], [_UNSET]
         sls = sn.get("lines") or {}
         for u, iss, _ in trk:
             ref = self.ref(str(iss.get("project") or ""), int(iss["iid"]))
@@ -812,7 +812,7 @@ class Secretary:
                 stl.append(sls.get(u) or f"- {ref} {iss.get('title', '')}：无快照")
                 continue
             try:
-                ts = self._task_status(u, iss, act=False, _ac=sbox)
+                ts = self._task_status(u, iss, act=False, _ac=sbox, _oc=obox)
             except Exception as err:
                 fr.append(f"- {ref} {iss.get('title', '')}：查状态失败（{str(err)[:60]}）")
                 continue
@@ -863,11 +863,23 @@ class Secretary:
         ppl = ({u for u in self.bridge.users.values() if u} | set(ex)) - {"", self.bridge.agent}
         return re.compile("|".join(rf"@{re.escape(p)}(?![\w.-])" for p in sorted(ppl))) if ppl else None
 
-    def owner(self, repo, url):
+    def _owner_agents(self):
+        return _HR.list_agents(
+            binary=os.environ.get("HERDR_DISCOVERY_BIN") or os.environ.get("HC_BIN") or "hc",
+            detailed=False, timeout=10,
+        )
+
+    def owner(self, repo, url, *, _oc=None):
         if not repo:
             return {}
         if getattr(self.bridge, "run", None) is subprocess.run and "sh" not in getattr(self.bridge, "__dict__", {}):
-            return find_scheduler().owner_of(repo, url)
+            if _oc is not None:
+                if _oc[0] is _UNSET:
+                    _oc[0] = self._owner_agents()
+                ags = _oc[0]
+            else:
+                ags = self._owner_agents()
+            return find_scheduler().owner_of(url, repo, ags)
         return json.loads(self.bridge.sh([sys.executable, str(Path(__file__).with_name("find-scheduler.py")), repo, "--owner-of", url]))
 
     agent_status = lambda self, pane: _try(

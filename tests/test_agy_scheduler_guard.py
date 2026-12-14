@@ -165,6 +165,26 @@ class AgyStopGuardTests(unittest.TestCase):
             self.assertIsNotNone(reason)
             self.assertEqual(sig, "stall:demo-42")
 
+            # 带括号说明的「无（交付进行中）」同样视作无待用户事项，不可放行静默躺平
+            (repo / ".hwf/tmp/demo-42/STATE.md").write_text(
+                "<!-- hwf-state-top -->\n"
+                "- 当前阶段：开发中\n"
+                "- 待用户事项：无（交付进行中）\n"
+                "- 下一动作：等开发完成后代码评审\n"
+                "<!-- /hwf-state-top -->\n",
+                encoding="utf-8",
+            )
+            reason_paren, sig_paren = GUARD.evaluate_stop(
+                {"fullyIdle": True, "continuationActive": False, "terminationReason": "NO_TOOL_CALL"},
+                agents=[{"pane_id": "p-sched", "name": "delivery-scheduler-w1", "agent_status": "working"}],
+                self_pane="p-sched",
+                self_scheduler="delivery-scheduler-w1",
+                registry={},
+                repo_dir=str(repo),
+            )
+            self.assertIsNotNone(reason_paren)
+            self.assertEqual(sig_paren, "stall:demo-42")
+
             # 更新为有待用户事项后允许停止
             (repo / ".hwf/tmp/demo-42/STATE.md").write_text(
                 "<!-- hwf-state-top -->\n"

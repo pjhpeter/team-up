@@ -28,6 +28,10 @@ _UNICODE_LINE_SEPS_RE = re.compile(r"[\x0b\x0c\x1c-\x1f\x85\u2028\u2029]+")
 _FENCE_BLOCK_RE = re.compile(r"(^|\n)([ \t]*(`{3,}|~{3,})[^\n]*\n.*?\n[ \t]*\3[ \t]*(?=\n|$))", re.S)
 _TOP_OPEN_ANY_RE = re.compile(r"<!--\s*hwf:top\b[^>]*-->")
 KIND_TAG_RE = re.compile(r"<!--\s*hwf-kind:([a-z0-9_-]+)\s*-->", re.I)
+NO_USER_TODO_RE = re.compile(
+    r"^(?:无|暂无|没有|none|n/?a|[-—–]+)(?:[。.;；\s]|（[^）]*）|\([^)]*\))*$",
+    re.I,
+)
 _TOP_FIELD_RE = re.compile(r"^\s*-\s*([^：:]+)[：:](.*)$")
 _LEDGER_IID_RE = re.compile(r"#(\d+)")
 
@@ -356,6 +360,10 @@ def strip_kind_tag(text: str) -> str:
 
 def format_kind_tag(kind: str) -> str:
     return f"<!-- hwf-kind:{kind} -->"
+
+def is_no_user_todo(text: object) -> bool:
+    clean = " ".join(str(text or "").split())
+    return not clean or bool(NO_USER_TODO_RE.match(clean))
 
 def read_progress_json(repo: str | Path, task: str) -> dict[str, Any]:
     return read_json_dict(Path(repo) / ".hwf/tmp" / task / "progress.json", strict=False)

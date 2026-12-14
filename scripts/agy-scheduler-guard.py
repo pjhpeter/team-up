@@ -14,7 +14,7 @@ HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
 STATE_DIR = Path(os.environ.get("HWF_STATE_DIR", HWF_HOME / "state"))
 SCRIPT = "python3 ~/.hwf/scripts/task-record.py"
 _fs, _rc = (lambda s: frozenset(s.split())), (lambda p, f=0: re.compile(p, f))
-NO_USER_TODO_RE = _rc(r"^(?:无|暂无|没有|none|n/?a|[-—–]+)$", re.I)
+NO_USER_TODO_RE = _rc(r"^(?:无|暂无|没有|none|n/?a|[-—–]+)(?:[。.;；\s]|（[^）]*）|\([^)]*\))*$", re.I)
 WAITING_STAGE_RE = _rc(r"等(?:待)?用户|待用户|待确认|待拍板|待授权|待上线|待收尾|待合并")
 _T = {
     "sep": _fs("; | || & &&") | {"\n"}, "allow": _fs("task-record.py wrapup.py"),
@@ -128,8 +128,8 @@ def find_silent_stall(fully_idle, agents, self_pane, registry, self_scheduler, r
     for r in parse_index_last_rows(read_file(rd / "INDEX.md")):
         if r["scheduler"] == self_scheduler and r["status"].strip().lower().startswith(("in-progress", "active")):
             if top := parse_state_top(read_file(rd / r["task"] / "STATE.md")):
-                td = (top.get("待用户事项") or "").strip()
-                if (td and not NO_USER_TODO_RE.match(td)) or WAITING_STAGE_RE.search(top.get("当前阶段") or ""):
+                from hwf_core.state_docs import is_no_user_todo
+                if not is_no_user_todo(top.get("待用户事项")) or WAITING_STAGE_RE.search(top.get("当前阶段") or ""):
                     return None
                 st = {"task": r["task"], "stage": top.get("当前阶段", ""), "nextAction": top.get("下一动作", "")}
     return st

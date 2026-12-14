@@ -18,7 +18,7 @@ from hwf_core.io import (
 from hwf_core.proc import parse_git_remote, run_cmd
 from hwf_core.state_docs import (
     BARE_ISSUE_TASK_RE, INDEX_RELATIVE, INDEX_STORE, ISSUE_URL_RE, ROLE_LEDGER_INDEX,
-    TOP_CLOSE, TOP_OPEN, IndexRow, format_kind_tag, merge_progress_steps,
+    TOP_CLOSE, TOP_OPEN, IndexRow, format_kind_tag, is_no_user_todo, merge_progress_steps,
     normalize_step_commits, parse_issue_triple, read_progress_json, read_state_top, sanitize_cell,
     state_history_path, state_path, validate_step_dag,
 )
@@ -264,7 +264,7 @@ def _sync_labels(url: str, stage, *, req_type=False, rm_memo=False):
 def _sync_stage_after_state_set(repo: str, task: str, state_text: str, top) -> None:
     st, w, gp = top.get("当前阶段", "").strip(), top.get("待用户事项", "").strip(), _m("_GP")
     if "对话模式" not in st and gp.is_delivery_state_text(state_text) and (url := _find_url(repo, task, state_text)):
-        tgt = ("状态:等你处理" if w and w not in ("无", "无。", "-", "—", "none", "None")
+        tgt = ("状态:等你处理" if not is_no_user_todo(w)
                else gp.infer_delivery_stage_from_text(st))
         tgt and _sync_labels(url, tgt)
 
@@ -996,7 +996,7 @@ def _brief_html(o) -> Path:
 
 def _cli_state_set(o) -> tuple[int, str]:
     cl = " ".join(str(o.value or "").split())
-    ent = (o.field == "待用户事项" and cl not in ("", "无", "无。", "-", "—", "none")) or (
+    ent = (o.field == "待用户事项" and not is_no_user_todo(cl)) or (
         o.field == "当前阶段" and bool(re.search(r"等你处理|等用户|待用户|待上线|待合并|待确认|待拍板|waiting", cl, re.I)))
     if ent and (url := _find_url(o.repo, o.task, _read(state_path(o.repo, o.task)))):
         un, an = _latest_notes(url)

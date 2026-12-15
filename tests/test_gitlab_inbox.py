@@ -5225,6 +5225,220 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         self.assertNotIn(fkey, state["split_step_failures"])
 
 
+class ClosedFollowedSchedulerTests(unittest.TestCase):
+    """回归 #686：非 origin 的 followed 对话单手动关闭后，须通知专属在线调度者静默收尾且防重、防误杀、防漏检。"""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="hwf-closed-followed-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.repo = self.tmp / "web-v1"
+        (self.repo / ".hwf/tmp").mkdir(parents=True)
+        patcher = patch.object(INBOX, "STATE_PATH", self.tmp / "state.json")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_closed_followed_chat_issue_notifies_scheduler_once_and_re_notifies_after_reopen(self) -> None:
+        u686 = "https://git.example/frontend/web-v1/-/issues/686"
+        now = 1_800_000_000.0
+        closed_at_1 = INBOX.time.strftime("%Y-%m-%dT%H:%M:%SZ", INBOX.time.gmtime(now - 30))
+        closed_at_2 = INBOX.time.strftime("%Y-%m-%dT%H:%M:%SZ", INBOX.time.gmtime(now + 120))
+        cfg = {**CONFIG, "projects": {"frontend/web-v1": str(self.repo)}}
+        state: dict[str, Any] = {
+            "follow_since": now - 60,
+            "followed_pruned_at": now,
+            "followed": {u686: {"project": "frontend/web-v1", "iid": 686}},
+            "watched_issues": {
+                u686: {"url": u686, "project": "frontend/web-v1", "project_id": 10, "iid": 686,
+                       "title": "示例分析问题", "kind": "mentioned_agent", "actor": "pengjh",
+                       "event_key": "todo:6247", "status": "active"},
+            },
+        }
+        world = FakeWorld([], owners={u686: ("frontend-web-v1-686", "t1gv")})
+        world.index_status = "对话只读分析完成（待用户拍板或 /go）"
+        world.by_iid = [{
+            "iid": 686, "project_id": 10, "web_url": u686, "state": "closed",
+            "closed_at": closed_at_1, "updated_at": closed_at_1,
+            "labels": ["缺陷", "状态:等你处理"],
+        }]
+        with patch.object(INBOX.time, "time", return_value=now):
+            inbox = INBOX.Inbox(cfg, state, run=world)
+            inbox.me = "pjhagent"
+            inbox.poll_followed()
+        self.assertNotIn(u686, state["watched_issues"])
+        self.assertIn(u686, state["followed"])
+        self.assertEqual(world.label_updates, ["projects/10/issues/686?remove_labels=状态:等你处理"])
+        self.assertEqual(len(world.prompts), 1)
+        self.assertIn("cancelled（对话模式未开工，用户已关闭 issue）", world.prompts[0])
+        self.assertIn("禁止在 issue 发追问评论", world.prompts[0])
+        self.assertEqual(state["followed"][u686]["closed_notified"], closed_at_1)
+
+        # 重叠窗口下一轮再拉到同一关闭事件，即使调度者还没写完 INDEX 也不重复轰炸
+        world.prompts.clear()
+        world.label_updates.clear()
+        with patch.object(INBOX.time, "time", return_value=now + 30):
+            inbox = INBOX.Inbox(cfg, state, run=world)
+            inbox.me = "pjhagent"
+            inbox.poll_followed()
+        self.assertEqual(world.prompts, [])
+
+        # 重开后清除 closed_notified，再次关闭应能重新通知（即使无 closed_at 仅靠状态复位也可重新通知）
+        world.by_iid = [{
+            "iid": 686, "project_id": 10, "web_url": u686, "state": "opened",
+            "updated_at": INBOX.time.strftime("%Y-%m-%dT%H:%M:%SZ", INBOX.time.gmtime(now + 60)),
+            "labels": [],
+        }]
+        with patch.object(INBOX.time, "time", return_value=now + 80):
+            inbox = INBOX.Inbox(cfg, state, run=world)
+            inbox.me = "pjhagent"
+            inbox.poll_followed()
+        self.assertNotIn("closed_notified", state["followed"][u686])
+
+        world.by_iid = [{
+            "iid": 686, "project_id": 10, "web_url": u686, "state": "closed",
+            "closed_at": closed_at_2, "updated_at": closed_at_2, "labels": [],
+        }]
+        with patch.object(INBOX.time, "time", return_value=now + 130):
+            inbox = INBOX.Inbox(cfg, state, run=world)
+            inbox.me = "pjhagent"
+            inbox.poll_followed()
+        self.assertEqual(len(world.prompts), 1)
+        self.assertIn("cancelled（对话模式未开工，用户已关闭 issue）", world.prompts[0])
+
+    def test_closed_followed_skips_borrowed_owner_and_terminal_index(self) -> None:
+        u686 = "https://git.example/frontend/web-v1/-/issues/686"
+        now = 1_800_000_000.0
+        closed_at = INBOX.time.strftime("%Y-%m-%dT%H:%M:%SZ", INBOX.time.gmtime(now - 20))
+        cfg = {**CONFIG, "projects": {"frontend/web-v1": str(self.repo)}}
+
+        # 1. 借壳引用：owner 实际是另一单 #500（STATE 顺带提了 #686），绝不能误发 cancel 指令给 #500 的调度者
+        state_bor: dict[str, Any] = {
+            "follow_since": now - 60, "followed_pruned_at": now,
+            "followed": {u686: {"project": "frontend/web-v1", "iid": 686}},
+        }
+        world_bor = FakeWorld([], owners={u686: ("frontend-web-v1-500", "t500")})
+        world_bor.index_status = "in-progress"
+        world_bor.by_iid = [{"iid": 686, "project_id": 10, "web_url": u686, "state": "closed", "closed_at": closed_at}]
+        with patch.object(INBOX.time, "time", return_value=now):
+            inbox = INBOX.Inbox(cfg, state_bor, run=world_bor)
+            inbox.me = "pjhagent"
+            inbox.poll_followed()
+        self.assertEqual(world_bor.prompts, [])
+
+        # 2. INDEX 已终态：不再打扰调度者
+        state_done: dict[str, Any] = {
+            "follow_since": now - 60, "followed_pruned_at": now,
+            "followed": {u686: {"project": "frontend/web-v1", "iid": 686}},
+        }
+        world_done = FakeWorld([], owners={u686: ("frontend-web-v1-686", "t1gv")})
+        world_done.index_status = "cancelled（对话模式未开工，用户已关闭 issue）"
+        world_done.by_iid = [{"iid": 686, "project_id": 10, "web_url": u686, "state": "closed", "closed_at": closed_at}]
+        with patch.object(INBOX.time, "time", return_value=now):
+            inbox = INBOX.Inbox(cfg, state_done, run=world_done)
+            inbox.me = "pjhagent"
+            inbox.poll_followed()
+        self.assertEqual(world_done.prompts, [])
+
+    def test_closed_followed_reconciles_missed_window_via_shared_or_direct_inspect_and_boot_grace(self) -> None:
+        u686 = "https://git.example/frontend/web-v1/-/issues/686"
+        now = 1_800_000_000.0
+        old_closed = INBOX.time.strftime("%Y-%m-%dT%H:%M:%SZ", INBOX.time.gmtime(now - 600))
+        (self.repo / ".hwf/tmp/INDEX.md").write_text(
+            "# 任务索引\n\n| 任务标识 | 输入原文 | 调度者 | 状态 |\n|---|---|---|---|\n"
+            f"| `frontend-web-v1-686` | {u686} | `delivery-scheduler-d72dab` | 对话只读分析完成 |\n",
+            encoding="utf-8",
+        )
+        cfg = {**CONFIG, "projects": {"frontend/web-v1": str(self.repo)}}
+
+        # 1. 超过 updated_after 窗口，但同项目 shared 已经批量拉回：0 额外详情 API 请求即刻通知
+        state_sh: dict[str, Any] = {
+            "follow_since": now - 60, "followed_pruned_at": now,
+            "followed": {u686: {"project": "frontend/web-v1", "iid": 686}},
+        }
+        world_sh = FakeWorld([], owners={u686: ("frontend-web-v1-686", "t1gv")})
+        world_sh.index_status = "对话只读分析完成"
+        shared = {"frontend/web-v1": [{
+            "iid": 686, "project_id": 10, "web_url": u686, "state": "closed",
+            "closed_at": old_closed, "updated_at": old_closed, "labels": [],
+        }]}
+        with patch.object(INBOX.time, "time", return_value=now):
+            inbox = INBOX.Inbox(cfg, state_sh, run=world_sh)
+            inbox.me = "pjhagent"
+            inbox.poll_followed(shared=shared)
+        self.assertEqual(world_sh.detail_queries, [])
+        self.assertEqual(len(world_sh.prompts), 1)
+        self.assertIn("cancelled（对话模式未开工，用户已关闭 issue）", world_sh.prompts[0])
+
+        # 2. 无 shared 且错过窗口：定向查一次详情并通知在线调度者
+        state_dir: dict[str, Any] = {
+            "follow_since": now - 60, "followed_pruned_at": now,
+            "followed": {u686: {"project": "frontend/web-v1", "iid": 686}},
+        }
+        world_dir = FakeWorld([], owners={u686: ("frontend-web-v1-686", "t1gv")})
+        world_dir.index_status = "对话只读分析完成"
+        world_dir.issue_details["projects/frontend%2Fweb-v1/issues/686"] = {
+            "iid": 686, "project_id": 10, "web_url": u686, "state": "closed",
+            "closed_at": old_closed, "updated_at": old_closed, "labels": [],
+        }
+        with patch.object(INBOX.time, "time", return_value=now):
+            inbox = INBOX.Inbox(cfg, state_dir, run=world_dir)
+            inbox.me = "pjhagent"
+            inbox.poll_followed()
+        self.assertEqual(world_dir.detail_queries, ["projects/frontend%2Fweb-v1/issues/686"])
+        self.assertEqual(len(world_dir.prompts), 1)
+
+        # 3. 无 shared 且调度者早已离线（无启动宽限）：固化 closed_notified，下一轮不再重复查 GitLab
+        state_dead: dict[str, Any] = {
+            "follow_since": now - 60, "followed_pruned_at": now,
+            "followed": {u686: {"project": "frontend/web-v1", "iid": 686}},
+        }
+        world_dead = FakeWorld([], owners={})
+        world_dead.issue_details["projects/frontend%2Fweb-v1/issues/686"] = {
+            "iid": 686, "project_id": 10, "web_url": u686, "state": "closed",
+            "closed_at": old_closed, "updated_at": old_closed, "labels": [],
+        }
+        with patch.object(INBOX.time, "time", return_value=now):
+            inbox = INBOX.Inbox(cfg, state_dead, run=world_dead)
+            inbox.me = "pjhagent"
+            inbox.poll_followed()
+            world_dead.detail_queries.clear()
+            inbox.poll_followed()
+        self.assertEqual(world_dead.detail_queries, [])
+        self.assertEqual(state_dead["followed"][u686]["closed_notified"], old_closed)
+
+        # 4. 刚启动 120s 建档宽限期内尚未建档：首轮不固化标记，调度者建档后下一轮成功补发关闭指令
+        state_boot: dict[str, Any] = {
+            "follow_since": now - 60, "followed_pruned_at": now,
+            "launched_at": {u686: now - 30},
+            "followed": {u686: {"project": "frontend/web-v1", "iid": 686}},
+        }
+        world_boot = FakeWorld([], owners={})
+        world_boot.by_iid = [{
+            "iid": 686, "project_id": 10, "web_url": u686, "state": "closed",
+            "closed_at": old_closed, "updated_at": old_closed, "labels": [],
+        }]
+        with patch.object(INBOX.time, "time", return_value=now):
+            inbox = INBOX.Inbox(cfg, state_boot, run=world_boot)
+            inbox.me = "pjhagent"
+            inbox.poll_followed()
+        self.assertNotIn("closed_notified", state_boot["followed"][u686])
+        self.assertEqual(world_boot.prompts, [])
+
+        world_boot.by_iid = []
+        world_boot.owners = {u686: ("frontend-web-v1-686", "t1gv")}
+        world_boot.index_status = "对话只读分析完成"
+        world_boot.issue_details["projects/frontend%2Fweb-v1/issues/686"] = {
+            "iid": 686, "project_id": 10, "web_url": u686, "state": "closed",
+            "closed_at": old_closed, "updated_at": old_closed, "labels": [],
+        }
+        with patch.object(INBOX.time, "time", return_value=now + 40):
+            inbox = INBOX.Inbox(cfg, state_boot, run=world_boot)
+            inbox.me = "pjhagent"
+            inbox.poll_followed()
+        self.assertEqual(len(world_boot.prompts), 1)
+        self.assertEqual(state_boot["followed"][u686]["closed_notified"], old_closed)
+
+
+
 
 
 

@@ -282,7 +282,7 @@ def _touch_sess(b, pane: str, *, inc=False, reset=False, needs_act=False, clear_
     cur = _d(ss.get(pane))
     if reset:
         e = {**cur, "started_at": now, "turns": 0, "last_activity_at": now, "needs_real_activity": bool(needs_act)}
-        clear_task and [e.pop(k, None) for k in ("task", "repo", "url", "kind")]
+        clear_task and [e.pop(k, None) for k in ("task", "repo", "url", "kind", "closed_notified")]
     else:
         e = cur or {"started_at": now, "turns": 0, "last_activity_at": now}
         inc and e.update(turns=int(e.get("turns") or 0) + 1, last_activity_at=now, needs_real_activity=False)
@@ -488,6 +488,7 @@ def _stale_fol(b, url: str, iss, now: float) -> bool:
         return False
     if iss.get("state") != "closed":
         e.pop("closed_since", None)
+        e.pop("closed_notified", None)
         return False
     ts = parse_iso_ts(iss.get("closed_at") or iss.get("updated_at"))
     return (now - (float(e.setdefault("closed_since", now)) if ts is None else ts)) >= 7 * 86400
@@ -846,7 +847,7 @@ class Inbox:
         if pane:
             if not self.prompt(pane, text):
                 return None
-            _touch_sess(self, pane, task=task or "", repo=repo, url=url)
+            _touch_sess(self, pane, task=task or "", repo=repo, url=url).pop("closed_notified", None)
             self.promote_watched_active(url)
             save_state(self.state)
             return f"已收到，已转交目标 issue {url} 的消息，等待回复。"
@@ -1007,12 +1008,82 @@ class Inbox:
         f[url] = {"project": project, "iid": iid}
         _trim(f, 100)
 
+    def _notify_closed_issue(
+        self, url: str, repo: str, where: dict, issue: dict, *,
+        mode: str = CHAT, orig: dict | None = None, strict_owner: bool = False,
+    ) -> bool:
+        st, sig = self.state, str(issue.get("closed_at") or "closed")
+        fe = _cget(st["followed"], url) if strict_owner else None
+        if strict_owner and _isd(fe) and fe.get("closed_notified") == sig:
+            return False
+        iid = where.get("iid") if where.get("iid") is not None else issue.get("iid")
+        ep_w = (where if where.get("project_id") is not None and where.get("iid") is not None
+                else issue if issue.get("project_id") is not None and issue.get("iid") is not None
+                else ({"project_id": _q(pj), "iid": iid}
+                      if (pj := _s(where, "project") or _proj_of(url)) and iid is not None else None))
+        ep_w and self.clear_stage_labels(url, ep_w, issue.get("labels"))
+        if not repo:
+            return False
+        ow = (_guard(lambda: self.owner_info(repo, url), f"owner {url}", None)
+              if strict_owner else self.owner_info(repo, url))
+        if ow is None:
+            return False
+        def _mark_closed() -> None:
+            if _isd(fe) and fe.get("closed_notified") != sig:
+                fe["closed_notified"] = sig
+                save_state(st)
+        pn, ist = ow.get("pane"), ow.get("status")
+        if not (pn and (not ist or IndexRow("", "", str(ist)).open)):
+            if strict_owner:
+                # 刚启动尚在 120s 建档宽限期内且未建档时先不固化标记，留待下轮建档后补通知。
+                launched = float(_d(st.get("launched_at")).get(url) or 0.0)
+                if not (ow.get("task") is None and launched > 0 and float(self.now()) - launched < 120):
+                    _mark_closed()
+            return False
+        if strict_owner:
+            fs, task = find_scheduler_module(), ow.get("task")
+            exp = (fn(url) if callable(fn := getattr(fs, "task_id_for", None)) else None) or _def_tid(where)
+            cs = set(task_id_candidates(url)) | ({str(exp)} if exp else set())
+            sfn = getattr(fs, "is_same_issue_task", None)
+            # 非 origin 关单只通知真正归属本 issue 的调度者，防止借壳/顺带提及关系误关他单。
+            if task and cs and not (task in cs or (exp and callable(sfn) and sfn(task, exp))):
+                _mark_closed()
+                return False
+            if _d(_d(st.get("scheduler_sessions")).get(pn)).get("closed_notified") == f"{url}|{sig}":
+                _mark_closed()
+                return False
+        eff = DELIVER if (mode == CHAT and task_in_delivery_mode(repo, ow.get("task"))) else mode
+        orig is not None and eff != mode and orig.__setitem__("mode", DELIVER)
+        txt = (
+            f'[GitLab 收件箱] {url} 已关闭（对话模式）。未开工直接 wrapup.py --status '
+            '"cancelled（对话模式未开工，用户已关闭 issue）" --no-issue-note，禁止在 issue 发追问评论；已交付按门槛 3–4 核验。'
+        ) if eff == CHAT else (
+            f"[GitLab 收件箱] {url} 已关闭。按门槛 3–4 核验证据；缺项请用户重开继续或明确取消，确认后按门槛 4 wrapup.py。"
+        )
+        ok = self.prompt(pn, txt)
+        if ok and strict_owner:
+            _isd(fe) and fe.__setitem__("closed_notified", sig)
+            _touch_sess(self, pn, closed_notified=f"{url}|{sig}")
+            save_state(st)
+            log(f"followed closed: {url} -> {pn}")
+        return ok
+
+    def _handle_closed_followed(self, url: str, repo: str, project: str, issue: dict) -> bool:
+        pj = project or _proj_of(url)
+        rp = repo or (self.ensure_repo(pj, clone=False) if pj else "")
+        where = {**issue, **({"project": issue.get("project", pj)} if pj else {})}
+        return self._notify_closed_issue(url, rp, where, issue, mode=CHAT, strict_owner=True)
+
     def poll_followed(self, shared=None) -> None:
         st, now = self.state, time.time()
         if (since := st.get("follow_since")) is None:
             st["follow_since"] = now
             return save_state(st)
         floor, q, cands = since - 90, f"scope=all&updated_after={_iso_q(since - 90)}", []
+        sh_by_url = {
+            u: iss for sr in (shared or {}).values() for iss in sr
+            if _isd(iss) and (u := _canon(_s(iss, "web_url")))
+        }
         if not self.dynamic_projects:
             for pj, rp in self.projects.items():
                 iids = [f["iid"] for f in st["followed"].values() if f["project"] == pj]
@@ -1026,33 +1097,60 @@ class Inbox:
             for pj, imap in _group_bucket(st["followed"]).items():
                 pj not in sh and self.is_project_allowed(pj) and rows.extend(_poll_iids(self, pj, sorted(imap), q))
             cands = [(u, "", p, iss) for iss in rows if (u := _canon(_s(iss, "web_url"))) and self.is_project_allowed(p := _proj_of(u))]
-        seen = set()
+        origin_urls = {_canon(u) for u in st["origins"]}
+        seen, seen_issues, closed_checked = set(), {}, set()
         for url, repo, pj, iss in cands:
-            if url in seen or url in st["origins"]:
+            cu = _canon(url)
+            if cu in seen or cu in origin_urls:
                 continue
-            seen.add(url)
+            seen.add(cu)
+            seen_issues[cu] = iss
             if not self.poll_followed_issue(url, repo, iss, floor, project=pj):
                 return
-            iss.get("state") == "closed" and _drop_urls(self, url, "watched_issues")
+            if iss.get("state") == "closed":
+                _drop_urls(self, url, "watched_issues")
+                self._handle_closed_followed(cu, repo, pj, iss)
+                closed_checked.add(cu)
+            elif _isd(fe := _cget(st["followed"], cu)):
+                fe.pop("closed_notified", None)
             url in st["followed"] and _stale_fol(self, url, iss, now) and _drop_urls(self, url, "followed", "watched_issues")
         self.prune_closed_followed(now)
         fs = find_scheduler_module()
         for ru, m in list(st["followed"].items()):
             url, pj, iid = _canon(ru), (_s(m, "project") or _proj_of(_canon(ru)) if _isd(m) else ""), _d(m).get("iid")
-            if (url in st["origins"] or not pj or iid is None or not self.is_project_allowed(pj)
-                    or not (rp := self.ensure_repo(pj, clone=False))
-                    or not task_in_delivery_mode(rp, tid := f"{pj.replace('/', '-')}-{iid}")
-                    or ((ir := _try(lambda r=rp, t=tid: [x for x in fs.read_index(r) if x.task == t], [])) and not ir[-1].open)):
+            if (url in origin_urls or url in closed_checked or not pj or iid is None or not self.is_project_allowed(pj)
+                    or not (rp := self.ensure_repo(pj, clone=False))):
                 continue
-            iss = _try_api(self, f"projects/{_q(pj)}/issues/{iid}", polling=True, err=f"inspect {url}")
-            if _isd(iss) and iss.get("state") == "opened" and iss.get("project_id") is not None:
-                lat = _try_api(self, f"{_ep(iss)}/notes?sort=desc&per_page=1", [], polling=True)
-                orig = st["origins"][url] = _mk_origin(
-                    pj, iss["project_id"], int(iid), rp, sorted(self.allowed)[0] if self.allowed else "pengjh",
-                    last_note_id=int(lat[0]["id"]) if lat and _isd(lat[0]) else 0,
-                    mode=DELIVER, note_stamp=GP.issue_stamp(iss, with_state=False))
-                self.promote_watched_active(url)
-                self.ensure_type_label(url, orig, iss.get("labels"))
+            tids = set(task_id_candidates(url)) | {f"{pj.replace('/', '-')}-{iid}"}
+            ft = fn(url) if callable(fn := getattr(fs, "task_id_for", None)) else None
+            if ft:
+                tids.add(str(ft))
+            ir = _try(lambda r=rp, cs=tids: [x for x in fs.read_index(r) if x.task in cs], [])
+            tid = ir[-1].task if ir else (str(ft) if ft else f"{pj.replace('/', '-')}-{iid}")
+            is_open = bool(ir and ir[-1].open)
+            in_deliv = task_in_delivery_mode(rp, tid) and (not ir or ir[-1].open)
+            if not is_open and not in_deliv:
+                continue
+            iss = seen_issues.get(url) or sh_by_url.get(url)
+            if iss is None:
+                if not in_deliv and _d(m).get("closed_notified"):
+                    continue
+                iss = _try_api(self, f"projects/{_q(pj)}/issues/{iid}", polling=True, err=f"inspect {url}")
+            if not _isd(iss):
+                continue
+            if iss.get("state") == "closed":
+                _drop_urls(self, url, "watched_issues")
+                self._handle_closed_followed(url, rp, pj, iss)
+            elif iss.get("state") == "opened":
+                _isd(m) and m.pop("closed_notified", None)
+                if in_deliv and iss.get("project_id") is not None:
+                    lat = _try_api(self, f"{_ep(iss)}/notes?sort=desc&per_page=1", [], polling=True)
+                    orig = st["origins"][url] = _mk_origin(
+                        pj, iss["project_id"], int(iid), rp, sorted(self.allowed)[0] if self.allowed else "pengjh",
+                        last_note_id=int(lat[0]["id"]) if lat and _isd(lat[0]) else 0,
+                        mode=DELIVER, note_stamp=GP.issue_stamp(iss, with_state=False))
+                    self.promote_watched_active(url)
+                    self.ensure_type_label(url, orig, iss.get("labels"))
         st["follow_since"] = now
         save_state(st)
 
@@ -1067,6 +1165,7 @@ class Inbox:
                 u = _canon(iss["web_url"]) if iss.get("web_url") else (imap.get(int(iss.get("iid") or -1)) or [""])[0]
                 if iss.get("state") == "closed" and u:
                     _drop_urls(self, u, "watched_issues")
+                    self._handle_closed_followed(u, self.projects.get(pj, ""), pj, iss)
                     u in st["followed"] and _stale_fol(self, u, iss, now) and (st["followed"].pop(u, None), ev.append(u))
         st["followed_pruned_at"] = now
         return ev
@@ -1231,18 +1330,8 @@ class Inbox:
         orig["note_stamp"] = stamp
         orig.pop("note_retry", None)
         if issue.get("state") != "opened":
-            self.clear_stage_labels(url, orig, issue.get("labels"))
-            ow = self.owner_info(orig["repo"], url)
-            if (pn := ow.get("pane")) and (not (ist := ow.get("status")) or IndexRow("", "", str(ist)).open):
-                eff = DELIVER if (orig.get("mode", DELIVER) == CHAT and task_in_delivery_mode(orig["repo"], ow.get("task"))) else orig.get("mode", DELIVER)
-                eff != orig.get("mode", DELIVER) and orig.__setitem__("mode", DELIVER)
-                txt = (
-                    f'[GitLab 收件箱] {url} 已关闭（对话模式）。未开工直接 wrapup.py --status '
-                    '"cancelled（对话模式未开工，用户已关闭 issue）" --no-issue-note，禁止在 issue 发追问评论；已交付按门槛 3–4 核验。'
-                ) if eff == CHAT else (
-                    f"[GitLab 收件箱] {url} 已关闭。按门槛 3–4 核验证据；缺项请用户重开继续或明确取消，确认后按门槛 4 wrapup.py。"
-                )
-                self.prompt(pn, txt)
+            self._notify_closed_issue(
+                url, orig["repo"], orig, issue, mode=orig.get("mode", DELIVER), orig=orig, strict_owner=False)
             co = st["origins"].pop(url)
             _archive_origin(self, url, co)
             not co.get("is_subtask") and self._close_shared_subtasks_for_parent(url, co)[1] and (

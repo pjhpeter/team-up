@@ -5633,6 +5633,285 @@ class AddressedToOthersSkipTests(unittest.TestCase):
         self.assertIn("todos/304/mark_as_done", world_idle.done)
 
 
+class LinkedParentAndCancelledReapTests(unittest.TestCase):
+    """回归 2026-12-15 #702：已取消调度者回收不占坑、跨仓关联单不误推 standby 且 /go 防双调度撞车。"""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="hwf-linked-cancelled-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.repo = self.tmp / "web-v1"
+        (self.repo / ".hwf/tmp").mkdir(parents=True)
+        for p in (
+            patch.object(INBOX, "STATE_PATH", self.tmp / "state.json"),
+            patch.dict(os.environ, {"HWF_STATE_DIR": str(self.tmp)}),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_reap_idle_schedulers_reaps_cancelled_open_origin_while_keeping_done_open_origin(self) -> None:
+        """2026-12-15 #702 回归：issue 未关闭仍在 origins 时，已 cancelled 让位退场的调度者必须自动回收，done 待关单仍保留。"""
+        index_dir = self.repo / ".hwf" / "tmp"
+        index_dir.mkdir(parents=True, exist_ok=True)
+        (index_dir / "INDEX.md").write_text(
+            "# 调度登记\n\n"
+            "| 任务标识 | 需求摘要 | 调度者 | 状态 |\n"
+            "| --- | --- | --- | --- |\n"
+            "| `frontend-web-v1-702` | #702 | `delivery-scheduler-w18-p1` / `w18:p1` | cancelled（重复调度让位） |\n"
+            "| `frontend-web-v1-703` | #703 | `delivery-scheduler-w18-p2` / `w18:p2` | done（待用户关单） |\n",
+            encoding="utf-8",
+        )
+        terminals = [
+            {"name": "delivery-scheduler-w18-p1", "pane_id": "w18:p1", "workspace_id": "w18",
+             "tab_id": "w18:t1", "cwd": str(self.repo), "agent_status": "done"},
+            {"name": "delivery-scheduler-w18-p2", "pane_id": "w18:p2", "workspace_id": "w18",
+             "tab_id": "w18:t2", "cwd": str(self.repo), "agent_status": "done"},
+            {"pane_id": "w18:p0", "workspace_id": "w18", "tab_id": "w18:t0"},
+        ]
+        closed_panes: list[str] = []
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            hc_res = _hc_list_get_reply(cmd, terminals, closed=closed_panes)
+            if hc_res is not None:
+                return hc_res
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+        u702 = "https://git.example/frontend/web-v1/-/issues/702"
+        u703 = "https://git.example/frontend/web-v1/-/issues/703"
+        state: dict[str, Any] = {
+            "origins": {
+                u702: {"project": "frontend/web-v1", "project_id": 10, "iid": 702, "repo": str(self.repo), "mode": "deliver"},
+                u703: {"project": "frontend/web-v1", "project_id": 10, "iid": 703, "repo": str(self.repo), "mode": "deliver"},
+            },
+            "scheduler_sessions": {
+                "w18:p1": {"last_activity_at": 100.0},
+                "w18:p2": {"last_activity_at": 200.0},
+            },
+        }
+        inbox_file = self.tmp / "reap-cancelled-inbox.json"
+        inbox_file.write_text(json.dumps(state), encoding="utf-8")
+        fs = INBOX.find_scheduler_module()
+        inbox = INBOX.Inbox(CONFIG, state, run=fake_run, jev=None)
+        inbox.now = lambda: 1000.0
+        with patch.object(fs, "INBOX_STATE", inbox_file):
+            reaped = inbox.reap_idle_schedulers()
+        self.assertEqual(reaped, ["delivery-scheduler-w18-p1"])
+        self.assertEqual(closed_panes, ["w18:p1"])
+        self.assertNotIn("w18:p1", state["scheduler_sessions"])
+        self.assertIn("w18:p2", state["scheduler_sessions"])
+
+    def test_poll_user_items_skips_standby_for_bot_issue_linked_to_active_delivery_parent(self) -> None:
+        """2026-12-15 #702 回归：机器人为在途交付父单建的跨仓关联单不误登 standby 催 /go；对话父单、已关父单、人工建单与独立单照常提醒。"""
+        parent_deliver = "https://git.example/frontend/monorepo/-/issues/4"
+        parent_chat = "https://git.example/frontend/monorepo/-/issues/9"
+        parent_closed = "https://git.example/frontend/monorepo/-/issues/1"
+        u_linked_desc = "https://git.example/frontend/web-v1/-/issues/702"
+        u_linked_title = "https://git.example/frontend/web-v1/-/issues/703"
+        u_chat_parent = "https://git.example/frontend/web-v1/-/issues/704"
+        u_closed_parent = "https://git.example/frontend/web-v1/-/issues/705"
+        u_human_linked = "https://git.example/frontend/web-v1/-/issues/706"
+        u_plain_bot = "https://git.example/frontend/web-v1/-/issues/707"
+        u_fallback_linked = "https://git.example/frontend/web-v1/-/issues/708"
+
+        user_todos = [
+            {
+                "id": 6301, "action_name": "assigned", "target_url": u_linked_desc,
+                "project": {"id": 10, "path_with_namespace": "frontend/web-v1"},
+                "author": {"username": "pjhagent"}, "body": "架构联动",
+                "target": {
+                    "iid": 702, "project_id": 10, "state": "opened", "labels": ["需求"],
+                    "author": {"username": "pjhagent"},
+                    "title": "[架构联动] 路由守卫联动",
+                    "description": f"关联父单：{parent_deliver}（已获用户确认：{parent_deliver}#note_38866）\n",
+                    "web_url": u_linked_desc,
+                },
+            },
+            {
+                "id": 6302, "action_name": "assigned", "target_url": u_linked_title,
+                "project": {"id": 10, "path_with_namespace": "frontend/web-v1"},
+                "author": {"username": "pjhagent"}, "body": "架构联动标题",
+                "target": {
+                    "iid": 703, "project_id": 10, "state": "opened", "labels": ["需求"],
+                    "author": {"username": "pjhagent"},
+                    "title": "[架构联动] 路由守卫（关联 frontend/monorepo#4）",
+                    "description": "无显式父单行，靠标题括号识别",
+                    "web_url": u_linked_title,
+                },
+            },
+            {
+                "id": 6303, "action_name": "assigned", "target_url": u_chat_parent,
+                "project": {"id": 10, "path_with_namespace": "frontend/web-v1"},
+                "author": {"username": "pjhagent"}, "body": "对话父单",
+                "target": {
+                    "iid": 704, "project_id": 10, "state": "opened", "labels": ["需求"],
+                    "author": {"username": "pjhagent"},
+                    "title": "对话阶段预建关联单",
+                    "description": f"关联父单：{parent_chat}\n",
+                    "web_url": u_chat_parent,
+                },
+            },
+            {
+                "id": 6304, "action_name": "assigned", "target_url": u_closed_parent,
+                "project": {"id": 10, "path_with_namespace": "frontend/web-v1"},
+                "author": {"username": "pjhagent"}, "body": "历史父单",
+                "target": {
+                    "iid": 705, "project_id": 10, "state": "opened", "labels": ["需求"],
+                    "author": {"username": "pjhagent"},
+                    "title": "关联历史已关闭父单",
+                    "description": f"关联父单：{parent_closed}\n",
+                    "web_url": u_closed_parent,
+                },
+            },
+            {
+                "id": 6305, "action_name": "assigned", "target_url": u_human_linked,
+                "project": {"id": 10, "path_with_namespace": "frontend/web-v1"},
+                "author": {"username": "alice"}, "body": "人工建单",
+                "target": {
+                    "iid": 706, "project_id": 10, "state": "opened", "labels": ["需求"],
+                    "author": {"username": "alice"},
+                    "title": "同事手建的关联单",
+                    "description": f"关联父单：{parent_deliver}\n",
+                    "web_url": u_human_linked,
+                },
+            },
+            {
+                "id": 6306, "action_name": "assigned", "target_url": u_plain_bot,
+                "project": {"id": 10, "path_with_namespace": "frontend/web-v1"},
+                "author": {"username": "pjhagent"}, "body": "独立哨兵单",
+                "target": {
+                    "iid": 707, "project_id": 10, "state": "opened", "labels": ["需求"],
+                    "author": {"username": "pjhagent"},
+                    "title": "CI 哨兵发现的问题",
+                    "description": "正常独立需求单，无父单",
+                    "web_url": u_plain_bot,
+                },
+            },
+        ]
+        fallback_issues = [
+            {
+                "iid": 708, "project_id": 10, "state": "opened", "labels": ["需求"],
+                "author": {"username": "pjhagent"},
+                "title": "兜底扫描里的跨仓联动单",
+                "description": "父单：frontend/monorepo#4\n",
+                "web_url": u_fallback_linked,
+            },
+        ]
+
+        def fake_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["glab", "api"]:
+                path, env = cmd[-1], kw.get("env") or {}
+                if env.get("GITLAB_TOKEN") == "tok-user" and path.startswith("todos?"):
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(user_todos), "")
+                if env.get("GITLAB_TOKEN") == "tok-user" and path.startswith("issues?scope=all&state=opened&assignee_username="):
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(fallback_issues), "")
+            return subprocess.CompletedProcess(cmd, 0, "[]", "")
+
+        cfg = {
+            "host": "git.example", "allowed_users": ["pengjh"], "label": "herdr-auto",
+            "projects": {"frontend/web-v1": str(self.repo)}, "dynamic_projects": False,
+            "code_root": str(self.tmp), "local_config_path": str(self.tmp / "local-linked.json"),
+            "user_token": "tok-user",
+        }
+        state: dict[str, Any] = {
+            "origins": {
+                parent_deliver: {"project": "frontend/monorepo", "project_id": 155, "iid": 4,
+                                 "repo": str(self.tmp / "monorepo"), "mode": "deliver"},
+                parent_chat: {"project": "frontend/monorepo", "project_id": 155, "iid": 9,
+                              "repo": str(self.tmp / "monorepo"), "mode": "chat"},
+            },
+            "user_todo_watermark": 6300,
+            "user_assigned_since": "2026-12-15T10:00:00Z",
+            "user_assigned_checked_at": 1000.0,
+        }
+        inbox = INBOX.Inbox(cfg, state, run=fake_run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.now = lambda: 2000.0  # type: ignore[method-assign]
+        inbox.poll_user_items()
+
+        watched = state["watched_issues"]
+        self.assertEqual(set(watched), {u_chat_parent, u_closed_parent, u_human_linked, u_plain_bot})
+        for skipped in (u_linked_desc, u_linked_title, u_fallback_linked):
+            self.assertNotIn(skipped, watched)
+
+    def test_handle_go_and_note_route_linked_issue_to_live_parent_with_standalone_and_offline_escape(self) -> None:
+        """2026-12-15 #702 回归：对归属在途交付父单的跨仓单发 /go 或追问时转交在线父单防双调度；带「独立」或父单离线/终态时自动放行。"""
+        parent_url = "https://git.example/frontend/monorepo/-/issues/4"
+        child_url = "https://git.example/frontend/web-v1/-/issues/702"
+        parent_repo = str(self.tmp / "monorepo")
+        child_where = {
+            "project": "frontend/web-v1", "project_id": 10, "iid": 702, "state": "opened",
+            "labels": ["需求"], "author": {"username": "pjhagent"},
+            "title": "[架构联动] 路由守卫（关联 frontend/monorepo#4）",
+            "description": f"关联父单：{parent_url}（已获用户确认）\n",
+            "web_url": child_url,
+        }
+
+        def make_parent_state() -> dict[str, Any]:
+            return {
+                "origins": {
+                    parent_url: {
+                        "project": "frontend/monorepo", "project_id": 155, "iid": 4,
+                        "repo": parent_repo, "initiator": "pengjh", "last_note_id": 1, "mode": "deliver",
+                    }
+                }
+            }
+
+        # 1. 父单调度者在线且在途：/go 拦截不新建双调度，转发给父单并提示「/go 独立」退路（引用里带独立不误解锁）
+        world_live = FakeWorld([], owners={parent_url: ("frontend-monorepo-4", "t1k8")})
+        world_live.index_status = "in-progress"
+        st_live = make_parent_state()
+        inbox_live = make(world_live, st_live)
+        inbox_live.me = "pjhagent"
+        self.assertTrue(inbox_live.handle_note(
+            child_url, REPO, note(10, body="@pjhagent /go\n\n> 引用：拆为 独立 单"), child_where))
+        self.assertNotIn(child_url, st_live["origins"])
+        self.assertEqual(world_live.launched, [])
+        self.assertEqual(world_live.prompt_panes, ["t1k8"])
+        self.assertIn("防重拉提示", world_live.prompts[0])
+        self.assertIn("/go 独立", world_live.comments[0])
+        self.assertIn("已将消息转交父单调度者", world_live.comments[0])
+
+        # 2. 同条件下普通追问也直接转交在线父单，不在 web-v1 另起空白对话调度者
+        world_q = FakeWorld([], owners={parent_url: ("frontend-monorepo-4", "t1k8")})
+        world_q.index_status = "in-progress"
+        st_q = make_parent_state()
+        inbox_q = make(world_q, st_q)
+        inbox_q.me = "pjhagent"
+        self.assertTrue(inbox_q.handle_note(child_url, REPO, note(11, body="@pjhagent 顺便检查团队目录"), child_where))
+        self.assertNotIn(child_url, st_q["origins"])
+        self.assertEqual(world_q.launched, [])
+        self.assertEqual(world_q.prompt_panes, ["t1k8"])
+        self.assertIn("顺便检查团队目录", world_q.prompts[0])
+
+        # 3. 合法外部解锁退路：/go 独立 debug 直接放行独立拉起，并保留 debug 模式语义
+        world_esc = FakeWorld([], owners={parent_url: ("frontend-monorepo-4", "t1k8")})
+        world_esc.index_status = "in-progress"
+        st_esc = make_parent_state()
+        inbox_esc = make(world_esc, st_esc)
+        inbox_esc.me = "pjhagent"
+        self.assertTrue(inbox_esc.handle_note(child_url, REPO, note(12, body="@pjhagent /go 独立 debug"), child_where))
+        self.assertIn(child_url, st_esc["origins"])
+        self.assertEqual(len(world_esc.launched), 1)
+        self.assertIn("debug 模式", world_esc.launched[0])
+        self.assertEqual(world_esc.prompt_panes, [])
+
+        # 4. 父单调度者已离线或已终态：自动放行独立拉起，绝不死锁
+        for case, owners_map, idx_st in (
+            ("offline", {parent_url: ("frontend-monorepo-4", None)}, "in-progress"),
+            ("terminal", {parent_url: ("frontend-monorepo-4", "t1k8")}, "done"),
+        ):
+            with self.subTest(case=case):
+                world_off = FakeWorld([], owners=owners_map)
+                world_off.index_status = idx_st
+                st_off = make_parent_state()
+                inbox_off = make(world_off, st_off)
+                inbox_off.me = "pjhagent"
+                self.assertTrue(inbox_off.handle_note(child_url, REPO, note(13, body="@pjhagent /go"), child_where))
+                self.assertIn(child_url, st_off["origins"])
+                self.assertEqual(len(world_off.launched), 1)
+                self.assertEqual(world_off.prompt_panes, [])
+
+
+
 
 
 

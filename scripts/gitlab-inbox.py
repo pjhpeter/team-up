@@ -19,8 +19,8 @@ from hwf_core.io import (
     file_lock, iso_utc, load_script, locked_json, parse_iso_ts, read_json, read_json_dict,
 )
 from hwf_core.state_docs import (
-    IndexRow, ROLE_LEDGER_INDEX, is_terminal_status, normalize_step_commits,
-    parent_subtask_wait, strip_kind_tag, task_id_candidates,
+    ISSUE_URL_RE, IndexRow, ROLE_LEDGER_INDEX, is_cancelled_status, is_terminal_status,
+    normalize_step_commits, parent_subtask_wait, strip_kind_tag, task_id_candidates,
 )
 
 HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
@@ -59,7 +59,8 @@ _C = {
     "stw": {"working": "正在干活", "idle": "空闲", "done": "空闲", "blocked": "卡在确认界面", "unknown": "状态不明"},
     "rcpt": (
         "已收到，已转交目标 issue", "已收到目标 issue", "开始跑交付流程", "已切到免打扰模式",
-        "已切到详尽模式", "已清空调度者上下文", "这个 issue 已经在交付流程中了", "现在没有对应的交付", "**收尾回执**",
+        "已切到详尽模式", "已清空调度者上下文", "这个 issue 已经在交付流程中了", "现在没有对应的交付",
+        "已将消息转交父单调度者", "**收尾回执**",
     ),
     "go": {
         "debug": f"用户明确要求 debug 模式：{_GO_PRE}debug {_GO_TAIL}",
@@ -84,6 +85,10 @@ _RX = {
     "rule": re.compile(r"^[─━═├┤╭╮╰╯┌┐└┘]"),
     "type": re.compile(r"type your own|type something|tell claude what to do|自己输入|其他.*输入", re.I),
     "kind": re.compile(r"\s*<!--\s*hwf-kind:([a-z-]+)\s*-->\s*"),
+    "parent_line": re.compile(r"^\s*(?:[-*]\s*)?(?:\*\*)?(?:关联)?父单(?:\*\*)?\s*[：:]\s*(.+)$", re.M),
+    "proj_ref": re.compile(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)#(\d+)(?!\d)"),
+    "title_parent": re.compile(r"[（(]\s*关联\s+([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)#(\d+)\s*[）)]"),
+    "standalone": re.compile(r"^(?:独立(?:开工|调度|拉起)?|单独(?:开工|调度|拉起)?|--standalone)$", re.I),
 }
 _EVENT_LOG_PATH, _FIND_SCHEDULER = None, None
 
@@ -498,12 +503,52 @@ def _stale_fol(b, url: str, iss, now: float) -> bool:
     return (now - (float(e.setdefault("closed_since", now)) if ts is None else ts)) >= 7 * 86400
 
 
+def _linked_parent_urls(issue: dict, *, host: str = "") -> list[str]:
+    """提取 issue 正文显式「(关联)父单：...」或标题「（关联 group/proj#N）」指向的规范父单 URL。"""
+    out, seen = [], set()
+    def _add(raw: str) -> None:
+        if (cu := _canon(raw)) and cu not in seen:
+            seen.add(cu)
+            out.append(cu)
+    for m in _RX["parent_line"].finditer(_s(issue, "description")):
+        rhs = m[1]
+        if um := ISSUE_URL_RE.search(rhs):
+            _add(um.group(0))
+        elif host and (pm := _RX["proj_ref"].search(rhs)):
+            _add(f"https://{host}/{pm[1]}/-/issues/{pm[2]}")
+    if host:
+        for tm in _RX["title_parent"].finditer(_s(issue, "title")):
+            _add(f"https://{host}/{tm[1]}/-/issues/{tm[2]}")
+    return out
+
+
+def _active_delivery_parent(b, url: str, issue: dict, *, actor: str = "") -> tuple[str, dict] | None:
+    """识别机器人自建或标记「子任务」且归属当前在途交付父单的关联单，防止重复弹 standby 或拉起双调度。"""
+    cu, st = _canon(url), b.state
+    if not cu or _cget(st["origins"], cu) is not None or _cget(st["subtasks"], cu) is not None:
+        return None
+    lbs = {str(x).strip() for x in (issue.get("labels") or ()) if str(x).strip()}
+    iss_author = _s(_d(issue.get("author")), "username").strip() or actor
+    if not ((bool(b.me) and iss_author == b.me) or SUBTASK_LABEL in lbs):
+        return None
+    for pu in _linked_parent_urls(issue, host=b.host):
+        if pu == cu or not _isd(po := _cget(st["origins"], pu)):
+            continue
+        if str(po.get("mode", DELIVER)) == DELIVER or bool(po.get("repo") and task_in_delivery_mode(po["repo"], _def_tid(po))):
+            return pu, po
+    return None
+
+
 def _watch_standby(b, skip_u, iss, url, proj, kind, actor, ekey, *, note_url="", excerpt="", skip_ex=False) -> bool:
     w = b.state["watched_issues"]
     lbs = {str(x).strip() for x in (iss.get("labels") or ()) if str(x).strip()}
-    # 本机机器人新建并指派给白名单本人的正式议题应正常登记 standby 提醒（跳过「备忘」轻单与编排「子任务」）；
-    # 机器人自己发评论 @本人 仍保持跳过，避免和正常回执/提问重复弹卡。
-    self_blocked = actor == b.me and (kind != "assigned_user" or bool(lbs & {MEMO_LABEL, SUBTASK_LABEL}))
+    # 本机机器人新建并指派给白名单本人的正式议题应正常登记 standby 提醒（跳过「备忘」轻单、编排「子任务」
+    # 以及归属当前在途交付父单的跨仓联动单）；机器人自己发评论 @本人 仍保持跳过，避免和正常回执/提问重复弹卡。
+    self_blocked = actor == b.me and (
+        kind != "assigned_user"
+        or bool(lbs & {MEMO_LABEL, SUBTASK_LABEL})
+        or _active_delivery_parent(b, url, iss, actor=actor) is not None
+    )
     if (not url or url in skip_u or self_blocked or not _isi(iss.get("iid")) or not b.is_project_allowed(proj)
             or (url in w if skip_ex else _d(w.get(url)).get("status") == "active")):
         return False
@@ -575,7 +620,9 @@ class Inbox:
         busy = {r.scheduler for rp in self._repos(ags) for r in fs.active_rows(rp) if r.scheduler}
         for u, o in self.state["origins"].items():
             if o.get("repo") and not (o.get("is_subtask") and _s(o, "release_mode").lower() == "shared"):
-                (s := _try(lambda u=u, rp=o["repo"]: fs.owner_of(u, rp, ags).get("scheduler"), "")) and busy.add(str(s))
+                info = _d(_try(lambda u=u, rp=o["repo"]: fs.owner_of(u, rp, ags), None))
+                if (s := _s(info, "scheduler")) and not is_cancelled_status(info.get("status")):
+                    busy.add(s)
         return busy
 
     @staticmethod
@@ -878,12 +925,42 @@ class Inbox:
         or (len(ws := self.words(b)) == 1 and ws[0].lower() == "/status")
         or bool(ws and (ws[0].lower() == "/go" or (len(ws) <= 2 and "".join(ws).lower() in _C["dbg"]))))
 
+    def _forward_to_live_delivery_parent(self, url: str, where: dict, note: dict, *, trig: str = "") -> bool | None:
+        if not (hit := _active_delivery_parent(self, url, where)):
+            return None
+        pu, po = hit
+        if not (prp := _s(po, "repo")):
+            return None
+        pinfo = _d(_try(lambda: self.owner_info(prp, pu), None))
+        ppane, pstat = _s(pinfo, "pane"), _s(pinfo, "status")
+        if not (ppane and (not pstat or not is_terminal_status(pstat))):
+            return None
+        user, me = note["author"]["username"], self.me or "机器人"
+        kind_s = f"的 {trig}" if trig else "的新评论"
+        fwd = (
+            f"[GitLab 收件箱] 跨仓关联单 {url}#note_{note['id']} 收到 @{user} {kind_s}：\n{note['body']}\n"
+            f"[防重拉提示] 本单声明归属当前在途交付父单 {pu}，已拦截重复建调度并转交给你统筹推进；"
+            f"若本单应改由独立调度者执行，请告知用户回复 `@{me} /go 独立`。"
+        )
+        if not self.prompt(ppane, fwd):
+            return False
+        psched = _s(pinfo, "scheduler") or ppane
+        return _reply(
+            self, where,
+            f"@{user} 本单归属正在交付中的父单 {pu}（在线调度者 `{psched}`），"
+            f"为避免双调度撞车，已将消息转交父单调度者，未另起新调度；若确需单独拉起，请回复 `@{me} /go 独立`。",
+        )
+
     def handle_go(self, url: str, repo: str, note, where, *, natural_flow=None, resumed="") -> bool:
         user, ws, origs = note["author"]["username"], self.words(note["body"]), self.state["origins"]
+        first_ws = self.words((note["body"] or "").splitlines()[0] if note.get("body") else "")
+        standalone = any(_RX["standalone"].fullmatch(w) for w in first_ws)
         if natural_flow in _C["go"]:
             fmode, rest, extra, trig = natural_flow, ws, " ".join(ws), "明确开工指令"
         else:
-            rest = ws[1:] if ws[0].lower() == "/go" else ws
+            raw_rest = ws[1:] if ws[0].lower() == "/go" else ws
+            n_first = max(0, len(first_ws) - (1 if first_ws and first_ws[0].lower() == "/go" else 0))
+            rest = [w for w in raw_rest[:n_first] if not _RX["standalone"].fullmatch(w)] + raw_rest[n_first:]
             t2 = "".join(rest[:2]).lower() if len(rest) >= 2 else ""
             u = 2 if t2 in _C["dbg"] else (1 if rest and rest[0].lower() in _C["dbg"] else 0)
             tok = t2 if u == 2 else (rest[0].lower() if u == 1 else "")
@@ -898,6 +975,9 @@ class Inbox:
             return _reply(self, where, f"@{user} 这个 issue 已经在交付流程中了。" + ("补充已转交。" if fwd else ""))
         if origin is None and where.get("state", "opened") != "opened":
             return _reply(self, where, f"@{user} 已关闭，重开后再发 /go。")
+        if origin is None and not standalone:
+            if (routed := self._forward_to_live_delivery_parent(url, where, note, trig=trig)) is not None:
+                return routed
         if created := (origin is None):
             model, thk, err = self.scheduler_params(where.get("description", ""))
             if err:
@@ -964,6 +1044,10 @@ class Inbox:
             ) is not None:
                 return self.handle_go(url, repo, note, where, natural_flow=nf, resumed=_resume_stage(self, url, where))
         resumed = _resume_stage(self, url, where) if auth else ""
+        if (orig is None and _active_delivery_parent(self, url, where) is not None
+                and not self.owner(repo, url)[1]
+                and (routed := self._forward_to_live_delivery_parent(url, where, note)) is not None):
+            return routed
         msg = self.message(url, note, orig is not None, authorized=auth) + resumed
         if (rcpt := self.deliver(repo, url, msg, _mode(self, url))) is None:
             return False

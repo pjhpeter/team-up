@@ -468,6 +468,42 @@ class OwnerTests(CleanRepo):
         self.assertFalse(DISCOVERY.is_same_issue_task("frontend-web-v1-309", "frontend-web-v1-637"))
         self.assertFalse(DISCOVERY.is_same_issue_task("37", "frontend-web-v1-637"))
 
+    def test_cancelled_task_with_open_origin_is_not_active_and_can_be_reused(self) -> None:
+        # 回归 2026-12-15 #702：重复调度让位并标为 cancelled 后，即使原 issue 尚未关闭仍在 origins，
+        # active_rows 也不应把它继续视作占坑（done 待关单仍保持占坑保护），并允许空闲复用与防串单。
+        u702 = "https://git.example/frontend/web-v1/-/issues/702"
+        u703 = "https://git.example/frontend/web-v1/-/issues/703"
+        DISCOVERY.INBOX_STATE.write_text(json.dumps({
+            "origins": {
+                u702: {"repo": ROOT, "project": "frontend/web-v1", "iid": 702},
+                u703: {"repo": ROOT, "project": "frontend/web-v1", "iid": 703},
+            }
+        }))
+        write_index([
+            ("frontend-web-v1-702", "delivery-scheduler-w18-p1", "cancelled（重复调度让位给父单）"),
+            ("frontend-web-v1-703", "delivery-scheduler-w18-p2", "done（待用户关单）"),
+        ], states={"frontend-web-v1-702": "关联其他未登记单 #799"})
+        active_tasks = {r.task for r in DISCOVERY.active_rows(ROOT)}
+        self.assertNotIn("frontend-web-v1-702", active_tasks)
+        self.assertIn("frontend-web-v1-703", active_tasks)
+
+        agents = [
+            candidate(name="delivery-scheduler-w18-p1", pane_id="w18:p1"),
+            candidate(name="delivery-scheduler-w18-p2", pane_id="w18:p2"),
+        ]
+        # 已 cancelled 退场的调度者不再以「owns an open delivery」被跳过；done 待关单仍被保护
+        rc, out, _, _ = run_cli(fake_herdr(agents))
+        self.assertEqual((rc, out), (0, "w18:p1"))
+        # 已 cancelled 任务的 STATE.md 提及他单 #799 时，不反向捞作负责人
+        self.assertEqual(self.owner(799, agents), {"task": None, "pane": None})
+        # 若原 cancelled 调度者已接新单 #800，查询旧单 #702 应识别其已忙他单（pane=None）
+        write_index([
+            ("frontend-web-v1-702", "delivery-scheduler-w18-p1", "cancelled（重复调度让位给父单）"),
+            ("frontend-web-v1-800", "delivery-scheduler-w18-p1", "in-progress"),
+        ])
+        self.assertEqual(self.owner(702, agents), {"task": "frontend-web-v1-702", "pane": None})
+
+
 class FailClosedTests(CleanRepo):
     def assert_failed(self, rc: int, out: str) -> None:
         self.assertEqual(rc, 1)

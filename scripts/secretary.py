@@ -12,7 +12,7 @@ import herdr_runtime as _HR
 from hwf_core.io import JSON_CACHE, load_script
 from hwf_core.state_docs import (
     NO_USER_TODO_RE as _NO_TD, TERMINAL_STATUS, is_active_delivery_status,
-    is_no_user_todo, is_terminal_status, parent_subtask_wait, read_state_top,
+    is_cancelled_status, is_no_user_todo, is_terminal_status, parent_subtask_wait, read_state_top,
 )
 
 HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
@@ -860,9 +860,12 @@ class Secretary:
             elif not is_terminal_status(own.get("status")):
                 sw["waiting"] and sw["summary"] and ps.append(sw["summary"])
                 als.append("调度者已退出，任务还没做完")
+            elif is_cancelled_status(own.get("status")):
+                ps.append("调度已取消")
             mt = _try(lambda: (Path(iss.get("repo") or "") / ".hwf/tmp" / task / "STATE.md").stat().st_mtime, 0.0)
             lt = max(float(iss.get("last_agent_at") or 0), float(iss.get("patrol_resumed_at") or 0), float(sw.get("anchor_at") or 0), mt)
-            info.get("state") == "opened" and WAITING_LABEL not in ls and not sw["waiting"] and b.now() - lt > 10800 and als.append("超过 3 小时没有动静")
+            (info.get("state") == "opened" and WAITING_LABEL not in ls and not sw["waiting"]
+             and not is_cancelled_status(own.get("status")) and b.now() - lt > 10800 and als.append("超过 3 小时没有动静"))
         elif info.get("state") == "opened" and WAITING_LABEL not in ls and SHIP_LABEL not in ls:
             bf, _, bmsg = self._boot_stall_info(url, iss, b.now(), _ac=_ac)
             bf and als.append(bmsg)

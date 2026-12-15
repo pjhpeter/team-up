@@ -2475,6 +2475,14 @@ class SecretaryTest(unittest.TestCase):
         self.assertIn("你已回复，等调度者接着处理", line2)
         self.assertNotIn("⚠️", line2)
 
+    def test_patrol_marks_cancelled_task_without_3h_silence_alert(self) -> None:
+        self.w.owner = {"task": "frontend-web-v1-7", "live_pane": None, "status": "cancelled（重复调度让位）"}
+        self.now += 4 * 3600
+        line = "\n".join(self.sec.overview())
+        self.assertIn("调度已取消", line)
+        self.assertNotIn("调度者已退出", line)
+        self.assertNotIn("超过 3 小时没有动静", line)
+
 
 if __name__ == "__main__":
     unittest.main()

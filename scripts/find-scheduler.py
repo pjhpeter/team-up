@@ -18,7 +18,7 @@ from hwf_core.state_docs import (
     BARE_ISSUE_TASK_RE, CELL_SPLIT_RE as CELL_SPLIT, INDEX_RELATIVE, INDEX_STORE,
     ISSUE_URL_RE as ISSUE_URL, IndexRow, NAME_PREFIX, ROLE_LEDGER_INDEX,
     SCHEDULER_NAME_RE as SCHEDULER_NAME, TASK_ID_RE as TASK_ID, TERMINAL_STATUS,
-    extract_scheduler_names as scheduler_names, parse_issue_triple, task_id_for,
+    extract_scheduler_names as scheduler_names, is_cancelled_status, parse_issue_triple, task_id_for,
 )
 
 HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
@@ -126,7 +126,7 @@ def open_origin_tasks(repo: str) -> frozenset[str]:
 
 def active_rows(repo: str) -> list[IndexRow]:
     bound = open_origin_tasks(repo)
-    return [r for r in _load_idx(repo)[1].values() if r.open or r.task in bound]
+    return [r for r in _load_idx(repo)[1].values() if r.open or (r.task in bound and not is_cancelled_status(r.status))]
 
 
 def select_scheduler(agents, cwd: str, owners=frozenset(), claimed=frozenset()):
@@ -219,16 +219,21 @@ def owner_of(url: str, repo: str, agents) -> dict[str, str | None]:
     bound = None
     if owner is None:
         bound = open_origin_tasks(repo)
-        rows = [r for r in by_task.values() if r.open or r.task in bound]
+        rows = [r for r in by_task.values() if r.open or (r.task in bound and not is_cancelled_status(r.status))]
         owner = next((r for r in reversed(rows) if _state_mentions(repo, r, url, proj, iid)), None)
     if owner is None:
         return {"task": None, "pane": None, "live_pane": None, "scheduler": None, "status": None}
     busy = False
-    if not owner.open and owner.task not in (bound := open_origin_tasks(repo) if bound is None else bound):
+    if not owner.open and (
+        is_cancelled_status(owner.status)
+        or owner.task not in (bound := open_origin_tasks(repo) if bound is None else bound)
+    ):
+        bound = open_origin_tasks(repo) if bound is None else bound
         last_pos = {r.task: i for i, r in enumerate(all_rows)}
         others = [
             r for r in by_task.values()
-            if (r.open or r.task in bound) and r.scheduler == owner.scheduler and r.task != owner.task
+            if (r.open or (r.task in bound and not is_cancelled_status(r.status)))
+            and r.scheduler == owner.scheduler and r.task != owner.task
         ]
         busy = bool(others) and not any(
             last_pos[r.task] < last_pos[owner.task] or _state_mentions(repo, r, url, proj, iid) for r in others

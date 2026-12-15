@@ -63,6 +63,10 @@ def is_terminal_status(status: Any) -> bool:
     return clean_index_status(status).startswith(TERMINAL_STATUS)
 
 
+def is_cancelled_status(status: Any) -> bool:
+    return clean_index_status(status).startswith("cancelled")
+
+
 def is_active_delivery_status(status: Any) -> bool:
     return clean_index_status(status).startswith(ACTIVE_DELIVERY_STATUS)
 

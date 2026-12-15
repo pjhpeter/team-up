@@ -1005,9 +1005,36 @@ class Secretary:
         bd = text if text.startswith("/") and not context else "\n\n".join(x for x in (text, context) if x) + "\n\n_（来自飞书秘书）_"
         return b.execution_body(bd, mode)
 
+    def notify_recalled(self, url, project, iid, *, note_id=None, is_issue=False):
+        cu = canon(url)
+        repo = str((self.watched().get(cu) or {}).get("repo") or self._repos().get(project) or "")
+        own = (_try(lambda: self.owner(repo, cu), {}) or {}) if repo else {}
+        pane = own.get("pane") if "pane" in own else own.get("live_pane")
+        if not pane and is_issue:
+            orig = (self._inb().get("origins") or {}).get(cu)
+            pane = _s(orig.get("launch_pane")) if _isd(orig) else ""
+        if not pane:
+            return False
+        ref = self.ref(project, int(iid))
+        tx = (
+            f"[飞书撤回通知] {ref}（{cu}）用户已撤回建单消息，该任务已自动关闭。"
+            "请立即停止处理并清理现场，无需在 GitLab 回复。"
+            if is_issue else
+            f"[飞书撤回通知] {ref}（{cu}）用户刚刚撤回了发给你的上一条飞书消息"
+            f"（原 #note_{note_id} 已从 GitLab 删除）。请立即忽略那条消息，不要按它改代码、执行或回复；"
+            "若此前尚未回复则无需在 GitLab 回复。本条仅作撤回通知，不构成任何新指令。"
+        )
+        try:
+            self.bridge.sh(["hc", "send", "--json", pane, tx])
+            return True
+        except Exception as err:
+            self._log(f"secretary recall notify to {pane} for {ref} failed: {str(err)[:200]}")
+            return False
+
     def relay(self, url, msg, text, ack="", *, mode="analyze", status=""):
         b, st = self.bridge, self.state
         mid, th, cu = msg["message_id"], bool(msg.get("thread_id")), canon(url)
+        hasattr(b, "ensure_not_recalled") and b.ensure_not_recalled(mid)
         iss = st["issues"].get(cu) or st["issues"].get(url)
         p, i = (str(iss["project"]), int(iss["iid"])) if iss else _try(
             lambda: _mod("_GP").parse_issue_url(b.host, cu), (b.project, int(cu.rsplit("/", 1)[-1])))
@@ -1015,7 +1042,10 @@ class Secretary:
         omid = str(fe.get("origin_mid") or "") if _isd(fe) else ""
         if not (bd := self.relay_body(msg, text, mode=mode, project=p, exclude_related=(omid,) if omid else ())):
             return b.reply(mid, "这条没有内容，没转。", f"sec-empty-{mid}", in_thread=th)
+        hasattr(b, "ensure_not_recalled") and b.ensure_not_recalled(mid)
         nid = b.note_as_user(p, i, f"@{b.agent} {bd}")
+        hasattr(b, "record_delivery") and b.record_delivery(
+            mid, msg, {"kind": "note", "project": p, "iid": i, "note_id": nid, "url": cu})
         _isd(fe) and fe.__setitem__("last_active_at", int(b.now()))
         iss = iss if iss is not None else self.track(cu, {**(self.watched().get(cu) or {}), "project": p, "iid": i})
         isinstance(nid, int) and (iss.setdefault("last_note", nid), iss.pop("standby_since", None))
@@ -1024,7 +1054,9 @@ class Secretary:
             ack = f"{ack}已自动恢复巡检。"
         ttl = f" {iss['title']}" if iss and iss.get("title") else ""
         rc = f"已转给 [{self.ref(p, i)}]({url}){ttl}。{ack}" + (f"\n{status.strip()}" if status.strip() else "")
-        self.remember_message(b.reply(mid, rc, f"sec-relayed-{mid}", in_thread=th), cu)
+        rid = b.reply(mid, rc, f"sec-relayed-{mid}", in_thread=th)
+        hasattr(b, "record_delivery_reply") and b.record_delivery_reply(mid, rid)
+        self.remember_message(rid, cu)
 
     def linkify(self, text):
         bi = {}

@@ -23,6 +23,8 @@ STATE_PATH, MEDIA_DIR = HWF_HOME / "state" / "feishu-bridge.json", HWF_HOME / "s
 CMD_TIMEOUT_S, SEEN_CAP, STALE_THREAD_DAYS = 60, 2000, 14
 NOTE_RETRIES, CONTEXT_TEXT_CAP = 3, 6000
 PENDING_INTENT_TTL_S, PENDING_INTENT_MAX_S = 1800, 86400
+RECALL_WATCH_S, RECALL_POLL_S = 180, 5
+_RECALL_NOTE_TAG = "_（来自飞书撤回同步）_"
 _RELAY_HEAD = re.compile(r"^[^\n]*?\((https?://[^\s()]+/-/(?:issues|work_items)/\d+#note_\d+)\)")
 _RCPT_HEAD, _FOLD = re.compile(r"^(?:已建|已关联|已转给)\s+\["), re.compile(r"<details>.*?</details>", re.S)
 _CRE_RE = re.compile(r"^\s*(?:/需求|/issue|需求\s*[:：])\s*", re.I)
@@ -40,6 +42,8 @@ _RET_RE = re.compile(
     r'(?ix)["\']code["\']\s*:\s*(?:230002|230019)\b'
     r"|can\s+not\s+be\s+out\s+of\s+the\s+chat|chat\s+is\s+disbanded|chat\s+does\s+not\s+exist"
 )
+_WITHDRAWN_RE = re.compile(r'(?ix)["\']code["\']\s*:\s*230011\b|message\s+was\s+withdrawn')
+_FILE_GONE_RE = re.compile(r'(?ix)["\']code["\']\s*:\s*234003\b|file\s+not\s+in\s+msg')
 _IMG_HINT = "收到附件。10 分钟内接着说要做什么，或发「#编号」关联已有 issue，我会把附件一起带上。"
 FAILED_TEXT = "这条没处理成功，请重发。"
 _ANS_FT = "\n_（秘书按现有记录作答；回复这条消息可转给调度者）_"
@@ -63,6 +67,10 @@ class BridgeError(Exception):
     pass
 
 
+class RecalledMessageError(BridgeError):
+    pass
+
+
 def _req(c, m):
     if not c:
         raise BridgeError(m)
@@ -75,6 +83,8 @@ def _try(fn, d=None):
 
 
 is_retired_chat_error = lambda e: bool(_RET_RE.search(str(e)))
+is_withdrawn_error = lambda e: bool(_WITHDRAWN_RE.search(str(e)))
+is_file_not_in_msg_error = lambda e: bool(_FILE_GONE_RE.search(str(e)))
 load_json = lambda p, d: json.loads(p.read_text()) if p.exists() else d
 save_json = lambda p, d: atomic_write_text(p, json.dumps(d, ensure_ascii=False, separators=(",", ":")) + "\n")
 strip_attachments = lambda t: _FLD_RE.sub("", _FILE_RE.sub("", _IMG_RE.sub("", t))).strip()
@@ -147,15 +157,41 @@ class Bridge:
         last = next((m for m in reversed(it.get("messages") or ()) if isinstance(m, dict)), {})
         return float(last.get("create_ms") or 0) / 1000
 
+    def _mget_many(self, mids):
+        ids, out = list(dict.fromkeys(m for m in mids if m)), {}
+        for i in range(0, len(ids), 50):
+            batch = ids[i:i + 50]
+            its = (self.lark(["im", "+messages-mget", "--message-ids", ",".join(batch), "--no-reactions"]).get("data") or {}).get("messages", ())
+            for it in its:
+                if mid := it.get("message_id"):
+                    out[mid] = it
+        return out
+
     def _mget(self, mid):
-        its = (self.lark(["im", "+messages-mget", "--message-ids", mid, "--no-reactions"]).get("data") or {}).get("messages", ())
-        return next((m for m in its if m.get("message_id") == mid), None)
+        return self._mget_many([mid]).get(mid)
+
+    def is_recalled(self, mid):
+        if not mid:
+            return False
+        try:
+            it = self._mget(mid)
+        except BridgeError as e:
+            return is_withdrawn_error(e)
+        return bool(it and it.get("deleted"))
+
+    def ensure_not_recalled(self, mid):
+        if mid and self.is_recalled(mid):
+            raise RecalledMessageError(f"message {mid} was recalled")
 
     def take_pending_images(self, c):
         now = self.now()
+        alive = [p for p in self.state["pending_images"].pop(c, []) if now - p["ts"] <= 600]
+        if not alive:
+            return []
+        meta = _try(lambda: self._mget_many([p["mid"] for p in alive]), {}) or {}
         return [
             (p["mid"], [{"key": p["key"], "kind": p.get("kind", "image"), "name": p.get("name", "")}])
-            for p in self.state["pending_images"].pop(c, []) if now - p["ts"] <= 600]
+            for p in alive if not (meta.get(p["mid"]) or {}).get("deleted")]
 
     def is_bot_mention(self, m):
         mid, c = str(m.get("id") or ""), self.cfg
@@ -166,7 +202,7 @@ class Bridge:
                  upload=None, media_dir=MEDIA_DIR, persist=None):
         [state.setdefault(k, {}) for k in (
             "threads", "chats", "history_seen", "help_sent", "thread_ids",
-            "pending_images", "pending_intents", "recent_targets")]
+            "pending_images", "pending_intents", "recent_targets", "recent_deliveries")]
         [state.setdefault(k, []) for k in ("seen", "posted_notes", "group_chats")]
         state.setdefault("history_cursors", {f"chat:{c}": ms for c, ms in state["chats"].items()})
         pc = GP.ProjectActivityCache()
@@ -174,11 +210,11 @@ class Bridge:
         self.__dict__.update(
             cfg=config, state=state, run=run, now=now, sleep=time.sleep, upload=upload or self.http_upload,
             persist=persist or (lambda: None), media_dir=media_dir, relay_summary=None, _secretary=None,
-            _bot_app_id=None, delivered=None, host=config["gitlab_host"], project=config["default_project"],
+            _bot_app_id=None, delivered=None, _current_mid="", host=config["gitlab_host"], project=config["default_project"],
             label=config.get("label", "herdr-auto"), users=dict(config["users"]), user_token=user_token,
             project_cache=pc, _seen_idx=BoundedListIndex(state["seen"], SEEN_CAP),
             _posted_idx=BoundedListIndex(state["posted_notes"], SEEN_CAP),
-            history_requested=threading.Event(), next_history_poll=0.0,
+            history_requested=threading.Event(), next_history_poll=0.0, next_recall_poll=0.0,
             _history_tracker=PB.PollFailureTracker(heartbeat_every=0, label="catch-up"))
         self.agent = config.get("agent_account") or self.api("user")["username"]
 
@@ -227,6 +263,11 @@ class Bridge:
                 "--markdown", "-", *(("--idempotency-key", key[:50]) if key else ())]
         return (self.lark(args, stdin=md).get("data") or {}).get("message_id")
 
+    def send_chat(self, ch, md, key=None):
+        args = ["im", "+messages-send", "--chat-id", ch, "--markdown", "-",
+                *(("--idempotency-key", key[:50]) if key else ())]
+        return str((self.lark(args, stdin=md).get("data") or {}).get("message_id") or "")
+
     def http_upload(self, proj, path):
         _req(bool(self.user_token), "没有用户 GitLab 令牌，不能上传附件")
         b, fn = uuid.uuid4().hex, path.name.replace('"', "'")
@@ -250,6 +291,8 @@ class Bridge:
             its = (self.lark(["api", "GET", f"/open-apis/im/v1/messages/{mid}"]).get("data") or {}).get("items", ())
             _req((it := next((m for m in its if m.get("message_id") == mid), None)) is not None, "message metadata unavailable")
             msg["reply_to"], msg["root_id"] = it.get("parent_id") or "", it.get("root_id") or msg.get("root_id") or ""
+            if it.get("deleted"):
+                msg["deleted"] = True
         except BridgeError as e:
             log(f"read reply metadata {mid} failed: {e}")
             msg["context_warning"] = "_（未能读取飞书引用关系，可能缺少上下文。）_"
@@ -330,6 +373,8 @@ class Bridge:
             except BridgeError as e:
                 log(f"read quoted message {rel} failed: {e}")
                 parts.append(f"_（未能读取引用消息 {rel}，请补充这段上下文。）_")
+        if upload and self._current_mid and any(items for _, items in srcs):
+            self.ensure_not_recalled(self._current_mid)
         for mid, items in srcs:
             for a in items:
                 if a["key"] not in done:
@@ -342,6 +387,8 @@ class Bridge:
         try:
             return self.upload(proj, self.download(mid, a, wd, 300))
         except BridgeError as e:
+            if is_file_not_in_msg_error(e) and mid == self._current_mid and self.is_recalled(mid):
+                raise RecalledMessageError(f"message {mid} was recalled") from e
             log(f"{a['kind']} {a['key']} of {mid} failed: {e}")
             w = "张图片" if a["kind"] == "image" else f"个文件{'「' + a['name'] + '」' if a['name'] else ''}"
             return f"_（有一{w}没搬过来：{e}）_"
@@ -356,6 +403,173 @@ class Bridge:
         p = Path((d.get("data") or {}).get("saved_path") or "")
         return p if p.is_absolute() else wd / p
 
+    def record_delivery(self, mid, msg, item):
+        if not mid:
+            return
+        rd, ch = self.state["recent_deliveries"], (msg or {}).get("chat_id", "")
+        ent = rd.setdefault(mid, {
+            "chat_id": ch, "private": self.is_private_chat(ch, msg),
+            "thread_id": (msg or {}).get("thread_id") or "", "root_id": (msg or {}).get("root_id") or "",
+            "sender_id": (msg or {}).get("sender_id") or "", "ts": float(self.now()), "reply_ids": [], "items": [],
+        })
+        ent["ts"] = float(self.now())
+        ent["items"].append(item)
+
+    def record_delivery_reply(self, mid, rid):
+        if mid and rid and (ent := self.state["recent_deliveries"].get(mid)):
+            rid not in ent["reply_ids"] and ent["reply_ids"].append(rid)
+
+    def _drop_recalled_pending(self, mid):
+        pend = self.state["pending_intents"]
+        for k, it in list(pend.items()):
+            msgs = [m for m in (it.get("messages") or ()) if not (isinstance(m, dict) and m.get("message_id") == mid)]
+            if len(msgs) == len(it.get("messages") or ()):
+                continue
+            if not msgs or it.get("origin") == mid:
+                pend.pop(k, None)
+            else:
+                it["messages"] = msgs
+
+    def _handle_recalled_abort(self, mid, ch, pend):
+        self._drop_recalled_pending(mid)
+        if mid in self.state["recent_deliveries"]:
+            self.rollback_recalled(mid)
+        else:
+            self.state["pending_images"].__setitem__(ch, pend) if pend else self.state["pending_images"].pop(ch, None)
+
+    def _notify_rollback(self, mid, ent, lines):
+        ch = ent.get("chat_id") or ""
+        if not ch or not lines:
+            return
+        body = "已检测到你撤回消息，已自动处理：\n" + "\n".join(f"- {ln}" for ln in lines)
+        key, rt = f"recalled-{mid}", ent.get("root_id") or ""
+        if not ent.get("private") and rt and rt != mid:
+            try:
+                self.reply(rt, body, key, in_thread=True)
+                return
+            except BridgeError as e:
+                log(f"rollback thread notify {rt} failed: {e}")
+        try:
+            self.send_chat(ch, body, key)
+        except BridgeError as e:
+            log(f"rollback chat notify {ch} failed: {e}")
+
+    def _delete_gitlab_note(self, proj, iid, note_id):
+        try:
+            self.api(_ip(proj, f"/{iid}/notes/{note_id}"), "DELETE", as_user=True)
+            return True
+        except BridgeError as e:
+            if GP.is_gitlab_not_found_error(e):
+                return True
+            log(f"delete recalled note {proj}#{iid}#note_{note_id} failed: {e}")
+            return False
+
+    def _rollback_item(self, mid, ent, item):
+        p, i = item["project"], int(item["iid"])
+        u, ref = item.get("url") or self.issue_url(p, i), self.issue_ref(p, i)
+        canon = secretary_module().canon
+        cu, inb = canon(u), self.secretary._inb()
+        if item["kind"] == "note":
+            nid = int(item["note_id"])
+            fwd = nid in set(inb.get("forwarded") or ())
+            if not self._delete_gitlab_note(p, i, nid):
+                return None
+            if (br := item.get("bind_root")) and br in self.state["threads"]:
+                self._close_th(br, self.state["threads"][br])
+            sm = self.secretary.state.get("msgs") or {}
+            sm.pop(mid, None)
+            # 删评后再复查一次收件箱状态，防止并发轮询刚好在删评前转发走。
+            fwd = fwd or (nid in set(self.secretary._inb().get("forwarded") or ()))
+            if not fwd:
+                log(f"rolled back recalled note {p}#{i}#note_{nid} before inbox delivery")
+                return f"[{ref}]({u})：已删除对应评论（调度者尚未收到）。"
+            notified = self.secretary.notify_recalled(cu, p, i, note_id=nid, is_issue=False)
+            if not notified:
+                body = (f"@{self.agent} ⚠️ 用户已撤回刚才从飞书发出的上一条消息（原 #note_{nid} 已删除），"
+                        f"请忽略那条消息，不要按它执行或回复。\n\n{_RECALL_NOTE_TAG}")
+                try:
+                    self.note_as_user(p, i, body)
+                except BridgeError as e:
+                    log(f"post recall fallback note {p}#{i} failed: {e}")
+                    return f"[{ref}]({u})：已删除对应评论，但调度者已开始读取且补发撤回通知失败，请手动告知调度者忽略。"
+            log(f"rolled back recalled note {p}#{i}#note_{nid} and notified scheduler (direct={notified})")
+            return f"[{ref}]({u})：已删除对应评论，因调度者已开始读取，已通知调度者忽略。"
+        tid = f"{p.replace('/', '-')}-{i}"
+        _is_launched = lambda d: (
+            any(canon(str(k)) == cu for k in (d.get("origins") or ()))
+            or any(canon(str(k)) == cu or str(k) == tid for k in (d.get("launched_at") or ()))
+        )
+        launched = _is_launched(inb)
+        if go_nid := item.get("note_id"):
+            self._delete_gitlab_note(p, i, int(go_nid))
+        try:
+            self.api(_ip(p, f"/{i}"), "PUT", {"state_event": "close", "remove_labels": self.label}, as_user=True)
+        except BridgeError as e:
+            if not GP.is_gitlab_not_found_error(e):
+                log(f"close recalled issue {p}#{i} failed: {e}")
+                return None
+        if (tr := item.get("thread_root")) and tr in self.state["threads"]:
+            self._close_th(tr, self.state["threads"][tr])
+        stub = {"chat_id": ent.get("chat_id", ""), "sender_id": ent.get("sender_id") or "", "thread_id": ent.get("thread_id") or ""}
+        self._forget_closed(stub, p, i)
+        sm = self.secretary.state.get("msgs") or {}
+        for rid in (mid, *(ent.get("reply_ids") or ())):
+            if rid in sm and canon(sm[rid]) == cu:
+                sm.pop(rid, None)
+        launched = launched or _is_launched(self.secretary._inb())
+        if not launched:
+            log(f"closed recalled issue {p}#{i} before inbox launch")
+            return f"[{ref}]({u})：已自动关闭该误建任务（调度者尚未启动）。"
+        self.secretary.notify_recalled(cu, p, i, is_issue=True)
+        log(f"closed recalled issue {p}#{i} and notified scheduler")
+        return f"[{ref}]({u})：已自动关闭该误建任务并通知调度者停止。"
+
+    def rollback_recalled(self, mid):
+        rd = self.state.get("recent_deliveries") or {}
+        if (ent := rd.get(mid)) is None:
+            return []
+        ent["recalled"] = True
+        lines, pending = list(ent.get("done_lines") or ()), False
+        for it in ent.get("items") or ():
+            if it.get("rolled_back"):
+                continue
+            if (ln := self._rollback_item(mid, ent, it)) is None:
+                pending = True
+            else:
+                it["rolled_back"] = True
+                lines.append(ln)
+        ent["done_lines"] = lines
+        if pending:
+            self.persist()
+            return lines
+        rd.pop(mid, None)
+        self.persist()
+        self._notify_rollback(mid, ent, lines)
+        return lines
+
+    def poll_recalls(self):
+        rd = self.state.get("recent_deliveries")
+        if not rd:
+            return []
+        now = self.now()
+        for mid in [m for m, e in list(rd.items()) if now - float(e.get("ts") or 0) > RECALL_WATCH_S]:
+            del rd[mid]
+        if not rd or now < self.next_recall_poll:
+            return []
+        self.next_recall_poll = now + RECALL_POLL_S
+        recalled = [mid for mid, e in list(rd.items()) if e.get("recalled")]
+        to_check = [mid for mid, e in rd.items() if not e.get("recalled")]
+        if to_check:
+            try:
+                items = self._mget_many(to_check)
+            except BridgeError as e:
+                log(f"recall poll failed: {e}")
+                items = {}
+            recalled.extend(mid for mid in to_check if (it := items.get(mid)) and it.get("deleted"))
+        for mid in recalled:
+            self.rollback_recalled(mid)
+        return recalled
+
     def handle(self, msg):
         mid, ch, st = msg["message_id"], msg.get("chat_id", ""), self.state
         ps = st["history_seen"].setdefault(ch, {})
@@ -364,12 +578,25 @@ class Bridge:
         if sn:
             return
         self._seen_idx.add(st["seen"], mid)
-        pend, self.delivered, self.relay_summary = list(st["pending_images"].get(ch, ())), None, None
+        if msg.get("deleted"):
+            log(f"skip recalled message {mid}")
+            return
+        pend, self.delivered, self.relay_summary, self._current_mid = (
+            list(st["pending_images"].get(ch, ())), None, None, mid)
         try:
             self.dispatch(msg)
+        except RecalledMessageError:
+            log(f"skip recalled message {mid}")
+            self._handle_recalled_abort(mid, ch, pend)
         except Exception as e:
+            if is_withdrawn_error(e):
+                log(f"message {mid} withdrawn during handling: {e}")
+                self._handle_recalled_abort(mid, ch, pend)
+                return
             log(f"handle {mid} failed: {e!r}")
             self.report_failure(msg, pend)
+        finally:
+            self._current_mid = ""
 
     def report_failure(self, msg, pend):
         mid, ch, th = msg["message_id"], msg.get("chat_id", ""), self.state["threads"]
@@ -436,6 +663,8 @@ class Bridge:
         if not (user := self.users.get(msg.get("sender_id", ""))):
             return self._r(mid, random.choice(DENY_TEXTS), "deny", in_th)
         self.recover_reply(msg)
+        if msg.get("deleted"):
+            raise RecalledMessageError(f"message {mid} was recalled")
         text = self.clean_text(msg)
         priv and s.learn(ch)
         rt, tid = msg.get("root_id") or "", msg.get("thread_id") or ""
@@ -486,6 +715,7 @@ class Bridge:
                 tp, ti = GP.parse_issue_url(self.host, tg)
                 return (self.reject_closed_target(msg, tp, ti, in_thread=in_th)
                         if self.api(_ip(tp, f"/{ti}")).get("state") == "closed" else s.relay(tg, msg, text))
+            self.ensure_not_recalled(mid)
             st["pending_images"].setdefault(ch, []).extend({"mid": mid, "ts": self.now(), **a} for a in atts)
             return self._r(mid, _IMG_HINT, "img-hint")
         if not c and cmd.strip().lower() not in _HELP_W:
@@ -613,6 +843,7 @@ class Bridge:
         return True
 
     def apply_patrol_actions(self, msg, items, *, send_reply=True):
+        self.ensure_not_recalled(msg["message_id"])
         s, sm = self.secretary, secretary_module()
         kt, pm, ls, aff, ap = s.known_tasks(), s.state.get("patrol_paused", {}), [], [], False
         for it in items:
@@ -773,6 +1004,15 @@ class Bridge:
             return self.reply(mid, "这里还有多项未完成请求，请直接回复你想继续的那条消息。尚未新建或转交。", f"pending-choice-{mid}", in_thread=in_th)
         key = ms[0] if ms else (pend.pop(key, None), key)[1]
         prev = pend.get(key)
+        if prev and (pm := [m for m in (prev.get("messages") or ()) if isinstance(m, dict) and m.get("message_id")]):
+            meta = _try(lambda: self._mget_many([m["message_id"] for m in pm]), {}) or {}
+            kept = [m for m in prev["messages"] if not (isinstance(m, dict) and (meta.get(m.get("message_id")) or {}).get("deleted"))]
+            if len(kept) != len(prev["messages"]):
+                if kept or prev.get("relay_plan"):
+                    prev["messages"] = kept
+                else:
+                    pend.pop(key, None)
+                    prev = None
         if prev and (rurl := prev.get("rejected_closed_url")):
             rto = msg.get("reply_to") or ""
             pmids = set(prev.get("reply_ids") or ()) | {m.get("message_id") for m in prev.get("messages") or () if isinstance(m, dict)}
@@ -810,6 +1050,7 @@ class Bridge:
         rpj = lambda i, a: self._res_proj(i, a, cs, lp, li, lpbi=lpbi)
         while True:
             it = self.classify_message(src, req, candidates=cs, linked_issue=li, recent=rec, linked_issues=liids or None)
+            self.ensure_not_recalled(mid)
             if it is None:
                 log(f"intent failed mid={mid} reason={self.secretary.intent_error or 'invalid_decision'}")
                 return self._rpend(key, msg, prev, "这次消息处理失败，尚未新建或启动任务，也未新增转告。原请求已保留，请回复“重试”。",
@@ -894,6 +1135,7 @@ class Bridge:
         ctxs = pend.setdefault("contexts", {})
         "taken_images" not in pend and pend.__setitem__("taken_images", self.take_pending_images(src.get("chat_id", "")))
         self.persist()
+        self.ensure_not_recalled(src["message_id"])
         sel = {(self._pj(a), a["issue"]) for a in actions}
         for it in plan:
             p, i, mk = self._pj(it), it["issue"], f"<!-- hwf-relay:{pend['origin']}:{it['issue']} -->"
@@ -914,6 +1156,7 @@ class Bridge:
             if it["status"] != "pending" or (p, i) not in sel:
                 continue
             try:
+                self.ensure_not_recalled(src["message_id"])
                 iss = self.api(_ip(p, f"/{i}"))
                 if iss.get("state") == "closed":
                     it.update(status="skipped_closed", error="closed")
@@ -924,13 +1167,17 @@ class Bridge:
                 if not (bd := self.secretary.relay_body(src, it["text"], mode=it["mode"], project=p, context=ctxs[p])):
                     it["error"] = "empty"
                     continue
+                self.ensure_not_recalled(src["message_id"])
                 it["status"] = "sending"
                 self.persist()
                 nid, u = self.note_as_user(p, i, f"@{self.agent} {bd}\n\n{mk}"), self.issue_url(p, i)
+                self.record_delivery(src["message_id"], src, {"kind": "note", "project": p, "iid": i, "note_id": nid, "url": u})
                 it.update(status="sent", note_id=nid,
                           **({"patrol_resumed": True} if self.secretary.auto_resume_patrol(u, it["text"]) else {}))
                 self.remember_target(src, {**iss, "project": p})
                 self.secretary.track(u, {**iss, "project": p}, last_note=nid)
+            except RecalledMessageError:
+                raise
             except (BridgeError, ValueError):
                 it.update(error="delivery_failed", **({"status": "unknown"} if it["status"] == "sending" else {}))
                 log(f"relay failed mid={pend['origin']} issue={p}#{i} status={it['status']}")
@@ -948,6 +1195,7 @@ class Bridge:
         self.persist()
         self.relay_summary = "\n".join(ls)
         rid = self.reply(src["message_id"], self.relay_summary, f"relay-plan-{src['message_id']}", in_thread=bool(src.get("thread_id")))
+        self.record_delivery_reply(src["message_id"], rid)
         rid and key in self.state["pending_intents"] and pend["reply_ids"].append(rid)
 
     def clean_text(self, msg):
@@ -992,6 +1240,8 @@ class Bridge:
             return (log(f"read thread context {tid} failed: {e}"), "", [], set())[1:]
         ls, atts, sn = [], [], set()
         for it in (d.get("data") or {}).get("messages", ()):
+            if it.get("deleted"):
+                continue
             m = normalize_history(it)
             if m["message_id"] == msg["message_id"]:
                 break
@@ -1043,6 +1293,7 @@ class Bridge:
         return None
 
     def create(self, mid, ch, text, user, name, msg=None, *, mode="analyze", title="", earlier=()):
+        self.ensure_not_recalled(mid)
         priv = self.is_private_chat(ch, msg)
         in_th, cov = (not priv) or bool(msg and msg.get("thread_id")), set()
         ctx = self.message_context(msg, self.project, self.take_pending_images(ch),
@@ -1054,25 +1305,33 @@ class Bridge:
         aid = self.api(f"users?username={quote(self.agent)}")[0]["id"]
         ctx_b = f"{ctx}\n\n" if ctx else ""
         desc = f"{text}\n\n{ctx_b}---\n来自飞书（{name}，{datetime.fromtimestamp(self.now()):%Y-%m-%d %H:%M}）。"
+        self.ensure_not_recalled(mid)
         iid = self.api(_ip(self.project), "POST",
                        {"title": title, "description": desc, "labels": self.label, "assignee_id": str(aid)},
                        as_user=True)["iid"]
         url = self.issue_url(self.project, iid)
+        issue_rec = {"kind": "issue", "project": self.project, "iid": iid, "url": url,
+                     **({"thread_root": mid} if not priv else {})}
+        self.record_delivery(mid, msg or {"chat_id": ch}, issue_rec)
         kn = self._attach(mid, ch, priv, self.project, iid, title, url, 0, msg=msg, omid=mid)
         if mode in ("deliver", "debug"):
             self.delivered["execution_pending"] = mode
             not priv and self.state["threads"][mid].__setitem__("execution_pending", mode)
+            self.ensure_not_recalled(mid)
             nid = self.note_as_user(self.project, iid, self.execution_body(text, mode))
+            issue_rec["note_id"] = nid
             self.delivered.pop("execution_pending", None)
             not priv and self.state["threads"][mid].pop("execution_pending", None)
             priv and kn is not None and kn.__setitem__("last_note", max(int(kn.get("last_note", 0)), nid))
         st = ("已发修复指令（debug）。" if mode == "debug" else
               "已发交付指令。" if mode == "deliver" else "Agent 会先只读分析；回复「开工」即可交付。")
         rid = self._r(mid, f"已建 [#{iid}]({url})：{title}\n{st}", "created", in_th if priv else True)
+        self.record_delivery_reply(mid, rid)
         self.secretary.remember_message(rid, url) if priv else self.link_thread(mid, mid)
         log(f"created {self.project}#{iid} from {mid} by {user}")
 
     def bind(self, mid, ch, iid, rest, user, msg=None, *, mode="analyze", project=None, status=""):
+        self.ensure_not_recalled(mid)
         priv, s = self.is_private_chat(ch, msg), self.secretary
         in_th, tp = (not priv) or bool(msg and msg.get("thread_id")), project or self.project
         if project is not None and not self.is_project_allowed(tp):
@@ -1089,9 +1348,14 @@ class Bridge:
         ns = self.api(_ip(tp, f"/{iid}/notes?sort=desc&per_page=1"))
         ctx = self.message_context(msg, tp, self.take_pending_images(ch), include_thread=True) if msg else ""
         rest, res, pid, url = self.strip_images(rest), False, None, self.issue_url(tp, iid)
+        self.ensure_not_recalled(mid)
         if rest or ctx:
             bd = self.execution_body("\n\n".join(x for x in (rest, ctx) if x), mode)
             pid = self.note_as_user(tp, iid, f"@{self.agent} {bd}\n\n_（来自飞书）_")
+            self.record_delivery(mid, msg or {"chat_id": ch}, {
+                "kind": "note", "project": tp, "iid": iid, "note_id": pid, "url": url,
+                **({"bind_root": mid} if not priv else {}),
+            })
             res = s.auto_resume_patrol(url, rest or bd)
         ln, ref, rn = (ns[0]["id"] if ns else 0), self.issue_ref(tp, iid), ("\n已自动恢复巡检。" if res else "")
         self._attach(mid, ch, priv, tp, iid, iss["title"], url,
@@ -1101,14 +1365,18 @@ class Bridge:
             rl = "\n你的话已转给调度者。" if not cl and pid is not None else ""
             ex = f"\n{status.strip()}" if not cl and status.strip() and pid is not None else ""
             tx = f"已关联 [{ref}]({url})：{iss['title']}{cl}{rl}{rn}{ex}"
-            s.remember_message(self._r(mid, tx, "bound", in_th), url)
+            rid = self._r(mid, tx, "bound", in_th)
+            self.record_delivery_reply(mid, rid)
+            s.remember_message(rid, url)
         else:
-            self._r(mid, f"已关联 [{ref}]({url})：{iss['title']}，后续将同步评论。{rn}", "bound", True)
+            rid = self._r(mid, f"已关联 [{ref}]({url})：{iss['title']}，后续将同步评论。{rn}", "bound", True)
+            self.record_delivery_reply(mid, rid)
             self.link_thread(mid, mid)
         log(f"bound {mid} → {tp}#{iid} by {user}")
 
     def follow_up(self, root, msg, text, *, mode="analyze"):
         mid, t = msg["message_id"], self.state["threads"][root]
+        self.ensure_not_recalled(mid)
         if t.get("closed"):
             if t.get("archived_stale") and self.api(_ip(t["project"], f"/{t['iid']}")).get("state") != "closed":
                 t.pop("archived_stale", None)
@@ -1119,7 +1387,10 @@ class Bridge:
         ctx = "" if text.startswith("/") else self.message_context(msg, p, exclude_related=(root, msg.get("root_id") or ""))
         body = "\n\n".join(x for x in (self.strip_images(text), ctx) if x) + "\n\n_（来自飞书）_"
         bd = text if text.startswith("/") else self.execution_body(body, mode)
-        self.note_as_user(p, i, f"@{self.agent} {bd}" if t.get("bound") else bd)
+        self.ensure_not_recalled(mid)
+        nid = self.note_as_user(p, i, f"@{self.agent} {bd}" if t.get("bound") else bd)
+        self.record_delivery(mid, {**msg, "root_id": msg.get("root_id") or root},
+                             {"kind": "note", "project": p, "iid": i, "note_id": nid, "url": self.issue_url(p, i), "thread_root": root})
         t["last_active_at"] = int(self.now())
         mode in ("deliver", "debug") and t.pop("execution_pending", None)
         self.secretary.auto_resume_patrol(self.issue_url(p, i), text) and self._r(
@@ -1311,6 +1582,7 @@ def normalize_history(m, default_root=""):
         mentions=m.get("mentions") or [], reply_to=m.get("parent_id") or m.get("reply_to") or "",
         root_id=default_root if default_root and m.get("message_id") != default_root else (m.get("root_id") or ""),
         message_type=m.get("msg_type") or "", thread_id=m.get("thread_id") or "", create_ms=_fms(m.get("create_time")),
+        deleted=bool(m.get("deleted")),
     )
 
 
@@ -1409,6 +1681,8 @@ def main(argv=None):
             log(f"handle failed: {err}")
             save_json(STATE_PATH, st)
         _try(br.poll_history)
+        if _try(br.poll_recalls):
+            save_json(STATE_PATH, st)
         if time.time() < npoll:
             continue
         perr, snap, wi = None, None, {}

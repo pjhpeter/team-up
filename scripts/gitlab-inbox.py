@@ -50,7 +50,8 @@ _GO_TAIL = "短路径领 dev/dev-fe/dev-be，留单测；develop 自动化验收
 _C = {
     "sched": "delivery-scheduler-",
     "proto": ("PROTOCOL.md", "protocol/", "skills/", "roles.yaml", "herdr/"),
-    "feishu": frozenset({"_（来自飞书）_", "_（来自飞书秘书）_"}),
+    "feishu": frozenset({"_（来自飞书）_", "_（来自飞书秘书）_", "_（来自飞书撤回同步）_"}),
+    "feishu_retract": "_（来自飞书撤回同步）_",
     "ncmd": {"/免打扰": QUIET, "/quiet": QUIET, "/详尽": VERBOSE, "/verbose": VERBOSE},
     "ntxt": {QUIET: ("免打扰", "只在需决定/答复/完成时通知"), VERBOSE: ("详尽", "每阶段都通知")},
     "min": frozenset({"极简", "极简模式", "minimal"}),
@@ -586,6 +587,7 @@ class Inbox:
     is_command = lambda self, b, cmds: len(w := self.words(b)) == 1 and w[0].lower() in cmds
     is_addressed_to_others = lambda self, body: GP.is_addressed_to_others(body, self.me)
     is_from_feishu = staticmethod(lambda b: (lns := b.rstrip().rsplit("\n", 1))[-1].strip() in _C["feishu"])
+    is_feishu_retraction = staticmethod(lambda b: (lns := b.rstrip().rsplit("\n", 1))[-1].strip() == _C["feishu_retract"])
     ensure_type_label = lambda self, u, o, lbs: (
         o.get("mode", DELIVER) != CHAT
         and _ensure_delivery_labels(self, u, o, repo=_s(o, "repo"), labels=list(lbs or ())))
@@ -925,6 +927,11 @@ class Inbox:
     def handle_note(self, url: str, repo: str, note, where, *, recent_notes=None) -> bool:
         orig, au, body = self.state["origins"].get(url), note["author"]["username"], _s(note, "body")
         auth, ws = au in self.allowed, self.words(body)
+        if self.is_feishu_retraction(body):
+            _, pane = self.owner(repo, url)
+            if pane and not self.prompt(pane, self.message(url, note, orig is not None, authorized=auth), count_turn=False):
+                return False
+            return True
         if len(ws) == 1 and ws[0].lower() == "/status":
             return _reply(self, where, f"@{au} {_status_reply(self, url, repo, where)}")
         if auth and orig and orig.get("blocked_dialog") and au == orig["initiator"] and (num := self.choice_of(body)) is not None:
@@ -980,8 +987,17 @@ class Inbox:
         closed, st_c = iss.get("state") == "closed", frozenset({"/status"})
         skip = closed and url not in st["origins"] and not self.is_command(_s(todo, "body"), st_c)
         if not skip and not self._fwd_idx.contains(st["forwarded"], nid):
-            note = self.api(f"{_ep(iss)}/notes/{nid}")
+            try:
+                note = self.api(f"{_ep(iss)}/notes/{nid}")
+            except InboxError as exc:
+                if GP.is_gitlab_not_found_error(exc):
+                    log(f"skip deleted note: {url}#note_{nid}")
+                    self.remember(nid)
+                    save_state(st)
+                    return _done(self, todo)
+                raise
             nb, is_st = _s(note, "body"), self.is_command(_s(note, "body"), st_c)
+            is_ret = self.is_feishu_retraction(nb)
             if closed and url not in st["origins"] and not is_st:
                 skip = True
             elif self.is_addressed_to_others(nb):
@@ -996,7 +1012,7 @@ class Inbox:
                 was = (url in st["origins"] or url in st["followed"]
                        or _d(st["watched_issues"].get(url)).get("status") == "active")
                 self.remember(nid)
-                if not closed:
+                if not closed and not is_ret:
                     self.follow(url, proj, iss["iid"])
                     if self.dynamic_projects and not is_st and not was and not self.is_from_feishu(nb):
                         _watch_iss(self, iss, url, proj, "mentioned_agent", actor, f"todo:{todo['id']}",

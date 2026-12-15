@@ -140,7 +140,10 @@ class FakeWorld:
                 self.issue_queries.append(path)
                 out = json.dumps(self.authored if "author_username=" in path else self.by_iid)
             elif "/notes/" in path:
-                out = json.dumps(next(n for n in self.notes if path.endswith(f"/{n['id']}")))
+                found = next((n for n in self.notes if path.endswith(f"/{n['id']}")), None)
+                if found is None:
+                    return subprocess.CompletedProcess(argv, 1, "", "404 Not Found")
+                out = json.dumps(found)
             elif "/notes?" in path:
                 self.note_queries.append(path)
                 query = parse_qs(path.partition("?")[2])
@@ -5567,6 +5570,67 @@ class AddressedToOthersSkipTests(unittest.TestCase):
         inbox_b.handle_mention(world_b.todos[0])
         self.assertEqual(world_b.launched, [])
         self.assertIn("todos/201/mark_as_done", world_b.done)
+
+    def test_deleted_note_todo_404_and_feishu_retraction_note(self) -> None:
+        # 1. 飞书撤回删除 GitLab 评论后，残留的 @mention todo 查评返回 404 时静默标已读跳过，不阻塞轮询
+        world_404 = FakeWorld(
+            [todo("mentioned", url=f"{URL}#note_999", todo_id=301)],
+            notes=[],
+            owners={URL: ("frontend-web-v1-7", "w1:p1")},
+        )
+        state_404: dict[str, Any] = {}
+        inbox_404 = make(world_404, state_404)
+        inbox_404.me = "pjhagent"
+        inbox_404.handle_mention(world_404.todos[0])
+        self.assertEqual(world_404.prompts, [])
+        self.assertEqual(world_404.comments, [])
+        self.assertIn(999, state_404["forwarded"])
+        self.assertIn("todos/301/mark_as_done", world_404.done)
+
+        retract_body = "@pjhagent ⚠️ 用户已撤回刚才从飞书发出的上一条消息（原 #note_100 已删除），请忽略。\n\n_（来自飞书撤回同步）_"
+
+        # 2. 飞书撤回同步评论：在线调度者收到提醒，但不摘「状态:等你处理」、不发回执评论、不增加轮次
+        world_live = FakeWorld(
+            [],
+            notes=[note(302, author="pengjh", body=retract_body)],
+            owners={URL: ("frontend-web-v1-7", "w1:p1")},
+        )
+        world_live.issue_labels = ["需求", "状态:等你处理"]
+        world_live.label_events = EVENTS_481
+        state_live: dict[str, Any] = {
+            "origins": {
+                URL: {
+                    "project": "frontend/web-v1", "project_id": 10, "iid": 7,
+                    "repo": REPO, "initiator": "pengjh", "last_note_id": 300, "mode": "deliver",
+                }
+            }
+        }
+        inbox_live = make(world_live, state_live)
+        inbox_live.me = "pjhagent"
+        inbox_live.poll_origin(URL, state_live["origins"][URL])
+        self.assertEqual(len(world_live.prompts), 1)
+        self.assertIn("已撤回", world_live.prompts[0])
+        self.assertEqual(world_live.comments, [])
+        self.assertEqual(world_live.label_updates, [])
+        self.assertEqual(state_live.get("scheduler_sessions", {}), {})
+
+        # 3. 飞书撤回同步评论：无在线调度者时不新拉起会话，直接标记已处理
+        world_idle = FakeWorld(
+            [todo("mentioned", url=f"{URL}#note_303", todo_id=304)],
+            notes=[note(303, author="pengjh", body=retract_body)],
+            owners={},
+        )
+        world_idle.issue_labels = ["需求", "状态:等你处理"]
+        state_idle: dict[str, Any] = {}
+        inbox_idle = make(world_idle, state_idle)
+        inbox_idle.me = "pjhagent"
+        inbox_idle.handle_mention(world_idle.todos[0])
+        self.assertEqual(world_idle.launched, [])
+        self.assertEqual(world_idle.prompts, [])
+        self.assertEqual(world_idle.comments, [])
+        self.assertEqual(world_idle.label_updates, [])
+        self.assertIn(303, state_idle["forwarded"])
+        self.assertIn("todos/304/mark_as_done", world_idle.done)
 
 
 

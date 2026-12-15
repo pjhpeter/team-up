@@ -43,6 +43,7 @@ class World:
         self.raw_messages: dict[str, dict] = {}  # 原生消息接口保留引用关系，mget 可以不返回它
         self.message_senders: dict[str, dict] = {}  # message_id → mget 返回的 sender（不设则不返回）
         self.unreadable_messages: set[str] = set()
+        self.deleted_messages: set[str] = set()
         self.broken_images: set[str] = set()
         self.downloads: list[tuple] = []
         self.thread_of: dict[str, str] = {}  # 被机器人在话题里回复过的消息 → thread_id
@@ -50,10 +51,19 @@ class World:
         self.threads: dict[str, list] = {}  # thread_id → 话题消息（历史格式）
         self.unreadable_threads: set[str] = set()
         self.sent: list[dict] = []  # 机器人主动发的顶层消息（秘书）
+        self.hc_sends: list[tuple[str, str]] = []  # hc send 记录 (pane, text)
+        self.hc_send_fail = False
+        self.mget_calls: list[list[str]] = []
+        self.delete_note_failures = 0
         self.projects: dict[str, dict] = {"frontend/web-v1": {"path_with_namespace": "frontend/web-v1", "archived": False}}
         self.extra_issues: dict[tuple[str, int], dict] = {}
 
     def __call__(self, cmd, input=None, env=None, cwd=None, **_):
+        if cmd[:2] == ["hc", "send"]:
+            if self.hc_send_fail:
+                return subprocess.CompletedProcess(cmd, 1, "", "pane unavailable")
+            self.hc_sends.append((cmd[-2], cmd[-1]))
+            return ok({"sent": True})
         if cmd[0] == "lark-cli":
             return self.lark(cmd, input, cwd)
         if cmd[0] == "omp":
@@ -110,6 +120,23 @@ class World:
                             "author": {"name": "彭嘉辉"}}
                     issue["notes"].append(note)
                     return ok(note)
+                if len(tail_parts) == 3 and tail_parts[1] == "notes" and method == "DELETE":
+                    if self.delete_note_failures:
+                        self.delete_note_failures -= 1
+                        return subprocess.CompletedProcess(cmd, 1, "", "500 Internal Server Error")
+                    nid = int(tail_parts[2])
+                    before = len(issue["notes"])
+                    issue["notes"] = [n for n in issue["notes"] if n["id"] != nid]
+                    if len(issue["notes"]) == before:
+                        return subprocess.CompletedProcess(cmd, 1, "", "404 Not Found")
+                    return ok({})
+                if len(tail_parts) == 1 and method == "PUT":
+                    if fields.get("state_event") == "close":
+                        issue["state"] = "closed"
+                    if rm := fields.get("remove_labels"):
+                        rm_set = {x.strip() for x in rm.split(",") if x.strip()}
+                        issue["labels"] = [l for l in issue.get("labels", []) if l not in rm_set]
+                    return ok(self.issue_metadata(issue))
                 if tail.endswith("/notes"):
                     if iid in self.note_errors:
                         return subprocess.CompletedProcess(cmd, 1, "", self.note_errors[iid])
@@ -137,18 +164,29 @@ class World:
             mid = cmd[3].rsplit("/", 1)[-1]
             if mid in self.unreadable_messages:
                 return ok({"ok": False, "error": {"message": "access denied"}})
-            item = self.raw_messages.get(mid, {"message_id": mid})
+            item = dict(self.raw_messages.get(mid, {"message_id": mid}))
+            if mid in self.deleted_messages:
+                item["deleted"] = True
             return ok({"ok": True, "data": {"items": [item]}})
         if cmd[1:3] == ["im", "+messages-mget"]:
-            mid = cmd[cmd.index("--message-ids") + 1]
-            if mid in self.unreadable_messages:
+            raw_ids = cmd[cmd.index("--message-ids") + 1]
+            mids = [m for m in raw_ids.split(",") if m]
+            self.mget_calls.append(mids)
+            if any(m in self.unreadable_messages for m in mids):
                 return ok({"ok": False, "error": {"message": "access denied"}})
-            item = {"message_id": mid, "content": self.messages.get(mid, ""), "thread_id": self.thread_of.get(mid, "")}
-            if mid in self.message_senders:
-                item["sender"] = self.message_senders[mid]
-            return ok({"ok": True, "data": {"messages": [item]}})
+            items = []
+            for mid in mids:
+                item = {"message_id": mid, "content": self.messages.get(mid, ""), "thread_id": self.thread_of.get(mid, "")}
+                if mid in self.deleted_messages:
+                    item["deleted"] = True
+                if mid in self.message_senders:
+                    item["sender"] = self.message_senders[mid]
+                items.append(item)
+            return ok({"ok": True, "data": {"messages": items}})
         if cmd[1:3] == ["im", "+messages-resources-download"]:
             mid, key = cmd[cmd.index("--message-id") + 1], cmd[cmd.index("--file-key") + 1]
+            if mid in self.deleted_messages:
+                return ok({"ok": False, "error": {"code": 400, "message": 'HTTP 400: {"code":234003,"msg":"File not in msg."}'}})
             if key in self.broken_images:
                 return ok({"ok": False, "error": {"message": "resource gone"}})
             name = cmd[cmd.index('--output') + 1]
@@ -159,6 +197,8 @@ class World:
             return ok({"ok": True, "data": {"saved_path": str(out)}})
         if cmd[1:3] == ["im", "+messages-reply"]:
             to = cmd[cmd.index("--message-id") + 1]
+            if to in self.deleted_messages:
+                return ok({"ok": False, "error": {"code": 230011, "message": "The message was withdrawn."}})
             if self.reply_failures:
                 self.reply_failures -= 1
                 return ok({"ok": False, "error": {"message": "temporary failure"}})
@@ -1088,6 +1128,244 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("feishu-bridge.py", names)
         self.assertIn("io.py", names)
         self.assertIn("state_docs.py", names)
+
+    def test_recalled_during_intent_classification_aborts_before_download_and_gitlab(self) -> None:
+        url7 = self.b.issue_url("frontend/web-v1", 7)
+        self.b.secretary.state["msgs"]["om_prev"] = url7
+
+        def classify_then_recall(*_a, **_k):
+            self.w.deleted_messages.add("om_recalled")
+            return {"action": "relay", "issue": 7, "mode": "analyze", "reply": "",
+                    "reference": "linked", "evidence": "换位太敏感"}
+
+        self.b.secretary.classify_intent = classify_then_recall
+        self.b.handle(msg("om_recalled", "[Image: img_1]\n换位太敏感", reply_to="om_prev"))
+        self.assertEqual(self.w.downloads, [])
+        self.assertEqual(self.w.writes, [])
+        self.assertEqual(self.w.replies, [])
+        self.assertEqual(self.state["recent_deliveries"], {})
+
+    def test_recalled_mid_download_234003_aborts_instead_of_posting_broken_note(self) -> None:
+        real_run = self.b.run
+
+        def recall_on_download(cmd, **kwargs):
+            if cmd[:3] == ["lark-cli", "im", "+messages-resources-download"]:
+                self.w.deleted_messages.add("om_img_race")
+            return real_run(cmd, **kwargs)
+
+        self.b.run = recall_on_download
+        self.b.handle(msg("om_img_race", "#7 看看这张图 [Image: img_race]"))
+        self.assertEqual(self.w.writes, [])
+        self.assertEqual(self.w.replies, [])
+
+    def test_withdrawn_230011_on_receipt_reply_immediately_rolls_back_note(self) -> None:
+        real_run = self.b.run
+
+        def recall_after_post(cmd, **kwargs):
+            res = real_run(cmd, **kwargs)
+            if cmd[0] == "glab" and "-X" in cmd and cmd[cmd.index("-X") + 1] == "POST":
+                self.w.deleted_messages.add("om_race_reply")
+            return res
+
+        self.b.run = recall_after_post
+        self.b.handle(msg("om_race_reply", "#7 发错任务了"))
+        self.assertEqual([n for n in self.w.issues[7]["notes"] if "发错任务了" in n["body"]], [])
+        self.assertTrue(any(m == "DELETE" and "/notes/" in p for m, p, _, _ in self.w.writes))
+        self.assertEqual(self.state["recent_deliveries"], {})
+        self.assertTrue(any("已删除对应评论（调度者尚未收到）" in s["text"] for s in self.w.sent))
+
+    def test_post_send_recall_watch_deletes_note_before_inbox_and_prunes_after_window(self) -> None:
+        clock = [1_000_000.0]
+        self.b.now = lambda: clock[0]
+        self.b.handle(msg("om_fast", "#7 补充一点说明"))
+        self.assertEqual(len(self.w.issues[7]["notes"]), 2)
+        self.assertIn("om_fast", self.state["recent_deliveries"])
+
+        # 未撤回前轮询不删评
+        clock[0] += 5
+        self.assertEqual(self.b.poll_recalls(), [])
+        self.assertEqual(len(self.w.issues[7]["notes"]), 2)
+
+        # 10 秒后撤回：5 秒内检出并删评，通知用户调度者尚未收到
+        self.w.deleted_messages.add("om_fast")
+        clock[0] += 5
+        self.assertEqual(self.b.poll_recalls(), ["om_fast"])
+        self.assertEqual(len(self.w.issues[7]["notes"]), 1)
+        self.assertEqual(self.state["recent_deliveries"], {})
+        self.assertTrue(any("已删除对应评论（调度者尚未收到）" in s["text"] for s in self.w.sent))
+
+        # 超过观察窗（180s）自动清理，不再调用 mget
+        self.b.handle(msg("om_old_ok", "#7 正常不会撤回"))
+        self.w.mget_calls.clear()
+        clock[0] += FB.RECALL_WATCH_S + 1
+        self.assertEqual(self.b.poll_recalls(), [])
+        self.assertEqual(self.state["recent_deliveries"], {})
+        self.assertEqual(self.w.mget_calls, [])
+
+    def test_post_send_recall_after_inbox_forwarded_notifies_live_scheduler_or_posts_fallback(self) -> None:
+        clock = [1_000_000.0]
+        self.b.now = lambda: clock[0]
+        inbox_path = Path(self.tmp.name) / "state" / "gitlab-inbox.json"
+        inbox_path.parent.mkdir(parents=True, exist_ok=True)
+        local_cfg = Path(self.tmp.name) / "gitlab-inbox.local.json"
+        local_cfg.write_text(json.dumps({"projects": {"frontend/web-v1": "/repo/web-v1"}}), encoding="utf-8")
+
+        # 场景 A：已转发且调度者在线 → 删除原评并直发 hc send 撤回通知，不额外留 GitLab 评论
+        self.b.handle(msg("om_live", "#7 误发给在线调度"))
+        nid_live = self.w.issues[7]["notes"][-1]["id"]
+        inbox_path.write_text(json.dumps({"forwarded": [nid_live]}), encoding="utf-8")
+        self.b.secretary.owner = lambda repo, url, **_k: {"task": "frontend-web-v1-7", "pane": "w1:p9", "live_pane": "w1:p9"}
+        self.w.deleted_messages.add("om_live")
+        clock[0] += 6
+        self.b.poll_recalls()
+        self.assertFalse(any(n["id"] == nid_live for n in self.w.issues[7]["notes"]))
+        self.assertEqual(len(self.w.hc_sends), 1)
+        self.assertEqual(self.w.hc_sends[0][0], "w1:p9")
+        self.assertIn("撤回", self.w.hc_sends[0][1])
+        self.assertFalse(any(FB._RECALL_NOTE_TAG in n["body"] for n in self.w.issues[7]["notes"]))
+        self.assertTrue(any("已通知调度者忽略" in s["text"] for s in self.w.sent))
+
+        # 场景 B：已转发但调度者不在线 → 删原评并补发带撤回标记的兜底评论
+        self.b.handle(msg("om_offline", "#7 误发给离线调度"))
+        nid_off = self.w.issues[7]["notes"][-1]["id"]
+        inbox_path.write_text(json.dumps({"forwarded": [nid_live, nid_off]}), encoding="utf-8")
+        self.b.secretary.owner = lambda repo, url, **_k: {"task": "frontend-web-v1-7", "pane": None, "live_pane": None}
+        self.w.deleted_messages.add("om_offline")
+        clock[0] += 6
+        self.b.poll_recalls()
+        self.assertFalse(any(n["id"] == nid_off for n in self.w.issues[7]["notes"]))
+        retract_notes = [n for n in self.w.issues[7]["notes"] if FB._RECALL_NOTE_TAG in n["body"]]
+        self.assertEqual(len(retract_notes), 1)
+        self.assertIn(retract_notes[0]["id"], self.state["posted_notes"])
+
+    def test_post_send_recall_closes_newly_created_issue_and_notifies_when_launched(self) -> None:
+        clock = [1_000_000.0]
+        self.b.now = lambda: clock[0]
+        inbox_path = Path(self.tmp.name) / "state" / "gitlab-inbox.json"
+        inbox_path.parent.mkdir(parents=True, exist_ok=True)
+        local_cfg = Path(self.tmp.name) / "gitlab-inbox.local.json"
+        local_cfg.write_text(json.dumps({"projects": {"frontend/web-v1": "/repo/web-v1"}}), encoding="utf-8")
+
+        # 1. 建单后收件箱尚未拉起 → 关单、去标签、删 /go 评论、清秘书跟踪
+        self.b.secretary.classify_intent = lambda *_a, **_k: {
+            "action": "create", "mode": "deliver", "reply": "误建交付单", "issue": None, "evidence": "误建交付单",
+        }
+        self.b.handle(msg("om_new1", "帮我做个误建交付单"))
+        url8 = self.b.issue_url("frontend/web-v1", 8)
+        self.assertEqual(self.w.issues[8]["state"], "opened")
+        self.assertEqual(len(self.w.issues[8]["notes"]), 1)
+        self.w.deleted_messages.add("om_new1")
+        clock[0] += 6
+        self.b.poll_recalls()
+        self.assertEqual(self.w.issues[8]["state"], "closed")
+        self.assertEqual(self.w.issues[8]["notes"], [])
+        self.assertNotIn(url8, self.b.secretary.state["issues"])
+        self.assertNotIn(url8, self.b.secretary.state["followed"])
+        self.assertTrue(any("已自动关闭该误建任务（调度者尚未启动）" in s["text"] for s in self.w.sent))
+
+        # 2. 建单后收件箱已登记并启动 launch_pane → 关单并直接 hc send 通知停止
+        self.b.handle(msg("om_new2", "帮我做个已启动误建单"))
+        url9 = self.b.issue_url("frontend/web-v1", 9)
+        inbox_path.write_text(json.dumps({"origins": {url9: {"project": "frontend/web-v1", "iid": 9, "launch_pane": "w2:p3"}}}), encoding="utf-8")
+        self.b.secretary.owner = lambda repo, url, **_k: {}
+        self.w.deleted_messages.add("om_new2")
+        clock[0] += 6
+        self.b.poll_recalls()
+        self.assertEqual(self.w.issues[9]["state"], "closed")
+        self.assertEqual(self.w.hc_sends[-1][0], "w2:p3")
+        self.assertIn("已自动关闭", self.w.hc_sends[-1][1])
+        self.assertTrue(any("已自动关闭该误建任务并通知调度者停止" in s["text"] for s in self.w.sent))
+
+    def test_rollback_retries_on_transient_delete_error_without_duplicate_notice(self) -> None:
+        clock = [1_000_000.0]
+        self.b.now = lambda: clock[0]
+        self.b.handle(msg("om_retry_del", "#7 临时删评失败重试"))
+        self.w.deleted_messages.add("om_retry_del")
+        self.w.delete_note_failures = 4  # 耗尽单次 DELETE 的 3 次重试，验证下轮 poll_recalls 续试
+        clock[0] += 6
+        self.b.poll_recalls()
+        self.assertIn("om_retry_del", self.state["recent_deliveries"])
+        self.assertTrue(self.state["recent_deliveries"]["om_retry_del"]["recalled"])
+        self.assertEqual([s for s in self.w.sent if "撤回" in s["text"]], [])
+
+        self.w.mget_calls.clear()
+        clock[0] += 6
+        self.b.poll_recalls()
+        self.assertEqual(self.w.mget_calls, [])
+        self.assertNotIn("om_retry_del", self.state["recent_deliveries"])
+        self.assertEqual(len([s for s in self.w.sent if "已删除对应评论" in s["text"]]), 1)
+
+    def test_history_thread_context_pending_images_and_intents_skip_recalled_messages(self) -> None:
+        # 1. catch_up 补收跳过 deleted=True 历史消息
+        self.state["chats"]["oc_1"] = 999_000_000
+        self.w.history["oc_1"] = [{
+            "message_id": "om_hist_del", "chat_id": "oc_1", "content": "[Invalid rich text JSON]",
+            "deleted": True, "create_time": "999999000", "sender": {"id": ME, "sender_type": "user"},
+        }]
+        self.b.catch_up()
+        self.assertEqual(self.w.writes, [])
+        self.assertIn("om_hist_del", self.state["seen"])
+
+        # 2. thread_context 跳过已撤回的话题前文
+        self.w.threads["omt_1"] = [
+            {"message_id": "om_t_del", "chat_id": "oc_g", "content": "[Invalid rich text JSON]",
+             "deleted": True, "sender": {"id": ME, "sender_type": "user", "name": "彭嘉辉"}},
+            {"message_id": "om_t_ok", "chat_id": "oc_g", "content": "正常前文",
+             "deleted": False, "sender": {"id": ME, "sender_type": "user", "name": "彭嘉辉"}},
+        ]
+        ctx, _, _ = self.b.thread_context(msg("om_t_cur", "继续", chat="oc_g", chat_type="group", thread="omt_1"))
+        self.assertIn("正常前文", ctx)
+        self.assertNotIn("Invalid rich text", ctx)
+
+        # 3. 暂存图片撤回后，后续文本消息不再附带该图片
+        self.b.handle(msg("om_img_stash", "[Image: img_recalled_stash]"))
+        self.assertEqual(len(self.state["pending_images"]["oc_1"]), 1)
+        self.w.deleted_messages.add("om_img_stash")
+        self.b.handle(msg("om_after_img", "#7 只发文字不带已撤回图"))
+        self.assertEqual(self.w.downloads, [])
+        self.assertNotIn("没搬过来", self.w.issues[7]["notes"][-1]["body"])
+
+        # 4. 待澄清的上一条消息若已撤回，新消息不再合并旧原话
+        self.b.secretary.classify_intent = lambda *_a, **_k: {
+            "action": "clarify", "issue": None, "mode": "analyze", "reply": "请说明具体模块", "evidence": "",
+        }
+        self.b.handle(msg("om_clarify_old", "修一下那个问题"))
+        self.assertEqual(len(self.state["pending_intents"]), 1)
+        self.w.deleted_messages.add("om_clarify_old")
+        captured = []
+
+        def capture_classify(text, *_a, **_k):
+            captured.append(text)
+            return {"action": "answer", "issue": None, "mode": "analyze", "reply": "好的", "evidence": ""}
+
+        self.b.secretary.classify_intent = capture_classify
+        self.b.handle(msg("om_fresh_after_clarify", "今天天气不错"))
+        self.assertEqual(captured, ["今天天气不错"])
+        self.assertEqual(self.state["pending_intents"], {})
+
+    def test_batch_relay_partial_recall_rolls_back_first_target(self) -> None:
+        self.w.issues[8] = {"iid": 8, "title": "任务8", "state": "opened", "notes": []}
+        self.b.secretary.classify_intent = lambda *_a, **_k: {
+            "action": "batch",
+            "actions": [
+                {"action": "relay", "issue": 7, "mode": "analyze", "reply": "", "reference": "explicit", "evidence": "7", "text": "停一下"},
+                {"action": "relay", "issue": 8, "mode": "analyze", "reply": "", "reference": "explicit", "evidence": "8", "text": "停一下"},
+            ],
+        }
+        real_run = self.b.run
+
+        def recall_after_first_note(cmd, **kwargs):
+            res = real_run(cmd, **kwargs)
+            if cmd[0] == "glab" and "-X" in cmd and cmd[cmd.index("-X") + 1] == "POST" and "/issues/7/notes" in cmd[cmd.index("-X") + 2]:
+                self.w.deleted_messages.add("om_batch_recalled")
+            return res
+
+        self.b.run = recall_after_first_note
+        self.b.handle(msg("om_batch_recalled", "告诉 7 和 8 停一下"))
+        self.assertEqual(len(self.w.issues[7]["notes"]), 1)  # 原本只有 #70，刚发的那条已回滚删除
+        self.assertEqual(self.w.issues[8]["notes"], [])
+        self.assertEqual(self.state["pending_intents"], {})
+        self.assertTrue(any("已删除对应评论（调度者尚未收到）" in s["text"] for s in self.w.sent))
 
 
 if __name__ == "__main__":

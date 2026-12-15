@@ -27,6 +27,74 @@ _POLL_RETRY_KINDS = frozenset({"conn-reset", "eof"})
 ISSUE_PATH_RE = re.compile(r"^/(.+)/-/(?:issues|work_items)/([1-9]\d*)/?$")
 ISSUE_URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>()\[\]\"'，。；！？、]+?/-/(?:issues|work_items)/[1-9]\d*(?![0-9])")
 _NOT_FOUND_RE = re.compile(r"\bHTTP\s*404\b|\b404\s+(?:issue\s+|project\s+|merge request\s+)?not\s+found\b", re.I)
+_FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+_INLINE_CODE_RE = re.compile(r"(`+)(?!`)(?:(?!\1|\n\s*\n).)*?\1", re.S)
+_MD_LINK_RE = re.compile(r"\[([^\]]*)\]\((?:[^()\s]+|\([^()\s]*\))+(?:\s+\"[^\"]*\")?\)")
+_URL_RE = re.compile(r"https?://[^\s<>()]+", re.I)
+# ASCII 边界避免 Python \w 吞掉紧邻中文字符（如「请@alice看下」），同时排除邮箱、SSH、路径及 @scope/pkg。
+_NOTE_MENTION_RE = re.compile(
+    r"(?<![A-Za-z0-9_./:\\-])@([A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?)(?![A-Za-z0-9_/-]|\.[A-Za-z0-9])"
+)
+_VERSION_OR_SCALE_RE = re.compile(r"^(?:\d+(?:\.\d+)+|\d+x)$", re.I)
+_NON_USER_MENTIONS = frozenset({
+    "media", "import", "keyframes", "supports", "layer", "apply", "tailwind", "font-face",
+    "charset", "page", "property", "container", "scope", "namespace", "starting-style",
+    "custom-variant", "theme", "utility", "plugin", "reference",
+    "click", "dblclick", "change", "input", "submit", "keyup", "keydown", "keypress",
+    "mousedown", "mouseup", "mousemove", "mouseenter", "mouseleave", "mouseover", "mouseout",
+    "focus", "blur", "scroll", "wheel", "drag", "dragstart", "dragover", "dragenter",
+    "dragleave", "dragend", "drop", "paste", "copy", "cut", "load", "error", "resize",
+    "touchstart", "touchmove", "touchend", "contextmenu", "pointerdown", "pointermove", "pointerup",
+    "ts-ignore", "ts-expect-error", "ts-nocheck", "ts-check", "param", "params", "return",
+    "returns", "typedef", "deprecated", "override", "staticmethod", "classmethod", "dataclass",
+    "abstractmethod", "injectable", "autowired", "nullable", "nonnull", "throws", "inheritdoc",
+})
+
+
+def _strip_non_body_markdown(body: str) -> str:
+    kept: list[str] = []
+    fence: tuple[str, int] | None = None
+    for line in str(body or "").splitlines():
+        if fence is not None:
+            ch, width = fence
+            s = line.lstrip()
+            if s.startswith(ch * width) and not s.strip(ch).strip():
+                fence = None
+            continue
+        if line.lstrip().startswith(">"):
+            continue
+        if m := _FENCE_OPEN_RE.match(line):
+            tok = m.group(1)
+            fence = (tok[0], len(tok))
+            continue
+        kept.append(line)
+    text = _HTML_COMMENT_RE.sub(" ", "\n".join(kept))
+    text = _INLINE_CODE_RE.sub(" ", text)
+    text = _MD_LINK_RE.sub(r"\1", text)
+    return _URL_RE.sub(" ", text)
+
+
+def extract_note_mentions(body: str) -> list[str]:
+    """提取评论正文中的有效 GitLab @提及（忽略引用块、代码块、URL 与常见技术指令词）。"""
+    clean = _strip_non_body_markdown(body)
+    found: list[str] = []
+    for m in _NOTE_MENTION_RE.finditer(clean):
+        user = m.group(1).lower()
+        if user in _NON_USER_MENTIONS or _VERSION_OR_SCALE_RE.match(user):
+            continue
+        if user not in found:
+            found.append(user)
+    return found
+
+
+def is_addressed_to_others(body: str, agent_username: str) -> bool:
+    """正文明确 @他人 且未 @本机 Agent 时返回 True（未知 Agent 名时保守放行）。"""
+    me = str(agent_username or "").strip().lower()
+    if not me:
+        return False
+    mentions = extract_note_mentions(body)
+    return bool(mentions) and me not in mentions
 
 
 def is_gitlab_not_found_error(error: Any) -> bool:

@@ -11,7 +11,7 @@ from urllib.parse import quote
 if (_SD := str(Path(__file__).resolve().parent)) not in sys.path:
     sys.path.insert(0, _SD)
 
-import jev_gates as JG, role_config as RC
+import gitlab_projects as GP, jev_gates as JG, role_config as RC
 from hwf_core.html_page import esc, render_page, table as html_table, tag
 from hwf_core.io import (
     append_jsonl, atomic_write_json, fmt_local, iso_local, parse_iso_ts,
@@ -238,7 +238,13 @@ def _collect_gitlab_issues(host, projs, allowed, by_p, since, now, run):
     def get(q):
         r = _run(run, [gl, "api", "--hostname", host, "-X", "GET", q], 20)
         return _try(lambda: json.loads(r.stdout)) if r and r.returncode == 0 else None
-    out = []
+    out, me_cache = [], None
+    def agent_me():
+        nonlocal me_cache
+        if me_cache is None:
+            u = get("user")
+            me_cache = str(u.get("username") or "").strip() if _isd(u) else ""
+        return me_cache
     for proj in projs:
         pid = quote(proj, safe="")
         for iid in sorted(by_p.get(proj) or ())[-12:]:
@@ -268,6 +274,9 @@ def _collect_gitlab_issues(host, projs, allowed, by_p, since, now, run):
             for ts, _, n in sorted(notes, key=lambda x: (x[0], x[1])):
                 inw = ts >= since
                 if str((n.get("author") or {}).get("username") or "") in allowed:
+                    bd = _s(n.get("body"))
+                    if "@" in bd and GP.is_addressed_to_others(bd, agent_me()):
+                        continue
                     un += inw
                     if pt is None:
                         pt, pn = ts, n.get("id")

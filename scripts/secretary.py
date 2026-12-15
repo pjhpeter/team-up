@@ -913,8 +913,15 @@ class Secretary:
 
     def _uspk(self, iss):
         ns = self.bridge.api(_ip(iss["project"], iss["iid"], "/notes?sort=desc&order_by=created_at&per_page=10"))
-        return next(((n.get("author") or {}).get("username") != self.bridge.agent for n in ns
-                     if not n.get("system") and not RECEIPT.match(_s(n.get("body")))), False)
+        gp, ag = _mod("_GP"), self.bridge.agent
+        for n in ns:
+            if n.get("system") or RECEIPT.match(bd := _s(n.get("body"))):
+                continue
+            au = (n.get("author") or {}).get("username")
+            if au != ag and gp.is_addressed_to_others(bd, ag):
+                continue
+            return au != ag
+        return False
 
     def _ship_nr(self, iss, info):
         b, ad = self.bridge, 0.0

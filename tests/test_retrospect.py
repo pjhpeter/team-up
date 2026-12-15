@@ -706,6 +706,43 @@ class RetrospectTests(unittest.TestCase):
         self.assertIn("守底线：", md)
         self.assertIn("可松绑：", md)
 
+    def test_collect_gitlab_issues_ignores_user_note_addressed_to_others(self) -> None:
+        since_ts = ts_of(2026, 11, 24, 12, 0)
+        now_ts = ts_of(2026, 11, 27, 12, 0)
+        notes = [
+            {
+                "id": 602, "system": False, "created_at": "2026-11-27T10:30:00+08:00",
+                "author": {"username": "pengjh"}, "body": "@alice 复现不了",
+            },
+            {
+                "id": 601, "system": False, "created_at": "2026-11-27T10:00:00+08:00",
+                "author": {"username": "pjhagent"}, "body": "建议先找提出人核实",
+            },
+        ]
+
+        def fake_run(cmd, **kwargs):
+            path = cmd[-1]
+            if path == "user":
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"username": "pjhagent"}), stderr="")
+            if path.endswith("/issues/690"):
+                return subprocess.CompletedProcess(
+                    cmd, 0,
+                    stdout=json.dumps({
+                        "iid": 690, "title": "Safari 拖拽", "state": "opened",
+                        "labels": [], "web_url": "https://git.example/frontend/web-v1/-/issues/690",
+                    }),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(notes), stderr="")
+
+        rows = retro_mod._collect_gitlab_issues(
+            "git.example", {"frontend/web-v1": str(self.repo_dir)}, {"pengjh"},
+            {"frontend/web-v1": {690}}, since_ts, now_ts, fake_run,
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["user_notes_in_window"], 0)
+        self.assertIsNone(rows[0]["unanswered_user_note_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

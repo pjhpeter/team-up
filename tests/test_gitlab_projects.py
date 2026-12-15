@@ -421,6 +421,44 @@ class GitLabProjectsTest(unittest.TestCase):
         ):
             self.assertIsNone(GP.infer_delivery_stage_from_text(skip), skip)
 
+    def test_extract_note_mentions_and_addressed_to_others(self) -> None:
+        # 明确 @他人（且未 @Agent）的各类写法
+        for body, expected_mentions in (
+            ("@alice 复现不了", ["alice"]),
+            ("@alice @bob 你们确认下", ["alice", "bob"]),
+            ("请@alice看下上面的 3 个细节", ["alice"]),
+            ("复现不了 @alice", ["alice"]),
+            ("cc @san.zhang.", ["san.zhang"]),
+            ("@all 大家同步下排期", ["all"]),
+            ("> @pjhagent 建议向提出人核实\n\n@alice 复现不了", ["alice"]),
+            ("@alice 检查下 @click 事件", ["alice"]),
+        ):
+            self.assertEqual(GP.extract_note_mentions(body), expected_mentions, body)
+            self.assertTrue(GP.is_addressed_to_others(body, "pjhagent"), body)
+
+        # 未 @任何人、同时 @Agent、或仅含引用/代码/URL/路径/邮箱/技术词时均不得误判
+        for body in (
+            "复现不了",
+            "/go",
+            "@pjhagent 看下",
+            "@PJHAGENT 看看",
+            "@alice @pjhagent 你们一起看下",
+            "@pjhagent 刚才问了 @alice，按方案 A 做\n\n_（来自飞书秘书）_",
+            "> @pengjh 请确认下面 3 点\n\n同意",
+            "代码里的 `@click` 和 `@alice` 要保留",
+            "```ts\n@Injectable()\n// @alice\nclass A {}\n```\n按这个改吧",
+            "把 @vue/core 和 @types/node 升一下，路径是 @/components/Canvas.vue",
+            "邮箱 test@example.com，仓库 git@git.example.com:frontend/web-v1.git",
+            "参考 https://medium.com/@someone/post 和 [文档](https://example.com/@foo)",
+            "排查下 @click、@media 和 @ts-ignore，还有 icon@2x.png 与 vue@3.4.0",
+            r"字面量 \@alice 不是提及",
+            "<!-- @alice -->\n继续按原方案做",
+        ):
+            self.assertFalse(GP.is_addressed_to_others(body, "pjhagent"), body)
+
+        # 未知 Agent 用户名时保守放行
+        self.assertFalse(GP.is_addressed_to_others("@alice 复现不了", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

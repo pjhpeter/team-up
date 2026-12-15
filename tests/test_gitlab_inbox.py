@@ -5438,6 +5438,138 @@ class ClosedFollowedSchedulerTests(unittest.TestCase):
         self.assertEqual(state_boot["followed"][u686]["closed_notified"], old_closed)
 
 
+class AddressedToOthersSkipTests(unittest.TestCase):
+    """用户评论明确 @他人 且未 @机器人 时，收件箱全链路跳过，不转调度、不发回执、不误摘等待标签。"""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="hwf-mention-others-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        patcher = patch.object(INBOX, "STATE_PATH", self.tmp / "state.json")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_user_note_addressed_to_others_is_skipped_across_followed_origin_and_mention(self) -> None:
+        # 1. 跟进单（#690 场景）：用户 @alice 未 @pjhagent -> 不转调度、不发回执、不改等待标签、记入 forwarded；
+        #    同单随后不带 @ 的正常回复照常转发。
+        u690 = "https://git.example/frontend/web-v1/-/issues/690"
+        world_f = FakeWorld(
+            [],
+            notes=[
+                note(38621, author="pengjh", body="@alice 复现不了"),
+                note(38617, author="pjhagent", body="建议先向提出人核实 3 个细节"),
+            ],
+            owners={u690: ("frontend-web-v1-690", "w1:p1")},
+        )
+        world_f.issue_labels = ["需求", "状态:等你处理"]
+        world_f.label_events = EVENTS_481
+        state_f: dict[str, Any] = {"follow_since": SINCE, "followed": {u690: {"project": "frontend/web-v1", "iid": 690}}}
+        inbox_f = make(world_f, state_f)
+        inbox_f.me = "pjhagent"
+        issue_690 = {
+            "project_id": 10, "iid": 690, "web_url": u690, "state": "opened",
+            "labels": ["需求", "状态:等你处理"], "updated_at": "2099-01-01T00:00:00Z", "user_notes_count": 2,
+        }
+        self.assertTrue(inbox_f.poll_followed_issue(u690, REPO, issue_690, SINCE, project="frontend/web-v1"))
+        self.assertEqual(world_f.prompts, [])
+        self.assertEqual(world_f.comments, [])
+        self.assertEqual(world_f.label_updates, [])
+        self.assertIn(38621, state_f["forwarded"])
+
+        world_f.notes.insert(0, note(38630, author="pengjh", body="同事说 Safari 18 必现，再查下"))
+        self.assertTrue(inbox_f.poll_followed_issue(
+            u690, REPO, {**issue_690, "updated_at": "2099-01-01T00:05:00Z", "user_notes_count": 3},
+            SINCE, project="frontend/web-v1",
+        ))
+        self.assertEqual(len(world_f.prompts), 1)
+        self.assertIn("Safari 18 必现", world_f.prompts[0])
+        self.assertEqual(len(world_f.comments), 1)
+
+        # 2. 发起单（origin）：@别人 跳过且不误摘「状态:等你处理」；同时 @机器人 或仅引用块里带 @pengjh 照常转发。
+        world_o = FakeWorld(
+            [],
+            notes=[
+                note(11, author="pengjh", body="@alice 后端这个字段什么时候上"),
+                note(12, author="pengjh", body="@alice @pjhagent 你们一起确认下"),
+                note(13, author="pengjh", body="> @pengjh 请确认下面 3 点\n\n同意方案 A"),
+            ],
+            owners={URL: ("frontend-web-v1-7", "w1:p1")},
+        )
+        world_o.issue_labels = ["需求", "状态:等你处理"]
+        world_o.label_events = EVENTS_481
+        state_o: dict[str, Any] = {
+            "origins": {
+                URL: {
+                    "project": "frontend/web-v1", "project_id": 10, "iid": 7,
+                    "repo": REPO, "initiator": "pengjh", "last_note_id": 10, "mode": "deliver",
+                }
+            }
+        }
+        inbox_o = make(world_o, state_o)
+        inbox_o.me = "pjhagent"
+        inbox_o.poll_origin(URL, state_o["origins"][URL])
+        self.assertEqual(len(world_o.prompts), 2)
+        self.assertNotIn("后端这个字段什么时候上", "\n".join(world_o.prompts))
+        self.assertIn("你们一起确认下", world_o.prompts[0])
+        self.assertIn("同意方案 A", world_o.prompts[1])
+        self.assertEqual(state_o["origins"][URL]["last_note_id"], 13)
+        self.assertIn(11, state_o["forwarded"])
+
+        # 2b. 仅包含 @别人 的 origin 单不误摘「状态:等你处理」
+        world_o2 = FakeWorld(
+            [],
+            notes=[note(14, author="pengjh", body="@alice 确认下接口字段")],
+            owners={URL: ("frontend-web-v1-7", "w1:p1")},
+        )
+        world_o2.issue_labels = ["需求", "状态:等你处理"]
+        world_o2.label_events = EVENTS_481
+        state_o2: dict[str, Any] = {
+            "origins": {
+                URL: {
+                    "project": "frontend/web-v1", "project_id": 10, "iid": 7,
+                    "repo": REPO, "initiator": "pengjh", "last_note_id": 13, "mode": "deliver",
+                }
+            }
+        }
+        inbox_o2 = make(world_o2, state_o2)
+        inbox_o2.me = "pjhagent"
+        inbox_o2.poll_origin(URL, state_o2["origins"][URL])
+        self.assertEqual(world_o2.prompts, [])
+        self.assertEqual(world_o2.comments, [])
+        self.assertEqual(world_o2.label_updates, [])
+        self.assertEqual(state_o2["origins"][URL]["last_note_id"], 14)
+
+        # 3. handle_mention（如 @all 或评论编辑后仅剩 @他人）：跳过不转、不发回执、不删打开单的 watched_issues。
+        world_m = FakeWorld(
+            [todo("mentioned", url=f"{URL}#note_20", todo_id=200)],
+            notes=[note(20, author="pengjh", body="@all 大家同步下本周排期")],
+            owners={URL: ("frontend-web-v1-7", "w1:p1")},
+        )
+        state_m: dict[str, Any] = {
+            "watched_issues": {URL: {"url": URL, "project": "frontend/web-v1", "iid": 7, "status": "active"}},
+        }
+        inbox_m = make(world_m, state_m)
+        inbox_m.me = "pjhagent"
+        inbox_m.handle_mention(world_m.todos[0])
+        self.assertEqual(world_m.prompts, [])
+        self.assertEqual(world_m.comments, [])
+        self.assertIn(20, state_m["forwarded"])
+        self.assertIn(URL, state_m["watched_issues"])
+        self.assertIn("todos/200/mark_as_done", world_m.done)
+
+        # 4. 正文 @all（未 @机器人）不启动新会话，直接标 todo 已读。
+        world_b = FakeWorld(
+            [todo("mentioned", url=URL, todo_id=201, description="@all 全体研发周会纪要")],
+            owners={},
+        )
+        cfg_dyn = {**CONFIG, "dynamic_projects": True}
+        inbox_b = INBOX.Inbox(cfg_dyn, {}, run=world_b)
+        inbox_b.me = "pjhagent"
+        inbox_b.handle_mention(world_b.todos[0])
+        self.assertEqual(world_b.launched, [])
+        self.assertIn("todos/201/mark_as_done", world_b.done)
+
+
+
 
 
 

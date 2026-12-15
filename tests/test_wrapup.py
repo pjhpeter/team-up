@@ -774,6 +774,32 @@ class WrapupTest(Case):
         )
         self.assertEqual(WR.resolve_task_id(self.repo, "637", issue_637), "637")
 
+    def test_unanswered_user_note_ignores_notes_addressed_to_others(self) -> None:
+        # Agent 回复后，用户仅 @别人 的评论不应阻挡收尾；若更早仍有真正未答问题则照常拦下。
+        self.glab.issue_notes = [
+            {"id": 95, "author": {"username": "pengjh"}, "system": False, "body": "@alice 复现不了"},
+            {"id": 90, "author": {"username": "pjhagent"}, "system": False, "body": "建议找提出人核实\n<!-- hwf-kind:answer -->"},
+        ]
+        self.assertIsNone(WR.unanswered_user_note(WR.parse_issue(ISSUE)))
+
+        self.glab.issue_notes = [
+            {"id": 96, "author": {"username": "pengjh"}, "system": False, "body": "@alice 复现不了"},
+            {"id": 92, "author": {"username": "pengjh"}, "system": False, "body": "还有个兼容问题顺便看下"},
+            {"id": 90, "author": {"username": "pjhagent"}, "system": False, "body": "建议找提出人核实\n<!-- hwf-kind:answer -->"},
+        ]
+        found = WR.unanswered_user_note(WR.parse_issue(ISSUE))
+        self.assertIsNotNone(found)
+        self.assertEqual(found["id"], 92)
+
+        # 同时 @Agent 与他人仍算有效留言
+        self.glab.issue_notes = [
+            {"id": 97, "author": {"username": "pengjh"}, "system": False, "body": "@alice @pjhagent 一起看下"},
+            {"id": 90, "author": {"username": "pjhagent"}, "system": False, "body": "建议找提出人核实\n<!-- hwf-kind:answer -->"},
+        ]
+        found2 = WR.unanswered_user_note(WR.parse_issue(ISSUE))
+        self.assertIsNotNone(found2)
+        self.assertEqual(found2["id"], 97)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -450,6 +450,9 @@ def _start_origin(b, todo, *, body_mention: bool) -> None:
     st, iss, url = b.state, todo["target"], _canon(todo["target_url"])
     if url in st["origins"] or iss.get("state") != "opened":
         return _done(b, todo)
+    if body_mention and b.is_addressed_to_others(_s(iss, "description")):
+        log(f"skip body mention addressed to others: {url}")
+        return _done(b, todo)
     if not body_mention and not b.dynamic_projects and b.label not in iss.get("labels", []):
         return
     if not (repo := b.ensure_repo(proj := todo["project"]["path_with_namespace"])):
@@ -581,6 +584,7 @@ class Inbox:
         return {str(p) for p, at in (read_json_dict(Path(cp)) if cp else {}).items() if _num(at) and now - float(at) < ttl}
     comment = lambda self, w, b: self.api(f"{_ep(w)}/notes", "POST", payload={"body": b})
     is_command = lambda self, b, cmds: len(w := self.words(b)) == 1 and w[0].lower() in cmds
+    is_addressed_to_others = lambda self, body: GP.is_addressed_to_others(body, self.me)
     is_from_feishu = staticmethod(lambda b: (lns := b.rstrip().rsplit("\n", 1))[-1].strip() in _C["feishu"])
     ensure_type_label = lambda self, u, o, lbs: (
         o.get("mode", DELIVER) != CHAT
@@ -980,6 +984,10 @@ class Inbox:
             nb, is_st = _s(note, "body"), self.is_command(_s(note, "body"), st_c)
             if closed and url not in st["origins"] and not is_st:
                 skip = True
+            elif self.is_addressed_to_others(nb):
+                log(f"skip mention addressed to others: {url}#note_{nid}")
+                self.remember(nid)
+                save_state(st)
             elif not (repo := self.ensure_repo(proj)):
                 return log(f"skip mention {url}#note_{nid}: no repo")
             elif not self.handle_note(url, repo, note, {**iss, "project": iss.get("project", proj)}):
@@ -1220,6 +1228,10 @@ class Inbox:
             (issue.get("state") == "closed" and url not in st["origins"],
              lambda n: self.is_command(_s(n, "body"), frozenset({"/status"}))),
             (MEMO_LABEL in (issue.get("labels") or ()), self._should_trigger_memo_note),
+            (True, lambda n: (
+                not self.is_addressed_to_others(_s(n, "body"))
+                or _log_ret(f"skip note addressed to others: {url}#note_{n['id']}", False)
+            )),
         ):
             if cond and fresh:
                 kept = [n for n in fresh if pred(n) or (self.remember(n["id"]) and False)]
@@ -1321,10 +1333,14 @@ class Inbox:
         for n in sorted((x for x in notes if x["id"] > orig["last_note_id"]), key=lambda x: x["id"]):
             if (not n.get("system") and n["author"]["username"] in self.allowed
                     and not self._fwd_idx.contains(st["forwarded"], n["id"])):
-                orig["note_retry"] = True
-                if not self.handle_note(url, orig["repo"], n, orig, recent_notes=notes):
-                    return
-                self.remember(n["id"])
+                if self.is_addressed_to_others(_s(n, "body")):
+                    log(f"skip note addressed to others: {url}#note_{n['id']}")
+                    self.remember(n["id"])
+                else:
+                    orig["note_retry"] = True
+                    if not self.handle_note(url, orig["repo"], n, orig, recent_notes=notes):
+                        return
+                    self.remember(n["id"])
             orig["last_note_id"] = n["id"]
             save_state(st)
         orig["note_stamp"] = stamp

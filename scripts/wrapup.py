@@ -143,6 +143,8 @@ def latest_note_watermark(issue, *, exclude_note_ids=(), extra_cmds=(), max_page
             if au == me:
                 aid, ufid = max(aid, nid if _is_sub(bd) else 0), max(ufid, nid if _is_sub(bd, False) else 0)
             elif nid not in excl:
+                if _GP.is_addressed_to_others(bd, me):
+                    continue
                 ps = bd.rstrip().rsplit("\n", 1)
                 core = ps[0] if len(ps) == 2 and ps[-1].strip() in ("_（来自飞书）_", "_（来自飞书秘书）_") else bd
                 ws = [w for w in core.split() if w.lower() != f"@{me}".lower()]

@@ -2462,6 +2462,19 @@ class SecretaryTest(unittest.TestCase):
         self.state["secretary"]["issues"][url_sub].pop("stall_alerted_activity", None)
         self.assertEqual(self.sec.check_idle_stalls(force=True), [])
 
+    def test_waiting_label_ignores_user_note_addressed_to_others(self) -> None:
+        self.w.issues[7]["labels"] = ["状态:等你处理"]
+        self.w.agent_note(7, "要你在 A、B 里选一个")
+        self.w.gitlab_comment(7, "@alice 你看选 A 还是 B？")
+        line = "\n".join(self.sec.overview())
+        self.assertIn("⚠️ 等你处理", line)
+        self.assertNotIn("你已回复", line)
+
+        self.w.gitlab_comment(7, "选 A")
+        line2 = "\n".join(self.sec.overview())
+        self.assertIn("你已回复，等调度者接着处理", line2)
+        self.assertNotIn("⚠️", line2)
+
 
 if __name__ == "__main__":
     unittest.main()

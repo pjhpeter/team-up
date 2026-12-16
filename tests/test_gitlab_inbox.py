@@ -4984,6 +4984,136 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         self.assertNotIn(u_memo, watched)
         self.assertNotIn(u_subtask, watched)
 
+    def test_poll_user_items_skips_ignored_actor_and_bot_mentions_but_keeps_assignments(self) -> None:
+        """本人待办轮询跳过 ignored_actors 与原生 bot 的纯提及（并清理已落盘的同源 standby），但保留其指派与真人提及。"""
+        u_ign_mention = "https://git.example/frontend/design-spec/-/issues/8"
+        u_ign_direct = "https://git.example/frontend/design-spec/-/issues/9"
+        u_bot_mention = "https://git.example/frontend/design-spec/-/issues/10"
+        u_ign_assign = "https://git.example/frontend/web-v1/-/issues/708"
+        u_bot_assign = "https://git.example/frontend/web-v1/-/issues/709"
+        u_human_mention = "https://git.example/frontend/web-v1/-/issues/710"
+        u_stale_standby = "https://git.example/frontend/design-spec/-/issues/7"
+        u_active_mention = "https://git.example/frontend/design-spec/-/issues/6"
+        u_existing_assign = "https://git.example/frontend/web-v1/-/issues/700"
+        user_todos = [
+            {
+                "id": 6433,
+                "action_name": "mentioned",
+                "target_url": "https://git.example/frontend/design-spec/-/work_items/8",
+                "project": {"id": 204, "path_with_namespace": "frontend/design-spec"},
+                "author": {"username": "service-bot", "bot": False},
+                "body": "[设计例外] 正文复制了 @owner",
+                "target": {"iid": 8, "project_id": 204, "state": "opened", "title": "[设计例外] 自动登记", "web_url": u_ign_mention},
+            },
+            {
+                "id": 6434,
+                "action_name": "directly_addressed",
+                "target_url": f"{u_ign_direct}#note_1",
+                "project": {"id": 204, "path_with_namespace": "frontend/design-spec"},
+                "author": {"username": "SERVICE-BOT", "bot": False},
+                "body": "@owner 自动抄送",
+                "target": {"iid": 9, "project_id": 204, "state": "opened", "title": "服务机器人直接提及", "web_url": u_ign_direct},
+            },
+            {
+                "id": 6435,
+                "action_name": "mentioned",
+                "target_url": f"{u_bot_mention}#note_2",
+                "project": {"id": 204, "path_with_namespace": "frontend/design-spec"},
+                "author": {"username": "project_204_bot", "bot": True},
+                "body": "CI 汇报顺带提及 @owner",
+                "target": {"iid": 10, "project_id": 204, "state": "opened", "title": "原生 bot 提及", "web_url": u_bot_mention},
+            },
+            {
+                "id": 6436,
+                "action_name": "assigned",
+                "target_url": u_ign_assign,
+                "project": {"id": 10, "path_with_namespace": "frontend/web-v1"},
+                "author": {"username": "service-bot", "bot": False},
+                "body": "新需求转单指派",
+                "target": {"iid": 708, "project_id": 10, "state": "opened", "title": "服务机器人正式指派", "web_url": u_ign_assign},
+            },
+            {
+                "id": 6437,
+                "action_name": "assigned",
+                "target_url": u_bot_assign,
+                "project": {"id": 10, "path_with_namespace": "frontend/web-v1"},
+                "author": {"username": "project_10_bot", "bot": True},
+                "body": "原生 bot 正式指派",
+                "target": {"iid": 709, "project_id": 10, "state": "opened", "title": "原生 bot 指派", "web_url": u_bot_assign},
+            },
+            {
+                "id": 6438,
+                "action_name": "mentioned",
+                "target_url": f"{u_human_mention}#note_3",
+                "project": {"id": 10, "path_with_namespace": "frontend/web-v1"},
+                "author": {"username": "colleague", "bot": False},
+                "body": "@owner 帮忙看下这个单",
+                "target": {"iid": 710, "project_id": 10, "state": "opened", "title": "真人同事提及", "web_url": u_human_mention},
+            },
+        ]
+
+        def fake_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["glab", "api"]:
+                path = cmd[-1]
+                env = kw.get("env") or {}
+                if env.get("GITLAB_TOKEN") == "tok-user" and path.startswith("todos?"):
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(user_todos), "")
+                if env.get("GITLAB_TOKEN") == "tok-user" and path.startswith("issues?scope=all&state=opened&assignee_username="):
+                    return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            return subprocess.CompletedProcess(cmd, 0, "[]", "")
+
+        cfg = {
+            "host": "git.example",
+            "allowed_users": ["owner"],
+            "ignored_actors": ["Service-Bot"],
+            "label": "herdr-auto",
+            "projects": {
+                "frontend/web-v1": str(self.tmp / "web-v1"),
+                "frontend/design-spec": str(self.tmp / "design-spec"),
+            },
+            "dynamic_projects": False,
+            "code_root": str(self.tmp),
+            "local_config_path": str(self.tmp / "local_ign_user_todo.json"),
+            "user_token": "tok-user",
+        }
+        state: dict[str, Any] = {
+            "user_todo_watermark": 6432,
+            "user_assigned_since": "2026-12-16T03:00:00Z",
+            "user_assigned_checked_at": 1990.0,
+            "watched_issues": {
+                u_stale_standby: {
+                    "url": u_stale_standby, "project": "frontend/design-spec", "iid": 7,
+                    "title": "历史遗留误登记", "kind": "mentioned_user", "actor": "service-bot",
+                    "event_key": "user-todo:6400", "status": "standby",
+                },
+                u_active_mention: {
+                    "url": u_active_mention, "project": "frontend/design-spec", "iid": 6,
+                    "title": "已转正跟进的单", "kind": "mentioned_user", "actor": "service-bot",
+                    "event_key": "user-todo:6399", "status": "active",
+                },
+                u_existing_assign: {
+                    "url": u_existing_assign, "project": "frontend/web-v1", "iid": 700,
+                    "title": "已登记的指派单", "kind": "assigned_user", "actor": "service-bot",
+                    "event_key": "user-todo:6398", "status": "standby",
+                },
+            },
+        }
+        inbox = INBOX.Inbox(cfg, state, run=fake_run, jev=None)
+        inbox.me = "agent"
+        inbox.now = lambda: 2000.0  # type: ignore[method-assign]
+        inbox.poll_user_items()
+
+        watched = state["watched_issues"]
+        self.assertEqual(state["user_todo_watermark"], 6438)
+        self.assertEqual(set(watched), {u_ign_assign, u_bot_assign, u_human_mention, u_active_mention, u_existing_assign})
+        self.assertEqual(watched[u_ign_assign]["kind"], "assigned_user")
+        self.assertEqual(watched[u_bot_assign]["kind"], "assigned_user")
+        self.assertEqual(watched[u_human_mention]["kind"], "mentioned_user")
+        self.assertNotIn(u_ign_mention, watched)
+        self.assertNotIn(u_ign_direct, watched)
+        self.assertNotIn(u_bot_mention, watched)
+        self.assertNotIn(u_stale_standby, watched)
+
     def test_subtask_boot_failure_auto_relaunch_once_then_circuit_break_and_clear(self) -> None:
         """回归 #671/#676：子单派单后若首轮撞风控/未建档停摆，自动清理空窗格重试 1 次；再失败则熔断唤醒父单，外部建档后自动清零。"""
         parent_url = "https://git.example/frontend/web-v1/-/issues/671"

@@ -1507,18 +1507,27 @@ class Inbox:
                 raise
             log(f"user todos: {exc}")
         skip_u = {_canon(u) for b in ("origins", "followed") for u in st[b]}
+        for u in [k for k, v in st["watched_issues"].items()
+                  if _isd(v) and v.get("status") == "standby" and v.get("kind") == "mentioned_user"
+                  and _canon(k) not in skip_u and self.is_ignored_actor({"username": v.get("actor")})]:
+            st["watched_issues"].pop(u, None)
+            chg = True
         if wm is None:
             st["user_todo_watermark"], chg = max(sids, default=0), True
         else:
             mx = int(wm)
             for it in sorted((t for t in todos if int(t["id"]) > wm), key=lambda t: int(t["id"])):
                 mx, act, tgt = max(mx, tid := int(it["id"])), it.get("action_name", ""), _d(it.get("target"))
+                au = _d(it.get("author"))
                 u = _canon(_s(tgt, "web_url") or _s(it, "target_url"))
                 pj = _d(it.get("project")).get("path_with_namespace") or _proj_of(u)
-                if act in ("assigned", "mentioned", "directly_addressed") and tgt.get("state", "opened") in ("", "opened"):
+                # 忽略自动化账号/原生 bot 的纯提及待办（如被动登记单原样复制正文带出 @本人），但保留其指派给本人的正式登记单。
+                if (act in ("assigned", "mentioned", "directly_addressed")
+                        and (act == "assigned" or not self.is_ignored_actor(au))
+                        and tgt.get("state", "opened") in ("", "opened")):
                     chg = _watch_standby(
                         self, skip_u, tgt, u, pj, "assigned_user" if act == "assigned" else "mentioned_user",
-                        _s(_d(it.get("author")), "username").strip(), f"user-todo:{tid}",
+                        _s(au, "username").strip(), f"user-todo:{tid}",
                         note_url=_s(it, "target_url", u) if act != "assigned" else "", excerpt=_s(it, "body")) or chg
             if not trunc and mx != wm:
                 st["user_todo_watermark"], chg = mx, True

@@ -442,7 +442,9 @@ class TestDeliveryGatesAndChecksProperties(unittest.TestCase):
         pbt.booleans(),
         pbt.booleans(),
         pbt.booleans(),
-        examples=80,
+        pbt.booleans(),
+        pbt.booleans(),
+        examples=100,
     )
     def test_acceptance_table_and_legacy_upload_gates(
         self,
@@ -452,15 +454,25 @@ class TestDeliveryGatesAndChecksProperties(unittest.TestCase):
         include_direct_link: bool,
         include_timerange: bool,
         use_legacy_url: bool,
+        split_link_col: bool,
+        inline_media: bool,
     ) -> None:
-        rows_md = ["| 验收项 | 结果 | 录屏与时间段 |", "| --- | --- | --- |"]
+        if split_link_col:
+            rows_md = ["| 验收项 | 结果 | 录屏与时间段 | 附件直链 |", "| --- | --- | --- | --- |"]
+        else:
+            rows_md = ["| 验收项 | 结果 | 录屏与时间段 |", "| --- | --- | --- |"]
+        sep = " " if inline_media else "<br>"
         for i in range(1, n_rows + 1):
             sec = f"abc{i:04d}def0123456789"
             embed = f"![ac{i}](/uploads/{sec}/ac{i}.mp4)"
             direct = f"https://git.example.com/-/project/{proj_id}/uploads/{sec}/ac{i}.mp4" if include_direct_link else ""
             trange = f"00:0{i}-00:1{i}" if include_timerange else ""
-            ev = " ".join(x for x in (embed, trange, direct) if x)
-            rows_md.append(f"| AC{i} 功能验证 | 通过 | {ev} |")
+            if split_link_col:
+                ev_left = sep.join(x for x in (trange, embed) if x)
+                rows_md.append(f"| AC{i} 功能验证 | 通过 | {ev_left} | {direct} |")
+            else:
+                ev = sep.join(x for x in (trange, embed, direct) if x)
+                rows_md.append(f"| AC{i} 功能验证 | 通过 | {ev} |")
         table_md = "\n".join(rows_md)
         if hide_in_details:
             body = f"摘要：已完成。\n\n<details><summary>展开</summary>\n\n{table_md}\n\n</details>\n"
@@ -471,7 +483,7 @@ class TestDeliveryGatesAndChecksProperties(unittest.TestCase):
 
         probs = TR.acceptance_table_problems(body, kind="delivery-done")
         leg_probs = TR.legacy_upload_url_problems(body)
-        if not hide_in_details and include_direct_link and include_timerange:
+        if not hide_in_details and include_direct_link and include_timerange and not split_link_col and not inline_media:
             self.assertEqual(probs, [])
         else:
             self.assertTrue(len(probs) > 0)

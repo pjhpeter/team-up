@@ -265,8 +265,8 @@ class NoteTests(Case):
         valid_table = (
             "| 验收项 | 结果 | 录屏与时间段（或免录说明） |\n"
             "| --- | --- | --- |\n"
-            "| 1. 按钮展示与点击 | 通过 | ![AC1](/uploads/0123456789abcdef0123456789abcdef/ac1.mp4) "
-            "00:02–00:11 https://git.example.com/-/project/10/uploads/0123456789abcdef0123456789abcdef/ac1.mp4 |"
+            "| 1. 按钮展示与点击 | 通过 | 主流程 00:02–00:11：<br>![AC1](/uploads/0123456789abcdef0123456789abcdef/ac1.mp4)<br>"
+            "直链： https://git.example.com/-/project/10/uploads/0123456789abcdef0123456789abcdef/ac1.mp4 |"
         )
         step_body = f"步骤 1 完成\n\n{valid_table}"
         step_code, _ = self.note("step-done", step_body)
@@ -463,6 +463,72 @@ class NoteTests(Case):
         self.assertEqual(code, TR.EXIT_HELD)
         self.assertIn("404", msg)
 
+        # 7) 4 列/5 列拆出附件直链、序号或摘要列，或 3 列列序错位 -> 拦下（防止超长直链挤扁播放器）
+        split_link_4col = "\n".join([
+            "整项交付完成",
+            "",
+            "| 序号与验收项 | 结论 | 过程录屏与时间段 | 附件直链 |",
+            "| --- | --- | --- | --- |",
+            f"| 1. 大图超限提示 | 通过 | 主流程 00:00-02:30：<br>![AC1](/uploads/{sec1}/ac1.mp4) | "
+            f"https://git.example.com/-/project/10/uploads/{sec1}/ac1.mp4 |",
+        ])
+        code, msg = self.note("delivery-done", split_link_4col)
+        self.assertEqual(code, TR.EXIT_HELD)
+        self.assertIn("固定 3 列", msg)
+        self.assertIn("当前 4 列", msg)
+
+        split_5col = "\n".join([
+            "整项交付完成",
+            "",
+            "| 验收项 | 结果 | 录屏与时间段 | 附件直链 | 核验摘要 |",
+            "| --- | --- | --- | --- | --- |",
+            f"| 1. 图标样式 | 通过 | 00:10-00:15<br>![AC1](/uploads/{sec1}/ac1.mp4) | "
+            f"https://git.example.com/-/project/10/uploads/{sec1}/ac1.mp4 | 浅色正常 |",
+        ])
+        code, msg = self.note("delivery-done", split_5col)
+        self.assertEqual(code, TR.EXIT_HELD)
+        self.assertIn("固定 3 列", msg)
+        self.assertIn("当前 5 列", msg)
+
+        wrong_order_3col = "\n".join([
+            "整项交付完成",
+            "",
+            "| 验收项 | 过程录屏与时间段 | 结果 |",
+            "| --- | --- | --- |",
+            f"| 1. 核心流程 | 00:00-00:15<br>![AC1](/uploads/{sec1}/ac1.mp4)<br>"
+            f"直链： https://git.example.com/-/project/10/uploads/{sec1}/ac1.mp4 | 通过 |",
+        ])
+        code, msg = self.note("delivery-done", wrong_order_3col)
+        self.assertEqual(code, TR.EXIT_HELD)
+        self.assertIn("固定 3 列", msg)
+
+        # 8) 固定 3 列但内嵌录屏或截图未用 <br> 独立成行 -> 拦下；按 3 列 + <br> 纵排（含多段视频与补充截图） -> 放行
+        inline_video = "\n".join([
+            "整项交付完成",
+            "",
+            "| 验收标准 | 结果 | 过程录屏与时间段 / 验证证据 |",
+            "| --- | --- | --- |",
+            f"| 1. 弹窗关闭 | 通过 | ![AC1](/uploads/{sec1}/ac1.mp4) （时间段：00:00-00:19）<br>"
+            f"直链： https://git.example.com/-/project/10/uploads/{sec1}/ac1.mp4 |",
+        ])
+        code, msg = self.note("delivery-done", inline_video)
+        self.assertEqual(code, TR.EXIT_HELD)
+        self.assertIn("未用 <br> 独立成行", msg)
+
+        unified_3col = "\n".join([
+            "整项交付完成",
+            "",
+            "| 验收标准 | 结果 | 过程录屏与时间段 / 验证证据 |",
+            "|---|---|---|",
+            f"| 1. 主流程与滚动固定 | 通过 | 测试站实测通过。<br>主流程 00:00-00:19：<br>"
+            f"![AC1 主流程](/uploads/{sec1}/ac1.mp4)<br>"
+            f"直链： https://git.example.com/-/project/10/uploads/{sec1}/ac1.mp4 <br>"
+            f"细节对比截图：<br>![AC1 细节](/uploads/{sec2}/ac1-detail.png)<br>"
+            f"直链： https://git.example.com/-/project/10/uploads/{sec2}/ac1-detail.png |",
+        ])
+        code, msg = self.note("delivery-done", unified_3col)
+        self.assertEqual(code, TR.EXIT_OK, msg)
+
     def test_card_count_recorded_mp4_and_todo_final_acceptance_bypass_are_enforced(self) -> None:
         sec1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         sec2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -519,8 +585,8 @@ class NoteTests(Case):
             "| --- | --- | --- |",
             f"| 1. 工具栏不换行 | 通过 | ![AC1](/uploads/{sec1}/ac1.mp4)<br>00:01–00:08<br>"
             f"https://git.example.com/-/project/10/uploads/{sec1}/ac1.mp4 |",
-            f"| 2. 断网重试按钮 | 通过 | 沙箱断网代理切换瞬态无法录屏，附同轮截图 ![AC2](/uploads/{sec2}/ac2.png) "
-            f"https://git.example.com/-/project/10/uploads/{sec2}/ac2.png |",
+            f"| 2. 断网重试按钮 | 通过 | 沙箱断网代理切换瞬态无法录屏，附同轮截图：<br>![AC2](/uploads/{sec2}/ac2.png)<br>"
+            f"直链： https://git.example.com/-/project/10/uploads/{sec2}/ac2.png |",
             "| 3. 既有重复卡回归 | 通过 | 纯单测：`tests/dup.vitest.ts` 6 条通过 |",
             "",
             "<details><summary>完整内容</summary>\n\n详细评审与归档流水\n\n</details>",
@@ -538,8 +604,8 @@ class NoteTests(Case):
             "",
             "| 验收项 | 结果 | 录屏与时间段（或免录说明） |",
             "| --- | --- | --- |",
-            f"| 1. 核心流程 | 通过 | ![AC1](/uploads/{sec1}/ac1.mp4) 00:01–00:08 "
-            f"https://git.example.com/-/project/10/uploads/{sec1}/ac1.mp4 |",
+            f"| 1. 核心流程 | 通过 | 主流程 00:01–00:08：<br>![AC1](/uploads/{sec1}/ac1.mp4)<br>"
+            f"直链： https://git.example.com/-/project/10/uploads/{sec1}/ac1.mp4 |",
         ])
         unit_only_delivery = "\n".join([
             "整项交付完成，上线 MR 待你合并。",

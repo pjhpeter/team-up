@@ -55,6 +55,7 @@ _RX = {
     "ac": _rc(r"^(?:第\s*)?(?P<prefix>[A-Za-z]{0,4})[-_#]?(?P<num>[1-9]\d*)(?:\s*[条项.、:：·)\]]|\s|$)"),
     "vfb": _rc(r"无法录屏|不可回放|录屏受限"), "uex": _rc(r"用户同意|用户确认|人工验收|免测|免录"),
     "nurl": _rc(r"#note_\d+|https?://\S+|会话确认"), "pipe": _rc(r"(?<!\\)\|"), "sep": _rc(r":?-{2,}:?"),
+    "br": _rc(r"<br\s*/?>", re.I),
     "lead": _rc(r"^[\s*`_]+"), "top": _rc(r"^\s*-\s*([^：:]+)[：:](.*)$"),
     "fclaim": _rc(r"最终验收通过|§9\.1[^\n]{0,20}通过|整项(?:交付|需求)(?:已)?完成|全部验收通过"),
     "uapi": _rc(r"单测|单元测试|vitest|pytest|unittest|\.test\.|\.spec\.|纯接口|无页面|无界面|后端接口|命令行|构建检查|静态检查", re.I),
@@ -388,7 +389,7 @@ def _find_table(md: str):
                 if ic is not None and rc is not None and ec and any(
                     any(w in hs[k] for w in ("录屏", "视频", "证据", "说明", "时间")) for k in ec
                 ):
-                    return ic, rc, ec, rows
+                    return hs, ic, rc, ec, rows
                 continue
         i += 1
     return None
@@ -403,10 +404,16 @@ def acceptance_table_problems(body: str, *, kind: str, repo="", task="",
     if (tb := _find_table(ca)) is None:
         return ["「验收标准逐条对账表」在 <details> 内，请移出" if _find_table(_strip_fences(body)) is not None
                 else "缺少「验收标准逐条对账表」"]
-    ic, rc, ec, rows = tb
+    hs, ic, rc, ec, rows = tb
     if not rows:
         return ["「验收标准逐条对账表」无数据行"]
     probs, seen, vn, whole = [], set(), 0, kind != "step-done"
+    # 固定 3 列「验收标准 | 结果 | 过程录屏与时间段 / 验证证据」，避免拆出附件直链等列把播放器挤扁
+    if len(hs) != 3 or (ic, rc, ec) != (0, 1, [2]):
+        probs.append(
+            f"对账表须固定 3 列「| 验收标准 | 结果 | 过程录屏与时间段 / 验证证据 |」（当前 {len(hs)} 列：{' | '.join(hs)}），"
+            "严禁将附件直链、序号或摘要单独拆列以免挤扁视频播放器；请全部收进第 3 列并用 <br> 分行纵排"
+        )
     for rn, row in enumerate(rows, 1):
         ir, p = row[ic].strip(), f"对账表第 {rn} 行"
         if m := _RX["ac"].match(_RX["lead"].sub("", ir)):
@@ -415,6 +422,11 @@ def acceptance_table_problems(body: str, *, kind: str, repo="", task="",
             probs.append(f"{p}缺编号：{ir[:40]}")
         not _RX["code"].sub("", row[rc]).strip(" -—") and probs.append(f"{p}结果为空")
         ev, cl, err = (e := " ".join(row[c] for c in ec).strip()), _RX["code"].sub("", e), ""
+        if any((_RX["vm"].search(s) or _RX["im"].search(s)) and not (_RX["vm"].fullmatch(s) or _RX["im"].fullmatch(s))
+               for s in (x.strip() for x in _RX["br"].split(cl))):
+            probs.append(
+                f"{p}内嵌录屏/截图未用 <br> 独立成行，请按「实测说明<br>场景 时间段：<br>![说明](/uploads/...)<br>直链： https://...」用 <br> 纵排"
+            )
         if ve := list(_RX["vm"].finditer(cl)):
             vn += 1
             ds = {m["secret"].lower() for m in _RX["vd"].finditer(cl)}

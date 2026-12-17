@@ -1584,6 +1584,112 @@ class ContentGuardTests(Case):
         self.assertEqual(after["steps"][0]["child"], 652)
         self.assertEqual(after["steps"][0]["state"], "running")
 
+    def test_cross_repo_split_plan_validation_render_and_collision_safety(self) -> None:
+        """跨仓拆单校验、发包前置条件规范化、跨仓进度渲染与同号子单防覆盖。"""
+        state_dir = Path(self.repo) / ".test-hwf-state-xrepo"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir)}):
+            # 1. shared 模式禁止跨仓步骤
+            with self.assertRaises(TR.RecordError) as ctx_sh:
+                TR.split_plan(self.repo, TASK, ISSUE, {
+                    "release_mode": "shared",
+                    "approved_by": f"{ISSUE}#note_1",
+                    "steps": [
+                        {"title": "上游出包", "project": "group/proj"},
+                        {"title": "下游消费", "project": "frontend/web-v1", "blocked_by": [1]},
+                    ],
+                }, sync_issue=False)
+            self.assertIn("independent", str(ctx_sh.exception))
+
+            # 2. child_url 与 project / child 冲突必须拦截
+            with self.assertRaises(TR.RecordError):
+                TR.validate_split_plan({
+                    "release_mode": "independent",
+                    "approved_by": f"{ISSUE}#note_1",
+                    "steps": [
+                        {"title": "步1"},
+                        {"title": "步2", "project": "other/repo",
+                         "child_url": "https://git.example.com/frontend/web-v1/-/issues/720"},
+                    ],
+                })
+            with self.assertRaises(TR.RecordError):
+                TR.validate_split_plan({
+                    "release_mode": "independent",
+                    "approved_by": f"{ISSUE}#note_1",
+                    "steps": [
+                        {"title": "步1"},
+                        {"title": "步2", "child": 999,
+                         "child_url": "https://git.example.com/frontend/web-v1/-/issues/720"},
+                    ],
+                })
+
+            # 3. 合法跨仓 independent 计划：绑定 work_items 规范为 issues、自动推断 project/child、解析 wait_for_package 与 unlock_on
+            rec = TR.split_plan(self.repo, TASK, ISSUE, {
+                "release_mode": "independent",
+                "approved_by": f"{ISSUE}#note_10",
+                "steps": [
+                    {
+                        "title": "抽离 @look/ui 并发布私包",
+                        "child_url": "https://git.example.com/group/proj/-/work_items/16",
+                        "unlock_on": "关闭",
+                    },
+                    {
+                        "title": "主站消费 @look/ui",
+                        "child_url": "https://git.example.com/frontend/web-v1/-/work_items/720",
+                        "blocked_by": [1],
+                        "main_branch": "main",
+                        "wait_for_package": ["group/proj:@look/ui@0.1.0"],
+                    },
+                    {
+                        "title": "移动端适配",
+                        "project": "frontend/mobile-app",
+                        "blocked_by": [1],
+                        "wait_for_package": "@look/ui",
+                    },
+                ],
+            }, sync_issue=False)
+            s1, s2, s3 = rec["steps"]
+            self.assertEqual((s1["project"], s1["child"], s1["unlock_on"]), ("group/proj", 16, "closed"))
+            self.assertEqual(s1["child_url"], "https://git.example.com/group/proj/-/issues/16")
+            self.assertEqual((s2["project"], s2["child"]), ("frontend/web-v1", 720))
+            self.assertEqual(s2["child_url"], "https://git.example.com/frontend/web-v1/-/issues/720")
+            self.assertEqual(s2["wait_for_package"], [{"name": "@look/ui", "version": "0.1.0", "project": "group/proj"}])
+            self.assertEqual(s3["wait_for_package"], [{"name": "@look/ui"}])
+
+            # 4. render_steps 展示跨仓链接、发包前提与目标仓
+            lines = TR.render_steps(
+                "git.example.com", "release-47", rec["steps"],
+                release_mode="independent", main_branch="main", default_project="group/proj",
+            )
+            self.assertIn("→ #16（子 issue）", lines[0])
+            self.assertIn("→ https://git.example.com/frontend/web-v1/-/issues/720（跨仓子 issue）", lines[1])
+            self.assertIn("待发包 @look/ui@0.1.0", lines[1])
+            self.assertIn("目标仓：frontend/mobile-app", lines[2])
+
+            # 5. 跨仓同号子单（repo-a#10 已完成，repo-b#10 未开始）绝不互相踩踏
+            pf = TR.progress_path(self.repo, TASK)
+            pf.write_text(json.dumps({
+                "issue": ISSUE, "release_mode": "independent", "approved_by": f"{ISSUE}#note_20",
+                "steps": [
+                    {"title": "仓A任务", "project": "team/repo-a", "child": 10,
+                     "child_url": "https://git.example.com/team/repo-a/-/issues/10",
+                     "state": "done", "status": "已完成", "merged_to_main": True},
+                    {"title": "仓B任务", "project": "team/repo-b", "child": 10,
+                     "child_url": "https://git.example.com/team/repo-b/-/issues/10",
+                     "state": "pending", "status": "未开始"},
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+            res = TR.split_plan(self.repo, TASK, ISSUE, {
+                "release_mode": "independent",
+                "approved_by": f"{ISSUE}#note_20",
+                "steps": [
+                    {"title": "仓A任务改名", "project": "team/repo-a", "child": 10},
+                    {"title": "仓B任务改名", "project": "team/repo-b", "child": 10},
+                ],
+            }, sync_issue=False)
+            self.assertEqual(res["steps"][0]["state"], "done")
+            self.assertEqual(res["steps"][1]["state"], "pending")
+
     def test_card_check_enforces_explicit_release_mode_when_split_present(self) -> None:
         base_card = (
             "## 现状\n- 参考 src/app.ts:12\n\n"

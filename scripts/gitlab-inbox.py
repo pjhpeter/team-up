@@ -20,7 +20,8 @@ from hwf_core.io import (
 )
 from hwf_core.state_docs import (
     ISSUE_URL_RE, IndexRow, ROLE_LEDGER_INDEX, is_cancelled_status, is_terminal_status,
-    normalize_step_commits, parent_subtask_wait, strip_kind_tag, task_id_candidates,
+    normalize_step_commits, normalize_wait_for_packages, parent_subtask_wait, step_child_key,
+    strip_kind_tag, task_id_candidates,
 )
 
 HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
@@ -109,7 +110,7 @@ _s = lambda d, k, fb="": str(d.get(k) or fb)
 _sdir = lambda: Path(d) if (d := os.environ.get("HWF_STATE_DIR")) else STATE_PATH.parent
 _norm = lambda t: " ".join(str(t or "").split())
 _q = lambda s: quote(str(s), safe="")
-_ep = lambda w: f"projects/{w['project_id']}/issues/{w['iid']}"
+_ep = lambda w: f"projects/{_q(w['project_id']) if '/' in str(w['project_id']) else w['project_id']}/issues/{w['iid']}"
 _ubase = lambda u, h, p: u.split("/-/issues/")[0] if "/-/issues/" in u else f"https://{h}/{p}"
 _is_sc, _idle = (lambda a: _s(a, "name").startswith(_C["sched"])), (lambda a: _s(a, "agent_status") in ("idle", "done"))
 _iso_q = lambda ts: quote(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(max(0.0, float(ts)))))
@@ -163,21 +164,30 @@ def _launch_target_fields(meta) -> dict[str, str]:
     return out
 
 
-def _subtask_prompt(po, plan, pp: Path, sp: dict, idx: int, ci: int, cu: str) -> tuple[str, str]:
-    pu, rm, mb, pi = _s(plan, "issue"), _s(plan, "release_mode", "shared"), _s(plan, "main_branch", "main"), po["iid"]
-    ctk = _def_tid({"project": po.get("project"), "iid": ci}) or str(ci)
+def _subtask_prompt(
+    po, plan, pp: Path, sp: dict, idx: int, ci: int, cu: str, *, step_project: str = "", main_branch: str = ""
+) -> tuple[str, str]:
+    pu, rm = _s(plan, "issue"), _s(plan, "release_mode", "shared")
+    mb = main_branch or _s(sp, "main_branch") or _s(plan, "main_branch", "main")
+    pi, p_proj = po["iid"], _s(po, "project")
+    eff_proj = step_project or _s(sp, "project") or p_proj
+    xrepo = bool(eff_proj and p_proj and eff_proj.lower() != p_proj.lower())
+    ctk = _def_tid({"project": eff_proj, "iid": ci}) or str(ci)
     rl = (f"共用 release-{pi}，合回更新 {pp} 并 --kind step-done。"
           + ("单独进 develop 录屏。" if sp.get("deploy_develop", rm == "independent")
              else "免单独合 develop 录屏，由父单全链路真机录屏验收。")
-          if rm == "shared" else f"分开上线（独立 release-{ci}），基于 origin/{mb} 开 MR。")
+          if (rm == "shared" and not xrepo) else f"分开上线（独立 release-{ci}），基于 origin/{mb} 开 MR。")
+    xnote = (f"\n跨仓接力：目标仓库 {eff_proj}，前置上游已就绪，免重复走门槛 1，直接按父单已确认范围推进。"
+             if xrepo else "")
     pt = (f"[子任务自动派单] {cu}（父单 {pu} #{pi} 子{idx}，已批：{plan.get('approved_by')}，免重复走门槛 1）\n"
           f"任务标识：{ctk}（登记 INDEX.md、STATE.md 与收尾时 --task 固定传此值）\n目标：{sp.get('title')}\n"
           f"可写：{', '.join(_str_list(sp.get('writable_files'))) or '按范围'}\n"
-          f"验收条目：{'; '.join(_str_list(sp.get('acceptance'))) or '见父单'}\n角色经 member-start.py 领取。\n{rl}")
+          f"验收条目：{'; '.join(_str_list(sp.get('acceptance'))) or '见父单'}\n角色经 member-start.py 领取。\n{rl}{xnote}")
     return ctk, pt
 _watch_iss = lambda b, iss, u, pj, kd, ac, ek, st, **kw: b.register_watched_issue(
     url=u, project=pj, project_id=iss.get("project_id", ""), iid=iss["iid"],
-    title=_s(iss, "title"), kind=kd, actor=ac, event_key=ek, status=st, **kw)
+    title=_s(iss, "title"), kind=kd, actor=ac, event_key=ek, status=st,
+    linked_parents=_linked_parent_urls(iss, host=b.host), **kw)
 _try = lambda fn, fb="": _guard(fn, "", fb, Exception)
 append_event_log = lambda path, line: path is not None and _try(lambda: _core_log(path, " ".join(line.splitlines())), None)
 
@@ -587,7 +597,7 @@ class Inbox:
         self.label, self.projects = str(config.get("label", "herdr-auto")), dict(config.get("projects") or {})
         self.dynamic_projects = bool(config["dynamic_projects"]) if "dynamic_projects" in config else not self.projects
         self.state, self.run, self.sleep, self.now = state, run, time.sleep, time.time
-        self.me, self.me_id, self._snap, self._last_launch = "", None, None, {}
+        self.me, self.me_id, self._snap, self._last_launch, self._last_child_meta = "", None, None, {}, {}
         for k, v in _C["skeys"]:
             state.setdefault(k, dict(v) if isinstance(v, dict) else (list(v) if isinstance(v, list) else v))
         for a, lo, df in (
@@ -685,11 +695,18 @@ class Inbox:
         return found
 
     def register_watched_issue(self, *, url: str, project: str, project_id, iid: int, title: str, kind: str,
-                               actor: str, event_key: str, status: str, note_url="", excerpt="") -> None:
+                               actor: str, event_key: str, status: str, note_url="", excerpt="",
+                               linked_parents=(), parent_url="") -> None:
         cu, w = _canon(url), self.state["watched_issues"]
-        w[cu] = {"url": cu, "project": project, "project_id": project_id, "iid": iid, "title": title, "kind": kind,
+        lps = list(dict.fromkeys(_canon(x) for x in (linked_parents or ()) if _canon(x)))
+        entry = {"url": cu, "project": project, "project_id": project_id, "iid": iid, "title": title, "kind": kind,
                  "actor": actor, "event_key": event_key, "status": status, "note_url": note_url,
                  "excerpt": excerpt[:200], "updated_at": iso_utc()}
+        if lps:
+            entry["linked_parents"] = lps
+        if pc := _canon(parent_url):
+            entry["parent_url"] = pc
+        w[cu] = entry
         _trim(w, 200)
 
     def promote_watched_active(self, url: str) -> bool:
@@ -740,8 +757,9 @@ class Inbox:
         sub_t = ({x for b in ("origins", "closed_origins") for u, o in _d(st.get(b)).items()
                   if _d(o).get("is_subtask") for x in (_def_tid(o), fs.task_id_for(str(u))) if x}
                  | {t for cu in subs if (t := fs.task_id_for(str(cu)))}
-                 | {f"{p.replace('/', '-')}-{m['child_iid']}" for m in subs.values()
-                    if _d(m).get("child_iid") is not None and (p := _proj_of(_s(m, "parent_url")))})
+                 | {f"{p.replace('/', '-')}-{m['child_iid']}" for cu, m in subs.items()
+                    if _d(m).get("child_iid") is not None
+                    and (p := _s(m, "project") or _proj_of(cu) or _proj_of(_s(m, "parent_url")))})
         lfn = getattr(fs, "latest_rows", None) or getattr(fs, "read_index", None)
         rset = {str(a["cwd"]) for a in ags if _is_sc(a) and a.get("cwd")} if lfn else ()
         lmap = {(_rp(rp), r.scheduler): r for rp in rset for r in lfn(rp) if r.scheduler}
@@ -1450,8 +1468,9 @@ class Inbox:
                 url, orig["repo"], orig, issue, mode=orig.get("mode", DELIVER), orig=orig, strict_owner=False)
             co = st["origins"].pop(url)
             _archive_origin(self, url, co)
-            not co.get("is_subtask") and self._close_shared_subtasks_for_parent(url, co)[1] and (
-                _unreg_split(url), _clear_fails(self, url))
+            if not co.get("is_subtask"):
+                self._close_shared_subtasks_for_parent(url, co)[1] and (_unreg_split(url), _clear_fails(self, url))
+                self._notify_linked_standby_on_parent_close(url, co)
             return save_state(st) or log(f"origin closed: {url}")
         self.ensure_type_label(url, orig, issue.get("labels"))
         _, pn = self.owner(orig["repo"], url)
@@ -1562,6 +1581,144 @@ class Inbox:
             _guard(lambda r=rp, i=i: _py(self, CLEAN_TMP, r, *(["--no-worktrees"] if i > 0 else []), timeout=120),
                    f"clean-tmp {rp}", None, Exception)
 
+    def _notify_linked_standby_on_parent_close(self, parent_url: str, parent_orig: dict) -> int:
+        """上游交付父单正常关闭后，将声明关联它的打开跨仓单标为 parent_ready，推飞书提醒用户回复 /go 开工。"""
+        st, p_cu = self.state, _canon(parent_url)
+        if not p_cu or str(parent_orig.get("mode", DELIVER)) != DELIVER:
+            return 0
+        fs, prp, ptid = find_scheduler_module(), _s(parent_orig, "repo"), _def_tid(parent_orig) or ""
+        if prp and ptid:
+            tids = set(task_id_candidates(p_cu)) | {ptid}
+            rows = _try(lambda: [r for r in fs.read_index(prp) if r.task in tids], [])
+            if rows and is_cancelled_status(rows[-1].status):
+                return 0
+        p_proj = _s(parent_orig, "project") or _proj_of(p_cu)
+        p_pid = parent_orig.get("project_id") or (_q(p_proj) if p_proj else "")
+        p_iid = parent_orig.get("iid")
+        p_ref = f"{p_proj}#{p_iid}" if p_proj and p_iid is not None else (f"#{p_iid}" if p_iid is not None else p_cu)
+        ek = f"parent-closed:{p_cu}"
+        skip = {_canon(u) for b in ("origins", "closed_origins", "subtasks") for u in _d(st.get(b))} | {p_cu}
+        cands = {}
+        for ru, it in list(_d(st.get("watched_issues")).items()):
+            cu = _canon(ru)
+            if not _isd(it) or cu in skip or it.get("status") != "standby" or it.get("event_key") == ek:
+                continue
+            lps = ({_canon(x) for x in (it.get("linked_parents") or ()) if _canon(x)}
+                   | set(_linked_parent_urls({"title": _s(it, "title")}, host=self.host)))
+            if p_cu not in lps:
+                continue
+            lproj, liid = _s(it, "project") or _proj_of(cu), it.get("iid")
+            lpid = it.get("project_id") or (_q(lproj) if lproj else "")
+            if not (lproj and _isi(liid) and self.is_project_allowed(lproj)):
+                continue
+            iss = _try_api(self, f"projects/{lpid}/issues/{liid}", None)
+            if not _isd(iss) or iss.get("state") != "opened":
+                continue
+            lbs = {str(x).strip() for x in (iss.get("labels") or ()) if str(x).strip()}
+            if lbs & {SUBTASK_LABEL, MEMO_LABEL}:
+                continue
+            cands[cu] = (lproj, iss.get("project_id") or lpid, int(liid), _s(iss, "title") or _s(it, "title"))
+        if p_pid and p_iid is not None:
+            links = _try_api(self, f"projects/{p_pid}/issues/{p_iid}/links", [])
+            for li in (links if _isl(links) else ()):
+                if not _isd(li) or li.get("state") != "opened":
+                    continue
+                lu = _canon(_s(li, "web_url"))
+                if not lu or lu in skip or lu in cands:
+                    continue
+                lproj, liid = _proj_of(lu), li.get("iid")
+                if not (lproj and _isi(liid) and self.is_project_allowed(lproj)):
+                    continue
+                lbs = {str(x).strip() for x in (li.get("labels") or ()) if str(x).strip()}
+                if lbs & {SUBTASK_LABEL, MEMO_LABEL}:
+                    continue
+                if p_cu not in _linked_parent_urls(li, host=self.host):
+                    continue
+                ex = _d(st["watched_issues"].get(lu))
+                if ex.get("event_key") == ek or ex.get("status") == "active":
+                    continue
+                cands[lu] = (lproj, li.get("project_id") or _q(lproj), int(liid), _s(li, "title"))
+        for lu, (lproj, lpid, liid, ltitle) in cands.items():
+            self.register_watched_issue(
+                url=lu, project=lproj, project_id=lpid, iid=liid, title=ltitle,
+                kind="parent_ready", actor=p_ref, event_key=ek, status="standby", note_url="",
+                excerpt=f"上游 {p_ref} 已关闭",
+                linked_parents=[p_cu], parent_url=p_cu,
+            )
+            log(f"linked standby ready: {lu} (parent closed {p_ref})")
+        return len(cands)
+
+    def _known_project_id(self, project: str, issue_url: str = ""):
+        p_low = str(project or "").strip().strip("/").lower()
+        if cu := _canon(issue_url):
+            if _isi(pid := _d(self.state.get("watched_issues", {}).get(cu)).get("project_id")):
+                return pid
+        for bucket in ("origins", "closed_origins", "watched_issues"):
+            for it in _d(self.state.get(bucket)).values():
+                if _isd(it) and _s(it, "project").strip("/").lower() == p_low and _isi(pid := it.get("project_id")):
+                    return pid
+        return None
+
+    def _step_child_iid(self, sp: dict):
+        if (ei := sp.get("child")) is not None and not isinstance(ei, bool):
+            try:
+                if int(ei) > 0:
+                    return int(ei)
+            except (TypeError, ValueError):
+                pass
+        if (cu_raw := _canon(_s(sp, "child_url"))) and (m := ISSUE_URL_RE.fullmatch(cu_raw)):
+            return int(m.group("iid"))
+        return None
+
+    def _step_target(self, po: dict, plan: dict, sp: dict) -> dict:
+        p_proj = _s(po, "project") or _proj_of(_s(plan, "issue"))
+        cu_raw = _canon(_s(sp, "child_url"))
+        proj = _s(sp, "project").strip().strip("/") or (_proj_of(cu_raw) if cu_raw else "") or p_proj
+        same = (proj.lower() == p_proj.lower()) if (proj and p_proj) else True
+        pid = ((po.get("project_id") or _q(proj)) if same
+               else (sp.get("project_id") or self._known_project_id(proj, cu_raw) or _q(proj)))
+        mb = _s(sp, "main_branch").strip() or _s(plan, "main_branch", "main").strip() or "main"
+        ul = _s(sp, "unlock_on", "merged").strip().lower() or "merged"
+        base = _ubase(cu_raw or _s(plan, "issue"), self.host, proj) if same else f"https://{self.host}/{proj}"
+        return {"project": proj, "project_id": pid, "same_project": same, "main_branch": mb, "unlock_on": ul, "base": base}
+
+    def _step_repo(self, po: dict, tgt: dict, *, clone: bool = True) -> str:
+        if tgt["same_project"]:
+            return _s(po, "repo")
+        return self.ensure_repo(tgt["project"], clone=clone)
+
+    def _step_packages_ready(self, po: dict, plan: dict, sp: dict, pkg_c: dict) -> bool:
+        try:
+            wfp = normalize_wait_for_packages(sp.get("wait_for_package"))
+        except ValueError:
+            return False
+        if not wfp:
+            return True
+        steps, p_proj = plan.get("steps") or (), _s(po, "project") or _proj_of(_s(plan, "issue"))
+        deps = [int(d) for d in (sp.get("blocked_by") or ()) if isinstance(d, int) and 1 <= d <= len(steps)]
+        def_proj = self._step_target(po, plan, steps[deps[0] - 1])["project"] if deps else p_proj
+        for pkg in wfp:
+            name, ver = pkg["name"], _s(pkg, "version")
+            pkg_proj = _s(pkg, "project") or def_proj
+            if not pkg_proj:
+                return False
+            ck = (pkg_proj.lower(), name)
+            if ck not in pkg_c:
+                q = f"projects/{_q(pkg_proj)}/packages?package_name={_q(name)}&per_page=50"
+                rows = _try_api(self, q, None)
+                pkg_c[ck] = [r for r in rows if _isd(r)] if _isl(rows) else None
+            if not _isl(rows := pkg_c[ck]):
+                return False
+            matched = any(
+                _s(r, "name") == name
+                and _s(r, "status", "default").lower() not in ("error", "pending_destruction", "processing")
+                and (not ver or _s(r, "version") == ver)
+                for r in rows
+            )
+            if not matched:
+                return False
+        return True
+
     def _save_progress_plan(self, pp: Path, plan, *, orig_raw, step_updates, set_parent_notified_at=None):
         """持锁写回 progress.json；mark_done 带 child 时严禁标题回退（INV-TASK-03）。"""
         with file_lock(pp.with_suffix(".lock")):
@@ -1570,13 +1727,18 @@ class Inbox:
             if orig_raw is None or lraw == orig_raw or not _isl(_d(lat).get("steps")):
                 atomic_write_json(pp, plan)
                 return dict(plan)
-            steps = lat["steps"]
+            steps, dproj = lat["steps"], _proj_of(_s(lat, "issue") or _s(plan, "issue"))
             for u in step_updates:
                 kd, ch, ti, ix = _s(u, "kind"), u.get("child"), _norm(u.get("title")), int(u.get("step_index") or 0)
-                tgt = (next((s for s in steps if _d(s).get("child") == ch), None) if (kd == "mark_done" and ch)
-                       else (next((s for s in steps if ti and _norm(_d(s).get("title")) == ti), None)
-                             or (c if 1 <= ix <= len(steps) and _isd(c := steps[ix - 1])
-                                 and (not ti or _norm(c.get("title")) == ti) else None)))
+                uk = step_child_key(u, dproj)
+                if kd == "mark_done" and (ch or uk):
+                    tgt = (next((s for s in steps if uk and step_child_key(s, dproj) == uk), None)
+                           or (next((s for s in steps if _d(s).get("child") == ch and not _d(s).get("project")), None)
+                               if (ch and not u.get("project") and not u.get("child_url")) else None))
+                else:
+                    tgt = (next((s for s in steps if ti and _norm(_d(s).get("title")) == ti), None)
+                           or (c if 1 <= ix <= len(steps) and _isd(c := steps[ix - 1])
+                               and (not ti or _norm(c.get("title")) == ti) else None))
                 if tgt is None:
                     continue
                 if kd == "mark_done":
@@ -1587,6 +1749,7 @@ class Inbox:
                 ):
                     tgt.update(**({"child": ch} if ch else {}),
                                **({"child_url": u["child_url"]} if u.get("child_url") else {}),
+                               **({"project": u["project"]} if u.get("project") else {}),
                                **({"state": "running", "status": "进行中"} if kd == "launched" else {}))
             if set_parent_notified_at and steps and all(_s(_d(s), "state") == "done" for s in steps):
                 lat["parent_notified_at"] = set_parent_notified_at
@@ -1629,55 +1792,85 @@ class Inbox:
         return cn, ok
 
     def _step_merged_in_gitlab(self, po, plan, sp, mr_c) -> bool:
-        rm, mb = _s(plan, "release_mode", "shared"), _s(plan, "main_branch", "main")
-        pid = po.get("project_id") or _q(_s(po, "project"))
-        tbr = f"release-{po.get('iid')}" if rm == "shared" else mb
-        cs = [c["sha"] for c in normalize_step_commits(sp.get("commits")) if c.get("sha")]
-        if sp.get("merged_to_release" if rm == "shared" else "merged_to_main") or (
-            cs and all(self._gitlab_commit_in_branch(pid, s, tbr) for s in cs)
-        ):
-            return True
-        if not (ci := sp.get("child")):
+        rm, tgt = _s(plan, "release_mode", "shared"), self._step_target(po, plan, sp)
+        pid, same, eff_rm = tgt["project_id"], tgt["same_project"], ("shared" if (rm == "shared" and tgt["same_project"]) else "independent")
+        tbr = f"release-{po.get('iid')}" if eff_rm == "shared" else tgt["main_branch"]
+        ci = self._step_child_iid(sp)
+        cs = normalize_step_commits(sp.get("commits"), default_project=tgt["project"])
+        merged = bool(sp.get("merged_to_release" if eff_rm == "shared" else "merged_to_main")) or (
+            bool(cs) and all(
+                self._gitlab_commit_in_branch(
+                    pid if c["project"].lower() == tgt["project"].lower() else _q(c["project"]),
+                    c["sha"], tbr,
+                )
+                for c in cs if c.get("sha")
+            )
+        )
+        if not merged and ci:
+            if (ck := (str(pid), tbr)) not in mr_c:
+                q = f"projects/{pid}/merge_requests?state=merged&target_branch={quote(tbr)}&per_page=100"
+                mr_c[ck] = [m for m in (_try_api(self, q, []) or ()) if _isd(m)]
+            s = str(ci)
+            bre = re.compile(rf"(?:^|[/\-_])(?:release|issue|subtask|child)-{re.escape(s)}(?!\d)")
+            ire = re.compile(rf"(?<!\d)#{re.escape(s)}(?!\d)")
+            is_br = (lambda b: b == f"release-{s}") if eff_rm == "independent" else (lambda b: bool(bre.search(b)))
+            if any(is_br(_s(m, "source_branch")) or ire.search(_s(m, "title")) or ire.search(_s(m, "description"))
+                   for m in mr_c[ck]):
+                merged = True
+            else:
+                rel = _try_api(self, f"projects/{pid}/issues/{ci}/related_merge_requests?per_page=100", [])
+                merged = any(_isd(m) and m.get("state") == "merged" and _s(m, "target_branch") == tbr
+                             and is_br(_s(m, "source_branch")) for m in (rel if _isl(rel) else ()))
+        if not merged:
             return False
-        if (ck := (str(pid), tbr)) not in mr_c:
-            q = f"projects/{pid}/merge_requests?state=merged&target_branch={quote(tbr)}&per_page=100"
-            mr_c[ck] = [m for m in (_try_api(self, q, []) or ()) if _isd(m)]
-        s = str(ci)
-        bre = re.compile(rf"(?:^|[/\-_])(?:release|issue|subtask|child)-{re.escape(s)}(?!\d)")
-        ire = re.compile(rf"(?<!\d)#{re.escape(s)}(?!\d)")
-        is_br = (lambda b: b == f"release-{s}") if rm == "independent" else (lambda b: bool(bre.search(b)))
-        if any(is_br(_s(m, "source_branch")) or ire.search(_s(m, "title")) or ire.search(_s(m, "description"))
-               for m in mr_c[ck]):
-            return True
-        rel = _try_api(self, f"projects/{pid}/issues/{ci}/related_merge_requests?per_page=100", [])
-        return any(_isd(m) and m.get("state") == "merged" and _s(m, "target_branch") == tbr
-                   and is_br(_s(m, "source_branch")) for m in (rel if _isl(rel) else ()))
+        if tgt["unlock_on"] == "closed" and ci:
+            iss = _try_api(self, f"projects/{pid}/issues/{ci}", None)
+            return bool(_isd(iss) and iss.get("state") == "closed")
+        return True
 
     def _ensure_child_issue(self, po, plan, sp: dict, idx: int, existing_subtasks_cache=None) -> tuple[int, str]:
-        proj, pi, pu = str(po["project"]), po["iid"], _s(plan, "issue")
-        pid, rm, ca = po.get("project_id") or _q(proj), _s(plan, "release_mode", "shared"), existing_subtasks_cache
-        base = _ubase(pu, self.host, proj)
-        if ei := sp.get("child"):
-            sp["child_url"] = eu = _canon(_s(sp, "child_url") or f"{base}/-/issues/{ei}")
-            return int(ei), eu
-        if not sp.get("allow_duplicate") and (tgt := _norm(sp.get("title"))):
-            ck = (pid, int(pi))
+        pi, pu = po["iid"], _s(plan, "issue")
+        rm, ca = _s(plan, "release_mode", "shared"), existing_subtasks_cache
+        tgt = self._step_target(po, plan, sp)
+        proj, pid, same, base = tgt["project"], tgt["project_id"], tgt["same_project"], tgt["base"]
+        self._last_child_meta = {"project_id": pid, "last_note_id": 0, "existed": False}
+        if (ci := self._step_child_iid(sp)) is not None:
+            sp["child"], sp["child_url"] = ci, (eu := _canon(_s(sp, "child_url") or f"{base}/-/issues/{ci}"))
+            if not same:
+                sp["project"] = proj
+            eff_pid, lni = pid, 0
+            if not same and not _isi(eff_pid):
+                if _isd(iss := _try_api(self, f"projects/{eff_pid}/issues/{ci}", None)) and _isi(iss.get("project_id")):
+                    eff_pid = iss["project_id"]
+            if eu not in self.state.get("origins", {}):
+                notes = _try_api(self, f"projects/{eff_pid}/issues/{ci}/notes?sort=desc&per_page=1", [])
+                if _isl(notes) and notes and _isd(notes[0]) and _isi(notes[0].get("id")):
+                    lni = int(notes[0]["id"])
+            self._last_child_meta = {"project_id": eff_pid, "last_note_id": lni, "existed": True}
+            return ci, eu
+        pfx = f"[父#{pi}" if same else f"[父 {po['project']}#{pi}"
+        if not sp.get("allow_duplicate") and (tgt_ti := _norm(sp.get("title"))):
+            ck = (pid, int(pi), same)
             if (rows := ca.get(ck) if ca is not None else None) is None:
-                q = f"projects/{pid}/issues?state=all&labels={_q(SUBTASK_LABEL)}&search={_q(f'[父#{pi}')}&in=title&per_page=100"
+                q = f"projects/{pid}/issues?state=all&labels={_q(SUBTASK_LABEL)}&search={_q(pfx)}&in=title&per_page=100"
                 rows = [it for it in (self.api(q) or ()) if _isd(it)]
                 ca is not None and ca.__setitem__(ck, rows)
-            dre = re.compile(rf"^\[父#{int(pi)}\s*[·・\-]\s*子\d+\]\s*(.+)$")
-            if (dup := next((it for it in rows if (m := dre.match(_norm(it.get("title")))) and _norm(m[1]) == tgt), None)) and dup.get("iid"):
+            dre = (re.compile(rf"^\[父#{int(pi)}\s*[·・\-]\s*子\d+\]\s*(.+)$") if same
+                   else re.compile(rf"^\[父\s+{re.escape(str(po['project']))}#{int(pi)}\s*[·・\-]\s*子\d+\]\s*(.+)$"))
+            if (dup := next((it for it in rows if (m := dre.match(_norm(it.get("title")))) and _norm(m[1]) == tgt_ti), None)) and dup.get("iid"):
                 di = int(dup["iid"])
                 raise DuplicateSubtaskError(
                     f"父单 #{pi} 已存在同标题子单 #{di}（state={dup.get('state') or 'unknown'}，"
                     f"{_canon(_s(dup, 'web_url', f'{base}/-/issues/{di}'))}），已阻止重复建单；allow_duplicate=true。")
-        ti = f"[父#{pi} · 子{idx}] {sp.get('title') or f'子任务 {idx}'}"
+        ti = (f"[父#{pi} · 子{idx}] {sp.get('title') or f'子任务 {idx}'}" if same
+              else f"[父 {po['project']}#{pi} · 子{idx}] {sp.get('title') or f'子任务 {idx}'}")
         acc = "\n".join(f"- {a}" for a in _str_list(sp.get("acceptance"))) or "- 见父单"
         wf = "、".join(f"`{f}`" for f in _str_list(sp.get("writable_files"))) or "由子单自定"
         deps = "、".join(f"子{d}" for d in (sp.get("blocked_by") or ())) or "无"
-        ddev = bool(sp.get("deploy_develop", rm == "independent"))
-        body = (f"父单：{pu}\n发布模式：{'分开上线' if rm == 'independent' else f'合入 release-{pi}'}\n"
+        eff_rm = "shared" if (rm == "shared" and same) else "independent"
+        ddev = bool(sp.get("deploy_develop", eff_rm == "independent"))
+        xline = f"目标仓库：{proj}\n" if not same else ""
+        body = (f"父单：{pu}\n{xline}发布模式：{'分开上线' if eff_rm == 'independent' else f'合入 release-{pi}'}\n"
                 f"批准：{plan.get('approved_by')}\n前置：{deps}\n可写：{wf}\n"
                 f"单独录屏：{'是' if ddev else '否'}\n\n## 验收条目\n{acc}\n")
         pl = {"title": ti, "description": body, "labels": f"{SUBTASK_LABEL},状态:待开始",
@@ -1686,7 +1879,10 @@ class Inbox:
             raise InboxError(f"create child failed: {str(cr)[:160]}")
         ci, cu = int(cr["iid"]), _canon(_s(cr, "web_url", f"{base}/-/issues/{int(cr['iid'])}"))
         sp["child"], sp["child_url"] = ci, cu
-        ca is not None and ca.setdefault((pid, int(pi)), []).append(
+        if not same:
+            sp["project"] = proj
+        self._last_child_meta = {"project_id": cr.get("project_id") or pid, "last_note_id": 0, "existed": False}
+        ca is not None and ca.setdefault((pid, int(pi), same), []).append(
             {"iid": ci, "state": _s(cr, "state", "opened"), "title": _s(cr, "title", ti), "web_url": cu})
         return ci, cu
 
@@ -1703,8 +1899,8 @@ class Inbox:
         hit = next((ln.strip() for ln in reversed(txt.splitlines()) if _BOOT_ERR_RE.search(ln)), "")
         return f" ({hit[:120]})" if hit else ""
 
-    def _subtask_boot_issue(self, po, sp: dict, sm, ctk: str, ci, ags, fs, now: float) -> tuple[str, dict | None]:
-        repo = _s(po, "repo")
+    def _subtask_boot_issue(self, po, sp: dict, sm, ctk: str, ci, ags, fs, now: float, *, step_repo: str = "") -> tuple[str, dict | None]:
+        repo = step_repo or _s(po, "repo")
         if ags is None or self._subtask_booted(repo, ctk, fs):
             return "", None
         lt = float(_d(sm).get("launched_at") or self.state["launched_at"].get(ctk) or 0.0)
@@ -1764,7 +1960,7 @@ class Inbox:
         raw_c += [(p, u, str(o["repo"]), tid) for u, o in og.items()
                   if _isd(o) and not o.get("is_subtask") and o.get("repo") and (tid := _def_tid(o))
                   and (p := Path(str(o["repo"])) / ".hwf/tmp" / tid / "progress.json").is_file()]
-        plans, chg, act, mr_c, ex_c, unbooted = [], False, 0, {}, {}, []
+        plans, chg, act, mr_c, ex_c, pkg_c, unbooted = [], False, 0, {}, {}, {}, []
         fs, now = find_scheduler_module(), float(self.now())
         for path, pu, repo, tk in list({str(c[0]): c for c in reversed(raw_c)}.values())[::-1]:
             rt = _try(lambda p=path: p.read_text("utf-8"), "")
@@ -1788,40 +1984,49 @@ class Inbox:
                 pl.setdefault(k, v)
             dirty, upds = False, []
             for idx, sp in enumerate(pl["steps"], 1):
-                sv, rc, ci = _s(sp, "state", "pending"), _s(sp, "child_url").strip(), sp.get("child")
+                sv, rc, ci = _s(sp, "state", "pending"), _s(sp, "child_url").strip(), self._step_child_iid(sp)
+                tgt = self._step_target(o, pl, sp)
                 sk = next((k for k in (rc, _canon(rc) if rc else "") if k and k in subs), "") or next(
                     (k for k, m in subs.items() if ci is not None and _canon(_s(_d(m), "parent_url")) == cp
-                     and str(_d(m).get("child_iid")) == str(ci)), "")
+                     and str(_d(m).get("child_iid")) == str(ci)
+                     and (not _s(_d(m), "project") or _s(_d(m), "project").lower() == tgt["project"].lower())), "")
                 sm = subs.get(sk) if sk else None
                 if sv == "done":
                     chg = _clear_fails(self, cp, idx) or chg
                     if _isd(sm) and sm.get("status") != "done":
                         sm["status"], chg, act = "done", True, act + 1
                 elif sv == "running" and self._step_merged_in_gitlab(o, pl, sp, mr_c):
-                    fk = "merged_to_release" if pl.get("release_mode") == "shared" else "merged_to_main"
+                    fk = "merged_to_release" if (pl.get("release_mode") == "shared" and tgt["same_project"]) else "merged_to_main"
                     sp.update({"state": "done", "status": "已完成", fk: True})
-                    upds.append({"kind": "mark_done", "step_index": idx, "title": sp.get("title"), "child": ci, fk: True})
+                    cu_done = _canon(rc or sk or (f"{tgt['base']}/-/issues/{ci}" if ci else ""))
+                    upds.append({
+                        "kind": "mark_done", "step_index": idx, "title": sp.get("title"), "child": ci,
+                        **({"child_url": cu_done} if cu_done else {}),
+                        **({"project": tgt["project"]} if not tgt["same_project"] else {}),
+                        fk: True,
+                    })
                     _isd(sm) and sm.__setitem__("status", "done")
                     _clear_fails(self, cp, idx)
                     chg = dirty = True
                     act += 1
                 elif sv == "running":
-                    ctk = _def_tid({"project": o.get("project"), "iid": ci}) if ci is not None else ""
-                    if ctk and self._subtask_booted(_s(o, "repo"), ctk, fs):
+                    ctk = _def_tid({"project": tgt["project"], "iid": ci}) if ci is not None else ""
+                    srepo = self._step_repo(o, tgt, clone=False)
+                    if ctk and srepo and self._subtask_booted(srepo, ctk, fs):
                         chg = _clear_fails(self, cp, idx) or chg
                     else:
                         chg = _clear_fails(self, cp, idx, keep_stages=("boot",)) or chg
                         lt = float(_d(sm).get("launched_at") or st["launched_at"].get(ctk) or 0.0) if ctk else 0.0
                         if ci is not None and ctk and lt > 0 and now - lt >= SUBTASK_DEAD_PANE_GRACE_S:
-                            cu = _canon(rc or sk or f"{_ubase(cp, self.host, _s(o, 'project'))}/-/issues/{ci}")
-                            unbooted.append((path, pl, o, sp, sm, idx, int(ci), cu, ctk))
+                            cu = _canon(rc or sk or f"{tgt['base']}/-/issues/{ci}")
+                            unbooted.append((path, pl, o, sp, sm, idx, int(ci), cu, ctk, tgt, srepo))
             plans.append((path, pl, o, rt, dirty, upds))
         if not plans:
             chg and save_state(st)
             return act
         if unbooted and (ags := _tail_panes(self, agents_only=True)) is not None:
-            for pp, pl, po, sp, sm, idx, ci, cu, ctk in unbooted:
-                reason, bad_pane = self._subtask_boot_issue(po, sp, sm, ctk, ci, ags, fs, now)
+            for pp, pl, po, sp, sm, idx, ci, cu, ctk, tgt, srepo in unbooted:
+                reason, bad_pane = self._subtask_boot_issue(po, sp, sm, ctk, ci, ags, fs, now, step_repo=srepo)
                 if not reason:
                     continue
                 cp, fkey = _canon(_s(pl, "issue")), f"{_canon(_s(pl, 'issue'))}#{idx}"
@@ -1833,31 +2038,38 @@ class Inbox:
                     act += int(_record_step_fail(self, po, pl, pp, sp, idx, "boot", reason))
                     chg = True
                     continue
-                pid = po.get("project_id") or _q(_s(po, "project"))
+                pid = tgt["project_id"]
                 if _isd(ciss := _try_api(self, f"projects/{pid}/issues/{ci}")) and ciss.get("state") == "closed":
                     continue
                 _record_step_fail(self, po, pl, pp, sp, idx, "boot", reason)
                 bad_pane and self._close_unbooted_pane(bad_pane, ags, fs)
-                rm, pi = _s(pl, "release_mode", "shared"), po["iid"]
+                rm, pi = ("shared" if (_s(pl, "release_mode", "shared") == "shared" and tgt["same_project"]) else "independent"), po["iid"]
+                lrepo = srepo or self._step_repo(po, tgt, clone=True)
+                if not lrepo:
+                    act += int(_record_step_fail(self, po, pl, pp, sp, idx, "boot",
+                                                 f"{reason}; no local repo for {tgt['project']}"))
+                    chg = True
+                    continue
                 co = og.setdefault(cu, _mk_origin(
-                    po["project"], pid, ci, str(po["repo"]),
+                    tgt["project"], pid, ci, str(lrepo),
                     po.get("initiator") or next(iter(self.allowed), ""), mode=DELIVER, notify=po.get("notify", QUIET),
                     model=po.get("model", ""), thinking=po.get("thinking", ""), is_subtask=True, parent_url=cp,
                     parent_iid=pi, parent_task=_s(pl, "task"), release_mode=rm, step_index=idx, step_title=_s(sp, "title")))
-                _, pt = _subtask_prompt(po, pl, pp, sp, idx, ci, cu)
+                _, pt = _subtask_prompt(po, pl, pp, sp, idx, ci, cu, step_project=tgt["project"], main_branch=tgt["main_branch"])
                 st["launched_at"].pop(ctk, None)
                 self._last_launch = {}
                 try:
-                    ok, lerr = self.launch(str(po["repo"]), pt, _def_tid(co) or cu, cu), ""
+                    ok, lerr = self.launch(str(lrepo), pt, _def_tid(co) or cu, cu), ""
                 except InboxError as exc:
                     ok, lerr = _log_ret(f"relaunch child #{ci}: {exc}", False), str(exc)
                 if ok:
                     rec = subs.get(cu) if _isd(subs.get(cu)) else {
                         "parent_url": cp, "parent_iid": pi, "child_iid": ci, "step_index": idx, "release_mode": rm,
+                        "project": tgt["project"],
                     }
                     for k in ("pane_id", "scheduler", "launch_target"):
                         rec.pop(k, None)
-                    rec.update(status="running", launched_at=float(self.now()), **self._last_launch)
+                    rec.update(status="running", launched_at=float(self.now()), project=tgt["project"], **self._last_launch)
                     subs[cu] = rec
                     log(f"relaunched unbooted child #{ci} (parent #{pi} step {idx}): {reason}")
                     chg, act = True, act + 1
@@ -1877,8 +2089,12 @@ class Inbox:
             for idx, sp in enumerate(steps, 1):
                 if _s(sp, "state", "pending") != "pending" or not all(int(d) in done_s for d in (sp.get("blocked_by") or ())):
                     continue
+                if not self._step_packages_ready(po, pl, sp, pkg_c):
+                    continue
                 if slots >= cap:
                     break
+                tgt = self._step_target(po, pl, sp)
+                eff_rm = "shared" if (rm == "shared" and tgt["same_project"]) else "independent"
                 try:
                     ci, cu = self._ensure_child_issue(po, pl, sp, idx, existing_subtasks_cache=ex_c)
                 except (DuplicateSubtaskError, InboxError) as exc:
@@ -1886,31 +2102,48 @@ class Inbox:
                                                  "duplicate" if isinstance(exc, DuplicateSubtaskError) else "create", str(exc)))
                     chg = True
                     continue
+                lrepo = self._step_repo(po, tgt, clone=True)
+                if not lrepo:
+                    upds.append({"kind": "created", "step_index": idx, "title": sp.get("title"), "child": ci,
+                                 "child_url": cu, **({"project": tgt["project"]} if not tgt["same_project"] else {})})
+                    dirty = chg = True
+                    act += int(_record_step_fail(self, po, pl, pp, sp, idx, "launch",
+                                                 f"no local repo for {tgt['project']}"))
+                    continue
+                cmeta = _d(self._last_child_meta)
+                cpid = cmeta.get("project_id") or tgt["project_id"]
+                clni = int(cmeta.get("last_note_id") or 0)
                 co = og.setdefault(cu, _mk_origin(
-                    po["project"], po.get("project_id") or _q(po["project"]), ci, str(po["repo"]),
-                    po.get("initiator") or next(iter(self.allowed), ""), mode=DELIVER, notify=po.get("notify", QUIET),
+                    tgt["project"], cpid, ci, str(lrepo),
+                    po.get("initiator") or next(iter(self.allowed), ""), last_note_id=clni,
+                    mode=DELIVER, notify=po.get("notify", QUIET),
                     model=po.get("model", ""), thinking=po.get("thinking", ""), is_subtask=True, parent_url=pu,
-                    parent_iid=pi, parent_task=_s(pl, "task"), release_mode=rm, step_index=idx, step_title=_s(sp, "title")))
-                _, pt = _subtask_prompt(po, pl, pp, sp, idx, ci, cu)
+                    parent_iid=pi, parent_task=_s(pl, "task"), release_mode=eff_rm, step_index=idx, step_title=_s(sp, "title")))
+                _, pt = _subtask_prompt(po, pl, pp, sp, idx, ci, cu, step_project=tgt["project"], main_branch=tgt["main_branch"])
                 self._last_launch = {}
                 try:
-                    ok, lerr = self.launch(str(po["repo"]), pt, _def_tid(co) or cu, cu), ""
+                    ok, lerr = self.launch(str(lrepo), pt, _def_tid(co) or cu, cu), ""
                 except InboxError as exc:
                     ok, lerr = _log_ret(f"launch child #{ci}: {exc}", False), str(exc)
                 upds.append({"kind": "launched" if ok else "created", "step_index": idx,
-                             "title": sp.get("title"), "child": ci, "child_url": cu})
+                             "title": sp.get("title"), "child": ci, "child_url": cu,
+                             **({"project": tgt["project"]} if not tgt["same_project"] else {})})
                 dirty = chg = True
                 if ok:
                     sp.update(state="running", status="进行中")
                     subs[cu] = {"parent_url": pu, "parent_iid": pi, "child_iid": ci, "step_index": idx,
-                                "release_mode": rm, "status": "running", "launched_at": float(self.now()),
-                                **self._last_launch}
+                                "release_mode": eff_rm, "project": tgt["project"], "status": "running",
+                                "launched_at": float(self.now()), **self._last_launch}
+                    self.promote_watched_active(cu)
                     _clear_fails(self, pu, idx)
                     slots, act = slots + 1, act + 1
                 else:
                     act += int(_record_step_fail(self, po, pl, pp, sp, idx, "launch", lerr or f"launch #{ci} False"))
             if steps and all(_s(s, "state") == "done" for s in steps) and not pl.get("parent_notified_at"):
-                sm = "\n".join(f"- 子{i}（#{s.get('child')}）{s.get('title')}：已完成" for i, s in enumerate(steps, 1))
+                def _step_ref(s: dict) -> str:
+                    stgt = self._step_target(po, pl, s)
+                    return f"#{s.get('child')}" if stgt["same_project"] else f"{stgt['project']}#{s.get('child')}"
+                sm = "\n".join(f"- 子{i}（{_step_ref(s)}）{s.get('title')}：已完成" for i, s in enumerate(steps, 1))
                 wk = (f"[子任务全部就绪] 父单 #{pi} 全部 {len(steps)} 个子单已合入 release-{pi}：\n{sm}\n"
                       f"请合入 develop 全链路真机录屏验收、release-check 与跨子单独立性校验，开 release-{pi} → {mb} MR。"
                       if rm == "shared" else

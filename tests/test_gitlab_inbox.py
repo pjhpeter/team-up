@@ -6040,6 +6040,315 @@ class LinkedParentAndCancelledReapTests(unittest.TestCase):
                 self.assertEqual(len(world_off.launched), 1)
                 self.assertEqual(world_off.prompt_panes, [])
 
+    def test_cross_repo_split_plan_existing_issue_package_gate_and_unlock_on_closed(self) -> None:
+        """跨仓拆单端到端：绑定已有跨仓单、unlock_on=closed、wait_for_package 门禁、历史评论水位与跨仓合并判定。"""
+        mono_repo = self.tmp / "look-monorepo"
+        web_repo = self.tmp / "web-v1"
+        mono_repo.mkdir(parents=True, exist_ok=True)
+        web_repo.mkdir(parents=True, exist_ok=True)
+        parent_url = "https://git.example/frontend/look-monorepo/-/issues/14"
+        child1_url = "https://git.example/frontend/look-monorepo/-/issues/16"
+        child2_url = "https://git.example/frontend/web-v1/-/issues/720"
+        task = "frontend-look-monorepo-14"
+        progress_path = mono_repo / ".hwf" / "tmp" / task / "progress.json"
+        progress_path.parent.mkdir(parents=True, exist_ok=True)
+        progress_path.write_text(json.dumps({
+            "issue": parent_url, "repo": str(mono_repo), "task": task,
+            "release_mode": "independent", "main_branch": "main", "max_concurrency": 2,
+            "approved_by": f"{parent_url}#note_40143",
+            "steps": [
+                {"title": "抽离 @look/ui 发包", "state": "pending", "blocked_by": [],
+                 "child": 16, "child_url": child1_url, "unlock_on": "closed"},
+                {"title": "web-v1 消费 @look/ui", "state": "pending", "blocked_by": [1],
+                 "project": "frontend/web-v1", "child": 720, "child_url": child2_url,
+                 "wait_for_package": [{"name": "@look/ui", "version": "0.1.0"}]},
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+
+        mono_mrs: list[dict[str, Any]] = []
+        web_mrs: list[dict[str, Any]] = []
+        issue_states = {("155", 16): "opened", ("10", 720): "opened", ("frontend%2Fweb-v1", 720): "opened"}
+        packages_list: list[dict[str, Any]] = []
+        created_issues: list[str] = []
+        launched: list[tuple[str, str, str, str]] = []
+        parent_wakeups: list[str] = []
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["glab", "api"]:
+                method = cmd[cmd.index("-X") + 1] if "-X" in cmd else "GET"
+                ep = cmd[6]
+                if method == "POST" and ep.endswith("/issues"):
+                    created_issues.append(ep)
+                    return subprocess.CompletedProcess(cmd, 0, "{}", "")
+                if ep == "projects/155/issues/16":
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                        "iid": 16, "project_id": 155, "state": issue_states[("155", 16)], "labels": ["子任务"],
+                    }), "")
+                if ep in ("projects/10/issues/720", "projects/frontend%2Fweb-v1/issues/720"):
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                        "iid": 720, "project_id": 10, "state": issue_states[("10", 720)], "labels": ["需求"],
+                    }), "")
+                if ep == "projects/10/issues/720/notes?sort=desc&per_page=1":
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps([{"id": 40001}]), "")
+                if ep.startswith("projects/155/merge_requests?state=merged"):
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(mono_mrs), "")
+                if ep.startswith("projects/10/merge_requests?state=merged") or ep.startswith("projects/frontend%2Fweb-v1/merge_requests?state=merged"):
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(web_mrs), "")
+                if ep.startswith("projects/frontend%2Flook-monorepo/packages?"):
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(packages_list), "")
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        cfg = {
+            "host": "git.example", "allowed_users": ["pengjh"], "label": "herdr-auto",
+            "projects": {"frontend/look-monorepo": str(mono_repo), "frontend/web-v1": str(web_repo)},
+            "dynamic_projects": False,
+        }
+        state: dict[str, Any] = {
+            "origins": {
+                parent_url: {
+                    "project": "frontend/look-monorepo", "project_id": 155, "iid": 14,
+                    "repo": str(mono_repo), "initiator": "pengjh", "last_note_id": 40143,
+                    "mode": INBOX.DELIVER, "notify": INBOX.QUIET,
+                }
+            },
+            "watched_issues": {
+                child2_url: {
+                    "url": child2_url, "project": "frontend/web-v1", "project_id": 10, "iid": 720,
+                    "title": "[架构联动] 第三阶段", "kind": "assigned_user", "actor": "pjhagent",
+                    "event_key": "user-todo:6539", "status": "standby",
+                }
+            },
+        }
+        inbox = INBOX.Inbox(cfg, state, run=fake_run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.launch = lambda repo, prompt, key, url=None: (launched.append((repo, key, url or "", prompt)) or True)  # type: ignore[method-assign]
+        inbox.deliver = lambda repo, url, text, mode=INBOX.CHAT: (parent_wakeups.append(text) or "sent")  # type: ignore[method-assign]
+
+        # 1. 启动步骤 1（复用已有 #16，不重复建单）；步骤 2 受 blocked_by 保持 pending
+        inbox.orchestrate_split_plans()
+        self.assertEqual(created_issues, [])
+        self.assertEqual(len(launched), 1)
+        self.assertEqual(launched[0][:3], (str(mono_repo), "frontend-look-monorepo-16", child1_url))
+
+        # 2. 步骤 1 MR 合入 main 但 #16 尚未关闭 -> 因 unlock_on=closed 暂不解锁步骤 2
+        mono_mrs.append({"source_branch": "release-16", "title": "feat: @look/ui（#16）"})
+        inbox.orchestrate_split_plans()
+        self.assertEqual(len(launched), 1)
+        self.assertEqual(json.loads(progress_path.read_text(encoding="utf-8"))["steps"][0]["state"], "running")
+
+        # 3. #16 关闭 -> 步骤 1 完成，但 @look/ui@0.1.0 还在 processing 未就绪 -> wait_for_package 拦住步骤 2
+        issue_states[("155", 16)] = "closed"
+        packages_list.append({"name": "@look/ui", "version": "0.1.0", "status": "processing"})
+        inbox.orchestrate_split_plans()
+        self.assertEqual(len(launched), 1)
+        plan3 = json.loads(progress_path.read_text(encoding="utf-8"))
+        self.assertEqual([s["state"] for s in plan3["steps"]], ["done", "pending"])
+
+        # 4. @look/ui@0.1.0 发布成功 -> 自动在 web-v1 仓拉起 #720，复用已有 issue，保留历史评论水位，并转正 watched_issues
+        packages_list[0]["status"] = "default"
+        inbox.orchestrate_split_plans()
+        self.assertEqual(created_issues, [])
+        self.assertEqual(len(launched), 2)
+        self.assertEqual(launched[1][:3], (str(web_repo), "frontend-web-v1-720", child2_url))
+        self.assertIn("跨仓接力：目标仓库 frontend/web-v1", launched[1][3])
+        self.assertIn("免重复走门槛 1", launched[1][3])
+        self.assertEqual(state["origins"][child2_url]["project"], "frontend/web-v1")
+        self.assertEqual(state["origins"][child2_url]["project_id"], 10)
+        self.assertEqual(state["origins"][child2_url]["repo"], str(web_repo))
+        self.assertEqual(state["origins"][child2_url]["last_note_id"], 40001)
+        self.assertEqual(state["watched_issues"][child2_url]["status"], "active")
+        self.assertEqual(state["subtasks"][child2_url]["project"], "frontend/web-v1")
+
+        # 5. web-v1 仓 release-720 合入 main -> 步骤 2 标记 done，唤醒父单 #14 并标出跨仓编号 frontend/web-v1#720
+        web_mrs.append({"source_branch": "release-720", "title": "feat: 消费 @look/ui（#720）"})
+        inbox.orchestrate_split_plans()
+        plan5 = json.loads(progress_path.read_text(encoding="utf-8"))
+        self.assertEqual([s["state"] for s in plan5["steps"]], ["done", "done"])
+        self.assertEqual(len(parent_wakeups), 1)
+        self.assertIn("frontend/web-v1#720", parent_wakeups[0])
+
+    def test_cross_repo_split_plan_auto_creates_child_in_target_project_and_handles_missing_repo(self) -> None:
+        """跨仓步骤未绑定已有单时自动在目标项目建单；目标仓缺失时走熔断告警、绝不误在父仓启动。"""
+        mono_repo = self.tmp / "mono-auto"
+        web_repo = self.tmp / "web-auto"
+        mono_repo.mkdir(parents=True, exist_ok=True)
+        web_repo.mkdir(parents=True, exist_ok=True)
+        parent_url = "https://git.example/frontend/look-monorepo/-/issues/30"
+        task = "frontend-look-monorepo-30"
+        progress_path = mono_repo / ".hwf" / "tmp" / task / "progress.json"
+        progress_path.parent.mkdir(parents=True, exist_ok=True)
+        progress_path.write_text(json.dumps({
+            "issue": parent_url, "repo": str(mono_repo), "task": task,
+            "release_mode": "independent", "main_branch": "main", "max_concurrency": 2,
+            "approved_by": f"{parent_url}#note_1",
+            "steps": [
+                {"title": "目标仓自动建单", "project": "frontend/web-v1", "state": "pending", "blocked_by": []},
+                {"title": "缺失仓库的步骤", "project": "backend/missing-svc", "state": "pending", "blocked_by": []},
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+
+        created: list[tuple[str, dict[str, Any]]] = []
+        launched: list[tuple[str, str]] = []
+        escalations: list[str] = []
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["glab", "api"]:
+                method = cmd[cmd.index("-X") + 1] if "-X" in cmd else "GET"
+                ep = cmd[6]
+                if method == "POST" and ep.endswith("/issues"):
+                    payload = FakeWorld._read_json_input(cmd)
+                    created.append((ep, payload))
+                    if "web-v1" in ep:
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                            "iid": 801, "project_id": 10, "state": "opened", "title": payload["title"],
+                            "web_url": "https://git.example/frontend/web-v1/-/issues/801",
+                        }), "")
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                        "iid": 901, "project_id": 99, "state": "opened", "title": payload["title"],
+                        "web_url": "https://git.example/backend/missing-svc/-/issues/901",
+                    }), "")
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        cfg = {
+            "host": "git.example", "allowed_users": ["pengjh"], "label": "herdr-auto",
+            "projects": {"frontend/look-monorepo": str(mono_repo), "frontend/web-v1": str(web_repo)},
+            "dynamic_projects": False,
+        }
+        state: dict[str, Any] = {
+            "origins": {
+                parent_url: {
+                    "project": "frontend/look-monorepo", "project_id": 155, "iid": 30,
+                    "repo": str(mono_repo), "initiator": "pengjh", "last_note_id": 1,
+                    "mode": INBOX.DELIVER, "notify": INBOX.QUIET,
+                }
+            }
+        }
+        inbox = INBOX.Inbox(cfg, state, run=fake_run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.me_id = 42
+        inbox.launch = lambda repo, prompt, key, url=None: (launched.append((repo, url or "")) or True)  # type: ignore[method-assign]
+        inbox.deliver = lambda repo, url, text, mode=INBOX.CHAT: (escalations.append(text) or "sent")  # type: ignore[method-assign]
+
+        inbox.orchestrate_split_plans()
+        self.assertEqual(len(created), 2)
+        self.assertEqual(created[0][0], "projects/frontend%2Fweb-v1/issues")
+        self.assertEqual(created[0][1]["title"], "[父 frontend/look-monorepo#30 · 子1] 目标仓自动建单")
+        # 仅 web-v1 启动成功；missing-svc 未在父仓启动
+        self.assertEqual(launched, [(str(web_repo), "https://git.example/frontend/web-v1/-/issues/801")])
+        self.assertEqual(state["origins"]["https://git.example/frontend/web-v1/-/issues/801"]["project_id"], 10)
+        # 再跑一轮 -> missing-svc 连续 2 次缺本地仓库，升级通知父调度者
+        inbox.orchestrate_split_plans()
+        self.assertEqual(len(escalations), 1)
+        self.assertIn("no local repo for backend/missing-svc", escalations[0])
+
+    def test_parent_close_notifies_linked_standby_issues_and_guards_false_positives(self) -> None:
+        """交付父单关闭时，向声明关联它的打开跨仓单发 parent_ready 提醒；过滤上游父单/子任务/备忘/已关/对话与取消父单。"""
+        mono_repo = self.tmp / "mono-close"
+        (mono_repo / ".hwf/tmp").mkdir(parents=True, exist_ok=True)
+        parent_url = "https://git.example/frontend/look-monorepo/-/issues/14"
+        u_standby = "https://git.example/frontend/web-v1/-/issues/720"
+        u_link_only = "https://git.example/frontend/web-v1/-/issues/725"
+        u_grandparent = "https://git.example/frontend/look-monorepo/-/issues/4"
+        u_subtask = "https://git.example/frontend/look-monorepo/-/issues/17"
+        u_memo = "https://git.example/frontend/web-v1/-/issues/726"
+        u_closed_link = "https://git.example/frontend/web-v1/-/issues/727"
+        u_active_link = "https://git.example/frontend/web-v1/-/issues/728"
+
+        links_payload = [
+            {"iid": 4, "project_id": 155, "state": "opened", "labels": ["需求"],
+             "title": "[架构] 总路线", "description": "总父单", "web_url": u_grandparent},
+            {"iid": 17, "project_id": 155, "state": "opened", "labels": ["子任务", "状态:待开始"],
+             "title": "[父#14 · 子2]", "description": f"父单：{parent_url}", "web_url": u_subtask},
+            {"iid": 725, "project_id": 10, "state": "opened", "labels": ["需求", "状态:待开始"],
+             "title": "[架构联动] 交付期间新建联动单", "description": f"关联父单：{parent_url}\n", "web_url": u_link_only},
+            {"iid": 726, "project_id": 10, "state": "opened", "labels": ["备忘"],
+             "title": "顺手记（关联 frontend/look-monorepo#14）", "description": f"关联父单：{parent_url}", "web_url": u_memo},
+            {"iid": 727, "project_id": 10, "state": "closed", "labels": ["需求"],
+             "title": "已关闭联动单", "description": f"关联父单：{parent_url}", "web_url": u_closed_link},
+            {"iid": 728, "project_id": 10, "state": "opened", "labels": ["需求"],
+             "title": "已在推进联动单", "description": f"关联父单：{parent_url}", "web_url": u_active_link},
+        ]
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["glab", "api"]:
+                ep = cmd[6]
+                if ep == "projects/155/issues/14/links":
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(links_payload), "")
+                if ep == "projects/10/issues/720":
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                        "iid": 720, "project_id": 10, "state": "opened", "labels": ["状态:待开始", "需求"],
+                        "title": "[架构联动] 第三阶段（关联 frontend/look-monorepo#14）",
+                    }), "")
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+        cfg = {
+            "host": "git.example", "allowed_users": ["pengjh"], "label": "herdr-auto",
+            "projects": {"frontend/look-monorepo": str(mono_repo), "frontend/web-v1": str(self.repo)},
+            "dynamic_projects": False,
+        }
+        state: dict[str, Any] = {
+            "origins": {
+                parent_url: {
+                    "project": "frontend/look-monorepo", "project_id": 155, "iid": 14,
+                    "repo": str(mono_repo), "initiator": "pengjh", "last_note_id": 40427,
+                    "mode": INBOX.DELIVER, "note_stamp": ["2026-12-17T06:42:50Z", 28],
+                }
+            },
+            "watched_issues": {
+                u_standby: {
+                    "url": u_standby, "project": "frontend/web-v1", "project_id": 10, "iid": 720,
+                    "title": "[架构联动] 第三阶段（关联 frontend/look-monorepo#14）",
+                    "kind": "assigned_user", "actor": "pjhagent", "event_key": "user-todo:6539", "status": "standby",
+                },
+                u_active_link: {
+                    "url": u_active_link, "project": "frontend/web-v1", "project_id": 10, "iid": 728,
+                    "title": "已在推进联动单", "kind": "assigned_user", "actor": "pjhagent",
+                    "event_key": "user-todo:6540", "status": "active",
+                },
+            },
+        }
+        inbox = INBOX.Inbox(cfg, state, run=fake_run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.owner_info = lambda repo, url: {"task": None, "pane": None, "status": ""}  # type: ignore[method-assign]
+        closed_issue = {"iid": 14, "project_id": 155, "state": "closed", "labels": ["需求"],
+                        "updated_at": "2026-12-17T06:42:50Z", "user_notes_count": 28}
+        inbox.poll_origin(parent_url, state["origins"][parent_url], issue=closed_issue)
+
+        w = state["watched_issues"]
+        self.assertEqual(w[u_standby]["kind"], "parent_ready")
+        self.assertEqual(w[u_standby]["status"], "standby")
+        self.assertEqual(w[u_standby]["event_key"], f"parent-closed:{parent_url}")
+        self.assertEqual(w[u_standby]["actor"], "frontend/look-monorepo#14")
+        self.assertEqual(w[u_standby]["parent_url"], parent_url)
+        # 通过 /links 发现的交付期新建联动单也被登记提醒
+        self.assertIn(u_link_only, w)
+        self.assertEqual(w[u_link_only]["kind"], "parent_ready")
+        # 绝不误报上游父单、子任务、备忘、已关闭单；不覆写已活跃单
+        for bad in (u_grandparent, u_subtask, u_memo, u_closed_link):
+            self.assertNotIn(bad, w)
+        self.assertEqual(w[u_active_link]["status"], "active")
+        self.assertEqual(w[u_active_link]["event_key"], "user-todo:6540")
+
+        # 取消退场的父单或对话模式父单关闭 -> 绝不误发可开工提醒
+        (mono_repo / ".hwf/tmp/INDEX.md").write_text(
+            "# 调度登记\n\n| 任务标识 | 摘要 | 调度者 | 状态 |\n| --- | --- | --- | --- |\n"
+            "| `frontend-look-monorepo-14` | #14 | `delivery-scheduler-a` | cancelled（用户取消） |\n",
+            encoding="utf-8",
+        )
+        for mode_case in (INBOX.CHAT, INBOX.DELIVER):
+            st2: dict[str, Any] = {"origins": {}, "watched_issues": {}}
+            inbox2 = INBOX.Inbox(cfg, st2, run=fake_run, jev=None)
+            inbox2.me = "pjhagent"
+            cnt = inbox2._notify_linked_standby_on_parent_close(parent_url, {
+                "project": "frontend/look-monorepo", "project_id": 155, "iid": 14,
+                "repo": str(mono_repo), "mode": mode_case,
+            })
+            self.assertEqual(cnt, 0)
+            self.assertEqual(st2["watched_issues"], {})
+
 
 
 

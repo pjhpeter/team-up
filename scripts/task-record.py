@@ -18,9 +18,10 @@ from hwf_core.io import (
 from hwf_core.proc import parse_git_remote, run_cmd
 from hwf_core.state_docs import (
     BARE_ISSUE_TASK_RE, INDEX_RELATIVE, INDEX_STORE, ISSUE_URL_RE, ROLE_LEDGER_INDEX,
-    TOP_CLOSE, TOP_OPEN, IndexRow, format_kind_tag, is_no_user_todo, merge_progress_steps,
-    normalize_step_commits, parse_issue_triple, read_progress_json, read_state_top, sanitize_cell,
-    state_history_path, state_path, validate_step_dag,
+    TOP_CLOSE, TOP_OPEN, IndexRow, canon_issue_url, format_kind_tag, is_no_user_todo,
+    merge_progress_steps, normalize_step_commits, normalize_wait_for_packages, parse_issue_triple,
+    read_progress_json, read_state_top, sanitize_cell, state_history_path, state_path,
+    step_child_key, validate_step_dag,
 )
 
 _LAZY = {
@@ -544,15 +545,23 @@ def independence_problems(body: str, *, kind: str, repo="", task="", issue_url="
     if not (repo and task):
         return []
     sp = state_path(repo, task)
-    cids = [int(s["child"]) for s in (read_progress_json(repo, task).get("steps") or ()) if _isd(s) and s.get("child")]
-    ex = _is_debug_or_tiny_exempt(_read(sp), cl, allow_tiny=not cids)
+    psteps = [s for s in (read_progress_json(repo, task).get("steps") or ()) if _isd(s) and s.get("child")]
+    ex = _is_debug_or_tiny_exempt(_read(sp), cl, allow_tiny=not psteps)
     devs, revs, tests = _split_roles(rows := _load_task_role_ledger(repo, task, issue_url))
     probs = [f"成员独立性冲突：dev 与{lb}重合（{w}）"
              for lb, ps in (("代码评审", revs), ("独立测试", tests)) for d in devs for p in ps if (w := _overlap(d, p))]
-    if cids:
+    if psteps:
+        pproj = tr[1] if (tr := parse_issue_triple(issue_url)) else ""
         cdevs = []
-        for cid in cids:
-            cd, cr, _ = _split_roles(_load_task_role_ledger(repo, "", iid_tag=str(cid)))
+        for stp in psteps:
+            cid = int(stp["child"])
+            cu = canon_issue_url(stp.get("child_url"))
+            ctr = parse_issue_triple(cu) if cu else None
+            sproj = (ctr[1] if ctr else _s(stp, "project").strip("/").lower())
+            xrepo = bool(sproj and pproj and sproj != pproj)
+            crows = (_load_task_role_ledger("", "", issue_url=cu, iid_tag=str(cid))
+                     if (xrepo and cu) else _load_task_role_ledger(repo, "", iid_tag=str(cid)))
+            cd, cr, _ = _split_roles(crows)
             cdevs += [(cid, d) for d in cd]
             probs += ([] if ex or not cd or cr else [f"子单 #{cid} 缺少独立代码评审记录"]) + [
                 f"子单 #{cid} 成员独立性冲突重合（{w}）" for d in cd for rv in cr if (w := _overlap(d, rv))]
@@ -811,9 +820,11 @@ def _as_str_list(val, field: str) -> list[str]:
     return [s for x in (val.splitlines() if isinstance(val, str) else val) if (s := str(x).strip())]
 
 
-def validate_split_plan(plan) -> dict:
+def validate_split_plan(plan, *, parent_project: str = "") -> dict:
     al = {"shared": "shared", "一起上线": "shared", "共用": "shared",
           "independent": "independent", "分开上线": "independent", "独立": "independent"}
+    ul = {"merged": "merged", "合并": "merged", "合入": "merged",
+          "closed": "closed", "关闭": "closed", "关单": "closed"}
     _req(isinstance(plan, dict), "拆解计划须为 JSON 对象")
     mode = al.get(rm := _s(plan, "release_mode").strip(), "")
     _req(mode in ("shared", "independent"), f"release_mode 无效：{rm!r}")
@@ -821,18 +832,66 @@ def validate_split_plan(plan) -> dict:
     _req(isinstance(rs := plan.get("steps"), list) and len(rs) >= 2, "steps 至少 2 步")
     mc = int(plan.get("max_concurrency") or DEFAULT_MAX_SUBTASKS)
     _req(1 <= mc <= 4, f"max_concurrency 须在 1..4：{mc}")
-    steps = []
+    pp_norm = str(parent_project or "").strip().strip("/")
+    steps, seen_projs = [], set()
     for i, s in enumerate(rs, 1):
         ti = " ".join(_s(s, "title").split()) if isinstance(s, dict) else ""
         _req(isinstance(s, dict) and ti and len(ti) <= TITLE_LIMIT, f"第 {i} 步标题不合法")
         rd = s.get("blocked_by")
-        steps.append({
+        s_proj = _s(s, "project").strip().strip("/")
+        raw_cu = _s(s, "child_url").strip()
+        raw_ch = s.get("child")
+        cu_norm, ch_val = "", None
+        if raw_ch is not None and raw_ch != "":
+            _req(not isinstance(raw_ch, bool) and (isinstance(raw_ch, int) or str(raw_ch).strip().isdigit())
+                 and int(raw_ch) > 0, f"第 {i} 步 child 编号不合法：{raw_ch!r}")
+            ch_val = int(raw_ch)
+        if raw_cu:
+            cu_norm = canon_issue_url(raw_cu)
+            m = ISSUE_URL_RE.fullmatch(cu_norm)
+            _req(m is not None, f"第 {i} 步 child_url 格式不合法：{raw_cu!r}")
+            u_proj, u_iid = m.group("project").strip("/"), int(m.group("iid"))
+            _req(not s_proj or s_proj.lower() == u_proj.lower(),
+                 f"第 {i} 步 project（{s_proj}）与 child_url 所属项目（{u_proj}）不一致")
+            _req(ch_val is None or ch_val == u_iid,
+                 f"第 {i} 步 child（{ch_val}）与 child_url 编号（{u_iid}）不一致")
+            s_proj, ch_val = u_proj, u_iid
+        raw_ul = _s(s, "unlock_on").strip().lower()
+        unlock_on = ul.get(raw_ul, "") if raw_ul else "merged"
+        _req(unlock_on in ("merged", "closed"), f"第 {i} 步 unlock_on 无效：{raw_ul!r}")
+        try:
+            wfp = normalize_wait_for_packages(s.get("wait_for_package"))
+        except ValueError as exc:
+            raise RecordError(f"第 {i} 步 {exc}") from exc
+        if s_proj:
+            seen_projs.add(s_proj.lower())
+        item = {
             **s, "id": i, "title": ti,
             "blocked_by": [int(d) for d in rd] if isinstance(rd, list) else (rd or []),
             "acceptance": _as_str_list(s.get("acceptance"), "acceptance"),
             "writable_files": _as_str_list(s.get("writable_files"), "writable_files"),
             "deploy_develop": bool(s.get("deploy_develop", mode == "independent")),
-        })
+        }
+        if s_proj:
+            item["project"] = s_proj
+        if ch_val is not None:
+            item["child"] = ch_val
+        if cu_norm:
+            item["child_url"] = cu_norm
+        if smb := _s(s, "main_branch").strip():
+            item["main_branch"] = smb
+        if raw_ul:
+            item["unlock_on"] = unlock_on
+        if wfp:
+            item["wait_for_package"] = wfp
+        else:
+            item.pop("wait_for_package", None)
+        steps.append(item)
+    if mode == "shared":
+        if pp_norm and any(p != pp_norm.lower() for p in seen_projs):
+            raise RecordError("跨仓步骤仅支持分开上线（independent）模式，不同仓库无法共用同一 release 分支")
+        if not pp_norm and len(seen_projs) > 1:
+            raise RecordError("跨仓步骤仅支持分开上线（independent）模式，不同仓库无法共用同一 release 分支")
     _req(not (errs := validate_step_dag(steps)), "；".join(errs))
     return {**plan, "release_mode": mode, "approved_by": ab, "max_concurrency": mc,
             "main_branch": _s(plan, "main_branch", "main").strip() or "main", "steps": steps}
@@ -854,17 +913,21 @@ def render_steps(host: str, release: str, steps, *, release_mode="shared",
     ok_st = ("待核实", "未开始", "进行中", "修复中", "待验证", "待汇总",
              "受阻", "已完成", "已合入 release", "已合入 main")
     lns, ind = [], release_mode == "independent"
-    tgt, suf = (main_branch, f"（已合入 {main_branch}）") if ind else (release, f"（已在 {release}）")
-    in_r = lambda c: bool(_try(lambda: isinstance(mb := _glab(
+    dp_low = str(default_project or "").strip().strip("/").lower()
+    in_r = lambda c, tgt: bool(_try(lambda: isinstance(mb := _glab(
         host, "GET", f"projects/{_q(c['project'])}/repository/merge_base?refs[]={c['sha']}&refs[]={_q(tgt)}"
     ), dict) and _s(mb, "id").startswith(c["sha"]), False))
     for i, sp in enumerate(steps, 1):
         ti = " ".join(_s(sp, "title").split())
         _req(ti and len(ti) <= TITLE_LIMIT, f"第 {i} 步标题不合法")
-        cs = [c for c in normalize_step_commits(sp.get("commits"), default_project=default_project)
+        s_proj = _s(sp, "project").strip().strip("/") or default_project
+        s_mb = _s(sp, "main_branch").strip() or main_branch
+        xrepo = bool(s_proj and dp_low and s_proj.lower() != dp_low)
+        tgt, suf = (s_mb, f"（已合入 {s_mb}）") if (ind or xrepo) else (release, f"（已在 {release}）")
+        cs = [c for c in normalize_step_commits(sp.get("commits"), default_project=s_proj)
               if c.get("project") and c.get("sha")]
-        done = bool(sp.get("merged_to_main" if ind else "merged_to_release")) or (
-            bool(cs) and all(in_r(c) for c in cs))
+        done = bool(sp.get("merged_to_main" if (ind or xrepo) else "merged_to_release")) or (
+            bool(cs) and all(in_r(c, tgt) for c in cs))
         if done:
             ln = f"- [x] {i}. {ti}{suf}"
         else:
@@ -874,8 +937,24 @@ def render_steps(host: str, release: str, steps, *, release_mode="shared",
             _req(isinstance(rm, str) and len(rm) <= 80 and len(rm.splitlines()) <= 1
                  and (st != "受阻" or rm.strip()), f"第 {i} 步剩余事项不合法")
             ln = f"- [ ] {i}. **{st}**｜{ti}" + (f"。{rm.strip()}" if rm.strip() else "")
-        dp = f"（依赖步骤 {'、'.join(str(int(n)) for n in sp['blocked_by'])}）" if sp.get("blocked_by") and not done else ""
-        lns.append(ln + (f" → #{int(sp['child'])}（子 issue）" if sp.get("child") else "") + dp)
+        hints = []
+        if sp.get("blocked_by") and not done:
+            hints.append(f"依赖步骤 {'、'.join(str(int(n)) for n in sp['blocked_by'])}")
+        if (wfp := _try(lambda p=sp.get("wait_for_package"): normalize_wait_for_packages(p), [])) and not done:
+            pk = "、".join(f"{x['name']}@{x['version']}" if x.get("version") else x["name"] for x in wfp)
+            hints.append(f"待发包 {pk}")
+        if xrepo and not sp.get("child") and not sp.get("child_url"):
+            hints.append(f"目标仓：{s_proj}")
+        dp = f"（{'；'.join(hints)}）" if hints else ""
+        if xrepo and (cu := canon_issue_url(sp.get("child_url"))):
+            ch_ref = f" → {cu}（跨仓子 issue）"
+        elif xrepo and sp.get("child"):
+            ch_ref = f" → {s_proj}#{int(sp['child'])}（跨仓子 issue）"
+        elif sp.get("child"):
+            ch_ref = f" → #{int(sp['child'])}（子 issue）"
+        else:
+            ch_ref = ""
+        lns.append(ln + ch_ref + dp)
     return lns
 
 
@@ -911,11 +990,12 @@ def progress(repo: str, task: str, issue_url=None, steps=None) -> str:
             fn.update(issue=rec["issue"], rev=int(fn.get("rev") or 0) + 1)
             if steps is not None:
                 dk = fn.get("steps") or []
-                mg = merge_progress_steps(dk, rec["steps"])
-                bc = {int(s["child"]): s for s in dk if type(s.get("child")) is int}
-                ks = ("merged_to_release", "merged_to_main", "child_url", "step_id")
+                mg = merge_progress_steps(dk, rec["steps"], default_project=iss.project)
+                bk = {k: s for s in dk if (k := step_child_key(s, iss.project))}
+                ks = ("merged_to_release", "merged_to_main", "child_url", "step_id", "project", "main_branch", "unlock_on", "wait_for_package")
                 for i, c in enumerate(mg):
-                    pv = (bc.get(c.get("child")) if type(c.get("child")) is int
+                    ck = step_child_key(c, iss.project)
+                    pv = (bk.get(ck) if ck
                           else (dk[i] if i < len(dk) and dk[i].get("title") == c.get("title") else None))
                     pv and c.update((f, pv[f]) for f in ks if pv.get(f) and not c.get(f))
                 fn["steps"] = mg
@@ -925,12 +1005,20 @@ def progress(repo: str, task: str, issue_url=None, steps=None) -> str:
 
 
 def split_plan(repo: str, task: str, issue_url: str, plan, *, sync_issue=True, allow_reset_completed=False) -> dict:
-    task, cu, val = normalize_task_id(repo, task), issue_url.split("#", 1)[0].rstrip("/"), validate_split_plan(plan)
+    task, cu = normalize_task_id(repo, task), issue_url.split("#", 1)[0].rstrip("/")
+    ps = _wr().parse_issue(cu)
+    val = validate_split_plan(plan, parent_project=ps.project)
     (pf := progress_path(repo, task)).parent.mkdir(parents=True, exist_ok=True)
     with file_lock(pf.with_name("progress.lock")):
         old = read_json_dict(pf)
         os_ = [s for s in (old.get("steps") or ()) if _isd(s)]
-        bc = {int(s["child"]): s for s in os_ if s.get("child")}
+        bk = {k: s for s in os_ if (k := step_child_key(s, ps.project))}
+        ch_cnt: dict[int, int] = {}
+        for s in os_:
+            if s.get("child") and not isinstance(s.get("child"), bool):
+                ci = int(s["child"])
+                ch_cnt[ci] = ch_cnt.get(ci, 0) + 1
+        bu = {int(s["child"]): s for s in os_ if s.get("child") and not isinstance(s.get("child"), bool) and ch_cnt.get(int(s["child"])) == 1}
         bt = {t: s for s in os_ if (t := _s(s, "title").strip())}
         od = bool(os_) and all(s.get("state") == "done" for s in os_)
         nb = bool(old.get("approved_by")) and old.get("approved_by") != val["approved_by"] and od
@@ -938,14 +1026,16 @@ def split_plan(repo: str, task: str, issue_url: str, plan, *, sync_issue=True, a
         mk = ("child", "child_url", "state", "status", "merged_to_release", "merged_to_main", "commits", "mr_iid")
         for st in val["steps"]:
             c = dict(st)
-            pc = bc.get(int(c["child"])) if c.get("child") else None
+            ck = step_child_key(c, ps.project)
+            bare_ok = bool(c.get("child") and not c.get("project") and not c.get("child_url"))
+            pc = (bk.get(ck) if ck else None) or (bu.get(int(c["child"])) if bare_ok else None)
             pv = pc or bt.get(c["title"])
             if pv and not pc and nb and pv.get("state") == "done":
                 ht = f"原 #{pv['child']}" if pv.get("child") else "原已完成步骤"
                 _req(allow_reset_completed, f"已阻止写盘：新批次重名（{ht}），请加前缀或 --allow-reset-completed")
                 c["state"], c["status"], ia = "pending", "未开始", False
             elif pv:
-                c.update((k, pv[k]) for k in mk if k in pv)
+                c.update((k, pv[k]) for k in mk if k in pv and not (k in ("child", "child_url") and c.get(k)))
             else:
                 ia = False
             sv = c.setdefault("state", "pending")
@@ -960,7 +1050,6 @@ def split_plan(repo: str, task: str, issue_url: str, plan, *, sync_issue=True, a
             "rev": int(old.get("rev") or 0) + 1, **({"parent_notified_at": pn} if pn else {}),
         }
         atomic_write_json(pf, rec)
-    ps = _wr().parse_issue(cu)
     _mutate_split_reg(cu, {
         "repo": os.path.realpath(repo), "task": task, "progress_file": str(pf),
         "host": ps.host, "project": ps.project, "iid": ps.iid, "release_mode": rec["release_mode"],

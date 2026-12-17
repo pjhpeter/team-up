@@ -2483,6 +2483,45 @@ class SecretaryTest(unittest.TestCase):
         self.assertNotIn("调度者已退出", line)
         self.assertNotIn("超过 3 小时没有动静", line)
 
+    def test_announce_parent_ready_and_cross_repo_subtask_dref(self) -> None:
+        parent_u = "https://git.example.com/frontend/look-monorepo/-/issues/14"
+        url720 = "https://git.example.com/frontend/web-v1/-/issues/720"
+        self.w.issues[720] = {"iid": 720, "title": "[架构联动] 第三阶段消费 @look/ui", "state": "opened", "labels": ["状态:待开始", "需求"], "notes": []}
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {},
+            "watched_issues": {
+                url720: {
+                    "url": url720, "project": "frontend/web-v1", "project_id": 10, "iid": 720,
+                    "title": "[架构联动] 第三阶段消费 @look/ui",
+                    "kind": "parent_ready", "actor": "frontend/look-monorepo#14",
+                    "event_key": f"parent-closed:{parent_u}", "status": "standby",
+                    "parent_url": parent_u, "note_url": "", "excerpt": "上游 frontend/look-monorepo#14 已关闭",
+                },
+            },
+        }), encoding="utf-8")
+        sent_before = len(self.w.sent)
+        self.sec.announce_watched_issues()
+        self.assertEqual(len(self.w.sent), sent_before + 1)
+        card = self.w.sent[-1]["text"]
+        self.assertIn("上游已完成，关联单可开工", card)
+        self.assertIn("frontend/look-monorepo#14", card)
+        self.assertIn(parent_u, card)
+        self.assertIn("/go", card)
+        mid = f"om_s{len(self.w.sent)}"
+        self.assertEqual(self.state["secretary"]["msgs"].get(mid), url720)
+        # 幂等：重复轮询不再重复推卡片
+        self.sec.announce_watched_issues()
+        self.assertEqual(len(self.w.sent), sent_before + 1)
+        # 跨仓子单标题清晰区分父子仓库；同仓子单维持原格式
+        self.assertEqual(
+            self.sec._dref({"project": "frontend/web-v1", "iid": 720, "parent_iid": 14, "parent_url": parent_u}),
+            "父 frontend/look-monorepo#14 → 子 frontend/web-v1#720",
+        )
+        self.assertEqual(
+            self.sec._dref({"project": "frontend/web-v1", "iid": 722, "parent_iid": 720, "parent_url": url720}),
+            "父#720 → 子#722",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

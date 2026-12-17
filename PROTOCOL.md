@@ -67,7 +67,7 @@
 1. **自主评估拆单**：`arch` 起草验收卡时决定是否拆单；大任务列出子单清单（目标、可写文件边界、前置依赖、对应验收项）与发布方式，用户确认后父调度者用 `task-record.py split-plan` 登记，交收件箱自动编排。
 2. **双发布模式**（子单继承父单验收标准，免重走门槛 1）：
    - **一起上线（`shared`）**：子单基于父单 `release-<根编号>` 切分支，完成代码 + 单测 + 独立 `code-review` 后合回 `release-<根编号>`（默认不单合 `develop` 或单提 `main` MR）；全部合入后收件箱唤醒父调度者统一合 `develop` 真机录屏、过 `release-check` 与跨子单独立性校验，提唯一 `release-<根编号> → main` MR。
-   - **分开上线（`independent`）**：子单基于 `main` 建 `release-<子编号>` 各自完整交付并独立提 `main` MR；有前置依赖的子单待上游合 `main` 后自动解锁。
+   - **分开上线（`independent`）**：子单基于 `main` 建 `release-<子编号>` 各自完整交付并独立提 `main` MR；有前置依赖的子单待上游合 `main` 后自动解锁。支持跨仓步骤（每步可指定 `project`、绑定已有跨仓 `child_url`、`unlock_on` 及 `wait_for_package` 发包门禁，详见 [protocol/communication.md](protocol/communication.md)）。
 3. **受控并发与自动清脑**：全机活跃子单上限 **2**、各占独立会话；收尾关单或 `shared` 合入后由收件箱自动回收空闲调度窗格。长任务达阈值时，收件箱在安全断点（空闲且无活跃/阻塞成员及后台等待锁）自动压缩 `STATE.md` 并重置会话接力，详参 [protocol/communication.md](protocol/communication.md)。
 
 ---

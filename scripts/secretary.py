@@ -169,6 +169,9 @@ class Secretary:
     def _dref(self, iss):
         p, i = str(iss.get("project") or ""), int(iss["iid"])
         if pid := iss.get("parent_iid"):
+            pp = _mod("_GP").extract_project_from_web_url(str(iss.get("parent_url") or ""))
+            if pp and p and pp != p:
+                return f"父 {pp}#{pid} → 子 {p}#{i}"
             dp = getattr(self.bridge, "project", "")
             return f"{f'{p} ' if p and dp and p != dp else ''}父#{pid} → 子#{i}"
         return self.ref(p, i)
@@ -284,10 +287,17 @@ class Secretary:
                 continue
             kd, lnk = str(it.get("kind") or ""), str(it.get("note_url") or u)
             ex = f"\n> {s[:160]}" if (s := _s(it.get("excerpt"))) else ""
-            hd, ft = (("📌 **新登记待你处理", "暂未拉起 Agent，回复做只读分析或 `/go` 开工。")
-                      if kd in ("assigned_user", "mentioned_user")
-                      else ("🤖 **已自动接手只读分析", "已自动只读分析（改代码仍等 `/go`）。"))
-            tx = f"{hd}：[{self.ref(p, i)}]({lnk}) {it.get('title') or ''}**\n@{it.get('actor') or ''} {vb_m.get(kd, '提及了机器人')}{ex}\n{ft}"
+            if kd == "parent_ready":
+                pu = _s(it.get("parent_url"))
+                pl = f"上游 `{it.get('actor') or ''}` 已关闭（{pu}）" if pu else f"上游 `{it.get('actor') or ''}` 已关闭"
+                tx = (f"🔔 **上游已完成，关联单可开工：[{self.ref(p, i)}]({lnk}) {it.get('title') or ''}**\n"
+                      f"{pl}\n"
+                      "暂未自动拉起 Agent，引用回复 `/go` 即可开工，或回复做只读分析。")
+            else:
+                hd, ft = (("📌 **新登记待你处理", "暂未拉起 Agent，回复做只读分析或 `/go` 开工。")
+                          if kd in ("assigned_user", "mentioned_user")
+                          else ("🤖 **已自动接手只读分析", "已自动只读分析（改代码仍等 `/go`）。"))
+                tx = f"{hd}：[{self.ref(p, i)}]({lnk}) {it.get('title') or ''}**\n@{it.get('actor') or ''} {vb_m.get(kd, '提及了机器人')}{ex}\n{ft}"
             mid = self.say(tx, f"sec-watch-{hashlib.sha256(f'{u}:{ek}'.encode()).hexdigest()[:16]}")
             mk(u, ek)
             self.remember_message(mid, u)

@@ -176,7 +176,8 @@ def batch_issues(
         by_proj.setdefault(proj, set()).add(iid)
     found = {}
     for proj, req in by_proj.items():
-        iids, base = sorted(req), f"projects/{quote(proj, safe='')}/issues?state=all&per_page=100"
+        enc = proj if "%" in proj else quote(proj, safe="")
+        iids, base = sorted(req), f"projects/{enc}/issues?state=all&per_page=100"
         for i in range(0, len(iids), batch_size):
             chunk = iids[i:i + batch_size]
             try:

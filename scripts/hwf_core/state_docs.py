@@ -295,17 +295,99 @@ def validate_step_dag(steps: Sequence[dict[str, Any]]) -> list[str]:
 
     return ["拆单步骤依赖存在循环"] if any(color.get(u, 0) == 0 and _cyc(u) for u in adj) else []
 
+def normalize_wait_for_packages(val: Any) -> list[dict[str, str]]:
+    """规范化步骤前置发包条件 wait_for_package，返回 [{"name", "version"?, "project"?}, ...]。"""
+    if val is None or val == "" or val == []:
+        return []
+    raw_items = [val] if isinstance(val, (str, dict)) else list(val) if isinstance(val, (list, tuple)) else None
+    if raw_items is None:
+        raise ValueError("wait_for_package 须为字符串、对象或数组")
+    out: list[dict[str, str]] = []
+    for item in raw_items:
+        if isinstance(item, str):
+            text = item.strip()
+            if not text:
+                continue
+            proj = ""
+            if ":" in text:
+                left, right = text.split(":", 1)
+                if "/" in left and right.strip():
+                    proj, text = left.strip().strip("/"), right.strip()
+            ver = ""
+            at = text.rfind("@")
+            if at > 0:
+                name, ver = text[:at].strip(), text[at + 1 :].strip()
+                if not ver:
+                    raise ValueError(f"wait_for_package 版本不能为空：{item!r}")
+            else:
+                name = text
+            if not name:
+                raise ValueError(f"wait_for_package 包名不能为空：{item!r}")
+            entry = {"name": name}
+            if ver:
+                entry["version"] = ver
+            if proj:
+                entry["project"] = proj
+            out.append(entry)
+        elif isinstance(item, dict):
+            name = str(item.get("name") or "").strip()
+            if not name:
+                raise ValueError(f"wait_for_package 缺 name：{item!r}")
+            ver = str(item.get("version") or "").strip()
+            proj = str(item.get("project") or "").strip().strip("/")
+            entry = {"name": name}
+            if ver:
+                entry["version"] = ver
+            if proj:
+                entry["project"] = proj
+            out.append(entry)
+        else:
+            raise ValueError(f"wait_for_package 条目格式非法：{item!r}")
+    return out
+
+
+def step_child_key(step: Mapping[str, Any], default_project: str = "") -> str:
+    """生成跨仓无碰撞的步骤子单键（优先规范 child_url，其次 project#child）。"""
+    if not isinstance(step, Mapping):
+        return ""
+    if cu := canon_issue_url(step.get("child_url")):
+        if tr := parse_issue_triple(cu):
+            return f"{tr[1]}#{tr[2]}"
+    raw_child = step.get("child")
+    if isinstance(raw_child, bool):
+        return ""
+    if isinstance(raw_child, int) and raw_child > 0:
+        cid = raw_child
+    elif isinstance(raw_child, str) and raw_child.strip().isdigit() and int(raw_child.strip()) > 0:
+        cid = int(raw_child.strip())
+    else:
+        return ""
+    proj = str(step.get("project") or default_project or "").strip().strip("/").lower()
+    return f"{proj}#{cid}" if proj else f"#{cid}"
+
+
 def merge_progress_steps(
-    disk_steps: Sequence[dict[str, Any]], incoming_steps: Sequence[dict[str, Any]]
+    disk_steps: Sequence[dict[str, Any]], incoming_steps: Sequence[dict[str, Any]], *, default_project: str = ""
 ) -> list[dict[str, Any]]:
     by_id = {str(s["step_id"]): s for s in disk_steps if s.get("step_id")}
-    by_ch = {int(s["child"]): s for s in disk_steps if type(s.get("child")) is int}
+    by_key = {k: s for s in disk_steps if (k := step_child_key(s, default_project))}
+    ch_counts: dict[int, int] = {}
+    for s in disk_steps:
+        if type(s.get("child")) is int:
+            ch_counts[int(s["child"])] = ch_counts.get(int(s["child"]), 0) + 1
+    by_unique_ch = {int(s["child"]): s for s in disk_steps if type(s.get("child")) is int and ch_counts.get(int(s["child"])) == 1}
     merged: list[dict[str, Any]] = []
     for idx, inc in enumerate(incoming_steps):
         cur = dict(inc)
+        ck = step_child_key(cur, default_project)
         same = disk_steps[idx] if idx < len(disk_steps) and disk_steps[idx].get("title") == cur.get("title") else None
-        if prev := (by_id.get(str(cur.get("step_id") or "")) or by_ch.get(cur.get("child")) or same):
-            for f in ("child", "commits", "mr_iid"):
+        bare_hit = (
+            by_unique_ch.get(cur.get("child"))
+            if (not cur.get("project") and not cur.get("child_url") and type(cur.get("child")) is int)
+            else None
+        )
+        if prev := (by_id.get(str(cur.get("step_id") or "")) or (by_key.get(ck) if ck else None) or bare_hit or same):
+            for f in ("child", "child_url", "project", "main_branch", "unlock_on", "wait_for_package", "commits", "mr_iid"):
                 if prev.get(f) and not cur.get(f):
                     cur[f] = prev[f]
             if prev.get("state") == "done" and cur.get("state") != "done":

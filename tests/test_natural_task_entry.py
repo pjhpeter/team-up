@@ -22,31 +22,42 @@ class NaturalEntryTest(unittest.TestCase):
     setUp = TFB.BridgeTest.setUp
     fake_upload = TFB.BridgeTest.fake_upload
 
+    def _decision_to_agent(self, payload, action, mode, reply, issue):
+        trace = payload.get("tool_trace") or []
+        if trace:
+            last = trace[-1]["result"]
+            if not last.get("ok"):
+                return {"reply": last.get("detail") or "处理未完成。"}
+            if trace[-1]["call"]["name"] == "get_task_detail":
+                if last.get("tracked"):
+                    return {"reply": reply or last.get("title", "")}
+                return {"tool_calls": [{"name": "relay_to_task", "args": {
+                    "iid": issue, "message": payload["current_message"], "mode": "analyze",
+                }}]}
+            return {"reply": reply or "已处理。"}
+        if action == "create":
+            return {"tool_calls": [{"name": "create_task", "args": {"title": reply, "mode": mode}}]}
+        if action == "relay":
+            msg_text = payload["current_message"]
+            if (pr := payload.get("pending_retry")) and pr.get("earlier_messages"):
+                msg_text = "\n\n".join([*pr["earlier_messages"], msg_text])
+            return {"tool_calls": [{"name": "relay_to_task", "args": {"iid": issue, "message": msg_text, "mode": mode}}]}
+        if action == "answer" and issue is not None:
+            return {"tool_calls": [{"name": "get_task_detail", "args": {"iid": issue}}]}
+        return {"reply": reply or "好的。"}
+
     def model(self, action="create", mode="analyze", reply="", issue=None, *, reference=None, evidence=None):
         previous = self.w
         upload_count = len(self.uploads)
         self.prompts = []
-        secretary = self.b.secretary
-        classify = type(secretary).classify_intent.__get__(secretary)
-
-        def classify_current(text, context="", **kwargs):
-            self.current_request = text
-            self.current_linked = kwargs.get("linked_issue")
-            return classify(text, context, **kwargs)
-
-        self.b.secretary.classify_intent = classify_current
 
         def run(cmd, **kwargs):
             if cmd[0] == "omp":
                 self.prompts.append(cmd)
-                self.assertEqual(len(self.uploads), upload_count, "分类前不能上传附件")
-                ref = reference or ("new" if action == "create" else
-                                    "linked" if issue and self.current_linked == issue else
-                                    "explicit" if issue else "none")
-                proof = evidence if evidence is not None else (
-                    str(issue) if ref == "explicit" else self.current_request if ref != "none" else "")
-                result = {"action": action, "mode": mode, "reply": reply, "issue": issue,
-                          "reference": ref, "evidence": proof}
+                payload = json.loads(cmd[-1])
+                if not payload.get("tool_trace"):
+                    self.assertEqual(len(self.uploads), upload_count, "分类前不能上传附件")
+                result = self._decision_to_agent(payload, action, mode, reply, issue)
                 event = {"type": "turn_end", "message": {"content": [
                     {"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}}
                 return subprocess.CompletedProcess(cmd, 0, json.dumps(event, ensure_ascii=False), "")
@@ -389,13 +400,16 @@ class NaturalEntryTest(unittest.TestCase):
         self.b.users["ou_other"] = "other"
         cases = [{"chat": "oc_b", "thread": "omt_a"},
                  {"chat": "oc_a", "thread": "omt_b"},
-                 {"chat": "oc_a", "thread": "omt_a", "sender": "ou_other"},
-                 {"chat": "oc_a", "reply_to": "om_unrelated"}]
+                 {"chat": "oc_a", "thread": "omt_a", "sender": "ou_other"}]
         for index, values in enumerate(cases):
             with self.subTest(values=values):
                 self.model(action="answer", reply="先确认需求。")
                 self.b.handle(msg(f"om_isolated_{index}", "列表页", **values))
                 self.assertNotIn("保密排序需求", self.prompts[-1][-1])
+        # 同一聊天但回复无关消息：不承接未消费的前文附件
+        self.model(action="answer", reply="先确认需求。")
+        self.b.handle(msg("om_isolated_rel", "列表页", chat="oc_a", reply_to="om_unrelated"))
+        self.assertNotIn("保密排序需求", json.loads(self.prompts[-1][-1]).get("reply_context", ""))
         self.assertEqual(self.w.writes, [])
 
     def test_created_issue_receipt_failure_does_not_lose_debug_command(self):
@@ -440,7 +454,8 @@ class NaturalEntryTest(unittest.TestCase):
         self.assertIn("画布里点导出就报500", description)
         self.assertEqual(self.w.downloads, [("om_question", "img_bug")])
         self.assertTrue(self.w.issues[8]["notes"][-1]["body"].startswith("/go debug"))
-        self.assertIn("同一次待澄清请求的用户原话", self.prompts[-1][-1])
+        recent_texts = [e["text"] for e in json.loads(self.prompts[-1][-1])["recent_chat"]]
+        self.assertTrue(any("帮我修这个bug" in t for t in recent_texts))
 
     def test_latest_clarification_cancellation_never_creates_task(self):
         self.model(action="clarify", reply="哪一步出错？")
@@ -478,10 +493,11 @@ class NaturalEntryTest(unittest.TestCase):
 
         def answer(prompt, **kwargs):
             self.decisions.append(prompt)
-            return json.dumps({"action": action, "issue": issue, "reference": reference,
-                               "evidence": evidence, "reply": reply, "mode": mode}, ensure_ascii=False)
+            payload = json.loads(prompt)
+            res = self._decision_to_agent(payload, action, mode, reply, issue)
+            return json.dumps(res, ensure_ascii=False)
 
-        self.b.secretary.ask_model = answer
+        self.b.secretary.run_agent_turn = answer
 
     def test_issue_link_with_note_anchor_or_markdown_is_not_rejected(self):
         # 2026-11-27 / 12-03：链接带 #note_ 锚点、或 Markdown 多链接连写，整条消息曾被当成「非法链接」拒收。
@@ -495,40 +511,42 @@ class NaturalEntryTest(unittest.TestCase):
         self.b.handle(msg("om_md", f"这两张什么关系 [7]({base}/7)、[9]({base}/9?x=1)，说说"))
         self.assertEqual(self.w.replies[-1]["text"], "好的。")
         payload = json.loads(self.decisions[-1])
-        self.assertEqual({c["iid"] for c in payload["candidates"]}, {7, 9})
+        self.assertEqual({c["iid"] for c in payload["tasks"]}, {7, 9})
 
     def test_stale_pending_request_is_not_glued_to_later_messages(self):
-        # 2026-12-04：一条失败请求一直挂着，几天后的新消息还被拼成「同一次待澄清请求」而反复追问。
+        # 2026-12-04：过期的对话和失败请求超过 TTL 后自动滑出窗口，不污染后续消息。
         self.unified_decision("clarify", reply="要暂停哪张任务？")
         self.b.handle(msg("om_old", "先暂停测试"))
-        self.assertEqual(len(self.state["pending_intents"]), 1)
-        self.b.now = lambda: 1_000_000.0 + FB.PENDING_INTENT_TTL_S + 1
+        self.b.now = lambda: 1_000_000.0 + FB.secretary_agent_module().HISTORY_TTL_S + 1
         self.unified_decision("answer", reply="现在没有在跑的需求。")
         self.b.handle(msg("om_new", "现在有什么在跑"))
-        self.assertNotIn("先暂停测试", json.loads(self.decisions[-1])["current_message"])
+        payload = json.loads(self.decisions[-1])
+        self.assertNotIn("先暂停测试", payload["current_message"])
+        self.assertEqual(payload["recent_chat"], [])
         self.assertEqual(self.state["pending_intents"], {})
 
     def test_stale_pending_request_still_accepts_direct_reply_within_a_day(self):
-        self.unified_decision("clarify", reply="要暂停哪张任务？")
+        # 模型失败挂起超过 30 分钟但在 24 小时内：直接引用失败提示回复仍可找回原请求。
+        self.b.secretary.run_agent_turn = lambda *_a, **_k: None
         self.b.handle(msg("om_old", "先暂停测试"))
         question_id = next(iter(self.state["pending_intents"].values()))["reply_ids"][-1]
         self.b.now = lambda: 1_000_000.0 + FB.PENDING_INTENT_TTL_S + 1
         self.unified_decision("relay", issue=7, reference="explicit", evidence="#7")
         self.b.handle(msg("om_late", "#7", reply_to=question_id))
         self.assertIn("先暂停测试", self.w.writes[-1][2]["body"])
-        self.unified_decision("clarify", reply="要暂停哪张任务？")
+        self.b.secretary.run_agent_turn = lambda *_a, **_k: None
         self.b.handle(msg("om_old2", "再暂停一次"))
         question_id = next(iter(self.state["pending_intents"].values()))["reply_ids"][-1]
         self.b.now = lambda: 1_000_000.0 + FB.PENDING_INTENT_TTL_S + FB.PENDING_INTENT_MAX_S + 2
         self.unified_decision("answer", reply="请重新说明。")
         self.b.handle(msg("om_too_late", "#7", reply_to=question_id))
         self.assertEqual(self.state["pending_intents"], {})
+
     def test_mapped_private_progress_relays_with_one_decision(self):
         url = self.b.issue_url(self.b.project, 7)
         self.state["secretary"]["msgs"]["om_progress"] = url
         self.unified_decision("answer", issue=7, reference="linked", evidence="进展", reply="还在测试。")
         self.b.handle(msg("om_query", "有什么进展？", reply_to="om_progress"))
-        self.assertEqual(len(self.decisions), 1)
         self.assertEqual(self.w.writes[-1][1], "projects/frontend/web-v1/issues/7/notes")
         self.assertNotEqual(self.w.replies[-1]["text"], "还在测试。")
 
@@ -536,7 +554,6 @@ class NaturalEntryTest(unittest.TestCase):
         self.quoted_message("om_old", self.b.issue_url(self.b.project, 7))
         self.unified_decision("answer", issue=7, reference="linked", evidence="进展", reply="尚在测试。")
         self.b.handle(msg("om_query", "现在进展怎么样？", reply_to="om_old"))
-        self.assertEqual(len(self.decisions), 1)
         self.assertEqual(self.w.writes[-1][1], "projects/frontend/web-v1/issues/7/notes")
 
     def test_task_name_pause_relays_without_opening_topic(self):
@@ -562,8 +579,14 @@ class NaturalEntryTest(unittest.TestCase):
         self.unified_decision("relay", issue=7, reference="recent", evidence="刚才那个")
         self.b.handle(msg("om_pause", "刚才那个先暂停测试"))
         self.assertEqual(len(self.w.writes), 2)
+        self.assertEqual([r["iid"] for r in json.loads(self.decisions[-1])["recent_targets"]], [7])
+        # 另一个用户不会看到当前用户的 recent_targets 和对话窗口
         self.b.users["ou_other"] = "other"
+        self.unified_decision("clarify", reply="请问你说的是哪张任务？")
         self.b.handle(msg("om_other_pause", "刚才那个先暂停测试", sender="ou_other"))
+        other_payload = json.loads(self.decisions[-1])
+        self.assertNotIn("recent_targets", other_payload)
+        self.assertEqual(other_payload["recent_chat"], [])
         self.assertEqual(len(self.w.writes), 2)
 
     def test_group_task_name_cannot_select_other_groups_task(self):
@@ -574,14 +597,15 @@ class NaturalEntryTest(unittest.TestCase):
         self.b.handle(msg("om_group", "旧单暂停测试", chat="oc_group", chat_type="group", mentions=[{"id": BOT}]))
         self.assertEqual(self.w.writes, [])
 
-    def test_recent_with_two_targets_does_not_choose_latest(self):
+    def test_recent_with_two_targets_provides_both_for_disambiguation(self):
         for iid in (7, 9):
             self.w.issues.setdefault(iid, {"iid": iid, "title": f"任务{iid}", "state": "opened", "notes": []})
-            self.unified_decision("answer", issue=iid, reference="explicit", evidence=f"#{iid}", reply="还在测试。")
+            self.unified_decision("relay", issue=iid, reference="explicit", evidence=f"#{iid}")
             self.b.handle(msg(f"om_query_{iid}", f"看看 #{iid} 的进度"))
         before = len(self.w.writes)
-        self.unified_decision("relay", issue=9, reference="recent", evidence="刚才那个")
+        self.unified_decision("clarify", reply="刚才提到了 #7 和 #9，请说一下要暂停哪张？")
         self.b.handle(msg("om_ambiguous", "刚才那个暂停测试"))
+        self.assertEqual([r["iid"] for r in json.loads(self.decisions[-1])["recent_targets"]], [7, 9])
         self.assertEqual(len(self.w.writes), before)
 
     def test_pending_thread_cannot_be_adopted_by_main_chat(self):
@@ -615,7 +639,9 @@ class NaturalEntryTest(unittest.TestCase):
     def test_numeric_answer_to_clarification_keeps_original_control(self):
         self.unified_decision("clarify", reply="要暂停哪张任务？")
         self.b.handle(msg("om_pause", "先暂停测试 [Image: img_pending]"))
-        self.unified_decision("relay", issue=7, reference="explicit", evidence="#7")
+        self.b.secretary.run_agent_turn = lambda *_a, **_k: json.dumps({
+            "tool_calls": [{"name": "relay_to_task", "args": {"iid": 7, "message": "先暂停测试", "mode": "analyze"}}],
+        }, ensure_ascii=False)
         self.b.handle(msg("om_choose", "#7"))
         self.assertEqual(len(self.w.writes), 1)
         body = self.w.writes[0][2]["body"]
@@ -643,9 +669,8 @@ class NaturalEntryTest(unittest.TestCase):
 
         self.assertEqual(len(self.decisions), 1)
         payload = json.loads(self.decisions[0])
-        self.assertNotIn(566, [c["iid"] for c in payload["candidates"]])
-        self.assertNotIn(566, [r["iid"] for r in payload["recent"]])
-        self.assertNotIn("文本编辑已完成并关闭", payload["context"])
+        self.assertNotIn(566, [c["iid"] for c in payload["tasks"]])
+        self.assertNotIn(566, [r["iid"] for r in payload.get("recent_targets", [])])
         creates = [w for w in self.w.writes if w[1].endswith("/issues")]
         self.assertEqual(len(creates), 1)
 
@@ -659,22 +684,20 @@ class NaturalEntryTest(unittest.TestCase):
 
         prompts = []
         responses = iter([
-            {"action": "relay", "issue": 566, "mode": "debug", "reply": "", "reference": "name", "evidence": "编辑文本"},
-            {"action": "create", "issue": None, "mode": "debug", "reply": "编辑文本后预览不生效",
-             "reference": "new", "evidence": "预览视频不生效"},
+            {"tool_calls": [{"name": "relay_to_task", "args": {"iid": 566, "message": "修复这个 bug：编辑文本后预览视频不生效", "mode": "debug"}}]},
+            {"tool_calls": [{"name": "create_task", "args": {"title": "编辑文本后预览不生效", "mode": "debug"}}]},
         ])
 
         def answer(prompt, **kwargs):
             prompts.append(json.loads(prompt))
             return json.dumps(next(responses), ensure_ascii=False)
 
-        self.b.secretary.ask_model = answer
+        self.b.secretary.run_agent_turn = answer
         self.b.handle(msg("om_bug_live", "修复这个 bug：编辑文本后预览视频不生效"))
 
         self.assertEqual(len(prompts), 2)
-        self.assertIn(566, [c["iid"] for c in prompts[0]["candidates"]])
-        self.assertNotIn(566, [c["iid"] for c in prompts[1]["candidates"]])
-        self.assertNotIn(566, [r["iid"] for r in prompts[1]["recent"]])
+        self.assertIn(566, [c["iid"] for c in prompts[0]["tasks"]])
+        self.assertNotIn(566, [c["iid"] for c in prompts[1]["tasks"]])
         self.assertNotIn(url566, self.state["secretary"]["issues"])
         self.assertFalse(any("已关闭" in r["text"] for r in self.w.replies))
         creates = [w for w in self.w.writes if w[1].endswith("/issues")]
@@ -691,7 +714,7 @@ class NaturalEntryTest(unittest.TestCase):
                 self.state["secretary"]["msgs"]["om_bot_566"] = url566
                 self.w.messages["om_colleague"] = "同事反馈：点击导出前预览画面没有更新 [Image: img_colleague]"
 
-                # 1. 回复已关闭 #566 的消息提交新 bug：应拦截转交并保留原话进 pending_intents
+                # 1. 回复已关闭 #566 的消息提交新 bug：relay_to_task 返回 closed，秘书告知已关闭并保留原话
                 self.unified_decision("relay", issue=566, reference="linked", evidence="编辑文本后预览不生效", mode="debug")
                 bug_text = "编辑文本后预览不生效，但是导出视频正常 [Image: img_bug]"
                 self.w.messages["om_bug_1"] = bug_text
@@ -699,13 +722,12 @@ class NaturalEntryTest(unittest.TestCase):
                 self.assertEqual(self.w.writes, [])
                 closed_reply = self.w.replies[-1]
                 self.assertIn("已关闭，未转交", closed_reply["text"])
-                self.assertIn("独立新需求", closed_reply["text"])
                 self.assertEqual(len(self.state["pending_intents"]), 1)
                 pending_item = next(iter(self.state["pending_intents"].values()))
                 bot_err_mid = pending_item["reply_ids"][-1]
                 self.quoted_message(bot_err_mid, closed_reply["text"], sender=BOT, sender_type="app")
 
-                # 2. 用户回复「独立新需求」（直接回复、引用机器人报错或引用原消息，即使 Feishu root_id 仍指回 om_bot_566）
+                # 2. 用户回复「独立新需求」：解除旧 #566 绑定，原 bug、同事引用与图片完整进新单
                 self.unified_decision(
                     "create", reference="new", evidence="独立新需求",
                     reply="编辑文本后预览视频不生效", mode="debug",
@@ -718,14 +740,12 @@ class NaturalEntryTest(unittest.TestCase):
                     followup = msg("om_confirm", "独立新需求")
                 self.b.handle(followup)
 
-                # 核对模型未再被绑回已关闭 #566，也未被误标 unresolved_task_reference
                 self.assertEqual(len(self.decisions), 1)
                 payload = json.loads(self.decisions[0])
-                self.assertIsNone(payload["linked_issue"])
-                self.assertIn("编辑文本后预览不生效", payload["current_message"])
-                self.assertNotIn("引用的任务无法核实", payload["context"])
+                self.assertIsNone(payload.get("linked_issue"))
+                self.assertTrue(any("编辑文本后预览不生效" in m for m in payload["pending_retry"]["earlier_messages"]))
+                self.assertFalse(payload.get("unresolved_task_reference"))
 
-                # 核对新 issue 正文包含原 bug、原图、同事引用各一次，且未抄入机器人已关闭报错
                 creates = [w for w in self.w.writes if w[1].endswith("/issues")]
                 self.assertEqual(len(creates), 1)
                 desc = creates[0][2]["description"]
@@ -735,7 +755,6 @@ class NaturalEntryTest(unittest.TestCase):
                 self.assertEqual(desc.count("/uploads/x/img_colleague.jpg"), 1)
                 self.assertNotIn("已关闭，未转交", desc)
                 self.assertEqual(self.state["pending_intents"], {})
-                # recent_targets 记住的是建单标题而不是「独立新需求」
                 recent = self.b.recent_targets(followup)
                 self.assertEqual(recent[-1]["title"], "编辑文本后预览视频不生效")
 
@@ -750,14 +769,14 @@ class NaturalEntryTest(unittest.TestCase):
         self.w.messages["om_card_673"] = f"新登记待你处理：[#{673}]({url673}) 画布拖拽被拉回"
         self.w.messages["om_card_671"] = f"[#{671}]({url671}) 开工前请确认验收卡"
 
-        # 1. 回复 #673 发「分析」时模型返回非法 evidence 失败，原请求挂起
-        self.unified_decision("relay", issue=673, reference="linked", evidence="背景里的无关历史评论")
+        # 1. 回复 #673 发「分析」时模型返回非法 JSON 失败，原请求按 #673 隔离挂起
+        self.b.secretary.run_agent_turn = lambda *_a, **_k: "not-json"
         self.b.handle(msg("om_673_analyze", "分析", reply_to="om_card_673", root="om_card_673"))
         self.assertEqual(self.w.writes, [])
         self.assertEqual(len(self.state["pending_intents"]), 1)
         err_mid_673 = next(iter(self.state["pending_intents"].values()))["reply_ids"][-1]
 
-        # 2. 在同一私聊里回复 #671 发「同意」：只转给 #671，绝不混入 #673 的「分析」或卡片，且保留 #673 挂起项
+        # 2. 在同一私聊里回复 #671 发「同意」：只转给 #671，绝不混入 #673 的「分析」，且保留 #673 挂起项
         self.unified_decision("relay", issue=671, reference="linked", evidence="同意")
         self.b.handle(msg("om_671_ok", "同意", reply_to="om_card_671", root="om_card_671"))
         self.assertEqual(len(self.w.issues[671]["notes"]), 1)
@@ -788,17 +807,15 @@ class NaturalEntryTest(unittest.TestCase):
         self.w.issues[671] = {"iid": 671, "title": "全仓样式错杀", "state": "opened", "notes": []}
         self.state["secretary"]["msgs"]["om_card_671"] = url671
 
-        # 无关联任务的待澄清请求挂在主聊
+        # 无关联任务的澄清追问在主聊
         self.unified_decision("clarify", reply="要暂停哪张任务？")
         self.b.handle(msg("om_unlinked", "先暂停测试"))
-        self.assertEqual(len(self.state["pending_intents"]), 1)
 
-        # 点回复另一张任务的卡片发「同意」：只发给 #671，不混入「先暂停测试」，也不删掉主聊待澄清项
+        # 点回复另一张任务的卡片发「同意」：只发给 #671，绝不混入主聊的「先暂停测试」
         self.unified_decision("relay", issue=671, reference="linked", evidence="同意")
         self.b.handle(msg("om_671_agree", "同意", reply_to="om_card_671", root="om_card_671"))
         self.assertEqual(len(self.w.issues[671]["notes"]), 1)
         self.assertNotIn("先暂停测试", self.w.issues[671]["notes"][0]["body"])
-        self.assertEqual(len(self.state["pending_intents"]), 1)
 
 if __name__ == "__main__":
     unittest.main()

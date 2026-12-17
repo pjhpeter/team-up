@@ -89,13 +89,25 @@ class World(TFB.World):
             return subprocess.CompletedProcess(cmd, 0, self.ps_output, "")
         if cmd[0] == "omp":
             self.omp_cmds.append(cmd)
+        if cmd[0] == "omp" and getattr(self, "omp_queue", None):
+            out = self.omp_queue.pop(0)
+            return subprocess.CompletedProcess(cmd, 0, out, "")
         if cmd[0] == "omp" and self.omp_out:
             return subprocess.CompletedProcess(cmd, 0, self.omp_out, "")
         return super().__call__(cmd, input, env, cwd, **kw)
 
     def respond(self, decision: dict) -> None:
+        self.omp_queue = []
         self.omp_out = json.dumps({"type": "turn_end", "message": {"content": [
             {"type": "text", "text": json.dumps(decision, ensure_ascii=False)}]}})
+
+    def respond_seq(self, *decisions: dict) -> None:
+        self.omp_out = ""
+        self.omp_queue = [
+            json.dumps({"type": "turn_end", "message": {"content": [
+                {"type": "text", "text": json.dumps(d, ensure_ascii=False)}]}})
+            for d in decisions
+        ]
 
     def agent_note(self, iid: int, body: str, at: str = "") -> None:
         self.gitlab_comment(iid, body)
@@ -364,8 +376,12 @@ class SecretaryTest(unittest.TestCase):
         self.w.agent_note(7, "尚未交付，后端回退演练还缺一个确认")
         self.sec.poll()
         forwarded = next(reversed(self.sec.state["msgs"]))
-        self.w.respond({"action": "relay", "mode": "analyze", "reply": "目前 #7 调度者正在干活。", "issue": 7,
-                        "reference": "linked", "evidence": "为什么搞那么复杂"})
+        self.w.respond({
+            "tool_calls": [{"name": "relay_to_task", "args": {
+                "iid": 7, "message": "回滚不就是代码回滚重新部署吗？为什么搞那么复杂？", "mode": "analyze",
+            }}],
+            "reply": "已转给 #7。\n目前 #7 调度者正在干活。",
+        })
         self.b.handle(msg("om_why", "回滚不就是代码回滚重新部署吗？为什么搞那么复杂？", reply_to=forwarded))
         self.assertIn("为什么搞那么复杂", self.w.issues[7]["notes"][-1]["body"])
         self.assertNotIn("调度者正在干活", self.w.issues[7]["notes"][-1]["body"])
@@ -374,58 +390,71 @@ class SecretaryTest(unittest.TestCase):
         self.assertIn(f"目前 [#7]({URL7}) 调度者正在干活。", receipt)
 
     def test_task_status_question_is_answered_without_disturbing_scheduler(self) -> None:
-        # 2026-12-08 用户改口：进度、在干什么、卡在哪，秘书凭已掌握的状态直接答，不再原话转给调度者。
+        # 2026-12-08 用户改口：进度、在干什么、卡在哪，秘书按需调工具现查实时状态后直接答，不再原话转给调度者。
         notes_before = len(self.w.issues[7]["notes"])
-        self.w.respond({"action": "answer", "mode": "analyze", "reply": "#7 正在开发，调度者在干活。", "issue": 7,
-                        "reference": "explicit", "evidence": "7"})
+        self.w.respond_seq(
+            {"tool_calls": [{"name": "get_task_detail", "args": {"iid": 7}}]},
+            {"reply": "#7 正在开发，调度者在干活。"},
+        )
         self.b.handle(msg("om_q1", "7进度怎么样？"))
         self.assertEqual(self.w.writes, [])
         self.assertEqual(len(self.w.issues[7]["notes"]), notes_before)
         answer = self.w.replies[-1]
         self.assertIn("正在开发，调度者在干活。", answer["text"])
         self.assertIn("回复这条消息可转给调度者", answer["text"])
-        material = json.loads(self.w.omp_cmds[-1][-1])
-        self.assertIn("## 任务实时状态", material["context"])
-        self.assertIn("状态:开发中；调度者正在干活", material["context"])
+        # 第二轮模型在 tool_trace 中拿到了现查的实时状态（首轮不把全量评论塞进上下文）
+        second_payload = json.loads(self.w.omp_cmds[-1][-1])
+        live_line = second_payload["tool_trace"][0]["result"]["live_status"]["summary_line"]
+        self.assertIn("状态:开发中；调度者正在干活", live_line)
         # 对这条答复点「回复」接着说，能直接落到 #7。
         self.assertEqual(self.sec.state["msgs"][f"om_r{len(self.w.replies)}"], URL7)
 
     def test_status_answer_for_untracked_task_falls_back_to_relay(self) -> None:
-        # 秘书没在跟进的任务手里没有现状，模型就算想答也不放行。
+        # 秘书没在跟进的任务查详情后 tracked=False，秘书改调 relay_to_task 转交调度者。
         self.w.issues[9] = {"iid": 9, "title": "没跟进的单", "state": "opened", "notes": []}
-        self.w.respond({"action": "answer", "mode": "analyze", "reply": "#9 应该快好了。", "issue": 9,
-                        "reference": "explicit", "evidence": "9"})
+        self.w.respond_seq(
+            {"tool_calls": [{"name": "get_task_detail", "args": {"iid": 9}}]},
+            {"tool_calls": [{"name": "relay_to_task", "args": {"iid": 9, "message": "9现在什么情况", "mode": "analyze"}}]},
+        )
         self.b.handle(msg("om_q9", "9现在什么情况"))
+        first_trace = json.loads(self.w.omp_cmds[-1][-1])["tool_trace"][0]["result"]
+        self.assertFalse(first_trace["tracked"])
         self.assertEqual(self.w.writes[-1][1], "projects/frontend/web-v1/issues/9/notes")
-        self.assertTrue(all("应该快好了" not in r["text"] for r in self.w.replies))
 
     def test_reply_to_task_message_can_get_overall_answer(self) -> None:
         self.sec.state["msgs"]["om_old_forward"] = URL7
-        self.w.respond({"action": "answer", "mode": "analyze", "reply": "现在只有 #7 在跑。", "issue": None,
-                        "reference": "none", "evidence": ""})
+        self.w.respond({"reply": "现在只有 #7 在跑。"})
         self.b.handle(msg("om_now", "现在总共有什么在跑？", reply_to="om_old_forward"))
         self.assertEqual(self.w.writes, [])
         self.assertIn("在跑。", self.w.replies[-1]["text"])
         self.assertNotIn("回复这条消息可转给调度者", self.w.replies[-1]["text"])
 
     def test_numbered_status_question_is_answered_instead_of_bound(self) -> None:
-        # 2026-12-04：「#编号 + 问句」以前只回「已关联」，用户以为问题丢了又重发。
-        self.w.respond({"action": "answer", "mode": "analyze", "reply": "还在开发，调度者在干活。", "issue": 7,
-                        "reference": "explicit", "evidence": "#7"})
+        # 2026-12-04：「#编号 + 问句」先调 get_task_detail 直接答，不惊动调度者。
+        self.w.respond_seq(
+            {"tool_calls": [{"name": "get_task_detail", "args": {"iid": 7}}]},
+            {"reply": "还在开发，调度者在干活。"},
+        )
         self.b.handle(msg("om_hash_q", "#7 现在什么情况？"))
         self.assertEqual(self.w.writes, [])
         self.assertIn("还在开发，调度者在干活。", self.w.replies[-1]["text"])
-        # 指令照旧关联并转交；回执说明话已转出，并附上秘书看到的现状。
-        self.w.respond({"action": "relay", "mode": "analyze", "reply": "目前调度者在干活。", "issue": 7,
-                        "reference": "explicit", "evidence": "#7"})
+        # 问原因照旧转交，并顺带附上现状。
+        self.w.respond({
+            "tool_calls": [{"name": "relay_to_task", "args": {"iid": 7, "message": "为什么改了方案？", "mode": "analyze"}}],
+            "reply": "已转给 #7。\n目前调度者在干活。",
+        })
         self.b.handle(msg("om_hash_cmd", "#7 为什么改了方案？"))
-        self.assertEqual(self.w.writes[-1][2]["body"], "@pjhagent 为什么改了方案？\n\n_（来自飞书）_")
+        self.assertIn("为什么改了方案？", self.w.writes[-1][2]["body"])
         receipt = self.w.replies[-1]["text"]
-        self.assertIn("你的话已转给调度者", receipt)
+        self.assertIn("已转给", receipt)
         self.assertIn("目前调度者在干活。", receipt)
         # 模型不可用时不能卡住：照旧关联转交。
-        self.w.omp_out = ""
-        self.b.handle(msg("om_hash_down", "#7 顺便看下日志"))
+        orig_turn = self.sec.run_agent_turn
+        self.sec.run_agent_turn = lambda *_a, **_k: None
+        try:
+            self.b.handle(msg("om_hash_down", "#7 顺便看下日志"))
+        finally:
+            self.sec.run_agent_turn = orig_turn
         self.assertEqual(self.w.writes[-1][2]["body"], "@pjhagent 顺便看下日志\n\n_（来自飞书）_")
 
     def idle_scheduler(self) -> Path:
@@ -519,14 +548,17 @@ class SecretaryTest(unittest.TestCase):
     def test_no_nudge_overnight_or_when_only_answering_a_question(self) -> None:
         self.idle_scheduler()
         self.now += 16 * 60
-        # 用户问进度只读现状：不催调度者，也不把这轮停工记成「已告警」。
-        self.w.respond({"action": "answer", "mode": "analyze", "reply": "#7 停着，调度者空闲。", "issue": 7,
-                        "reference": "explicit", "evidence": "7"})
+        # 用户问进度只读现状（通过 get_task_detail）：不催调度者，也不把这轮停工记成「已告警」。
+        self.w.respond_seq(
+            {"tool_calls": [{"name": "get_task_detail", "args": {"iid": 7}}]},
+            {"reply": "#7 停着，调度者空闲。"},
+        )
         self.b.handle(msg("om_stall_q", "7进度怎么样？"))
         self.assertEqual(self.w.nudges, [])
-        material = json.loads(self.w.omp_cmds[-1][-1])
-        self.assertIn("没有成员在干活，已超过 15 分钟没有动静", material["context"])
-        self.assertIn("调度者任务记录：当前阶段=开发中，下一动作=等待复核", material["context"])
+        detail = json.loads(self.w.omp_cmds[-1][-1])["tool_trace"][0]["result"]["live_status"]
+        self.assertIn("没有成员在干活，已超过 15 分钟没有动静", detail["summary_line"])
+        self.assertEqual(detail["state_doc"]["当前阶段"], "开发中")
+        self.assertEqual(detail["state_doc"]["下一动作"], "等待复核")
         self.assertNotIn("stall_alerted_activity", self.sec.state["issues"][URL7])
         # 夜间静默：不催也不报。
         self.now = datetime(2026, 11, 30, 23, 30, 0).timestamp()
@@ -613,15 +645,19 @@ class SecretaryTest(unittest.TestCase):
         self.assertEqual(self.sec.user_todo(issue), "请拍板方案 1 或 2")
 
     def test_unknown_issue_number_is_flagged_for_the_model(self) -> None:
-        self.w.respond({"action": "answer", "mode": "analyze", "reply": "这是新需求还是加在已有任务上？", "issue": None,
-                        "reference": "none", "evidence": ""})
+        self.w.respond({"reply": "这是新需求还是加在已有任务上？"})
         self.b.handle(msg("om_qty", "请增加484个测试样本"))  # 数量不是编号
-        self.assertNotIn("未找到的编号", json.loads(self.w.omp_cmds[-1][-1])["context"])
-        self.w.respond({"action": "clarify", "mode": "analyze", "reply": "没找到 #999 这张任务，请贴完整链接。",
-                        "issue": None, "reference": "none", "evidence": ""})
+        self.assertNotIn(484, [t["iid"] for t in json.loads(self.w.omp_cmds[-1][-1])["tasks"]])
+        # 查不存在的 #999：工具如实返回 not_found，由秘书告知用户
+        self.w.respond_seq(
+            {"tool_calls": [{"name": "get_task_detail", "args": {"iid": 999}}]},
+            {"reply": "没找到 #999 这张任务，请贴完整链接。"},
+        )
         self.b.handle(msg("om_999", "帮我查询999进度"))
-        self.assertIn("## 未找到的编号\n原话里的数字 999 ", json.loads(self.w.omp_cmds[-1][-1])["context"])
+        res_999 = json.loads(self.w.omp_cmds[-1][-1])["tool_trace"][0]["result"]
+        self.assertEqual(res_999["error"], "not_found")
         self.assertIn("没找到 #999 这张任务", self.w.replies[-1]["text"])
+
     def test_private_thread_and_secretary_send_each_note_once(self) -> None:
         self.b.handle(msg("om_bind", "#7"))
         self.b.handle(msg("om_bind_again", "#7"))
@@ -634,8 +670,7 @@ class SecretaryTest(unittest.TestCase):
         self.assertEqual(len(self.w.replies), replies)
         self.assertIn("Windows 测试包已准备好", self.w.sent[-1]["text"])
         forwarded = next(reversed(self.sec.state["msgs"]))
-        self.w.respond({"action": "relay", "mode": "analyze", "reply": "", "issue": 7,
-                        "reference": "linked", "evidence": "测试通过"})
+        self.w.respond({"tool_calls": [{"name": "relay_to_task", "args": {"iid": 7, "message": "测试通过", "mode": "analyze"}}]})
         self.b.handle(msg("om_answer", "测试通过", reply_to=forwarded))
         self.assertIn("@pjhagent 测试通过", self.w.issues[7]["notes"][-1]["body"])
 
@@ -727,8 +762,7 @@ class SecretaryTest(unittest.TestCase):
         self.w.agent_note(7, "方案要你确认：1. 选 A 2. 选 B")
         self.sec.poll()
         forwarded = list(self.state["secretary"]["msgs"])[0]
-        self.w.respond({"action": "relay", "mode": "analyze", "reply": "", "issue": 7,
-                        "reference": "linked", "evidence": "1"})
+        self.w.respond({"tool_calls": [{"name": "relay_to_task", "args": {"iid": 7, "message": "1", "mode": "analyze"}}]})
         self.b.handle(msg("om_u1", "1", reply_to=forwarded))
         method, path, fields, as_user = self.w.writes[-1]
         self.assertEqual((method, path, as_user), ("POST", "projects/frontend/web-v1/issues/7/notes", True))
@@ -743,8 +777,7 @@ class SecretaryTest(unittest.TestCase):
         forwarded = list(self.state["secretary"]["msgs"])[0]
         notes = sum(1 for w in self.w.writes if w[1].endswith("/issues/7/notes"))
         self.w.reply_failures = 1  # 评论已写进 issue，只是「已转给」这条回执没发出去
-        self.w.respond({"action": "relay", "mode": "analyze", "reply": "", "issue": 7,
-                        "reference": "linked", "evidence": "好的"})
+        self.w.respond({"tool_calls": [{"name": "relay_to_task", "args": {"iid": 7, "message": "好的", "mode": "analyze"}}]})
         self.b.handle(msg("om_u1", "好的", root=forwarded, reply_to=forwarded))  # 引用回复带 root_id，但不在话题里
         self.assertEqual(sum(1 for w in self.w.writes if w[1].endswith("/issues/7/notes")), notes + 1)
         self.assertIn("#7", self.w.replies[-1]["text"])
@@ -756,8 +789,7 @@ class SecretaryTest(unittest.TestCase):
         self.w.agent_note(7, "要你看一下")
         self.sec.poll()
         forwarded = list(self.state["secretary"]["msgs"])[0]
-        self.w.respond({"action": "relay", "mode": "analyze", "reply": "", "issue": 7,
-                        "reference": "linked", "evidence": "看过了"})
+        self.w.respond({"tool_calls": [{"name": "relay_to_task", "args": {"iid": 7, "message": "看过了", "mode": "analyze"}}]})
         self.b.handle(msg("om_u4", "看过了", root=forwarded, thread="omt_x"))
         self.assertEqual(self.w.writes[-1][1], "projects/frontend/web-v1/issues/7/notes")
         self.assertIn("看过了", self.w.writes[-1][2]["body"])
@@ -987,17 +1019,26 @@ class SecretaryTest(unittest.TestCase):
                          f"**[#7]({URL7}) 旧单**：开发中；[#7](x) 已有链接不重复；#70 不认识；见 note#7a")
 
     def test_question_material_includes_bot_usage(self) -> None:
+        self.w.respond({"reply": "直接说需求就行。"})
         self.b.handle(msg("om_q5", "我要新发起一个任务应该怎么做？"))
-        material = self.w.omp_cmds[-1][-1]
-        self.assertIn("## 机器人用法", material)
-        self.assertIn("需求：<要做的事>", material)
+        sys_idx = self.w.omp_cmds[-1].index("--system-prompt") + 1
+        sys_prompt = self.w.omp_cmds[-1][sys_idx]
+        self.assertIn("机器人常用方式", sys_prompt)
+        self.assertIn("/go", sys_prompt)
 
     def test_question_material_includes_recent_issue_comments(self) -> None:
+        # 首轮不预塞全部评论，按需调 get_task_detail 现场拉回该单最近评论
         self.w.agent_note(7, "方案要你在 A、B 里选一个，选好前先停着")
+        self.w.respond_seq(
+            {"tool_calls": [{"name": "get_task_detail", "args": {"iid": 7}}]},
+            {"reply": "#7 正在等你从 A、B 里选一个方案。"},
+        )
         self.b.handle(msg("om_q6", "7 为什么还在等我？"))
-        material = self.w.omp_cmds[-1][-1]
-        self.assertIn("#7 Agent", material)
-        self.assertIn("A、B 里选一个", material)
+        first_payload = self.w.omp_cmds[-2][-1]
+        self.assertNotIn("A、B 里选一个", first_payload)
+        second_payload = json.loads(self.w.omp_cmds[-1][-1])
+        notes = second_payload["tool_trace"][0]["result"]["recent_notes"]
+        self.assertTrue(any("A、B 里选一个" in n for n in notes))
 
     def test_recent_comments_respect_explicit_candidate_scope(self) -> None:
         self.w.agent_note(7, "只属于任务七的评论")
@@ -1006,11 +1047,8 @@ class SecretaryTest(unittest.TestCase):
         self.assertTrue(any("只属于任务七的评论" in note for note in notes))
 
     def test_natural_scheduler_request_binds_without_replacing_user_text(self) -> None:
-        decision = {"action": "relay", "mode": "analyze", "reply": "", "issue": 7,
-                    "reference": "explicit", "evidence": "7"}
-        self.w.omp_out = json.dumps({"type": "turn_end", "message": {"content": [
-            {"type": "text", "text": json.dumps(decision)}]}})
         text = "你帮我问7的调度，为什么状态还是等我处理？"
+        self.w.respond({"tool_calls": [{"name": "relay_to_task", "args": {"iid": 7, "message": text, "mode": "analyze"}}]})
         self.b.handle(msg("om_q7", text))
         method, path, fields, as_user = self.w.writes[-1]
         self.assertEqual((method, path, as_user), ("POST", "projects/frontend/web-v1/issues/7/notes", True))
@@ -1021,8 +1059,7 @@ class SecretaryTest(unittest.TestCase):
     def test_task_control_uses_one_decision_without_new_issue_or_go(self) -> None:
         for index, text in enumerate(("让7先停止测试，测试环境在维护", "让#7继续验证", "告诉7先别合并")):
             with self.subTest(text=text):
-                self.w.respond({"action": "relay", "mode": "analyze", "reply": "", "issue": 7,
-                                "reference": "explicit", "evidence": "7"})
+                self.w.respond({"tool_calls": [{"name": "relay_to_task", "args": {"iid": 7, "message": text, "mode": "analyze"}}]})
                 before = len(self.w.omp_cmds)
                 self.b.handle(msg(f"om_control_{index}", text))
                 self.assertEqual(len(self.w.omp_cmds) - before, 1)
@@ -1032,8 +1069,7 @@ class SecretaryTest(unittest.TestCase):
                 self.assertNotIn("/go", self.w.writes[-1][2]["body"])
 
     def test_ordinary_quantity_does_not_bind_existing_task(self) -> None:
-        self.w.respond({"action": "create", "mode": "analyze", "reply": "", "issue": None,
-                        "reference": "new", "evidence": "7个测试样本"})
+        self.w.respond({"tool_calls": [{"name": "create_task", "args": {"title": "增加7个测试样本", "mode": "analyze"}}]})
         self.b.handle(msg("om_quantity", "请增加7个测试样本"))
         self.assertEqual(len(self.w.omp_cmds), 1)
         self.assertEqual(len([w for w in self.w.writes if w[1].endswith("/issues")]), 1)
@@ -1169,8 +1205,9 @@ class SecretaryTest(unittest.TestCase):
         }
         candidates = list(self.sec.known_tasks().values())
         self.assertIn(7, self.sec._ambiguous_iids(candidates))
-        self.w.respond({"action": "relay", "mode": "analyze", "reply": "", "issue": 7,
-                        "reference": "explicit", "evidence": "backend/api#7"})
+        self.w.respond({"tool_calls": [{"name": "relay_to_task", "args": {
+            "project": "backend/api", "iid": 7, "message": "帮我看下 backend/api#7 的进展", "mode": "analyze",
+        }}]})
         self.b.handle(msg("om_cross7", "帮我看下 backend/api#7 的进展"))
         self.assertEqual(self.w.writes[-1][1], "projects/backend/api/issues/7/notes")
 
@@ -1830,21 +1867,18 @@ class SecretaryTest(unittest.TestCase):
         writes_before = len(self.w.writes)
 
         # 1. 「#7 移出巡检」与「#7 不要再跟踪了」均不得走 bind 写评论到 GitLab
-        self.w.respond({"action": "pause_patrol", "issue": 7, "mode": "analyze", "reply": "",
-                        "reference": "explicit", "evidence": "#7"})
+        self.w.respond({"tool_calls": [{"name": "set_patrol_tasks", "args": {"pause": [{"iid": 7}]}}]})
         self.b.handle(msg("om_nat_pause", "#7 移出巡检"))
         self.assertTrue(self.sec.is_patrol_paused(URL7))
         self.assertEqual(len(self.w.writes), writes_before)
         self.assertIn("已暂停移出巡检", self.w.replies[-1]["text"])
 
-        self.w.respond({"action": "resume_patrol", "issue": 7, "mode": "analyze", "reply": "",
-                        "reference": "explicit", "evidence": "#7"})
+        self.w.respond({"tool_calls": [{"name": "set_patrol_tasks", "args": {"resume": [{"iid": 7}]}}]})
         self.b.handle(msg("om_nat_resume", "#7 恢复巡检"))
         self.assertFalse(self.sec.is_patrol_paused(URL7))
         self.assertEqual(len(self.w.writes), writes_before)
 
-        self.w.respond({"action": "pause_patrol", "issue": 7, "mode": "analyze", "reply": "",
-                        "reference": "explicit", "evidence": "#7"})
+        self.w.respond({"tool_calls": [{"name": "set_patrol_tasks", "args": {"pause": [{"iid": 7}]}}]})
         self.b.handle(msg("om_nat_stop_track", "#7 不要再跟踪了"))
         self.assertTrue(self.sec.is_patrol_paused(URL7))
         self.assertEqual(len(self.w.writes), writes_before)
@@ -1854,15 +1888,7 @@ class SecretaryTest(unittest.TestCase):
         self.now += 31 * 60
         self.sec.patrol()
         patrol_mid = next(reversed(self.state["secretary"]["patrol_msgs"]))
-        self.w.respond({
-            "action": "batch",
-            "actions": [
-                {"action": "pause_patrol", "issue": 7, "mode": "analyze", "reply": "",
-                 "reference": "linked", "evidence": "这两个都移出巡检", "text": "这两个都移出巡检"},
-                {"action": "pause_patrol", "issue": 8, "mode": "analyze", "reply": "",
-                 "reference": "linked", "evidence": "这两个都移出巡检", "text": "这两个都移出巡检"},
-            ],
-        })
+        self.w.respond({"tool_calls": [{"name": "set_patrol_tasks", "args": {"pause": [{"iid": 7}, {"iid": 8}]}}]})
         self.b.handle(msg("om_nat_batch_patrol", "这两个都移出巡检", reply_to=patrol_mid))
         self.assertTrue(self.sec.is_patrol_paused(URL7))
         self.assertTrue(self.sec.is_patrol_paused(url8))
@@ -1871,12 +1897,9 @@ class SecretaryTest(unittest.TestCase):
         # 3. 混合批量：#7 暂停巡检（本地）+ #8 转交指令（写 GitLab 且自动恢复 #8 的巡检）
         self.sec.resume_patrol(URL7)
         self.w.respond({
-            "action": "batch",
-            "actions": [
-                {"action": "pause_patrol", "issue": 7, "mode": "analyze", "reply": "",
-                 "reference": "explicit", "evidence": "7", "text": "7 移出巡检"},
-                {"action": "relay", "issue": 8, "mode": "analyze", "reply": "",
-                 "reference": "explicit", "evidence": "8", "text": "8 继续验证"},
+            "tool_calls": [
+                {"name": "set_patrol_tasks", "args": {"pause": [{"iid": 7}]}},
+                {"name": "relay_to_task", "args": {"iid": 8, "message": "8 继续验证", "mode": "analyze"}},
             ],
         })
         self.b.handle(msg("om_nat_mixed", "7 移出巡检，8 继续验证"))
@@ -1886,7 +1909,7 @@ class SecretaryTest(unittest.TestCase):
         self.assertEqual(self.w.writes[-1][1], "projects/frontend/web-v1/issues/8/notes")
         reply_text = self.w.replies[-1]["text"]
         self.assertIn("已暂停移出巡检", reply_text)
-        self.assertIn("已转交（已自动恢复巡检）", reply_text)
+        self.assertIn("已自动恢复巡检", reply_text)
 
     def test_patrol_auto_resume_boundary_and_cleanup_on_closed_issue(self) -> None:
         self.sec.pause_patrol(URL7, project="frontend/web-v1", iid=7, title="任务七")

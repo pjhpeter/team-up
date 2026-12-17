@@ -56,11 +56,11 @@ HELP_TEXT = (
     "用法：\n"
     "1. 直接说要做什么（或「需求：<要做的事>」）→ 默认先分析；明确说修 bug 进入修复\n"
     "2. 发「#123 补充」→ 关联已有 issue 并同步评论；支持 /go、/status、/new、/免打扰、/详尽\n"
-    "3. 私聊即秘书窗口：回复转对应需求，发「进度」看总览，发「/暂停巡检 #编号」或「/恢复巡检」控巡检\n"
+    "3. 私聊即智能秘书：自然对话即可查进度、转达调度者、暂停/恢复巡检或设临时静音（如「停止巡查到明早9点」），也支持 /暂停巡检、/恢复巡检\n"
     "群里每句话（含话题内）都要 @我"
 )
 _HELP_W = frozenset("帮助 用法 /help help".split())
-_ELOG, _DCACHE, _SEC, CHILDREN = None, {}, None, []
+_ELOG, _DCACHE, _SEC, _SA, CHILDREN = None, {}, None, None, []
 
 
 class BridgeError(Exception):
@@ -170,6 +170,9 @@ class Bridge:
     def _mget(self, mid):
         return self._mget_many([mid]).get(mid)
 
+    def _try_mget_many(self, mids):
+        return _try(lambda: self._mget_many(mids), {}) or {}
+
     def is_recalled(self, mid):
         if not mid:
             return False
@@ -202,14 +205,14 @@ class Bridge:
                  upload=None, media_dir=MEDIA_DIR, persist=None):
         [state.setdefault(k, {}) for k in (
             "threads", "chats", "history_seen", "help_sent", "thread_ids",
-            "pending_images", "pending_intents", "recent_targets", "recent_deliveries")]
+            "pending_images", "pending_intents", "recent_targets", "recent_deliveries", "secretary_chat")]
         [state.setdefault(k, []) for k in ("seen", "posted_notes", "group_chats")]
         state.setdefault("history_cursors", {f"chat:{c}": ms for c, ms in state["chats"].items()})
         pc = GP.ProjectActivityCache()
         pc.mark(config["default_project"], True)
         self.__dict__.update(
             cfg=config, state=state, run=run, now=now, sleep=time.sleep, upload=upload or self.http_upload,
-            persist=persist or (lambda: None), media_dir=media_dir, relay_summary=None, _secretary=None,
+            persist=persist or (lambda: None), media_dir=media_dir, relay_summary=None, _secretary=None, _agent=None,
             _bot_app_id=None, delivered=None, _current_mid="", host=config["gitlab_host"], project=config["default_project"],
             label=config.get("label", "herdr-auto"), users=dict(config["users"]), user_token=user_token,
             project_cache=pc, _seen_idx=BoundedListIndex(state["seen"], SEEN_CAP),
@@ -223,6 +226,12 @@ class Bridge:
         if self._secretary is None:
             self._secretary = secretary_module().Secretary(self)
         return self._secretary
+
+    @property
+    def agent_runner(self):
+        if self._agent is None:
+            self._agent = secretary_agent_module().SecretaryAgent(self)
+        return self._agent
 
     def _exec(self, cmd, fn, timeout=CMD_TIMEOUT_S):
         pfx = " ".join(cmd[:4])
@@ -432,6 +441,7 @@ class Bridge:
 
     def _handle_recalled_abort(self, mid, ch, pend):
         self._drop_recalled_pending(mid)
+        _try(lambda: secretary_agent_module().drop_recalled_from_chat(self.state, mid))
         if mid in self.state["recent_deliveries"]:
             self.rollback_recalled(mid)
         else:
@@ -682,6 +692,8 @@ class Bridge:
         cand = cmd[c.end():] if c else cmd
         m = _BIND_RE.match(cand)
         if m and not c and (self.pending_keys(msg, target_ref=self._bind_ref(m), allow_unlinked=True)
+                            or (not cand[m.end():].strip() and secretary_agent_module().has_unconsumed_clarification(
+                                self.state, self.intent_scope(msg), now=float(self.now())))
                             or len(set(_INUM_RE.findall(cmd))) > 1
                             or any(tok in cand[m.end():] for tok in secretary_module().PATROL_NATURAL_HINTS)):
             return self.natural_entry(msg, text, user, linked=lk, target=self._rtgt(msg, lk, tg))
@@ -704,8 +716,8 @@ class Bridge:
                     return self._redir(lk, msg, bi, bp or self.project)
                 return self.follow_up(lk, msg, text) or self.remember_target(msg, ct)
             rest = m.string[m.end():].strip()
-            ans, stx = (False, "") if c or not priv else self._ans_bound(msg, text, bp, bi, rest)
-            return None if ans else self.bind(mid, ch, bi, rest, user, msg, project=bp, status=stx)
+            ans = False if c or not priv else self._ans_bound(msg, text, user, bp, bi, rest)
+            return None if ans else self.bind(mid, ch, bi, rest, user, msg, project=bp)
         if c and (cand.strip() or find_attachments(text)):
             return self.create(mid, ch, cand.strip(), user, msg.get("sender_name") or user, msg)
         if (atts := find_attachments(text)) and not cmd:
@@ -727,33 +739,21 @@ class Bridge:
             not priv and st["help_sent"].__setitem__(ch, self.now())
             self._r(mid, HELP_TEXT, "help", not priv)
 
-    def _ans_bound(self, msg, text, proj, iid, rest):
+    def _ans_bound(self, msg, text, user, proj, iid, rest):
         s, rest = self.secretary, self.strip_images(rest)
         if not rest or rest.startswith("/"):
-            return False, ""
+            return False
         if proj is None:
             tr = sorted({str(i["project"]) for i in s.known_tasks().values() if i.get("iid") == iid and i.get("project")})
             proj = tr[0] if len(tr) == 1 else self.project
         if not s.is_tracking(url := self.issue_url(proj, iid)):
-            return False, ""
+            return False
         try:
-            cs = self.intent_candidates(msg, text, None)
-            it = self.classify_message(msg, text, candidates=cs, recent=self.recent_targets(msg))
+            return bool(self.agent_runner.run(
+                msg, text, user, linked=None, target=url, private=True, fallback_on_model_error=True,
+            ))
         except BridgeError:
-            return False, ""
-        if (not it or it.get("issue") != iid or it.get("action") not in ("answer", "relay")
-                or self._res_proj(iid, it, cs, None, None) != proj):
-            return False, ""
-        rep = s.linkify(str(it.get("reply") or "").strip())
-        if it["action"] == "relay":
-            return False, rep
-        mid = msg["message_id"]
-        rid = self._r(mid, rep + _ANS_FT, "intent", bool(msg.get("thread_id")))
-        s.remember_message(mid, url)
-        s.remember_message(rid, url)
-        self._rem_c(msg, cs, proj, iid)
-        log(f"answered status of {proj}#{iid} for {mid}")
-        return True, ""
+            return False
 
     def recent_targets(self, msg):
         sc, now = self.state["recent_targets"], self.now()
@@ -872,9 +872,21 @@ class Bridge:
         ap and ls.append("后续半小时巡检与空转告警不再提醒这些任务；发「/恢复巡检」或直接给任务发消息即可恢复。")
         self.persist()
         if send_reply:
-            rid = self._r(msg["message_id"], "\n".join(ls) or "巡检状态未变更。", "patrol-act", bool(msg.get("thread_id")))
+            rep_txt = "\n".join(ls) or "巡检状态未变更。"
+            rid = self._r(msg["message_id"], rep_txt, "patrol-act", bool(msg.get("thread_id")))
             rid and aff and s.remember_patrol_msg(rid, aff)
+            self._log_direct_turn(msg, rep_txt, [self.issue_ref(self._pj(it), int(it["iid"])) for it in items])
         return ls
+
+    def _log_direct_turn(self, msg, reply_text, refs=()):
+        if not msg or not msg.get("chat_id"):
+            return
+        now, sc = float(self.now()), self.intent_scope(msg)
+        ut = self.strip_images(self.clean_text(msg)) or "（附件）"
+        _try(lambda: (
+            secretary_agent_module().record_chat_turn(self.state, sc, "user", ut, now=now, msg_id=msg.get("message_id") or "", issue_refs=refs),
+            secretary_agent_module().record_chat_turn(self.state, sc, "assistant", reply_text, now=now, issue_refs=refs),
+        ))
 
     def intent_candidates(self, msg, text, li, lp=None, *, extra_urls=None):
         s, st = self.secretary, self.state
@@ -992,211 +1004,8 @@ class Bridge:
         return it
 
     def natural_entry(self, msg, text, user, *, linked=None, target=None):
-        mid, ch, pend, in_th = msg["message_id"], msg.get("chat_id", ""), self.state["pending_intents"], bool(msg.get("thread_id"))
-        pu = self.secretary.patrol_targets(msg) if not linked else []
-        pp = [x for u in pu if (x := self._purl(u))]
-        tref = ((self._pj(self.state["threads"][linked]), int(self.state["threads"][linked]["iid"])) if linked
-                else (GP.parse_issue_url(self.host, target) if target else (pp[0] if len(pp) == 1 else None)))
-        trefs = {tref} if tref is not None else (set(pp) if len(pp) >= 2 else None)
-        key = self._pending_scope(msg, *(tref or (None, None)))
-        ms = self.pending_keys(msg, target_refs=trefs)
-        if len(ms) > 1:
-            return self.reply(mid, "这里还有多项未完成请求，请直接回复你想继续的那条消息。尚未新建或转交。", f"pending-choice-{mid}", in_thread=in_th)
-        key = ms[0] if ms else (pend.pop(key, None), key)[1]
-        prev = pend.get(key)
-        if prev and (pm := [m for m in (prev.get("messages") or ()) if isinstance(m, dict) and m.get("message_id")]):
-            meta = _try(lambda: self._mget_many([m["message_id"] for m in pm]), {}) or {}
-            kept = [m for m in prev["messages"] if not (isinstance(m, dict) and (meta.get(m.get("message_id")) or {}).get("deleted"))]
-            if len(kept) != len(prev["messages"]):
-                if kept or prev.get("relay_plan"):
-                    prev["messages"] = kept
-                else:
-                    pend.pop(key, None)
-                    prev = None
-        if prev and (rurl := prev.get("rejected_closed_url")):
-            rto = msg.get("reply_to") or ""
-            pmids = set(prev.get("reply_ids") or ()) | {m.get("message_id") for m in prev.get("messages") or () if isinstance(m, dict)}
-            if target and secretary_module().canon(target) == rurl and rto in pmids:
-                target = None
-            if linked and linked in self.state["threads"]:
-                t = self.state["threads"][linked]
-                if secretary_module().canon(self.issue_url(self._pj(t), int(t["iid"]))) == rurl and (
-                    rto in pmids or (msg.get("thread_id") or "") == (prev.get("thread") or "")
-                ):
-                    linked = None
-        earl = tuple(prev["messages"]) if prev else ()
-        eids = {m.get("message_id") for m in earl if isinstance(m, dict)}
-        breps = tuple(r for r in (prev.get("reply_ids") or ()) if r and r not in eids) if prev else ()
-        src = {**msg, "intent_history": prev["messages"], "intent_question": prev["question"],
-               "intent_reply_ids": breps, "relay_plan": prev.get("relay_plan", [])} if prev else dict(msg)
-        req = ("同一次待澄清请求的用户原话：\n" + "\n\n".join(self.clean_text(i) for i in prev["messages"])
-               + "\n\n本次用户补充（若改变或撤销原意，以本次为准）：\n" + text) if prev else text
-        lp, li = ((self._pj(self.state["threads"][linked]), int(self.state["threads"][linked]["iid"])) if linked
-                  else (GP.parse_issue_url(self.host, target) if target else (None, None)))
-        if li is None and prev:
-            li, lp = prev.get("linked_issue"), prev.get("linked_project")
-        for u in GP.find_issue_urls(text):
-            if not self._ok_url(mid, u, "，这条消息未转发。", it=in_th):
-                return
-        liids, lpbi = set(), {}
-        if li is None and len(pp) == 1:
-            lp, li = pp[0]
-        elif len(pp) >= 2:
-            liids, bi = {i for _, i in pp}, {}
-            for p, i in pp:
-                bi.setdefault(i, set()).add(p)
-            lpbi = {i: next(iter(ps)) for i, ps in bi.items() if len(ps) == 1}
-        cs, rec, excl, tp = self.intent_candidates(msg, req, li, lp, extra_urls=pu), self.recent_targets(msg), set(), None
-        rpj = lambda i, a: self._res_proj(i, a, cs, lp, li, lpbi=lpbi)
-        while True:
-            it = self.classify_message(src, req, candidates=cs, linked_issue=li, recent=rec, linked_issues=liids or None)
-            self.ensure_not_recalled(mid)
-            if it is None:
-                log(f"intent failed mid={mid} reason={self.secretary.intent_error or 'invalid_decision'}")
-                return self._rpend(key, msg, prev, "这次消息处理失败，尚未新建或启动任务，也未新增转告。原请求已保留，请回复“重试”。",
-                                   li=li, lp=lp, st="failed", ik="intent-failed", it=in_th)
-            if it["action"] == "create" and src.get("unresolved_task_reference"):
-                it = {"action": "clarify", "issue": None, "mode": "analyze", "reply": "没能确认引用对应哪张任务，尚未新建或转交。请写明任务编号或链接。"}
-            if it["action"] in ("pause_patrol", "resume_patrol"):
-                it = {"action": "batch", "actions": [it]}
-            if it["action"] == "batch" or (it["action"] == "relay" and prev and prev.get("relay_plan")):
-                pb, rb, pl = [], [], []
-                if it["action"] == "batch":
-                    for a in it["actions"]:
-                        if not (rp := rpj(a["issue"], a)):
-                            return self._rambig(key, msg, prev, a["issue"], cs, li=li, lp=lp, it=in_th)
-                        (pb.append({"op": "pause" if a["action"] == "pause_patrol" else "resume", "project": rp, "iid": a["issue"]})
-                         if a["action"] in ("pause_patrol", "resume_patrol") else rb.append({**a, "project": rp}))
-                    if pb and not rb:
-                        self.apply_patrol_actions(msg, pb, send_reply=True)
-                        pend.pop(key, None)
-                        return self.persist()
-                    pl = self.apply_patrol_actions(msg, pb, send_reply=False) if pb else []
-                else:
-                    old = next((i for i in prev["relay_plan"] if i["issue"] == it["issue"]), None)
-                    p = (old.get("project") if old else None) or rpj(it["issue"], it) or self.project
-                    rb = [{**it, "project": p, "text": f"{old['text']}\n\n用户补充（以本次为准）：\n{text}" if old else text}]
-                pe = self.save_pending_intent(key, msg, prev, linked_issue=li, linked_project=lp, status="partial")
-                return self._deliver_plan(key, src, rb, pe, prefix=pl)
-            au = ""
-            if it["action"] == "answer" and it["issue"]:
-                ap = rpj(it["issue"], it)
-                au = self.issue_url(ap, it["issue"]) if ap else ""
-                if not au or not self.secretary.is_tracking(au):
-                    it = {**it, "action": "relay", "mode": "analyze", "reply": ""}
-            act, mode, iid = it["action"], it["mode"], it["issue"]
-            if act == "clarify":
-                return self._rpend(key, msg, prev, self.secretary.linkify(it["reply"]), li=li, lp=lp, ik="intent", it=in_th)
-            if act == "answer":
-                rid = self.reply(mid, self.secretary.linkify(it["reply"]) + (_ANS_FT if au else ""), f"intent-{mid}", in_thread=in_th)
-                pend.pop(key, None)
-                au and (self.secretary.remember_message(rid, au), self._rem_c(msg, cs, GP.parse_issue_url(self.host, au)[0], iid))
-                return
-            if act == "relay":
-                if not (tp := rpj(iid, it)):
-                    return self._rambig(key, msg, prev, iid, cs, li=li, lp=lp, it=in_th)
-                if self.api(_ip(tp, f"/{iid}")).get("state") == "closed":
-                    if it.get("reference") == "name" and not (li == iid and (lp or self.project) == tp) and len(excl) < 2 and (tp, iid) not in excl:
-                        self._forget_closed(msg, tp, iid)
-                        excl.add((tp, iid))
-                        cs = [c for c in cs if (self._pj(c), c.get("iid")) != (tp, iid)]
-                        rec = [r for r in rec if (self._pj(r), r.get("iid")) != (tp, iid)]
-                        continue
-                    return self.reject_closed_target(msg, tp, iid, key=key, previous=prev, in_thread=in_th)
-            break
-        try:
-            if act == "relay":
-                if linked and (tp, iid) == (self.state["threads"][linked]["project"], self.state["threads"][linked]["iid"]):
-                    self.follow_up(linked, src, req, mode=mode)
-                else:
-                    self.secretary.relay(self.issue_url(tp, iid), src, req, mode=mode,
-                                         status=self.secretary.linkify(str(it.get("reply") or "")))
-            else:
-                self.create(mid, ch, text, user, msg.get("sender_name") or user, src, mode=mode, title=it["reply"], earlier=earl)
-        finally:
-            if dv := (self.state["threads"].get(mid) or self.delivered):
-                pend.pop(key, None)
-                self._rem_c(msg, cs, self._pj(dv), dv["iid"], dv.get("title") or self.strip_images(text)[:60])
-
-    def _deliver_plan(self, key, src, actions, pend, *, prefix=None):
-        plan = pend.setdefault("relay_plan", [])
-        bk = {(self._pj(it), it["issue"]): it for it in plan}
-        for a in actions:
-            p, i = self._pj(a), a["issue"]
-            old = bk.get((p, i))
-            if old and old["status"] in ("sent", "sending", "unknown", "skipped_closed"):
-                continue
-            if old:
-                old.update(text=a["text"], mode=a["mode"])
-            else:
-                bk[(p, i)] = {"project": p, "issue": i, "text": a["text"], "mode": a["mode"], "status": "pending"}
-                plan.append(bk[(p, i)])
-        pend.setdefault("origin", src["message_id"])
-        ctxs = pend.setdefault("contexts", {})
-        "taken_images" not in pend and pend.__setitem__("taken_images", self.take_pending_images(src.get("chat_id", "")))
-        self.persist()
-        self.ensure_not_recalled(src["message_id"])
-        sel = {(self._pj(a), a["issue"]) for a in actions}
-        for it in plan:
-            p, i, mk = self._pj(it), it["issue"], f"<!-- hwf-relay:{pend['origin']}:{it['issue']} -->"
-            if it["status"] in ("sending", "unknown"):
-                it["status"] = "unknown"
-                try:
-                    for pg in range(1, 6):
-                        ns = self.api(_ip(p, f"/{i}/notes?sort=desc&per_page=100&page={pg}"))
-                        if fd := next((n for n in ns if mk in (n.get("body") or "")), None):
-                            it.update(status="sent", note_id=fd["id"])
-                            self._add_pn(fd["id"])
-                            break
-                        if len(ns) < 100:
-                            break
-                except (BridgeError, ValueError):
-                    log(f"relay reconciliation failed mid={pend['origin']} issue={p}#{i}")
-                self.persist()
-            if it["status"] != "pending" or (p, i) not in sel:
-                continue
-            try:
-                self.ensure_not_recalled(src["message_id"])
-                iss = self.api(_ip(p, f"/{i}"))
-                if iss.get("state") == "closed":
-                    it.update(status="skipped_closed", error="closed")
-                    continue
-                if p not in ctxs:
-                    ctxs[p] = self.message_context(src, p, pend["taken_images"])
-                    self.persist()
-                if not (bd := self.secretary.relay_body(src, it["text"], mode=it["mode"], project=p, context=ctxs[p])):
-                    it["error"] = "empty"
-                    continue
-                self.ensure_not_recalled(src["message_id"])
-                it["status"] = "sending"
-                self.persist()
-                nid, u = self.note_as_user(p, i, f"@{self.agent} {bd}\n\n{mk}"), self.issue_url(p, i)
-                self.record_delivery(src["message_id"], src, {"kind": "note", "project": p, "iid": i, "note_id": nid, "url": u})
-                it.update(status="sent", note_id=nid,
-                          **({"patrol_resumed": True} if self.secretary.auto_resume_patrol(u, it["text"]) else {}))
-                self.remember_target(src, {**iss, "project": p})
-                self.secretary.track(u, {**iss, "project": p}, last_note=nid)
-            except RecalledMessageError:
-                raise
-            except (BridgeError, ValueError):
-                it.update(error="delivery_failed", **({"status": "unknown"} if it["status"] == "sending" else {}))
-                log(f"relay failed mid={pend['origin']} issue={p}#{i} status={it['status']}")
-            finally:
-                self.persist()
-        ls = list(prefix or ()) + [
-            f"[{self.issue_ref(self._pj(it), it['issue'])}]({self.issue_url(self._pj(it), it['issue'])})："
-            + (f"已转交{'（已自动恢复巡检）' if it.get('patrol_resumed') else ''}" if it["status"] == "sent"
-               else "发送结果待核实，请先查看任务评论，不要重复发送" if it["status"] == "unknown"
-               else "任务已关闭，未转交" if it["status"] == "skipped_closed" or it.get("error") == "closed" else "未转交")
-            + "。" for it in plan
-        ]
-        any(it["status"] == "pending" for it in plan) and ls.append("未完成项已保留，处理后可回复“重试未完成项”；已成功的不会重复发送。")
-        all(it["status"] in ("sent", "skipped_closed") for it in plan) and self.state["pending_intents"].pop(key, None)
-        self.persist()
-        self.relay_summary = "\n".join(ls)
-        rid = self.reply(src["message_id"], self.relay_summary, f"relay-plan-{src['message_id']}", in_thread=bool(src.get("thread_id")))
-        self.record_delivery_reply(src["message_id"], rid)
-        rid and key in self.state["pending_intents"] and pend["reply_ids"].append(rid)
+        priv = self.is_private_chat(msg.get("chat_id", ""), msg)
+        return self.agent_runner.run(msg, text, user, linked=linked, target=target, private=priv)
 
     def clean_text(self, msg):
         tx = msg.get("content") or ""
@@ -1292,7 +1101,7 @@ class Bridge:
             **({"bound": True} if bound else {}))
         return None
 
-    def create(self, mid, ch, text, user, name, msg=None, *, mode="analyze", title="", earlier=()):
+    def create_issue_record(self, mid, ch, text, user, name, msg=None, *, mode="analyze", title="", earlier=(), send_reply=True):
         self.ensure_not_recalled(mid)
         priv = self.is_private_chat(ch, msg)
         in_th, cov = (not priv) or bool(msg and msg.get("thread_id")), set()
@@ -1310,6 +1119,7 @@ class Bridge:
                        {"title": title, "description": desc, "labels": self.label, "assignee_id": str(aid)},
                        as_user=True)["iid"]
         url = self.issue_url(self.project, iid)
+        ref = self.issue_ref(self.project, iid)
         issue_rec = {"kind": "issue", "project": self.project, "iid": iid, "url": url,
                      **({"thread_root": mid} if not priv else {})}
         self.record_delivery(mid, msg or {"chat_id": ch}, issue_rec)
@@ -1323,12 +1133,19 @@ class Bridge:
             self.delivered.pop("execution_pending", None)
             not priv and self.state["threads"][mid].pop("execution_pending", None)
             priv and kn is not None and kn.__setitem__("last_note", max(int(kn.get("last_note", 0)), nid))
-        st = ("已发修复指令（debug）。" if mode == "debug" else
-              "已发交付指令。" if mode == "deliver" else "Agent 会先只读分析；回复「开工」即可交付。")
-        rid = self._r(mid, f"已建 [#{iid}]({url})：{title}\n{st}", "created", in_th if priv else True)
-        self.record_delivery_reply(mid, rid)
-        self.secretary.remember_message(rid, url) if priv else self.link_thread(mid, mid)
         log(f"created {self.project}#{iid} from {mid} by {user}")
+        if send_reply:
+            st = ("已发修复指令（debug）。" if mode == "debug" else
+                  "已发交付指令。" if mode == "deliver" else "Agent 会先只读分析；回复「开工」即可交付。")
+            rep = f"已建 [#{iid}]({url})：{title}\n{st}"
+            rid = self._r(mid, rep, "created", in_th if priv else True)
+            self.record_delivery_reply(mid, rid)
+            self.secretary.remember_message(rid, url) if priv else self.link_thread(mid, mid)
+            self._log_direct_turn(msg, rep, (ref,))
+        return {"project": self.project, "iid": iid, "ref": ref, "url": url, "title": title, "mode": mode}
+
+    def create(self, mid, ch, text, user, name, msg=None, *, mode="analyze", title="", earlier=()):
+        return self.create_issue_record(mid, ch, text, user, name, msg, mode=mode, title=title, earlier=earlier, send_reply=True)
 
     def bind(self, mid, ch, iid, rest, user, msg=None, *, mode="analyze", project=None, status=""):
         self.ensure_not_recalled(mid)
@@ -1368,6 +1185,7 @@ class Bridge:
             rid = self._r(mid, tx, "bound", in_th)
             self.record_delivery_reply(mid, rid)
             s.remember_message(rid, url)
+            self._log_direct_turn(msg, tx, (ref,))
         else:
             rid = self._r(mid, f"已关联 [{ref}]({url})：{iss['title']}，后续将同步评论。{rn}", "bound", True)
             self.record_delivery_reply(mid, rid)
@@ -1565,6 +1383,12 @@ def secretary_module():
     return _SEC
 
 
+def secretary_agent_module():
+    global _SA
+    _SA = _SA or load_script("secretary_agent.py")
+    return _SA
+
+
 normalize_event = lambda e: dict(
     message_id=e.get("message_id") or e.get("id"), chat_id=e.get("chat_id"), chat_type=e.get("chat_type"),
     sender_id=e.get("sender_id"), sender_name=e.get("sender_name") or "", sender_type=e.get("sender_type"),
@@ -1591,7 +1415,7 @@ def watched_scripts(bd=None):
     root = bd or Path(__file__).resolve().parent
     core = tuple(sorted((root / "hwf_core").glob("*.py"))) if (root / "hwf_core").is_dir() else ()
     return tuple(root / n for n in (
-        "feishu-bridge.py active_locks.py gitlab_projects.py secretary.py task_intent.py "
+        "feishu-bridge.py active_locks.py gitlab_projects.py secretary.py secretary_agent.py task_intent.py "
         "jev_client.py jev_gates.py poll_backoff.py role_config.py"
     ).split()) + core
 snapshot_mtimes = lambda ps: {p: p.stat().st_mtime_ns for p in ps if p.exists()}

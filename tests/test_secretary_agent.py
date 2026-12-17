@@ -1,0 +1,305 @@
+"""工具化智能秘书 Agent 回归与压测：覆盖 3 个翻车场景、临时静音、多工具编排与滑动窗口预算。"""
+
+from __future__ import annotations
+
+from datetime import datetime
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+TESTS_DIR = Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
+
+import test_feishu_bridge as TFB
+import test_secretary as TS
+
+FB, SEC, msg, ME = TFB.FB, TS.SEC, TFB.msg, TFB.ME
+
+SA_SPEC = importlib.util.spec_from_file_location(
+    "secretary_agent_under_test", Path(__file__).resolve().parents[1] / "scripts/secretary_agent.py"
+)
+assert SA_SPEC is not None and SA_SPEC.loader is not None
+SA = importlib.util.module_from_spec(SA_SPEC)
+sys.modules[SA_SPEC.name] = SA
+SA_SPEC.loader.exec_module(SA)
+
+
+class SecretaryAgentTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.w = TS.World()
+        self.state: dict = {}
+        # 固定在 2026-12-16 22:10（晚上 10 点 10 分，尚未进入 23:00 默认夜间静音）
+        self.now = datetime(2026, 12, 16, 22, 10, 0).timestamp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        (self.home / "state").mkdir()
+
+        # 构造与真实翻车现场一致的跨仓父子任务
+        self.w.projects["frontend/web-mono"] = {"path_with_namespace": "frontend/web-mono", "archived": False}
+        self.w.issues[733] = {
+            "iid": 733, "title": "国际版 App 及 PC/移动端官网新增活动主题与一键上线开关",
+            "state": "opened", "labels": ["状态:开发中"], "notes": [],
+        }
+        self.w.issues[740] = {
+            "iid": 740, "title": "画布图片裁剪后点击下载仍为原图",
+            "state": "opened", "labels": ["状态:测试中"], "notes": [
+                {"id": 90, "body": "已完成前端修复并部署测试环境，正在做浏览器验收", "system": False,
+                 "author": {"username": "pjhagent"}, "created_at": "2026-12-16T21:55:00Z"},
+            ],
+        }
+        self.w.extra_issues[("frontend/web-mono", 23)] = {
+            "iid": 23, "title": "[父 frontend/web-v1#733 · 子2] 第 2 批：web-mono PC 与移动官网活动前端",
+            "state": "opened", "labels": ["状态:等你处理"], "notes": [],
+        }
+        self.url733 = "https://git.example.com/frontend/web-v1/-/issues/733"
+        self.url740 = "https://git.example.com/frontend/web-v1/-/issues/740"
+        self.url23 = "https://git.example.com/frontend/web-mono/-/issues/23"
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {
+                self.url733: {"project": "frontend/web-v1", "iid": 733, "repo": str(self.home / "repo")},
+                self.url740: {"project": "frontend/web-v1", "iid": 740, "repo": str(self.home / "repo")},
+                self.url23: {"project": "frontend/web-mono", "iid": 23, "repo": str(self.home / "mono")},
+            },
+        }), encoding="utf-8")
+
+        cfg = {"gitlab_host": "git.example.com", "default_project": "frontend/web-v1",
+               "users": {ME: "pengjh"}, "bot_open_id": TFB.BOT}
+        self.b = FB.Bridge(cfg, self.state, run=self.w, user_token="tok", now=lambda: self.now,
+                           upload=lambda p, f: "", media_dir=self.home / "media")
+        self.b._secretary = SEC.Secretary(self.b, home=self.home)
+        self.b.handle(msg("om_init", "帮助"))
+        self.sec = self.b.secretary
+        self.sec.poll()
+
+    def test_incident_1_multi_target_pause_patrol_stops_both_without_dropping_733(self) -> None:
+        # 翻车场景 1：「停止巡查 [frontend/web-mono#23](...)、#733」一次暂停两张，绝不吞掉 #733
+        writes_before = len(self.w.writes)
+        self.w.respond({
+            "tool_calls": [{
+                "name": "set_patrol_tasks",
+                "args": {"pause": [{"project": "frontend/web-mono", "iid": 23}, {"iid": 733}]},
+            }],
+        })
+        self.b.handle(msg("om_inc1", f"停止巡查 [frontend/web-mono#23]({self.url23})、#733"))
+        self.assertTrue(self.sec.is_patrol_paused(self.url23))
+        self.assertTrue(self.sec.is_patrol_paused(self.url733))
+        self.assertEqual(len(self.w.writes), writes_before)
+        reply = self.w.replies[-1]["text"]
+        self.assertIn("frontend/web-mono#23", reply)
+        self.assertIn("#733", reply)
+        self.assertEqual(len(self.w.omp_cmds), 1)  # 纯写操作 1 次模型调用直出
+
+    def test_incident_2_stop_patrol_733_targets_733_not_child_23_with_parent_in_title(self) -> None:
+        # 翻车场景 2：#23 已暂停且 waiting_user=True 且标题含「[父 frontend/web-v1#733 · 子2]」，说「停止巡查 733」精准停 #733
+        self.sec.pause_patrol(self.url23, project="frontend/web-mono", iid=23)
+        self.w.respond({
+            "tool_calls": [{"name": "set_patrol_tasks", "args": {"pause": [{"iid": 733}]}}],
+        })
+        self.b.handle(msg("om_inc2", "停止巡查 733"))
+        self.assertTrue(self.sec.is_patrol_paused(self.url733))
+        payload = json.loads(self.w.omp_cmds[-1][-1])
+        by_iid = {(t["project"], t["iid"]): t for t in payload["tasks"]}
+        self.assertIn(("frontend/web-v1", 733), by_iid)
+        self.assertIn(("frontend/web-mono", 23), by_iid)
+        self.assertIn("#733", self.w.replies[-1]["text"])
+        self.assertNotIn("本来就已暂停巡检", self.w.replies[-1]["text"])
+
+    def test_incident_3_quiet_mode_patrol_until_tomorrow_9am_auto_expires(self) -> None:
+        # 翻车场景 3：「我要休息了，停止报告巡查消息，直到明天早上9点」一步静音，期间不巡检不告警，明早 9 点自动恢复
+        self.w.respond({
+            "tool_calls": [{
+                "name": "set_quiet_mode",
+                "args": {"action": "mute", "until": "2026-12-17T09:00:00", "scope": "patrol", "reason": "休息到明早9点"},
+            }],
+            "reply": "好的，巡检与空转告警已静音到明天早上 09:00，早点休息。",
+        })
+        self.b.handle(msg("om_rest", "我要休息了，停止报告巡查消息，直到明天早上9点"))
+        self.assertIn("09:00", self.w.replies[-1]["text"])
+        self.assertTrue(self.sec.is_patrol_silenced(self.now))
+        self.assertFalse(self.sec.is_all_silenced(self.now))
+
+        # 22:45（未到 23:00 但处于临时静音期）：半小时巡检与空转快检均静默
+        self.now = datetime(2026, 12, 16, 22, 45, 0).timestamp()
+        sent_before = len(self.w.sent)
+        self.assertIsNone(self.sec.patrol())
+        self.assertEqual(self.sec.check_idle_stalls(), [])
+        self.assertEqual(len(self.w.sent), sent_before)
+
+        # scope="patrol" 时任务新提问/交卷照常立即转达
+        self.w.agent_note(740, "需要你决定：是否同步国际站？\n<!-- hwf-kind:todo -->")
+        self.sec.poll()
+        self.assertEqual(len(self.w.sent), sent_before + 1)
+        self.assertIn("是否同步国际站", self.w.sent[-1]["text"])
+
+        # 次日 09:05 到期：临时静音自动清除，半小时巡检正常恢复
+        self.now = datetime(2026, 12, 17, 9, 5, 0).timestamp()
+        self.assertIsNone(self.sec.active_quiet_mode(self.now))
+        self.assertFalse(self.sec.is_patrol_silenced(self.now))
+        patrol_txt = self.sec.patrol()
+        self.assertIsNotNone(patrol_txt)
+        self.assertIn("半小时巡检", patrol_txt)
+
+    def test_quiet_mode_all_scope_holds_notifications_and_flushes_on_unmute_or_expiry(self) -> None:
+        # scope="all"：全部通知暂存，解除静音时自动补发
+        self.w.respond({
+            "tool_calls": [{
+                "name": "set_quiet_mode",
+                "args": {"action": "mute", "until": "2026-12-17T09:00:00", "scope": "all", "reason": "彻底休息"},
+            }],
+        })
+        self.b.handle(msg("om_dnd", "彻底免打扰到明早9点，别给我发任何消息"))
+        self.assertTrue(self.sec.is_all_silenced(self.now))
+
+        sent_before = len(self.w.sent)
+        self.w.agent_note(740, "验收录屏已上传，请确认\n<!-- hwf-kind:delivery-done -->")
+        self.sec.poll()
+        # 静音期间未发送，而是暂存在 held
+        self.assertEqual(len(self.w.sent), sent_before)
+        self.assertEqual(len(self.sec.state["held"].get(self.url740, [])), 1)
+
+        # 用户提前发「恢复通知」：立即解除静音并补发暂存消息
+        self.w.respond({"tool_calls": [{"name": "set_quiet_mode", "args": {"action": "unmute"}}]})
+        self.b.handle(msg("om_unmute", "恢复通知"))
+        self.assertFalse(self.sec.is_all_silenced(self.now))
+        self.assertEqual(len(self.w.sent), sent_before + 1)
+        self.assertIn("验收录屏已上传", self.w.sent[-1]["text"])
+        self.assertEqual(self.sec.state["held"], {})
+
+    def test_multi_turn_yes_follows_recent_chat_without_confusing_waiting_tasks(self) -> None:
+        # 多轮承接：秘书刚问了一个问题，用户回「是」，recent_chat 清晰保留秘书上一句
+        self.w.issues[733]["labels"] = ["状态:等你处理"]
+        self.w.issues[740]["labels"] = ["状态:等你处理"]
+        self.sec.poll()
+
+        self.w.respond({"reply": "要把巡检和空转告警一起静音到明天早上 9 点吗？"})
+        self.b.handle(msg("om_q_mute", "今晚我想早点睡"))
+        bot_mid = f"om_r{len(self.w.replies)}"
+
+        self.w.respond({
+            "tool_calls": [{
+                "name": "set_quiet_mode",
+                "args": {"action": "mute", "until": "2026-12-17T09:00:00", "scope": "patrol"},
+            }],
+            "reply": "已静音到明早 9 点，晚安。",
+        })
+        self.b.handle(msg("om_yes", "是", reply_to=bot_mid))
+        payload = json.loads(self.w.omp_cmds[-1][-1])
+        self.assertEqual(payload["recent_chat"][-2]["role"], "user")
+        self.assertEqual(payload["recent_chat"][-2]["text"], "今晚我想早点睡")
+        self.assertEqual(payload["recent_chat"][-1]["role"], "assistant")
+        self.assertIn("明天早上 9 点", payload["recent_chat"][-1]["text"])
+        self.assertTrue(self.sec.is_patrol_silenced(self.now))
+
+    def test_compound_tools_pause_patrol_and_query_detail_in_one_request(self) -> None:
+        # 复合编排：同一句话同时暂停两张单 + 按需查 #740 详情，2 轮收口
+        self.w.respond_seq(
+            {
+                "tool_calls": [
+                    {"name": "set_patrol_tasks", "args": {"pause": [{"project": "frontend/web-mono", "iid": 23}, {"iid": 733}]}},
+                    {"name": "get_task_detail", "args": {"iid": 740}},
+                ],
+            },
+            {
+                "reply": "已把 frontend/web-mono#23 和 #733 移出巡检；#740 目前在测试中，刚完成前端修复并部署测试环境，正在做浏览器验收。",
+            },
+        )
+        self.b.handle(msg("om_combo", "把 23 和 733 停巡检，顺便看看 740 跑完没"))
+        self.assertTrue(self.sec.is_patrol_paused(self.url23))
+        self.assertTrue(self.sec.is_patrol_paused(self.url733))
+        self.assertEqual(len(self.w.omp_cmds), 2)
+        second = json.loads(self.w.omp_cmds[-1][-1])
+        self.assertEqual([s["call"]["name"] for s in second["tool_trace"]], ["set_patrol_tasks", "get_task_detail"])
+        self.assertTrue(any("浏览器验收" in n for n in second["tool_trace"][1]["result"]["recent_notes"]))
+        self.assertIn("浏览器验收", self.w.replies[-1]["text"])
+
+    def test_sliding_window_budget_never_explodes_and_drops_tool_outputs_between_turns(self) -> None:
+        # 上下文预算压测：40 轮对话 + 大量推送 + 大段工具输出，每轮上下文严格受控不膨胀
+        huge_note = "超长验收报告正文" * 60
+        self.w.agent_note(740, huge_note)
+        for i in range(40):
+            self.now += 15
+            if i == 10:
+                self.w.respond_seq(
+                    {"tool_calls": [{"name": "get_task_detail", "args": {"iid": 740}}]},
+                    {"reply": f"第 {i} 轮：#740 还在测试。"},
+                )
+            else:
+                self.w.respond({"reply": f"第 {i} 轮答复：" + ("详情" * 200)})
+            self.b.handle(msg(f"om_turn_{i}", f"第 {i} 轮问题：" + ("背景" * 200)))
+
+        # 再模拟 10 次超长巡检/交卷推送
+        for j in range(10):
+            self.sec._record_push(f"om_push_{j}", f"**半小时巡检** " + ("任务明细" * 200), ("#733", "#740"))
+
+        self.w.respond({"reply": "收到了。"})
+        self.b.handle(msg("om_final", "总结一下"))
+        payload = json.loads(self.w.omp_cmds[-1][-1])
+        recent_chat = payload["recent_chat"]
+        self.assertLessEqual(len(recent_chat), SA.MAX_HISTORY_TURNS * 2)
+        serialized_len = len(json.dumps(recent_chat, ensure_ascii=False))
+        self.assertLessEqual(serialized_len, SA.HISTORY_CHAR_BUDGET)
+        # 单条截断 + 大段工具原始输出绝不泄漏到下一轮历史
+        for entry in recent_chat:
+            self.assertLessEqual(len(entry["text"]), SA.MAX_ENTRY_CHARS + 2)
+        self.assertNotIn("超长验收报告正文", json.dumps(payload, ensure_ascii=False))
+
+    def test_helpers_parse_response_and_until_time_and_all_patrol(self) -> None:
+        # parse_agent_response 剥离 ```json 围栏并校验工具名
+        fenced = '```json\n{"tool_calls":[{"name":"get_overview","args":{}}]}\n```'
+        self.assertEqual(SA.parse_agent_response(fenced), {"tool_calls": [{"name": "get_overview", "args": {}}], "reply": ""})
+        self.assertIsNone(SA.parse_agent_response('{"tool_calls":[{"name":"rm_rf","args":{}}]}'))
+        self.assertIsNone(SA.parse_agent_response("plain text without json"))
+
+        # parse_until_time 支持 HH:MM 跨天推算并拒绝过去时间
+        ts, err = SA.parse_until_time("09:00", self.now)
+        self.assertEqual(err, "")
+        self.assertEqual(datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M"), "2026-12-17 09:00")
+        ts_past, err_past = SA.parse_until_time("2026-12-16T21:00:00", self.now)
+        self.assertIsNone(ts_past)
+        self.assertIn("已早于当前时间", err_past)
+
+        # set_patrol_tasks 支持 pause="all" / resume="all"
+        self.w.respond({"tool_calls": [{"name": "set_patrol_tasks", "args": {"pause": "all"}}]})
+        self.b.handle(msg("om_pause_all", "暂停所有任务的巡检"))
+        self.assertTrue(self.sec.is_patrol_paused(self.url733))
+        self.assertTrue(self.sec.is_patrol_paused(self.url740))
+        self.assertTrue(self.sec.is_patrol_paused(self.url23))
+
+        self.w.respond({"tool_calls": [{"name": "set_patrol_tasks", "args": {"resume": "all"}}]})
+        self.b.handle(msg("om_resume_all", "恢复全部巡检"))
+        self.assertFalse(self.sec.is_patrol_paused(self.url733))
+        self.assertFalse(self.sec.is_patrol_paused(self.url740))
+        self.assertFalse(self.sec.is_patrol_paused(self.url23))
+
+    def test_ambiguous_cross_project_iid_returns_error_to_agent_for_clarification(self) -> None:
+        # 两个项目都有 #23，工具未传 project 时返回 ambiguous_project 让秘书追问
+        self.w.issues[23] = {"iid": 23, "title": "web-v1 的 23 号单", "state": "opened", "labels": [], "notes": []}
+        url_w23 = "https://git.example.com/frontend/web-v1/-/issues/23"
+        self.sec.state["issues"][url_w23] = {"project": "frontend/web-v1", "iid": 23, "title": "web-v1 的 23 号单"}
+
+        self.w.respond_seq(
+            {"tool_calls": [{"name": "set_patrol_tasks", "args": {"pause": [{"iid": 23}]}}]},
+            {"reply": "frontend/web-v1 和 frontend/web-mono 都有 #23，请问要停哪一个？"},
+        )
+        self.b.handle(msg("om_ambig23", "停止巡查 23"))
+        second = json.loads(self.w.omp_cmds[-1][-1])
+        self.assertEqual(second["tool_trace"][0]["result"]["error"], "ambiguous_project")
+        self.assertIn("frontend/web-mono", self.w.replies[-1]["text"])
+
+    def test_group_chat_cannot_set_private_quiet_mode(self) -> None:
+        self.w.respond_seq(
+            {"tool_calls": [{"name": "set_quiet_mode", "args": {"action": "mute", "until": "2026-12-17T09:00:00"}}]},
+            {"reply": "临时静音只能在私聊里设置哦。"},
+        )
+        self.b.handle(msg("om_grp_q", "静音到明早9点", chat="oc_group", chat_type="group", mentions=[{"id": TFB.BOT}]))
+        self.assertIsNone(self.sec.active_quiet_mode(self.now))
+        self.assertIn("私聊", self.w.replies[-1]["text"])
+
+
+if __name__ == "__main__":
+    unittest.main()

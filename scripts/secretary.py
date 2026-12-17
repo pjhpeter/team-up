@@ -62,11 +62,12 @@ _LPFX = re.compile(r"^(?:[#>*\-\s]+|@\S+\s+)+")
 _UTAIL = re.compile(r"https?://[^/\s]+/(.+?)/-/(?:issues|work_items)/(\d+)")
 INTRO = (
     "我是你的秘书，所有需求在此跟进：拍板/提问/交卷实时转发（默认免打扰，/详尽 全转）；"
-    "白天半小时巡检，发「/暂停巡检 #编号」或「/恢复巡检」控制；回复或 #编号 可转调度者，发「进度」「帮助」查询。"
+    "白天半小时巡检，直接说话就能查进度、转达调度者、暂停/恢复巡检或设临时静音（如「停止巡查到明早9点」）。"
 )
 _LAZY = dict(
     _AL="active_locks.py", _GP="gitlab_projects.py", _INTENT="task_intent.py",
     _JC="jev_client.py", _JG="jev_gates.py", _PB="poll_backoff.py", _RC="role_config.py",
+    _SA="secretary_agent.py",
 )
 _FS, _UNSET, _EXP_CACHE = None, object(), ("", frozenset())
 
@@ -117,6 +118,10 @@ def _exp_iids(text):
 
 class Secretary:
     _log = lambda self, m: fn(m) if callable(fn := getattr(self.bridge, "log", None)) else None
+    _canon = staticmethod(canon)
+    _fmt_ago = staticmethod(_ago)
+    _is_receipt = staticmethod(lambda body: bool(RECEIPT.match(strip_kind_tag(body or "")[0])))
+    _clean_note_excerpt = staticmethod(lambda body, cap=320: _FOLD.sub("", strip_kind_tag(body or "")[0]).strip()[:cap])
     ref = lambda self, p, i: _mod("_GP").format_issue_ref(p, i, getattr(self.bridge, "project", ""))
     chat = property(lambda self: str(self.state.get("chat_id") or ""))
     is_patrol_paused = lambda self, u: canon(u) in self.state.get("patrol_paused", {})
@@ -130,6 +135,63 @@ class Secretary:
         "你已回复，等调度者接着处理" not in l and any(k in l for k in ("等你处理", "卡在确认界面", "已待上线，但调度者没 @你", "状态:待上线"))
         for l in ls))
     is_patrol_quiet_hours = staticmethod(lambda now: (h := time.localtime(now).tm_hour) >= 23 or h < 9)
+
+    def active_quiet_mode(self, now=None):
+        q = self.state.get("quiet_mode")
+        if not _isd(q):
+            return None
+        cur = float(self.bridge.now() if now is None else now)
+        until = q.get("until")
+        if until is not None and cur >= float(until):
+            self.state.pop("quiet_mode", None)
+            return None
+        return dict(q)
+
+    def set_quiet_mode(self, *, until=None, scope="patrol", reason=""):
+        ent = {
+            "until": float(until) if until is not None else None,
+            "scope": "all" if scope == "all" else "patrol",
+            "set_at": float(self.bridge.now()),
+            "reason": _s(reason),
+        }
+        self.state["quiet_mode"] = ent
+        return dict(ent)
+
+    def clear_quiet_mode(self):
+        return self.state.pop("quiet_mode", None) is not None
+
+    def is_patrol_silenced(self, now=None):
+        cur = float(self.bridge.now() if now is None else now)
+        return self.is_patrol_quiet_hours(cur) or self.active_quiet_mode(cur) is not None
+
+    def is_all_silenced(self, now=None):
+        q = self.active_quiet_mode(now)
+        return bool(q and q.get("scope") == "all")
+
+    def quiet_mode_summary(self, now=None):
+        q = self.active_quiet_mode(now)
+        if not q:
+            return "未开启临时静音（默认夜间 23:00–09:00 自动静音巡检与空转告警）。"
+        sc = "全量免打扰（暂停所有主动通知，到期或解除后补发）" if q.get("scope") == "all" else "仅静音巡检与空转告警（任务新提问/交卷照常转达）"
+        ut = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(q["until"]))) if q.get("until") is not None else "手动解除前"
+        return f"已开启临时静音：{sc}，持续至 {ut}。"
+
+    def flush_held(self):
+        if self.is_all_silenced():
+            return 0
+        held, issues, sent = self.state.get("held") or {}, self.state.get("issues") or {}, 0
+        for u in list(held):
+            pend = list(held.get(u) or ())
+            if not pend:
+                held.pop(u, None)
+                continue
+            kn = issues.get(u) or self.watched().get(u)
+            if not _isd(kn):
+                held.pop(u, None)
+                continue
+            self.flush(u, kn, pend)
+            sent += len(pend)
+        return sent
     review_load_banner = classmethod(lambda cls, ls: (
         f"⚠️ 当前有 {p} 个需求同时等你拍板或确认上线（达到审核提醒阈值 3），建议先集中批处理完再开新任务。"
         if (p := cls.pending_review_count(ls)) >= 3 else ""
@@ -204,6 +266,17 @@ class Secretary:
             self.state.update(chat_id=chat, last_patrol=self.bridge.now(), last_digest="")
             first and self.say(INTRO, f"sec-intro-{chat}")
 
+    def _record_push(self, mid, text, issue_refs=()):
+        if not self.chat or not text:
+            return
+        users = getattr(self.bridge, "users", None) or {}
+        if not users:
+            return
+        _try(lambda: _mod("_SA").record_bot_push(
+            self.bridge.state, self.chat, text, now=float(self.bridge.now()),
+            msg_id=str(mid or ""), issue_refs=issue_refs, owner_senders=list(users.keys()),
+        ))
+
     def say(self, md, key):
         d = self.bridge.lark(["im", "+messages-send", "--chat-id", self.chat,
                               "--markdown", "-", "--idempotency-key", key[:50]], stdin=md)
@@ -262,7 +335,7 @@ class Secretary:
         return True
 
     def announce_watched_issues(self, snapshot=None):
-        if not self.chat:
+        if not self.chat or self.is_all_silenced():
             return
         ann, pp = self.state.setdefault("announced", {}), self.state["patrol_paused"]
         mk = lambda u, ek, dr=False: (ann.__setitem__(u, ek), _trim(ann, 300), dr and pp.pop(u, None))
@@ -301,11 +374,13 @@ class Secretary:
             mid = self.say(tx, f"sec-watch-{hashlib.sha256(f'{u}:{ek}'.encode()).hexdigest()[:16]}")
             mk(u, ek)
             self.remember_message(mid, u)
+            self._record_push(mid, tx, (self.ref(p, i),))
 
     def poll(self, forward=True, *, snapshot=None, watched=None):
         if not self.chat:
             return
         gp, b, st = _mod("_GP"), self.bridge, self.state
+        all_quiet = self.is_all_silenced()
         watched = self.watched() if watched is None else watched
         snapshot = b.gitlab_poll_snapshot(watched) if snapshot is None else snapshot
         self.announce_watched_issues(snapshot)
@@ -344,9 +419,13 @@ class Secretary:
                     pn = kn["last_note"]
                     pend = held.get(u, []) + self.fresh_entries(u, kn, ns, forward)
                     kn["note_stamp"] = stp
-                    self.flush(u, kn, pend)
+                    if all_quiet:
+                        if pend:
+                            held[u] = pend
+                    else:
+                        self.flush(u, kn, pend)
                     u in fol and kn["last_note"] > pn and fol[u].__setitem__("last_active_at", int(b.now()))
-                elif held.get(u):
+                elif held.get(u) and not all_quiet:
                     self.flush(u, kn, held[u])
             except Exception as err:
                 self._gl_err(err, u, "poll", lambda: self._drop_issue(u)) and (ferr := ferr or err)
@@ -372,7 +451,12 @@ class Secretary:
         u = canon(self.bridge.issue_url(th["project"], th["iid"]))
         kn = self.track(u, {**info, "project": th["project"], "iid": th["iid"]}, last_note=th.get("last_note", 0))
         kn.update(**(w or {}), private_thread=True)
-        self.flush(u, kn, self.state["held"].get(u, []) + self.fresh_entries(u, kn, ns, True))
+        pend = self.state["held"].get(u, []) + self.fresh_entries(u, kn, ns, True)
+        if self.is_all_silenced():
+            if pend:
+                self.state["held"][u] = pend
+        else:
+            self.flush(u, kn, pend)
         th["last_note"] = max([th.get("last_note", 0), *(n["id"] for n in ns)])
 
     def flush(self, u, iss, pend):
@@ -492,7 +576,10 @@ class Secretary:
         bd = bd[:600].rstrip() + "…" if len(bd) > 600 else bd
         pt = hashlib.sha256(str(iss.get("project") or "").encode()).hexdigest()[:6]
         k = f"sec-{iss['iid']}-{ent['id']}" if iss.get("project") == getattr(self.bridge, "project", "") else f"sec-{pt}-{iss['iid']}-{ent['id']}"
-        self.remember_message(self.say(f"**[{self._dref(iss)}]({url}#note_{ent['id']}) {iss.get('title', '')}**\n{bd}", k), url)
+        tx = f"**[{self._dref(iss)}]({url}#note_{ent['id']}) {iss.get('title', '')}**\n{bd}"
+        mid = self.say(tx, k)
+        self.remember_message(mid, url)
+        self._record_push(mid, tx, (self.ref(str(iss.get("project") or ""), int(iss["iid"])),))
 
     def pause_patrol(self, url, *, project="", iid=None, title=""):
         cu, st = canon(url), self.state
@@ -566,7 +653,7 @@ class Secretary:
 
     def patrol(self, force=False):
         st, b = self.state, self.bridge
-        if not self.chat or (not force and self.is_patrol_quiet_hours(b.now())):
+        if not self.chat or (not force and self.is_patrol_silenced(b.now())):
             return None
         now = b.now()
         if not force and now - float(st.get("last_patrol") or 0) < 1800:
@@ -597,7 +684,9 @@ class Secretary:
             refs = "、".join(f"[{e['ref']}]({e['url']})" for e in qui)
             out.append(f"其余 {len(qui)} 个没有变化：{refs}")
         txt = f"**半小时巡检（{time.strftime('%H:%M', time.localtime(now))}）**\n" + ("\n".join(out) or emp)
-        (mid := self.say(txt, f"sec-patrol-{int(now)}")) and purls and self.remember_patrol_msg(mid, purls)
+        mid = self.say(txt, f"sec-patrol-{int(now)}")
+        mid and purls and self.remember_patrol_msg(mid, purls)
+        self._record_push(mid, txt, [e["ref"] for e in ents])
         return txt
 
     def _nudge(self, iss, pane, la, now):
@@ -634,7 +723,7 @@ class Secretary:
 
     def check_idle_stalls(self, force=False):
         b, st = self.bridge, self.state
-        if not self.chat or (not force and (self.is_patrol_quiet_hours(now := b.now()) or now - float(st.get("last_stall_check") or 0) < 300)):
+        if not self.chat or (not force and (self.is_patrol_silenced(now := b.now()) or now - float(st.get("last_stall_check") or 0) < 300)):
             return []
         st["last_stall_check"], alr, sbox, obox = (now := b.now()), [], [_UNSET], [_UNSET]
         for u, iss in sorted(st["issues"].items(), key=lambda kv: (kv[1].get("project", ""), kv[1]["iid"])):
@@ -661,6 +750,7 @@ class Secretary:
                 mid = self.say(tx, f"sec-boot-{hashlib.sha256(f'{u}:{int(banchor)}'.encode()).hexdigest()[:16]}")
                 iss["stall_alerted_activity"] = banchor
                 self.remember_message(mid, u)
+                self._record_push(mid, tx, (ref,))
                 alr.append(tx)
                 continue
             if not (pane := own.get("live_pane")):
@@ -684,6 +774,7 @@ class Secretary:
             mid = self.say(tx, f"sec-stall-{hashlib.sha256(f'{u}:{int(la)}'.encode()).hexdigest()[:16]}")
             iss["stall_alerted_activity"] = la
             self.remember_message(mid, u)
+            self._record_push(mid, tx, (ref,))
             alr.append(tx)
         return alr
 
@@ -1273,11 +1364,11 @@ class Secretary:
             meta={"mode": mode})
         return blt
 
-    def ask_model(self, material):
+    def run_agent_turn(self, material, *, system_prompt=""):
         self.intent_error, rc, cfg = None, _mod("_RC"), self._mcfg()
         try:
             rep, _, err, _ = rc.run_headless(
-                "secretary", prompt=material, system_prompt=_mod("_INTENT").INTENT_PROMPT, mode="no_tools",
+                "secretary", prompt=material, system_prompt=system_prompt, mode="no_tools",
                 forbid_tools=True, overrides=cfg, defaults=_DEF_MDL, hwf_home=self.home, timeout_s=int(cfg["timeout_s"]),
                 run=lambda *a, **kw: self.bridge.run(*a, stdin=subprocess.DEVNULL, **kw))
         except (rc.RoleConfigError, subprocess.SubprocessError) as e:
@@ -1287,3 +1378,6 @@ class Secretary:
             self.intent_error = "start_error" if err == "exec_error" else (err or "empty_response")
             return None
         return rep
+
+    def ask_model(self, material):
+        return self.run_agent_turn(material, system_prompt=_mod("_INTENT").INTENT_PROMPT)

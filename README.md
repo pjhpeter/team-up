@@ -13,7 +13,7 @@
 | 文档 | 内容 |
 | --- | --- |
 | [Herdr 团队模式详解](docs/team-mode.md) | 完整架构与运行指南：角色与模型、四道交卷硬门槛、大任务拆单、10 标签体系、自动清脑与收尾清理 |
-| [飞书接入与秘书指南](docs/feishu-setup.md) | 飞书自然语言提需求、私聊秘书（半小时巡检 / 5 分钟空转快检 / 暂停巡检）、接入步骤与排障 |
+| [飞书接入与秘书指南](docs/feishu-setup.md) | 飞书自然语言提需求、工具化智能秘书（半小时巡检 / 空转快检 / 暂停巡检 / 临时静音）、接入步骤与排障 |
 | [GitLab 主动接活指南](docs/proactive.md) | 无人触发时跨全量非归档项目的只读排查（`auto` 档）、交互报告、标注与规则回归验证 |
 | [多桌面客户端演进思路](docs/desktop-ideas.md) | 不依赖 Herdr，在 Claude Code 桌面版 / Codex App 中复用同套交付规矩的架构思路（未实现） |
 
@@ -75,7 +75,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 | --- | --- |
 | 公共底座（`hwf_core/`） | `hwf_core/io.py`、`hwf_core/proc.py`、`hwf_core/state_docs.py`、`hwf_core/html_page.py`、`hwf_core/cli.py` |
 | 调度与成员编排 | `herdr_runtime.py`、`start-scheduler.py`、`find-scheduler.py`、`name-tab.py`、`reset-session.py`、`role_config.py`、`member-start.py`、`member-wait.py`、`member-settle.py`、`member-release.py`、`dev-review-loop.py`、`active_locks.py` |
-| 常驻服务与智能体 | `gitlab-inbox.py`、`gitlab_projects.py`、`feishu-bridge.py`、`secretary.py`、`task_intent.py`、`proactive.py`、`retrospect.py`、`poll_backoff.py` |
+| 常驻服务与智能体 | `gitlab-inbox.py`、`gitlab_projects.py`、`feishu-bridge.py`、`secretary.py`、`secretary_agent.py`、`task_intent.py`、`proactive.py`、`retrospect.py`、`poll_backoff.py` |
 | 门禁、记录与收尾 | `task-record.py`、`semantic-lint.py`、`jev_client.py`、`jev_gates.py`、`wait-pipeline.py`、`wrapup.py`、`clean-tmp.py`、`stop-test-services.py`、`init-project.py` |
 | 测试与证据上传 | `test-account.py`、`test-browser.py`、`test-evidence.py`、`test-record.py`、`upload-media.py`、`upload-html.py`、`upload-snippet.py` |
 
@@ -83,7 +83,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 
 ### 1. 飞书提需求与私聊秘书（可选）
 - 私聊机器人或群里 `@机器人` 直接用大白话提需求、追问进度或转发指令（如「让 484 先停止测试」「画布同步那个先别测了」），不必记住固定前缀；群聊按话题隔离，私聊统一走秘书主窗口不乱开话题。
-- 私聊秘书默认免打扰（仅即时推送待办、风险、实质答复与整项交卷），白天（09:00–23:00）每半小时巡检一次、每 5 分钟快检调度者空转（排除 `agy` 后台命令与等子单父单；停工先直接催调度者一次，催不动再告警），巡检置顶等你处理的事、其余只报变化；问某个需求的进度由秘书直接答，支持 `/暂停巡检` / `/恢复巡检` 与批量传话。
+- 私聊秘书内置工具化智能 Agent（按需查单/总览、批量暂停/恢复巡检、定时静音至指定时间、转达/建单自由组合，配固定预算滑动对话窗口防上下文膨胀），复用 `roles.yaml` / `roles.local.yaml` 的 `services.secretary`；默认免打扰（仅即时推送待办、风险、实质答复与整项交卷），白天（09:00–23:00）每半小时巡检一次、每 5 分钟快检调度者空转（排除 `agy` 后台命令与等子单父单；停工先直接催调度者一次，催不动再告警）。
 - 详细用法、接入步骤与排障见 [飞书接入与秘书指南](docs/feishu-setup.md)。
 
 ### 2. GitLab 主动接活（`auto` 只读分析）

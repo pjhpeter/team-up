@@ -1,0 +1,1255 @@
+"""工具化智能秘书 Agent：原子工具箱 + 固定预算滑动对话窗口 + 多步编排。"""
+
+from __future__ import annotations
+
+from contextlib import suppress
+from datetime import datetime, timedelta
+import json
+import re
+import time
+from typing import Any
+from urllib.parse import quote
+
+import gitlab_projects as GP
+import task_intent as _TI
+
+MAX_AGENT_STEPS = 4
+MAX_HISTORY_TURNS = 10
+HISTORY_TTL_S = 7200
+HISTORY_CHAR_BUDGET = 6000
+MAX_ENTRY_CHARS = 360
+MAX_SCOPES = 100
+FAILED_TURN_TTL_S = 1800
+FAILED_TURN_MAX_S = 86400
+
+READ_ONLY_TOOLS = frozenset({"get_task_detail", "get_overview"})
+WRITE_TOOLS = frozenset({"set_patrol_tasks", "set_quiet_mode", "relay_to_task", "create_task"})
+ALL_TOOLS = READ_ONLY_TOOLS | WRITE_TOOLS
+VALID_MODES = frozenset({"analyze", "deliver", "debug"})
+ALL_WORDS = frozenset({"all", "全部", "所有", "*"})
+
+_CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.I)
+_TIME_HM_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*$")
+_WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+_NEW_TASK_EXPLICIT_RE = re.compile(r"独立新需求|按新需求建单|另开新单|单独新建")
+
+AGENT_SYSTEM_PROMPT = """你是用户的私人研发秘书，通过飞书帮他管理多张 GitLab 研发任务与巡检。
+
+【执行方式】严禁调用任何终端/文件/内置函数工具（不得调用 read、write、bash 等任何系统工具）。你只能直接以纯文本输出一个 JSON 对象；飞书桥会解析 JSON 中的 tool_calls 并代你执行以下秘书能力，再把真实结果写进下一轮的 tool_trace。
+
+每轮你会收到一个 JSON 上下文：
+- now：当前本地时间与星期（推算“明天早上9点”“两小时后”等相对时间以此为准）
+- quiet_mode：当前临时静音状态（另有默认夜间 23:00–09:00 自动静音巡检）
+- tasks：当前范围已知任务目录（含 project、iid、title、labels、waiting_user、patrol_paused）
+- recent_chat：当前会话最近几轮对话与秘书推送摘要（按时间从旧到新）
+- current_message：用户刚发的原话
+- reply_context / linked_issue / linked_issues / unresolved_task_reference / recent_targets：引用回复或话题上下文
+- pending_retry：若上一条请求因故障或部分失败挂起，这里保留了原消息及逐项发送状态（sent 已成功不要重发）
+- tool_trace：本轮已执行的工具调用与真实返回结果（仅本轮有效）
+
+你可以调用以下原子工具（可同一轮调用多个自由组合）：
+1. get_task_detail
+   args: {"iid": int, "project": str(可选)}
+   作用：按需现查某张任务的实时进度（标签、调度者与成员状态、STATE.md、待用户事项）及最近评论。只读。
+2. get_overview
+   args: {"include_paused": bool(可选, 默认 false)}
+   作用：查询全部在途任务的实时总览、待处理清单、已暂停与静音状态。只读。
+3. set_patrol_tasks
+   args: {"pause": "all" | [{"iid": int, "project": str(可选)}], "resume": "all" | [{"iid": int, "project": str(可选)}]}
+   作用：批量暂停或恢复单张、多张或全部任务的巡检与空转告警。不给调度者发评论，不唤醒已退出调度者。
+4. set_quiet_mode
+   args: {"action": "mute" | "unmute", "until": str(本地ISO时间如 "2026-12-18T09:00:00", mute时可选，省略表示一直静音到手动解除), "scope": "patrol" | "all"(默认 "patrol"), "reason": str(可选)}
+   作用：设置或解除私聊临时静音。scope="patrol" 只停半小时巡检与空转告警，任务新提问/交卷照常转达；scope="all" 暂存全部主动通知，到期或解除时自动补发。
+5. relay_to_task
+   args: {"iid": int, "message": str, "project": str(可选), "mode": "analyze" | "deliver" | "debug"(默认 "analyze")}
+   作用：把用户原话/指令/答复转交给指定任务的调度者。多任务分拆时各写给该目标的那部分指令，不要混入其他任务的指令。
+6. create_task
+   args: {"title": str(不超过30字的中文短语概括需求对象), "description": str(可选，默认自动带上用户原话与话题/引用前文), "mode": "analyze" | "deliver" | "debug"(默认 "analyze")}
+   作用：新建 GitLab 需求单。
+
+输出要求：只输出一个 JSON 对象，不要附加解释：
+- 调用工具：{"tool_calls": [{"name": "工具名", "args": {...}}]}
+  （如果全是写/控制类工具且把握明确，可同时带 "reply": "简短中文答复" 一步收口；涉及只读查询或需要看工具结果再答时只输出 tool_calls）
+- 直接回复用户：{"reply": "简洁通俗的中文回复"}
+
+核心原则与底线：
+1. 精准定位、绝不漏单：用户明确写出任务编号（如 733、#733、frontend/web-mono#23）时，按任务本身的 iid（及 project）匹配，绝不要把子单标题里的「[父 ...#733]」错当成 #733 本身；一句话提到多个目标或多种操作时，同一轮调齐全部所需工具，不要悄悄丢掉任何一项。数量/尺寸/错误码（如「484个样本」「500报错」）不是任务编号。
+2. 对话连贯、直截了当：结合 recent_chat 理解「是」「好」「刚才那个」「顺便把 733 也停了」等承接语；用户在回复秘书上一句提问时直接承接秘书上一句，不要错路由到别的待办任务。工具能直接办完的事（如静音到明早9点、暂停多个任务）直接调工具执行，不要多此一举反复求确认；做不到的事直接如实说明，绝不反问一个没有工具能执行的确认项。
+3. 现状现查、判断转交：问任务客观进度/状态/卡点/在等谁时，先调 get_task_detail 或 get_overview 看真实数据再答复，不编造、不替调度者猜原因；问原因、方案取舍、质疑结论或任何指令/补充/对调度者提问的答复，一律调 relay_to_task 原文转交（问停工或异常原因时可顺便先查状态，在最终回复里附一句现状）。
+4. 开工授权底线：relay_to_task / create_task 的 mode 只有用户本次原话明确要求开始实现/改代码才用 "deliver"，明确要求修 bug/修复故障才用 "debug"；普通诉求、只读分析、暂停、继续测试、回复「同意/允许/可以」、或引用他人发言一律 "analyze"，拿不准一律 "analyze"。
+5. 歧义与未核实引用：多张任务 waiting_user=true 且用户只回「同意/允许」未点名也未回复具体任务时，用 reply 列出这些任务的编号和标题请用户选；unresolved_task_reference=true 且用户未明确要求「独立新需求」时，不要建单，请用户补充任务编号或链接。
+6. 机器人常用方式（用户问用法时直接答）：直接说需求默认先只读分析，明确说修 bug/开工才会进入修复或交付；发「#123 补充」关联已有 issue；支持 /go、/status、/new、/免打扰、/详尽、/暂停巡检、/恢复巡检；群里每句都要 @机器人；私聊支持自然语言查进度、控巡检与临时静音。
+7. 说话简明扼要、说人话，先说结论再说细节；不编造未执行的操作结果。
+"""
+
+
+def _ip(project: str, tail: str = "") -> str:
+    return f"projects/{quote(project, safe='')}/issues{tail}"
+
+
+def _clip(text: str, cap: int = MAX_ENTRY_CHARS) -> str:
+    s = " ".join(str(text or "").split())
+    return s if len(s) <= cap else s[:cap].rstrip() + "…"
+
+
+def _is_int_id(val: Any) -> bool:
+    return type(val) is int and val > 0
+
+
+def format_local_now(ts: float) -> str:
+    dt = datetime.fromtimestamp(ts)
+    return f"{dt.strftime('%Y-%m-%dT%H:%M:%S')}（{_WEEKDAYS[dt.weekday()]}）"
+
+
+def parse_until_time(raw: Any, now: float) -> tuple[float | None, str]:
+    """解析静音截止时间，支持完整 ISO / 日期时间 / HH:MM。返回 (timestamp, error)。"""
+    if raw is None or str(raw).strip() == "":
+        return None, ""
+    s = str(raw).strip()
+    now_dt = datetime.fromtimestamp(now)
+    if m := _TIME_HM_RE.match(s):
+        hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+        if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+            return None, f"时间格式非法：{s}"
+        dt = now_dt.replace(hour=hh, minute=mm, second=ss, microsecond=0)
+        if dt.timestamp() <= now + 30:
+            dt = dt + timedelta(days=1)
+        return dt.timestamp(), ""
+    norm = s.replace(" ", "T", 1) if len(s) >= 16 and s[10] == " " else s
+    if norm.endswith("Z"):
+        norm = norm[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(norm)
+    except ValueError:
+        return None, f"无法解析截止时间：{s}（请用本地 ISO 格式如 2026-12-18T09:00:00）"
+    ts = dt.timestamp()
+    if ts <= now - 60:
+        return None, f"截止时间 {s} 已早于当前时间 {now_dt.strftime('%Y-%m-%dT%H:%M:%S')}，请重新计算"
+    return ts, ""
+
+
+def parse_agent_response(raw: str) -> dict[str, Any] | None:
+    """容错解析模型输出的 JSON 对象（允许偶发 ```json 代码块包裹）。"""
+    s = (raw or "").strip()
+    if not s:
+        return None
+    if s.startswith("```"):
+        s = _CODE_FENCE_RE.sub("", s).strip()
+    obj = None
+    with suppress(ValueError):
+        obj = json.loads(s)
+    if not isinstance(obj, dict):
+        # 容错提取最外层 JSON 对象
+        start, end = s.find("{"), s.rfind("}")
+        if start != -1 and end > start:
+            with suppress(ValueError):
+                cand = json.loads(s[start:end + 1])
+                if isinstance(cand, dict):
+                    obj = cand
+    if not isinstance(obj, dict):
+        return None
+    raw_calls = obj.get("tool_calls")
+    calls: list[dict[str, Any]] = []
+    if raw_calls is not None:
+        if not isinstance(raw_calls, list):
+            return None
+        for item in raw_calls:
+            if not isinstance(item, dict):
+                return None
+            name = str(item.get("name") or "").strip()
+            args = item.get("args")
+            if name not in ALL_TOOLS or (args is not None and not isinstance(args, dict)):
+                return None
+            calls.append({"name": name, "args": dict(args or {})})
+    reply = obj.get("reply")
+    if reply is not None and not isinstance(reply, str):
+        return None
+    reply_text = (reply or "").strip()
+    if not calls and not reply_text:
+        return None
+    return {"tool_calls": calls, "reply": reply_text}
+
+
+# ---------------------------------------------------------------------------
+# 固定预算滑动对话窗口（状态存储在 state["secretary_chat"]）
+# ---------------------------------------------------------------------------
+
+def _chat_store(state: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    store = state.setdefault("secretary_chat", {})
+    if not isinstance(store, dict):
+        store = state["secretary_chat"] = {}
+    return store
+
+
+def record_chat_turn(
+    state: dict[str, Any],
+    scope: str,
+    role: str,
+    text: str,
+    *,
+    now: float,
+    msg_id: str = "",
+    actions: list[str] | tuple[str, ...] = (),
+    issue_refs: list[str] | tuple[str, ...] = (),
+    raw_msg: dict[str, Any] | None = None,
+) -> None:
+    """往指定对话作用域追加一条紧凑记录并严格裁剪窗口大小，永不膨胀。"""
+    summary = _clip(text, MAX_ENTRY_CHARS)
+    if not summary and not actions and not raw_msg:
+        return
+    store = _chat_store(state)
+    entries = list(store.get(scope) or ())
+    entry: dict[str, Any] = {
+        "role": role,
+        "text": summary,
+        "ts": float(now),
+        "time": datetime.fromtimestamp(now).strftime("%m-%d %H:%M"),
+    }
+    if msg_id:
+        entry["mid"] = msg_id
+    if actions:
+        entry["actions"] = [_clip(a, 140) for a in actions[:6]]
+    if issue_refs:
+        entry["refs"] = list(dict.fromkeys(str(r) for r in issue_refs if r))[:8]
+    if raw_msg:
+        entry["raw_msg"] = {
+            k: raw_msg.get(k) for k in ("message_id", "chat_id", "sender_id", "sender_name",
+                                        "content", "reply_to", "root_id", "thread_id")
+            if raw_msg.get(k)
+        }
+    entries.append(entry)
+    entries = entries[-(MAX_HISTORY_TURNS * 2):]
+    store.pop(scope, None)
+    store[scope] = entries
+    while len(store) > MAX_SCOPES:
+        store.pop(next(iter(store)), None)
+
+
+def record_bot_push(
+    state: dict[str, Any],
+    chat_id: str,
+    text: str,
+    *,
+    now: float,
+    msg_id: str = "",
+    issue_refs: list[str] | tuple[str, ...] = (),
+    owner_senders: list[str] | tuple[str, ...] = (),
+) -> None:
+    """将秘书主动推送（巡检/交卷/告警）的紧凑摘要写入私聊主窗口，让秘书记得刚推过什么。"""
+    if not chat_id or not owner_senders:
+        return
+    for sender in owner_senders:
+        scope = json.dumps([chat_id, sender, "main"])
+        record_chat_turn(
+            state, scope, "assistant", text, now=now, msg_id=msg_id, issue_refs=issue_refs,
+        )
+
+
+def drop_recalled_from_chat(state: dict[str, Any], mid: str) -> None:
+    if not mid:
+        return
+    store = _chat_store(state)
+    for scope, entries in list(store.items()):
+        kept = [e for e in entries if e.get("mid") != mid]
+        if len(kept) != len(entries):
+            if kept:
+                store[scope] = kept
+            else:
+                store.pop(scope, None)
+
+
+def has_unconsumed_clarification(state: dict[str, Any], scope: str, *, now: float) -> bool:
+    """当前会话刚结束一轮未执行写操作的澄清对话（等待用户补充目标/信息）。"""
+    entries = _chat_store(state).get(scope) or []
+    if len(entries) < 2:
+        return False
+    last_a, last_u = entries[-1], entries[-2]
+    if last_a.get("role") != "assistant" or last_a.get("actions"):
+        return False
+    if last_u.get("role") != "user" or not isinstance(last_u.get("raw_msg"), dict):
+        return False
+    return float(last_u.get("ts") or 0) >= now - HISTORY_TTL_S
+
+
+def build_recent_chat(
+    state: dict[str, Any],
+    scope: str,
+    *,
+    now: float,
+    deleted_mids: set[str] | frozenset[str] = frozenset(),
+) -> list[dict[str, Any]]:
+    """按 TTL + 条数 + 总字符硬预算构建近期对话切片。"""
+    store = _chat_store(state)
+    raw = store.get(scope) or []
+    cutoff = now - HISTORY_TTL_S
+    fresh = [
+        e for e in raw
+        if isinstance(e, dict)
+        and float(e.get("ts") or 0) >= cutoff
+        and (not e.get("mid") or e.get("mid") not in deleted_mids)
+    ]
+    if len(fresh) != len(raw):
+        if fresh:
+            store[scope] = fresh[-(MAX_HISTORY_TURNS * 2):]
+        else:
+            store.pop(scope, None)
+    selected: list[dict[str, Any]] = []
+    used_chars = 0
+    for item in reversed(fresh[-(MAX_HISTORY_TURNS * 2):]):
+        row: dict[str, Any] = {
+            "role": item.get("role", "user"),
+            "time": item.get("time", ""),
+            "text": item.get("text", ""),
+        }
+        if item.get("actions"):
+            row["actions"] = item["actions"]
+        if item.get("refs"):
+            row["refs"] = item["refs"]
+        cost = len(json.dumps(row, ensure_ascii=False))
+        if selected and used_chars + cost > HISTORY_CHAR_BUDGET:
+            break
+        selected.append(row)
+        used_chars += cost
+    selected.reverse()
+    return selected
+
+
+# ---------------------------------------------------------------------------
+# 失败/部分失败挂起状态（仅在故障或关单待改建时使用，正常多轮对话走滑动窗口）
+# ---------------------------------------------------------------------------
+
+def _failed_store(state: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    store = state.setdefault("pending_intents", {})
+    if not isinstance(store, dict):
+        store = state["pending_intents"] = {}
+    return store
+
+
+# ---------------------------------------------------------------------------
+# 工具执行器 + Agent 循环
+# ---------------------------------------------------------------------------
+
+class SecretaryAgent:
+    """运行在飞书桥内的工具化智能秘书。"""
+
+    def __init__(self, bridge: Any) -> None:
+        self.bridge = bridge
+
+    @property
+    def secretary(self) -> Any:
+        return self.bridge.secretary
+
+    def _task_index(self, candidates: list[dict[str, Any]], idents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """生成极简任务目录：每张任务一行元信息，绝不预塞全量评论。"""
+        by_key = {(self.bridge._pj(c), c.get("iid")): c for c in candidates if _is_int_id(c.get("iid"))}
+        out: list[dict[str, Any]] = []
+        for it in idents:
+            iid = it.get("iid")
+            if not _is_int_id(iid):
+                continue
+            proj = str(it.get("project") or self.bridge.project)
+            full = by_key.get((proj, iid)) or {}
+            row: dict[str, Any] = {
+                "project": proj,
+                "iid": iid,
+                "ref": self.bridge.issue_ref(proj, iid),
+                "title": str(it.get("title") or full.get("title") or ""),
+            }
+            labels = [l for l in (full.get("labels") or ()) if isinstance(l, str) and l.startswith("状态:")]
+            if labels:
+                row["labels"] = labels
+            if it.get("waiting_user"):
+                row["waiting_user"] = True
+            if it.get("patrol_paused"):
+                row["patrol_paused"] = True
+            if full.get("state") == "closed":
+                row["closed"] = True
+            out.append(row)
+        return out
+
+    def _resolve_project(
+        self,
+        iid: int,
+        explicit_project: Any,
+        candidates: list[dict[str, Any]],
+        linked_issue: int | None,
+        linked_project: str | None,
+        linked_projects_by_iid: dict[int, str],
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        b = self.bridge
+        if explicit_project is not None and str(explicit_project).strip():
+            proj = str(explicit_project).strip()
+            if not b.is_project_allowed(proj):
+                return None, {"ok": False, "error": "project_not_allowed", "project": proj,
+                              "detail": f"项目 {proj} 已归档或机器人没有权限"}
+            return proj, None
+        if linked_issue == iid and linked_project:
+            return linked_project, None
+        if iid in linked_projects_by_iid:
+            return linked_projects_by_iid[iid], None
+        matches = sorted({b._pj(c) for c in candidates if c.get("iid") == iid})
+        if len(matches) == 1:
+            return matches[0], None
+        if len(matches) > 1:
+            return None, {
+                "ok": False, "error": "ambiguous_project", "iid": iid, "projects": matches,
+                "detail": f"多个项目都有 #{iid}（{'、'.join(matches)}），请写明「项目路径#{iid}」或贴链接。",
+            }
+        return b.project, None
+
+    def _parse_patrol_target_list(
+        self,
+        raw: Any,
+        op: str,
+        *,
+        private: bool,
+        chat_id: str,
+        candidates: list[dict[str, Any]],
+        linked_issue: int | None,
+        linked_project: str | None,
+        linked_projects_by_iid: dict[int, str],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """将 pause/resume 参数解析为标准巡检动作列表和错误列表。"""
+        if raw is None or raw == [] or raw == "":
+            return [], []
+        b, s = self.bridge, self.secretary
+        items: list[dict[str, Any]] = []
+        errors: list[dict[str, Any]] = []
+        seen: set[tuple[str, int]] = set()
+
+        def add(proj: str, iid: int) -> None:
+            if (proj, iid) not in seen:
+                seen.add((proj, iid))
+                items.append({"op": op, "project": proj, "iid": iid})
+
+        if isinstance(raw, str) and raw.strip().lower() in ALL_WORDS:
+            ths = [t for t in b.state["threads"].values() if t.get("chat_id") == chat_id]
+            chat_keys = None if private else {(b._pj(t), int(t["iid"])) for t in ths}
+            if op == "pause":
+                src = (sorted(s.state["issues"].values(), key=lambda x: (x.get("project", ""), int(x["iid"])))
+                       if private else ths)
+                for inf in src:
+                    p = str(inf.get("project") or "") if private else b._pj(inf)
+                    i = inf.get("iid")
+                    cl = inf.get("state") == "closed" if private else bool(inf.get("closed"))
+                    if not cl and p and _is_int_id(i) and b.is_project_allowed(p) and not s.is_patrol_paused(b.issue_url(p, i)):
+                        add(p, i)
+            else:
+                for _, inf in s.patrol_paused_items():
+                    kp = (str(inf["project"]), int(inf["iid"]))
+                    if chat_keys is None or kp in chat_keys:
+                        add(*kp)
+            return items, errors
+
+        seq = raw if isinstance(raw, list) else [raw]
+        for entry in seq:
+            proj_arg: Any = None
+            iid_val: Any = None
+            if isinstance(entry, int):
+                iid_val = entry
+            elif isinstance(entry, str):
+                st = entry.strip()
+                if st.lower() in ALL_WORDS:
+                    sub_items, sub_errs = self._parse_patrol_target_list(
+                        "all", op, private=private, chat_id=chat_id, candidates=candidates,
+                        linked_issue=linked_issue, linked_project=linked_project,
+                        linked_projects_by_iid=linked_projects_by_iid,
+                    )
+                    for si in sub_items:
+                        add(si["project"], si["iid"])
+                    errors.extend(sub_errs)
+                    continue
+                if "://" in st:
+                    pu = b._purl(st)
+                    if not pu:
+                        errors.append({"ok": False, "error": "invalid_url", "detail": f"非法任务链接：{st}"})
+                        continue
+                    proj_arg, iid_val = pu
+                elif "#" in st:
+                    left, right = st.rsplit("#", 1)
+                    proj_arg = left.strip() or None
+                    iid_val = int(right) if right.isdigit() else None
+                elif st.isdigit():
+                    iid_val = int(st)
+            elif isinstance(entry, dict):
+                proj_arg = entry.get("project")
+                raw_i = entry.get("iid", entry.get("issue"))
+                if isinstance(raw_i, int):
+                    iid_val = raw_i
+                elif isinstance(raw_i, str) and raw_i.lstrip("#").isdigit():
+                    iid_val = int(raw_i.lstrip("#"))
+            if not _is_int_id(iid_val):
+                errors.append({"ok": False, "error": "invalid_target", "detail": f"无法识别的任务目标：{entry!r}"})
+                continue
+            proj, err = self._resolve_project(
+                iid_val, proj_arg, candidates, linked_issue, linked_project, linked_projects_by_iid,
+            )
+            if err or not proj:
+                errors.append(err or {"ok": False, "error": "project_unknown", "iid": iid_val})
+                continue
+            add(proj, iid_val)
+        return items, errors
+
+    def _reconcile_relay_marker(self, project: str, iid: int, marker: str) -> int | None:
+        try:
+            for pg in range(1, 6):
+                ns = self.bridge.api(_ip(project, f"/{iid}/notes?sort=desc&per_page=100&page={pg}"))
+                if fd := next((n for n in ns if marker in (n.get("body") or "")), None):
+                    self.bridge._add_pn(fd["id"])
+                    return int(fd["id"])
+                if len(ns) < 100:
+                    break
+        except Exception:
+            pass
+        return None
+
+    def run(
+        self,
+        msg: dict[str, Any],
+        text: str,
+        user: str,
+        *,
+        linked: str | None = None,
+        target: str | None = None,
+        private: bool = True,
+        fallback_on_model_error: bool = False,
+    ) -> bool:
+        b, s = self.bridge, self.secretary
+        mid = msg["message_id"]
+        ch = msg.get("chat_id", "")
+        in_th = bool(msg.get("thread_id"))
+        now = float(b.now())
+        scope = b.intent_scope(msg)
+
+        # 1. 解析引用目标与巡检多目标
+        pu = s.patrol_targets(msg) if not linked else []
+        pp = [x for u in pu if (x := b._purl(u))]
+        lp: str | None = None
+        li: int | None = None
+        if linked:
+            t = b.state["threads"][linked]
+            lp, li = b._pj(t), int(t["iid"])
+        elif target:
+            lp, li = GP.parse_issue_url(b.host, target)
+        elif len(pp) == 1:
+            lp, li = pp[0]
+        liids: set[int] = set()
+        lpbi: dict[int, str] = {}
+        if len(pp) >= 2:
+            liids = {i for _, i in pp}
+            bi: dict[int, set[str]] = {}
+            for p, i in pp:
+                bi.setdefault(i, set()).add(p)
+            lpbi = {i: next(iter(ps)) for i, ps in bi.items() if len(ps) == 1}
+
+        # 2. 检查当前 scope 是否有未送达/关单待改建的挂起原消息（先清过期与已撤回）
+        tref = (lp, li) if li is not None else None
+        trefs = {tref} if tref is not None else (set(pp) if len(pp) >= 2 else None)
+        pend = _failed_store(b.state)
+        ms = b.pending_keys(msg, target_refs=trefs)
+        if len(ms) > 1:
+            b.reply(mid, "这里还有多项未完成请求，请直接回复你想继续的那条消息。尚未新建或转交。",
+                    f"pending-choice-{mid}", in_thread=in_th)
+            return True
+        fkey = ms[0] if len(ms) == 1 else b._pending_scope(msg, *(tref or (None, None)))
+        prev = pend.get(fkey) if len(ms) == 1 else None
+        if prev and (pm := [m for m in (prev.get("messages") or ()) if isinstance(m, dict) and m.get("message_id")]):
+            meta = b._try_mget_many([m["message_id"] for m in pm])
+            kept = [m for m in prev["messages"] if not (isinstance(m, dict) and (meta.get(m.get("message_id")) or {}).get("deleted"))]
+            if len(kept) != len(prev["messages"]):
+                if kept or prev.get("relay_plan"):
+                    prev["messages"] = kept
+                else:
+                    pend.pop(fkey, None)
+                    prev = None
+        # 如果 prev 是因为回复了已关闭任务被拒，用户又回复了那条消息，解除旧关单绑定
+        if prev and (rurl := prev.get("rejected_closed_url")):
+            rto = msg.get("reply_to") or ""
+            pmids = set(prev.get("reply_ids") or ()) | {
+                m.get("message_id") for m in (prev.get("messages") or ()) if isinstance(m, dict)
+            }
+            if target and s._canon(target) == rurl and rto in pmids:
+                target = None
+                lp, li = None, None
+            if linked and linked in b.state["threads"]:
+                th = b.state["threads"][linked]
+                if s._canon(b.issue_url(b._pj(th), int(th["iid"]))) == rurl and (
+                    rto in pmids or (msg.get("thread_id") or "") == (prev.get("thread") or "")
+                ):
+                    linked = None
+                    lp, li = None, None
+        if li is None and prev and prev.get("linked_issue") is not None:
+            li, lp = prev.get("linked_issue"), prev.get("linked_project")
+
+        # 3. 校验原话中显式 GitLab 链接的合法性与项目权限（硬边界：非法/无权链接直接拒收不调模型）
+        for u in GP.find_issue_urls(text):
+            if not b._ok_url(mid, u, "，这条消息未转发。", it=in_th):
+                return True
+
+        # 4. 构造精简候选目录 + 过滤历史对话中已撤回消息
+        prev_texts = "\n".join(b.clean_text(m) for m in (prev.get("messages") or ()) if isinstance(m, dict)) if prev else ""
+        cand_text = f"{prev_texts}\n{text}" if prev_texts else text
+        raw_cands = b.intent_candidates(msg, cand_text, li, lp, extra_urls=pu)
+        raw_rec = b.recent_targets(msg)
+        cands, rec, idents = s._prepare_routing_candidates(cand_text, raw_cands, li, raw_rec)
+        tasks_index = self._task_index(cands, idents)
+
+        # 过滤近期聊天窗口中被撤回的用户消息
+        raw_chat = _chat_store(b.state).get(scope) or []
+        user_mids = [e["mid"] for e in raw_chat[-8:] if e.get("role") == "user" and e.get("mid")]
+        deleted_mids: set[str] = set()
+        if user_mids:
+            meta = b._try_mget_many(user_mids)
+            deleted_mids = {k for k, v in meta.items() if isinstance(v, dict) and v.get("deleted")}
+            for dm in deleted_mids:
+                drop_recalled_from_chat(b.state, dm)
+        recent_chat = build_recent_chat(b.state, scope, now=now, deleted_mids=deleted_mids)
+
+        # 5. 构建本轮消息的引用/话题上下文（仅可读文本，upload=False，绝不提前上传附件！）
+        # 若本作用域上一轮对话只是追问澄清且用户带有附件/引用，未换任务目标时自动承接该未消费上下文
+        carried_entries: list[dict[str, Any]] = []
+        if li is None and not linked and not target:
+            scope_hist = _chat_store(b.state).get(scope) or []
+            last_bot_mid = next((e.get("mid") for e in reversed(scope_hist[-4:]) if e.get("role") == "assistant" and e.get("mid")), "")
+            rto = msg.get("reply_to") or ""
+            prev_mids = {m.get("message_id") for m in ((prev or {}).get("messages") or ()) if isinstance(m, dict)}
+            if not rto or (last_bot_mid and rto == last_bot_mid) or (prev and rto in (prev.get("reply_ids") or ())):
+                for ent in reversed(scope_hist[-6:]):
+                    if float(ent.get("ts") or 0) < now - HISTORY_TTL_S:
+                        break
+                    if ent.get("role") == "assistant" and ent.get("actions"):
+                        break
+                    if ent.get("role") == "user" and isinstance(ent.get("raw_msg"), dict):
+                        rm_id = ent["raw_msg"].get("message_id")
+                        if rm_id and rm_id not in deleted_mids and rm_id not in prev_mids:
+                            carried_entries.append(ent)
+                carried_entries.reverse()
+        carried_msgs = tuple(e["raw_msg"] for e in carried_entries)
+
+        earl = (*carried_msgs, *(prev["messages"] if prev else ()))
+        eids = {m.get("message_id") for m in earl if isinstance(m, dict)}
+        breps = tuple(r for r in (prev.get("reply_ids") or ()) if r and r not in eids) if prev else ()
+        src = {
+            **msg,
+            **({"intent_history": list(earl), "intent_question": (prev.get("question", "") if prev else ""),
+                "intent_reply_ids": breps, "relay_plan": (prev.get("relay_plan", []) if prev else [])} if earl else {}),
+        }
+        reply_ctx = b.message_context(src, b.project, include_thread=True, upload=False)
+
+        # 6. 构造运行态容器（附件单次缓存、工具结果追踪、已写目标防重）
+        uploaded_ctxs: dict[str, str] = {}
+        taken_images_box: list[Any] = [None]
+        relay_plan: list[dict[str, Any]] = list(prev.get("relay_plan") or ()) if prev else []
+        origin_mid = str((prev or {}).get("origin") or mid)
+        plan_by_key = {(b._pj(it), int(it["issue"])): it for it in relay_plan if _is_int_id(it.get("issue"))}
+        tool_trace: list[dict[str, Any]] = []
+        action_notes: list[str] = []
+        touched_task_urls: list[str] = []
+        patrol_urls: list[str] = []
+        patrol_any_paused = False
+        has_writes = False
+        had_closed_rejection_url: str | None = None
+        had_relay_failure = False
+        read_only_targets: list[str] = []
+        delivered_targets_this_turn: set[tuple[str, int]] = set()
+        quiet_thread_followup = False
+        cand_keys = {(b._pj(c), c.get("iid")) for c in cands if _is_int_id(c.get("iid"))}
+        explicit_iids = set(_TI.extract_explicit_iids(cand_text, filter_quantity=True))
+
+        def in_group_scope(proj: str, iid: int) -> bool:
+            if private:
+                return True
+            if (proj, iid) in cand_keys or (li == iid and (lp or b.project) == proj):
+                return True
+            return iid in explicit_iids
+
+        def ensure_taken_images() -> list[Any]:
+            if taken_images_box[0] is None:
+                if prev and "taken_images" in prev:
+                    taken_images_box[0] = list(prev["taken_images"])
+                else:
+                    taken_images_box[0] = b.take_pending_images(ch)
+            return taken_images_box[0]
+
+        def get_uploaded_ctx(proj: str) -> str:
+            if proj not in uploaded_ctxs:
+                uploaded_ctxs[proj] = b.message_context(src, proj, ensure_taken_images())
+            return uploaded_ctxs[proj]
+
+        def persist_pending(status: str, *, question: str = "", rcu: str | None = None,
+                            li_val: int | None = li, lp_val: str | None = lp) -> dict[str, Any]:
+            base_prev = pend.get(fkey) or prev
+            msgs_list = list((base_prev or {}).get("messages") or ())
+            if not any(isinstance(m, dict) and m.get("message_id") == mid for m in msgs_list):
+                msgs_list.append(dict(msg))
+            pe = {
+                **(base_prev or {}),
+                "chat": ch,
+                "sender": msg.get("sender_id"),
+                "thread": msg.get("thread_id") or "",
+                "linked_issue": li_val,
+                "linked_project": lp_val if li_val is not None else None,
+                "status": status,
+                "question": question if status == "clarify" else "",
+                "ts": now,
+                "messages": msgs_list,
+                "reply_ids": list((base_prev or {}).get("reply_ids") or ()),
+                "origin": origin_mid,
+                "relay_plan": relay_plan,
+            }
+            if taken_images_box[0] is not None:
+                pe["taken_images"] = list(taken_images_box[0])
+            if rcu:
+                pe["rejected_closed_url"] = rcu
+            elif li_val is not None:
+                pe.pop("rejected_closed_url", None)
+            pend[fkey] = pe
+            return pe
+
+        def remember_url(url: str) -> None:
+            cu = s._canon(url)
+            if cu not in touched_task_urls:
+                touched_task_urls.append(cu)
+
+        # ---- 定义 6 个原子工具实现 ----
+
+        def tool_get_task_detail(args: dict[str, Any]) -> dict[str, Any]:
+            raw_i = args.get("iid", args.get("issue"))
+            iid = int(raw_i) if isinstance(raw_i, int) or (isinstance(raw_i, str) and raw_i.isdigit()) else None
+            if not _is_int_id(iid):
+                return {"ok": False, "error": "invalid_iid", "detail": "缺少合法的任务编号 iid"}
+            proj, err = self._resolve_project(iid, args.get("project"), cands, li, lp, lpbi)
+            if err or not proj:
+                return err or {"ok": False, "error": "project_unknown"}
+            if not in_group_scope(proj, iid):
+                return {"ok": False, "error": "out_of_scope", "detail": f"{b.issue_ref(proj, iid)} 不属于当前群聊范围，请写明完整编号或链接"}
+            iss = b._tapi(_ip(proj, f"/{iid}"))
+            if not iss or iss.get("iid") != iid:
+                return {"ok": False, "error": "not_found", "ref": b.issue_ref(proj, iid),
+                        "detail": f"没找到 {b.issue_ref(proj, iid)}"}
+            url = b.issue_url(proj, iid)
+            cu = s._canon(url)
+            ref = b.issue_ref(proj, iid)
+            tracked = s.is_tracking(cu)
+            live_info: dict[str, Any] = {}
+            if tracked:
+                kn = s.state["issues"][cu]
+                try:
+                    ts = s._task_status(cu, kn, act=False)
+                except Exception as exc:
+                    ts = None
+                    live_info["status_error"] = str(exc)[:100]
+                if ts is not None:
+                    t = ts.get("task") or ""
+                    fs = s._sttop(str(kn.get("repo") or ""), t)
+                    live_info = {
+                        "summary_line": ts["line"],
+                        "asks": ts.get("asks") or [],
+                        "alerts": ts.get("alerts") or [],
+                        "state_doc": {k: fs[k][:180] for k in ("当前阶段", "下一动作", "待用户事项") if fs.get(k)},
+                    }
+                    if kn.get("last_agent_at"):
+                        live_info["last_agent_ago"] = s._fmt_ago(now - float(kn["last_agent_at"]))
+            notes_out: list[str] = []
+            ns = b._tapi(_ip(proj, f"/{iid}/notes?sort=desc&order_by=created_at&per_page=10")) or []
+            kp = [n for n in ns if not n.get("system") and not s._is_receipt(n.get("body") or "")][:5]
+            for n in reversed(kp):
+                au = (n.get("author") or {}).get("username") or (n.get("author") or {}).get("name") or ""
+                body = s._clean_note_excerpt(n.get("body") or "", 320)
+                notes_out.append(f"{'Agent' if au == b.agent else '用户'}（{str(n.get('created_at') or '')[:16]}）：{body}")
+            if tracked and cu not in read_only_targets:
+                read_only_targets.append(cu)
+            b._rem_c(msg, cands, proj, iid, str(iss.get("title") or ""))
+            return {
+                "ok": True,
+                "project": proj,
+                "iid": iid,
+                "ref": ref,
+                "url": url,
+                "title": str(iss.get("title") or ""),
+                "state": str(iss.get("state") or "opened"),
+                "labels": list(iss.get("labels") or ()),
+                "tracked": tracked,
+                "patrol_paused": s.is_patrol_paused(cu),
+                "live_status": live_info,
+                "recent_notes": notes_out,
+            }
+
+        def tool_get_overview(args: dict[str, Any]) -> dict[str, Any]:
+            inc = bool(args.get("include_paused", False))
+            lines = s.overview(include_paused=inc)
+            ents = list(s._lo_e)
+            return {
+                "ok": True,
+                "active_count": len(ents),
+                "overview_lines": lines,
+                "paused_count": len(s.patrol_paused_items()),
+                "paused_summary": s.format_paused_list(),
+                "quiet_mode": s.quiet_mode_summary(now),
+            }
+
+        def tool_set_patrol_tasks(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal patrol_any_paused, has_writes
+            b.ensure_not_recalled(mid)
+            all_items: list[dict[str, Any]] = []
+            errors: list[dict[str, Any]] = []
+            for key_name, op in (("pause", "pause"), ("resume", "resume")):
+                if key_name in args and args[key_name] is not None:
+                    its, errs = self._parse_patrol_target_list(
+                        args[key_name], op, private=private, chat_id=ch,
+                        candidates=cands, linked_issue=li, linked_project=lp, linked_projects_by_iid=lpbi,
+                    )
+                    all_items.extend(its)
+                    errors.extend(errs)
+            if errors and not all_items:
+                return {"ok": False, "error": errors[0].get("error", "invalid_target"), "errors": errors,
+                        "detail": "；".join(e.get("detail", "") for e in errors if e.get("detail"))}
+            if not all_items:
+                msg_empty = ("当前没有可移出巡检的进行中任务。"
+                             if args.get("pause") else "当前没有已暂停巡检的任务。")
+                return {"ok": True, "changed": False, "lines": [msg_empty], "errors": errors}
+            lines = b.apply_patrol_actions(msg, all_items, send_reply=False)
+            has_writes = True
+            for it in all_items:
+                u = s._canon(b.issue_url(it["project"], it["iid"]))
+                if u not in patrol_urls:
+                    patrol_urls.append(u)
+                remember_url(u)
+                if it["op"] == "pause":
+                    patrol_any_paused = True
+            action_notes.append(f"巡检调整：{len(all_items)} 项")
+            return {
+                "ok": not errors,
+                "changed": True,
+                "count": len(all_items),
+                "lines": lines,
+                **({"errors": errors} if errors else {}),
+            }
+
+        def tool_set_quiet_mode(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal has_writes
+            b.ensure_not_recalled(mid)
+            if not private:
+                return {"ok": False, "error": "private_only", "detail": "临时静音只支持私聊秘书窗口设置"}
+            act = str(args.get("action") or "mute").strip().lower()
+            if act in ("unmute", "off", "resume", "cancel"):
+                was_active = s.clear_quiet_mode()
+                flushed = s.flush_held() if was_active else 0
+                b.persist()
+                has_writes = True
+                action_notes.append("解除临时静音")
+                return {
+                    "ok": True,
+                    "active": False,
+                    "was_active": was_active,
+                    "flushed_held": flushed,
+                    "summary": "已解除临时静音，恢复正常巡检与通知。" if was_active else "当前本来就没有开启临时静音。",
+                }
+            scope_arg = str(args.get("scope") or "patrol").strip().lower()
+            if scope_arg not in ("patrol", "all"):
+                scope_arg = "patrol"
+            until_ts, err = parse_until_time(args.get("until"), now)
+            if err:
+                return {"ok": False, "error": "invalid_until", "detail": err}
+            reason = str(args.get("reason") or "").strip()[:120]
+            info = s.set_quiet_mode(until=until_ts, scope=scope_arg, reason=reason)
+            b.persist()
+            has_writes = True
+            until_desc = datetime.fromtimestamp(until_ts).strftime("%Y-%m-%d %H:%M") if until_ts else "手动解除前"
+            action_notes.append(f"设置静音({scope_arg})至 {until_desc}")
+            return {
+                "ok": True,
+                "active": True,
+                "scope": info["scope"],
+                "until": until_desc,
+                "summary": s.quiet_mode_summary(now),
+            }
+
+        def tool_relay_to_task(args: dict[str, Any], *, with_marker: bool = False) -> dict[str, Any]:
+            nonlocal has_writes, had_closed_rejection_url, had_relay_failure, quiet_thread_followup
+            b.ensure_not_recalled(mid)
+            raw_i = args.get("iid", args.get("issue"))
+            iid = int(raw_i) if isinstance(raw_i, int) or (isinstance(raw_i, str) and raw_i.isdigit()) else None
+            if not _is_int_id(iid):
+                return {"ok": False, "error": "invalid_iid", "detail": "缺少合法的任务编号 iid"}
+            proj, err = self._resolve_project(iid, args.get("project"), cands, li, lp, lpbi)
+            if err or not proj:
+                return err or {"ok": False, "error": "project_unknown"}
+            if not in_group_scope(proj, iid):
+                return {"ok": False, "error": "out_of_scope", "detail": f"{b.issue_ref(proj, iid)} 不属于当前群聊范围，请写明完整编号或链接"}
+            # 安全底线：引用了无法核实来源的任务消息时，不得仅凭引用文本里的编号写入未知/未跟踪任务
+            if src.get("unresolved_task_reference") and iid not in explicit_iids and (proj, iid) not in cand_keys:
+                return {
+                    "ok": False, "error": "unresolved_task_reference",
+                    "detail": "引用的任务无法核实所属项目，尚未转交。请直接写明任务编号或完整链接。",
+                }
+            mode = str(args.get("mode") or "analyze").strip().lower()
+            if mode not in VALID_MODES:
+                mode = "analyze"
+            directive = str(args.get("message") or "").strip() or text
+            ref, url = b.issue_ref(proj, iid), b.issue_url(proj, iid)
+            cu = s._canon(url)
+
+            # 同一条消息对同一目标去重
+            if (proj, iid) in delivered_targets_this_turn:
+                return {"ok": True, "already_sent": True, "project": proj, "iid": iid, "ref": ref, "url": url}
+
+            # 检查挂起重试计划中的已有状态（防重复发 & 超时对账）
+            marker = f"<!-- hwf-relay:{origin_mid}:{iid} -->"
+            plan_ent = plan_by_key.get((proj, iid))
+            if plan_ent and plan_ent.get("status") == "sent":
+                delivered_targets_this_turn.add((proj, iid))
+                remember_url(cu)
+                return {"ok": True, "already_sent": True, "project": proj, "iid": iid, "ref": ref, "url": url}
+            if plan_ent and plan_ent.get("status") in ("sending", "unknown"):
+                found_nid = self._reconcile_relay_marker(proj, iid, marker)
+                if found_nid is not None:
+                    plan_ent.update(status="sent", note_id=found_nid)
+                    b.persist()
+                    delivered_targets_this_turn.add((proj, iid))
+                    remember_url(cu)
+                    return {"ok": True, "reconciled": True, "project": proj, "iid": iid, "ref": ref, "url": url, "note_id": found_nid}
+                plan_ent["status"] = "unknown"
+                had_relay_failure = True
+                b.persist()
+                return {
+                    "ok": False, "error": "delivery_unknown", "project": proj, "iid": iid, "ref": ref, "url": url,
+                    "detail": f"{ref} 上次写入超时，发送结果待核实，未盲目重发；请先查看任务评论，不要重复发送。",
+                }
+
+            # 查 GitLab 实时状态：校验存在且未关闭
+            try:
+                iss = b.api(_ip(proj, f"/{iid}"))
+            except Exception as exc:
+                if GP.is_gitlab_not_found_error(exc):
+                    return {"ok": False, "error": "not_found", "ref": ref,
+                            "detail": f"没找到 {ref}，请确认任务编号或贴出完整链接。"}
+                had_relay_failure = True
+                if plan_ent is None:
+                    plan_ent = {"project": proj, "issue": iid, "text": directive, "mode": mode, "status": "pending"}
+                    plan_by_key[(proj, iid)] = plan_ent
+                    relay_plan.append(plan_ent)
+                plan_ent["error"] = "delivery_failed"
+                return {"ok": False, "error": "api_failed", "ref": ref, "detail": f"查询 {ref} 失败：{str(exc)[:120]}"}
+            if not iss or iss.get("iid") != iid:
+                return {"ok": False, "error": "not_found", "ref": ref, "detail": f"没找到 {ref}"}
+            if iss.get("state") == "closed":
+                b._forget_closed(msg, proj, iid)
+                if plan_ent is not None:
+                    plan_ent.update(status="skipped_closed", error="closed")
+                had_closed_rejection_url = cu
+                # 从本轮候选中立即移除已关闭旧单，方便模型同轮改建新单
+                cands[:] = [c for c in cands if (b._pj(c), c.get("iid")) != (proj, iid)]
+                return {
+                    "ok": False, "error": "closed", "project": proj, "iid": iid,
+                    "ref": ref, "url": url, "title": str(iss.get("title") or ""),
+                    "detail": f"{ref}（{iss.get('title', '')}）已关闭，未转交。若是新需求可直接新建，或询问用户确认。",
+                }
+
+            # 群话题绑定目标：走原生 follow_up（保持群话题裸 /go 协议与自动解除归档）
+            if linked and (proj, iid) == (b._pj(b.state["threads"][linked]), int(b.state["threads"][linked]["iid"])):
+                b.follow_up(linked, src, directive, mode=mode)
+                has_writes = True
+                quiet_thread_followup = True
+                delivered_targets_this_turn.add((proj, iid))
+                remember_url(cu)
+                b.remember_target(msg, {**iss, "project": proj})
+                action_notes.append(f"转交 {ref}({mode})")
+                return {
+                    "ok": True, "project": proj, "iid": iid, "ref": ref, "url": url,
+                    "title": str(iss.get("title") or ""), "mode": mode, "patrol_resumed": False,
+                    "thread_followup": True,
+                }
+
+            # 组装正文并写入 GitLab 评论（带幂等标记、单次上传附件缓存、撤回前检与发后回滚登记）
+            if plan_ent is None:
+                plan_ent = {"project": proj, "issue": iid, "text": directive, "mode": mode, "status": "pending"}
+                plan_by_key[(proj, iid)] = plan_ent
+                relay_plan.append(plan_ent)
+            else:
+                plan_ent.update(text=directive, mode=mode)
+            try:
+                ctx_str = get_uploaded_ctx(proj)
+                bd = s.relay_body(src, directive, mode=mode, project=proj, context=ctx_str)
+                if not bd:
+                    return {"ok": False, "error": "empty_body", "detail": "消息内容为空，未转交"}
+                b.ensure_not_recalled(mid)
+                plan_ent["status"] = "sending"
+                # 落盘前先同步挂起计划，防止写入时超时重启丢失 sending 状态
+                ensure_taken_images()
+                persist_pending("partial")
+                b.persist()
+                note_body = f"@{b.agent} {bd}\n\n{marker}" if (with_marker or len(relay_plan) >= 2) else f"@{b.agent} {bd}"
+                nid = b.note_as_user(proj, iid, note_body)
+                b.record_delivery(mid, src, {"kind": "note", "project": proj, "iid": iid, "note_id": nid, "url": cu})
+                resumed = s.auto_resume_patrol(cu, directive)
+                plan_ent.update(status="sent", note_id=nid, **({"patrol_resumed": True} if resumed else {}))
+                kn = s.track(cu, {**iss, "project": proj}, last_note=nid)
+                kn["relayed_from_feishu"] = True
+                if isinstance(fe := s.state.get("followed", {}).get(cu), dict):
+                    fe["last_active_at"] = int(now)
+                b.remember_target(msg, {**iss, "project": proj})
+                has_writes = True
+                delivered_targets_this_turn.add((proj, iid))
+                remember_url(cu)
+                action_notes.append(f"转交 {ref}({mode})")
+                return {
+                    "ok": True, "project": proj, "iid": iid, "ref": ref, "url": url,
+                    "title": str(iss.get("title") or ""), "mode": mode,
+                    "patrol_resumed": resumed, "note_id": nid,
+                }
+            except Exception as exc:
+                if type(exc).__name__ == "RecalledMessageError":
+                    raise
+                had_relay_failure = True
+                if plan_ent.get("status") == "sending":
+                    plan_ent["status"] = "unknown"
+                plan_ent["error"] = "delivery_failed"
+                b.persist()
+                return {
+                    "ok": False,
+                    "error": "delivery_unknown" if plan_ent.get("status") == "unknown" else "delivery_failed",
+                    "project": proj, "iid": iid, "ref": ref, "url": url,
+                    "detail": (f"{ref} 发送结果待核实，请先查看任务评论，不要重复发送。"
+                               if plan_ent.get("status") == "unknown"
+                               else f"向 {ref} 写入评论失败：{str(exc)[:120]}"),
+                }
+
+        def tool_create_task(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal has_writes
+            b.ensure_not_recalled(mid)
+            if src.get("unresolved_task_reference") and not _NEW_TASK_EXPLICIT_RE.search(text):
+                return {
+                    "ok": False,
+                    "error": "unresolved_task_reference",
+                    "detail": "引用的任务无法核实，尚未新建或转交。请先请用户写明任务编号或链接（或确认按独立新需求新建）。",
+                }
+            mode = str(args.get("mode") or "analyze").strip().lower()
+            if mode not in VALID_MODES:
+                mode = "analyze"
+            title = str(args.get("title") or "").strip()[:60]
+            body_text = str(args.get("description") or "").strip() or text
+            # 复用 bridge.create_issue_core（含话题前文、引用消息、附件、防撤回与回滚、mode=/go 评论）
+            created = b.create_issue_record(
+                mid, ch, body_text, user, msg.get("sender_name") or user, src,
+                mode=mode, title=title, earlier=earl, send_reply=False,
+            )
+            has_writes = True
+            cu = s._canon(created["url"])
+            remember_url(cu)
+            action_notes.append(f"新建 {created['ref']}({mode})")
+            return {
+                "ok": True,
+                "project": created["project"],
+                "iid": created["iid"],
+                "ref": created["ref"],
+                "url": created["url"],
+                "title": created["title"],
+                "mode": created["mode"],
+                "execution_pending": bool(created.get("execution_pending")),
+            }
+
+        tool_handlers = {
+            "get_task_detail": tool_get_task_detail,
+            "get_overview": tool_get_overview,
+            "set_patrol_tasks": tool_set_patrol_tasks,
+            "set_quiet_mode": tool_set_quiet_mode,
+            "relay_to_task": tool_relay_to_task,
+            "create_task": tool_create_task,
+        }
+
+        # 7. Agent 多步编排循环
+        final_reply = ""
+        model_failed = False
+
+        for _step in range(MAX_AGENT_STEPS):
+            # 同步更新 tasks_index（如果上一步工具剔除了已关闭旧单，本轮立刻反映）
+            payload: dict[str, Any] = {
+                "now": format_local_now(now),
+                "chat_type": "private" if private else "group",
+                "quiet_mode": s.quiet_mode_summary(now),
+                "tasks": self._task_index(cands, [i for i in idents if any(c.get("iid") == i.get("iid") for c in cands)]),
+                "recent_chat": recent_chat,
+                "current_message": text,
+            }
+            if reply_ctx:
+                payload["reply_context"] = reply_ctx
+            if li is not None:
+                payload["linked_issue"] = {"project": lp or b.project, "iid": li}
+            if liids:
+                payload["linked_issues"] = [{"project": lpbi.get(i, b.project), "iid": i} for i in sorted(liids)]
+            if src.get("unresolved_task_reference"):
+                payload["unresolved_task_reference"] = True
+            if rec:
+                payload["recent_targets"] = [
+                    {"project": b._pj(r), "iid": r.get("iid"), "title": r.get("title", "")}
+                    for r in rec if _is_int_id(r.get("iid"))
+                ]
+            if prev:
+                payload["pending_retry"] = {
+                    "earlier_messages": [b.clean_text(m) for m in (prev.get("messages") or ()) if isinstance(m, dict)],
+                    "relay_plan": relay_plan,
+                    **({"rejected_closed_url": prev["rejected_closed_url"]} if prev.get("rejected_closed_url") else {}),
+                }
+            if tool_trace:
+                payload["tool_trace"] = tool_trace
+
+            raw_resp = s.run_agent_turn(json.dumps(payload, ensure_ascii=False), system_prompt=AGENT_SYSTEM_PROMPT)
+            b.ensure_not_recalled(mid)
+            parsed = parse_agent_response(raw_resp or "")
+            if parsed is None:
+                model_failed = True
+                break
+
+            calls = parsed["tool_calls"]
+            draft_reply = parsed["reply"]
+            if not calls:
+                final_reply = draft_reply
+                break
+
+            step_results: list[dict[str, Any]] = []
+            has_read_call = False
+            all_ok = True
+            relay_calls_in_step = sum(1 for c in calls if c["name"] == "relay_to_task")
+            for call in calls:
+                cname, cargs = call["name"], call["args"]
+                if cname in READ_ONLY_TOOLS:
+                    has_read_call = True
+                if cname == "relay_to_task":
+                    res = tool_relay_to_task(cargs, with_marker=(relay_calls_in_step >= 2 or bool(prev and prev.get("relay_plan"))))
+                else:
+                    res = tool_handlers[cname](cargs)
+                if not res.get("ok"):
+                    all_ok = False
+                step_results.append({"call": call, "result": res})
+                tool_trace.append({"call": call, "result": res})
+
+            # 快速收口：全是写/控制工具且全部成功 → 1 轮直出，不再多跑一次模型！
+            if not has_read_call and all_ok:
+                final_reply = draft_reply or self._fallback_summary(tool_trace, patrol_any_paused=patrol_any_paused)
+                break
+
+        # 8. 收口：处理模型失败 / 兜底回执 / 持久化清理 / 记录滑动窗口
+        if not final_reply:
+            if not tool_trace and model_failed:
+                if fallback_on_model_error:
+                    return False
+                # 已绑定或回复的目标若在 GitLab 已关闭，即使模型不可用也直接提示已关闭，绝不误判为重开
+                if li is not None:
+                    tp = lp or b.project
+                    live_iss = b._tapi(_ip(tp, f"/{li}"))
+                    if live_iss and live_iss.get("state") == "closed":
+                        b.reject_closed_target(msg, tp, li, key=fkey, previous=prev, in_thread=in_th)
+                        return True
+                b._rpend(
+                    fkey, msg, prev,
+                    "这次消息处理失败，尚未新建或启动任务，也未新增转告。原请求已保留，请回复“重试”。",
+                    li=li, lp=lp, st="failed", ik="intent-failed", it=in_th,
+                )
+                return True
+            final_reply = self._fallback_summary(tool_trace, patrol_any_paused=patrol_any_paused)
+
+        # 整理挂起队列：只有存在未完成/待核实转交或关单待改建单时才保留，否则立刻清空
+        still_pending = any(it.get("status") in ("pending", "unknown", "sending") for it in relay_plan)
+        if still_pending:
+            persist_pending("partial")
+        elif had_closed_rejection_url and not has_writes:
+            persist_pending("clarify", question=final_reply, rcu=had_closed_rejection_url, li_val=None, lp_val=None)
+        else:
+            pend.pop(fkey, None)
+
+        # 群话题内单次正常续聊：follow_up 已静默同步，不发多余刷屏回执
+        if quiet_thread_followup and len(tool_trace) == 1 and not still_pending:
+            refs_for_log = [str(t["result"]["ref"]) for t in tool_trace if t["result"].get("ref")]
+            record_chat_turn(b.state, scope, "user", b.strip_images(text) or "（附件）", now=now, msg_id=mid, issue_refs=refs_for_log)
+            record_chat_turn(b.state, scope, "assistant", final_reply, now=now, actions=action_notes, issue_refs=refs_for_log)
+            b.persist()
+            return True
+
+        # 链接化文本并发送飞书回复
+        reply_md = s.linkify(final_reply)
+        # 仅当本轮没做写操作且只查了单张跟踪任务的详情时，附注可回复转调度者
+        single_read_url = read_only_targets[0] if (not has_writes and len(read_only_targets) == 1) else ""
+        if single_read_url and "按现有记录作答" not in reply_md:
+            reply_md = reply_md + "\n_（秘书按现有记录作答；回复这条消息可转给调度者）_"
+
+        # 如果是建单且为群聊主消息，在话题内回复（兼容群聊开话题约定）
+        created_in_group = (not private) and any(
+            t["call"]["name"] == "create_task" and t["result"].get("ok") for t in tool_trace
+        )
+        reply_in_thread = True if created_in_group else in_th
+        # 批量或多工具写操作保留逐项摘要供 report_failure 展示；单次转交/建单交由 report_failure 按 delivered 给「不用重发」
+        b.relay_summary = reply_md if (has_writes and (len(tool_trace) >= 2 or len(relay_plan) >= 2)) else None
+        b.persist()
+        rid = b.reply(mid, reply_md, f"agent-{mid}", in_thread=reply_in_thread)
+        if has_writes and rid:
+            b.record_delivery_reply(mid, rid)
+        if rid:
+            if fkey in pend:
+                pend[fkey].setdefault("reply_ids", []).append(rid)
+            if patrol_urls:
+                s.remember_patrol_msg(rid, patrol_urls)
+            if len(touched_task_urls) == 1:
+                s.remember_message(rid, touched_task_urls[0])
+            elif single_read_url:
+                s.remember_message(rid, single_read_url)
+            if created_in_group:
+                b.link_thread(mid, mid)
+
+        # 写入固定预算滑动对话窗口（只存紧凑摘要，绝不写入大段工具原始结果！）
+        if has_writes and carried_entries:
+            for ce in carried_entries:
+                ce.pop("raw_msg", None)
+        refs_for_log = []
+        for t in tool_trace:
+            r = t["result"]
+            if r.get("ref"):
+                refs_for_log.append(str(r["ref"]))
+        keep_raw = msg if (not has_writes and not tool_trace and li is None and not linked and not target) else None
+        record_chat_turn(
+            b.state, scope, "user", b.strip_images(text) or "（附件）", now=now, msg_id=mid,
+            issue_refs=refs_for_log, raw_msg=keep_raw,
+        )
+        record_chat_turn(
+            b.state, scope, "assistant", final_reply, now=now, msg_id=str(rid or ""),
+            actions=action_notes, issue_refs=refs_for_log,
+        )
+        b.persist()
+        return True
+
+    def _fallback_summary(self, tool_trace: list[dict[str, Any]], *, patrol_any_paused: bool = False) -> str:
+        """当工具已执行但模型未能给出收口文本时，基于真实工具结果生成如实回执。"""
+        has_created = any(s["call"]["name"] == "create_task" and s["result"].get("ok") for s in tool_trace)
+        lines: list[str] = []
+        for step in tool_trace:
+            name, res = step["call"]["name"], step["result"]
+            if name == "set_patrol_tasks":
+                lines.extend(res.get("lines") or ([res["detail"]] if res.get("detail") else []))
+                if patrol_any_paused and not any("恢复巡检" in l for l in lines):
+                    lines.append("后续半小时巡检与空转告警不再提醒这些任务；发「/恢复巡检」或直接给任务发消息即可恢复。")
+            elif name == "set_quiet_mode":
+                lines.append(res.get("summary") or res.get("detail") or "静音状态已更新。")
+            elif name == "relay_to_task":
+                if res.get("ok"):
+                    ref, u, ttl = res["ref"], res["url"], res.get("title", "")
+                    suffix = "（已自动恢复巡检）" if res.get("patrol_resumed") else ""
+                    lines.append(f"已转给 [{ref}]({u}){' ' + ttl if ttl else ''}。{suffix}")
+                elif not (has_created and res.get("error") == "closed"):
+                    lines.append(res.get("detail") or f"转交失败：{res.get('error')}")
+            elif name == "create_task":
+                if res.get("ok"):
+                    m = res.get("mode", "analyze")
+                    st = ("已发修复指令（debug）。" if m == "debug" else
+                          "已发交付指令。" if m == "deliver" else "Agent 会先只读分析；回复「开工」即可交付。")
+                    lines.append(f"已建 [{res['ref']}]({res['url']})：{res['title']}\n{st}")
+                else:
+                    lines.append(res.get("detail") or "未新建任务。")
+            elif name == "get_overview" and res.get("ok"):
+                ov = res.get("overview_lines") or []
+                lines.append("\n".join(ov) if ov else "现在没有在跑的需求。")
+            elif name == "get_task_detail" and res.get("ok"):
+                ls = (res.get("live_status") or {}).get("summary_line")
+                lines.append(ls or f"[{res['ref']}]({res['url']}) {res.get('title', '')}（{res.get('state', '')}）")
+            elif not res.get("ok") and res.get("detail"):
+                lines.append(res["detail"])
+        return "\n".join(l for l in lines if l) or "已处理完成。"

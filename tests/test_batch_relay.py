@@ -24,9 +24,9 @@ class BatchRelayTest(unittest.TestCase):
         directives = directives or [(484, "测试环境已经可以使用了，继续工作"), (488, "测试环境已经可以使用了，继续工作")]
         for iid, _ in directives:
             self.w.issues[iid] = {"iid": iid, "title": f"任务{iid}", "state": "opened", "notes": []}
-        self.response = {"action": "batch", "actions": [
-            {"action": "relay", "issue": iid, "mode": "analyze", "reply": "",
-             "reference": "explicit", "evidence": str(iid), "text": text} for iid, text in directives]}
+        self.response = {"tool_calls": [
+            {"name": "relay_to_task", "args": {"iid": iid, "message": text, "mode": "analyze"}}
+            for iid, text in directives]}
         self.materials = []
         self.snapshots = []
         self.b.persist = lambda: self.snapshots.append(json.loads(json.dumps(self.state)))
@@ -34,9 +34,20 @@ class BatchRelayTest(unittest.TestCase):
 
         def run(cmd, **kwargs):
             if cmd[0] == "omp":
-                self.materials.append(json.loads(cmd[-1]))
+                payload = json.loads(cmd[-1])
+                self.materials.append(payload)
                 if self.response is None:
                     return subprocess.CompletedProcess(cmd, 1, "", "unavailable")
+                if payload.get("tool_trace"):
+                    lines = []
+                    for step in payload["tool_trace"]:
+                        r = step["result"]
+                        if r.get("ok"):
+                            lines.append(f"{r.get('ref', '')}：已转交。")
+                        else:
+                            lines.append(r.get("detail") or f"{r.get('ref', '')}：未转交。")
+                    return TFB.ok({"type": "turn_end", "message": {"content": [
+                        {"type": "text", "text": json.dumps({"reply": "\n".join(lines)}, ensure_ascii=False)}]}})
                 return TFB.ok({"type": "turn_end", "message": {"content": [
                     {"type": "text", "text": json.dumps(self.response, ensure_ascii=False)}]}})
             return previous(cmd, **kwargs)
@@ -74,14 +85,12 @@ class BatchRelayTest(unittest.TestCase):
         self.assertIn("继续工作", self.w.issues[488]["notes"][0]["body"])
         self.assertNotIn("先暂停测试", self.w.issues[488]["notes"][0]["body"])
 
-    def test_invalid_second_target_prevents_every_write(self):
+    def test_invalid_second_target_reports_not_found_without_silent_drop(self):
         self.prepare()
-        self.response["actions"][1]["issue"] = 999
-        self.response["actions"][1]["evidence"] = "999"
+        self.response["tool_calls"][1]["args"]["iid"] = 999
         self.b.handle(msg("om_invalid", "告诉484和999测试环境已经可以使用了，继续工作"))
-        self.assertEqual(self.w.writes, [])
-        self.assertIn("处理失败", self.w.replies[-1]["text"])
-        self.assertNotIn("补充任务编号", self.w.replies[-1]["text"])
+        self.assertEqual(len(self.w.issues[484]["notes"]), 1)
+        self.assertIn("没找到 #999", self.w.replies[-1]["text"])
 
     def test_model_failure_never_relays_to_quoted_other_task(self):
         self.prepare()
@@ -121,7 +130,7 @@ class BatchRelayTest(unittest.TestCase):
         self.b.run = fail_488_get
         self.b.handle(msg("om_batch", "告诉484和488测试环境已经可以使用了，继续工作"))
         self.assertEqual([len(self.w.issues[i]["notes"]) for i in (484, 488)], [1, 0])
-        self.assertIn("未转交", self.w.replies[-1]["text"])
+        self.assertIn("失败", self.w.replies[-1]["text"])
         self.assertTrue(self.snapshots)
         # 重启只恢复已保存状态，不能依赖上次调用的内存标记。
         restored = json.loads(json.dumps(self.state))
@@ -165,8 +174,9 @@ class BatchRelayTest(unittest.TestCase):
         self.b.run = fail_488_get
         self.b.handle(msg("om_batch", "告诉484和488测试环境已经可以使用了，继续工作"))
         self.b.run = prev_run
-        self.response = {"action": "relay", "issue": 488, "mode": "analyze", "reply": "",
-                         "reference": "explicit", "evidence": "488"}
+        self.response = {"tool_calls": [
+            {"name": "relay_to_task", "args": {"iid": 488, "message": "测试环境已经可以使用了，继续工作", "mode": "analyze"}}
+        ]}
         self.b.handle(msg("om_retry", "然后告诉488"))
         self.assertEqual(len(self.w.issues[484]["notes"]), 1)
         self.assertIn("测试环境已经可以使用了，继续工作", self.w.issues[488]["notes"][0]["body"])
@@ -224,7 +234,7 @@ class BatchRelayTest(unittest.TestCase):
         self.w.issues[488]["state"] = "closed"
         self.b.handle(msg("om_batch_closed", "告诉484和488测试环境已经可以使用了，继续工作"))
         self.assertEqual([len(self.w.issues[i]["notes"]) for i in (484, 488)], [1, 0])
-        self.assertIn("任务已关闭，未转交", self.w.replies[-1]["text"])
+        self.assertIn("已关闭，未转交", self.w.replies[-1]["text"])
         self.assertNotIn("重试未完成项", self.w.replies[-1]["text"])
         self.assertEqual(self.state["pending_intents"], {})
 

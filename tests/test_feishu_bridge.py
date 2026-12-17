@@ -68,14 +68,22 @@ class World:
             return self.lark(cmd, input, cwd)
         if cmd[0] == "omp":
             material = json.loads(cmd[-1])
+            trace = material.get("tool_trace") or []
+            if trace:
+                last_res = trace[-1].get("result") or {}
+                return ok({"type": "turn_end", "message": {"content": [
+                    {"type": "text", "text": json.dumps({"reply": last_res.get("detail") or "已处理。"}, ensure_ascii=False)}]}})
             linked = material.get("linked_issue")
             if linked is None:
                 return subprocess.CompletedProcess(cmd, 1, "", "")
-            # 普通话题用合法决策；模型故障用例需显式注入失败。
-            decision = {"action": "relay", "issue": linked, "mode": "analyze", "reply": "",
-                        "reference": "linked", "evidence": material["current_message"]}
+            iid = linked["iid"] if isinstance(linked, dict) else linked
+            proj = linked.get("project") if isinstance(linked, dict) else None
+            call = {"name": "relay_to_task", "args": {
+                "iid": iid, **({"project": proj} if proj else {}),
+                "message": material["current_message"], "mode": "analyze",
+            }}
             return ok({"type": "turn_end", "message": {"content": [
-                {"type": "text", "text": json.dumps(decision, ensure_ascii=False)}]}})
+                {"type": "text", "text": json.dumps({"tool_calls": [call]}, ensure_ascii=False)}]}})
         method, path = cmd[cmd.index("-X") + 1], unquote(cmd[cmd.index("-X") + 2])
         fields = dict(cmd[i + 1].split("=", 1) for i, c in enumerate(cmd) if c == "-f")
         as_user = bool(env and env.get("GITLAB_TOKEN") == "tok")
@@ -930,7 +938,7 @@ class BridgeTest(unittest.TestCase):
         def forbidden(*args, **kwargs):
             self.fail("显式指令不能交给模型改写")
 
-        self.b.secretary.classify_intent = forbidden
+        self.b.secretary.run_agent_turn = forbidden
         self.b.handle(msg("om_bind", "#7"))
         self.b.handle(msg("om_go", "/go debug", root="om_bind"))
         self.assertEqual(self.w.issues[7]["notes"][-1]["body"], "@pjhagent /go debug")
@@ -1055,10 +1063,9 @@ class BridgeTest(unittest.TestCase):
             return real_run(cmd, **kwargs)
 
         self.b.run = fail_second_post
-        self.b.secretary.classify_intent = lambda *_a, **_k: {
-            "action": "create", "mode": "debug", "title": "修导出报错",
-            "issue": None, "project": None, "reply": "", "evidence": "修导出报错",
-        }
+        self.b.secretary.run_agent_turn = lambda *_a, **_k: json.dumps({
+            "tool_calls": [{"name": "create_task", "args": {"title": "修导出报错", "mode": "debug"}}],
+        }, ensure_ascii=False)
         self.b.handle(msg("om_dbg", "帮我修导出报错"))
         self.b.run = real_run
 
@@ -1135,10 +1142,11 @@ class BridgeTest(unittest.TestCase):
 
         def classify_then_recall(*_a, **_k):
             self.w.deleted_messages.add("om_recalled")
-            return {"action": "relay", "issue": 7, "mode": "analyze", "reply": "",
-                    "reference": "linked", "evidence": "换位太敏感"}
+            return json.dumps({
+                "tool_calls": [{"name": "relay_to_task", "args": {"iid": 7, "message": "换位太敏感", "mode": "analyze"}}],
+            }, ensure_ascii=False)
 
-        self.b.secretary.classify_intent = classify_then_recall
+        self.b.secretary.run_agent_turn = classify_then_recall
         self.b.handle(msg("om_recalled", "[Image: img_1]\n换位太敏感", reply_to="om_prev"))
         self.assertEqual(self.w.downloads, [])
         self.assertEqual(self.w.writes, [])
@@ -1247,9 +1255,9 @@ class BridgeTest(unittest.TestCase):
         local_cfg.write_text(json.dumps({"projects": {"frontend/web-v1": "/repo/web-v1"}}), encoding="utf-8")
 
         # 1. 建单后收件箱尚未拉起 → 关单、去标签、删 /go 评论、清秘书跟踪
-        self.b.secretary.classify_intent = lambda *_a, **_k: {
-            "action": "create", "mode": "deliver", "reply": "误建交付单", "issue": None, "evidence": "误建交付单",
-        }
+        self.b.secretary.run_agent_turn = lambda *_a, **_k: json.dumps({
+            "tool_calls": [{"name": "create_task", "args": {"title": "误建交付单", "mode": "deliver"}}],
+        }, ensure_ascii=False)
         self.b.handle(msg("om_new1", "帮我做个误建交付单"))
         url8 = self.b.issue_url("frontend/web-v1", 8)
         self.assertEqual(self.w.issues[8]["state"], "opened")
@@ -1325,33 +1333,30 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.w.downloads, [])
         self.assertNotIn("没搬过来", self.w.issues[7]["notes"][-1]["body"])
 
-        # 4. 待澄清的上一条消息若已撤回，新消息不再合并旧原话
-        self.b.secretary.classify_intent = lambda *_a, **_k: {
-            "action": "clarify", "issue": None, "mode": "analyze", "reply": "请说明具体模块", "evidence": "",
-        }
+        # 4. 滑动窗口中上一条已撤回的用户消息，新消息不再带入该撤回原话
+        self.b.secretary.run_agent_turn = lambda *_a, **_k: json.dumps({"reply": "请说明具体模块"}, ensure_ascii=False)
         self.b.handle(msg("om_clarify_old", "修一下那个问题"))
-        self.assertEqual(len(self.state["pending_intents"]), 1)
         self.w.deleted_messages.add("om_clarify_old")
         captured = []
 
-        def capture_classify(text, *_a, **_k):
-            captured.append(text)
-            return {"action": "answer", "issue": None, "mode": "analyze", "reply": "好的", "evidence": ""}
+        def capture_agent(material, **_k):
+            captured.append(json.loads(material))
+            return json.dumps({"reply": "好的"}, ensure_ascii=False)
 
-        self.b.secretary.classify_intent = capture_classify
+        self.b.secretary.run_agent_turn = capture_agent
         self.b.handle(msg("om_fresh_after_clarify", "今天天气不错"))
-        self.assertEqual(captured, ["今天天气不错"])
+        self.assertEqual(captured[-1]["current_message"], "今天天气不错")
+        self.assertFalse(any("修一下那个问题" in e.get("text", "") for e in captured[-1]["recent_chat"]))
         self.assertEqual(self.state["pending_intents"], {})
 
     def test_batch_relay_partial_recall_rolls_back_first_target(self) -> None:
         self.w.issues[8] = {"iid": 8, "title": "任务8", "state": "opened", "notes": []}
-        self.b.secretary.classify_intent = lambda *_a, **_k: {
-            "action": "batch",
-            "actions": [
-                {"action": "relay", "issue": 7, "mode": "analyze", "reply": "", "reference": "explicit", "evidence": "7", "text": "停一下"},
-                {"action": "relay", "issue": 8, "mode": "analyze", "reply": "", "reference": "explicit", "evidence": "8", "text": "停一下"},
+        self.b.secretary.run_agent_turn = lambda *_a, **_k: json.dumps({
+            "tool_calls": [
+                {"name": "relay_to_task", "args": {"iid": 7, "message": "停一下", "mode": "analyze"}},
+                {"name": "relay_to_task", "args": {"iid": 8, "message": "停一下", "mode": "analyze"}},
             ],
-        }
+        }, ensure_ascii=False)
         real_run = self.b.run
 
         def recall_after_first_note(cmd, **kwargs):

@@ -144,21 +144,45 @@ class FakeGlab:
         self.issue_labels: list[str] = []
         self.removed_labels: list[str] = []
         self.close_sticks = True
+        self.issue_links: list[dict] | object = []
+        self.children: dict[str, dict] = {}
+        self.child_removed_labels: dict[str, list[str]] = {}
+        self.child_close_sticks: dict[str, bool] = {}
+        self.links_queries: list[str] = []
 
     def __call__(self, host: str, method: str, path: str, *fields: str) -> dict | list:
         if path == "user":
             return {"username": "pjhagent"}
-        if method == "PUT":
-            if fields and fields[0].startswith("remove_labels="):
-                removed = fields[0].split("=", 1)[1].split(",")
-                self.removed_labels.extend(removed)
-                self.issue_labels = [lb for lb in self.issue_labels if lb not in removed]
+        if path.endswith("/links"):
+            self.links_queries.append(path)
+            return list(self.issue_links) if isinstance(self.issue_links, list) else self.issue_links  # type: ignore[return-value]
+        m_iss = WR.re.fullmatch(r"projects/[^/]+/issues/(\d+)", path)
+        if m_iss:
+            iid = m_iss.group(1)
+            if iid == "47":
+                if method == "PUT":
+                    if fields and fields[0].startswith("remove_labels="):
+                        removed = fields[0].split("=", 1)[1].split(",")
+                        self.removed_labels.extend(removed)
+                        self.issue_labels = [lb for lb in self.issue_labels if lb not in removed]
+                        return {}
+                    assert fields == ("state_event=close",), fields
+                    self.issue_state = "closed" if self.close_sticks else self.issue_state
+                    return {}
+                return {"iid": 47, "project_id": 155, "state": self.issue_state, "labels": list(self.issue_labels)}
+            ch = self.children[iid]
+            if method == "PUT":
+                if fields and fields[0].startswith("remove_labels="):
+                    removed = fields[0].split("=", 1)[1].split(",")
+                    self.child_removed_labels.setdefault(iid, []).extend(removed)
+                    ch["labels"] = [lb for lb in ch.get("labels", []) if lb not in removed]
+                    return {}
+                assert fields == ("state_event=close",), fields
+                if self.child_close_sticks.get(iid, True):
+                    ch["state"] = "closed"
                 return {}
-            assert fields == ("state_event=close",), fields
-            self.issue_state = "closed" if self.close_sticks else self.issue_state
-            return {}
-        if path.endswith("/issues/47"):
-            return {"state": self.issue_state, "labels": list(self.issue_labels)}
+            return {"iid": int(iid), "project_id": ch.get("project_id", 155),
+                    "state": ch["state"], "labels": list(ch.get("labels", []))}
         if "/notes?" in path:
             return list(self.issue_notes)
         if method == "POST":
@@ -799,6 +823,186 @@ class WrapupTest(Case):
         found2 = WR.unanswered_user_note(WR.parse_issue(ISSUE))
         self.assertIsNotNone(found2)
         self.assertEqual(found2["id"], 97)
+
+    def _add_child_link(
+        self, iid: int, *, state: str = "opened", labels: list[str] | None = None,
+        title: str | None = None, desc: str | None = None, project: str = "group/proj", project_id: int = 155,
+    ) -> dict:
+        item = {
+            "iid": iid,
+            "project_id": project_id,
+            "state": state,
+            "labels": list(labels if labels is not None else ["子任务", "状态:待开始"]),
+            "title": title if title is not None else f"[父#47 · 子{iid}] 子任务 {iid}",
+            "description": desc if desc is not None else f"父单：https://git.example.com/group/proj/-/issues/47\n说明",
+            "web_url": f"https://git.example.com/{project}/-/work_items/{iid}",
+        }
+        assert isinstance(self.glab.issue_links, list)
+        self.glab.issue_links.append(item)
+        if project == "group/proj":
+            self.glab.children[str(iid)] = {"state": state, "labels": list(item["labels"]), "project_id": project_id}
+        return item
+
+    def test_close_request_blocks_when_open_prebuilt_children_unaddressed(self) -> None:
+        self._add_child_link(16, title="[父#47 · 子1] 抽离组件库")
+        self._add_child_link(17, title="[父#47 · 子2] 拆 OAuth 壳子")
+        dev = self.git.add(f"{self.wt}/{TASK}-dev", branch="fix/47", **{"in": {"origin/main"}})
+        herdr = FakeHerdr(self.team())
+        err = io.StringIO()
+        with patch("sys.stderr", err):
+            code, _ = self.run_wrapup(herdr, "--close-request", f"{ISSUE}#note_50")
+        self.assertEqual(code, 1)
+        self.assertIn("未处置的打开子单", err.getvalue())
+        self.assertIn("#16", err.getvalue())
+        self.assertIn("#17", err.getvalue())
+        self.assertIn("--close-child 16", err.getvalue())
+        self.assertIn("--keep-child 17", err.getvalue())
+        # 前置 fail-fast：不动成员、worktree、评论、父单或 INDEX
+        self.assertEqual(herdr.closed, [])
+        self.assertEqual(self.git.removed, [])
+        self.assertIn(dev, self.git.trees)
+        self.assertEqual(self.glab.notes, {})
+        self.assertEqual(self.glab.issue_state, "opened")
+        self.assertEqual(self.index_status(), "in-progress（开发中）")
+
+    def test_close_request_explicit_close_and_keep_children_and_dry_run(self) -> None:
+        self._add_child_link(16, title="[父#47 · 子1] 已在父单直做完成")
+        self._add_child_link(17, title="[父#47 · 子2] 暂缓子单 A")
+        self._add_child_link(18, title="[父#47 · 子3] 暂缓子单 B")
+        # 预演先验不改远端状态
+        code_dry, out_dry = self.run_wrapup(
+            FakeHerdr([agent(SCHED, "w1:pS")]),
+            "--close-request", f"{ISSUE}#note_50", "--close-child", "#16", "--keep-child", "17,18", "--dry-run",
+        )
+        self.assertEqual(code_dry, 0, out_dry)
+        self.assertIn("将关闭 #16；保留打开 #17、#18", out_dry)
+        self.assertEqual(self.glab.issue_state, "opened")
+        self.assertEqual(self.glab.children["16"]["state"], "opened")
+
+        # 正式收尾：#16 随父单关闭并清状态标签；#17/#18 保持打开并写入回执
+        code, out = self.run_wrapup(
+            FakeHerdr([agent(SCHED, "w1:pS")]),
+            "--close-request", f"{ISSUE}#note_50", "--close-child", "#16", "--keep-child", "17,18",
+        )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.glab.issue_state, "closed")
+        self.assertEqual(self.glab.children["16"]["state"], "closed")
+        self.assertEqual(self.glab.child_removed_labels.get("16"), ["状态:待开始"])
+        self.assertEqual(self.glab.children["17"]["state"], "opened")
+        self.assertEqual(self.glab.children["18"]["state"], "opened")
+        receipt = next(iter(self.glab.notes.values()))
+        self.assertIn("- 子单：随父单关闭 #16；保留打开 #17、#18（如需取消请告知）", receipt)
+        self.assertNotIn("**残留**", receipt)
+        self.assertTrue(self.index_status().startswith("done"))
+
+    def test_child_matching_ignores_other_parents_non_subtasks_cross_repo_and_subtask_self(self) -> None:
+        # 1. 其他父单的子单（仅前置依赖 #47，正文声明父单为 #99）-> 不应误拦
+        self._add_child_link(
+            19, title="[父#99 · 子1] 下阶段任务",
+            desc="父单：https://git.example.com/group/proj/-/issues/99\n前置：https://git.example.com/group/proj/-/issues/47",
+        )
+        # 2. 同仓普通需求联动单（无 子任务 标签）-> 不应误拦
+        self._add_child_link(
+            20, labels=["需求", "状态:待开始"], title="下阶段父单",
+            desc="关联父单：https://git.example.com/group/proj/-/issues/47",
+        )
+        # 3. 跨仓子任务（不同 project）-> 不应误拦
+        self._add_child_link(
+            23, project="group/other", project_id=10, title="[父 group/proj#47 · 子1] 跨仓子单",
+            desc="父单：https://git.example.com/group/proj/-/issues/47",
+        )
+        # 4. 本父单已提前关闭的子单 -> 不阻塞，且作为幂等 --close-child 允许传入
+        self._add_child_link(15, state="closed", labels=["子任务"])
+        code, out = self.run_wrapup(
+            FakeHerdr([agent(SCHED, "w1:pS")]), "--close-request", f"{ISSUE}#note_50", "--close-child", "15",
+        )
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.glab.issue_state, "closed")
+        self.assertEqual(self.glab.children["19"]["state"], "opened")
+
+        # 5. 正文无「父单：」行时回退匹配标题 [父#47 ...]；正文写「父单：#47（承接 #4）」也匹配 #47
+        self.glab.issue_state = "opened"
+        self.glab.issue_links = []
+        self._add_child_link(21, title="[父#47 · 子1] 仅标题声明", desc="无父单行")
+        self._add_child_link(22, title="普通标题", desc="父单：#47（承接 #4）")
+        found = WR.fetch_parent_child_issues(WR.parse_issue(ISSUE))
+        self.assertEqual([c["iid"] for c in found], ["21", "22"])
+
+        # 6. 若本单本身带「子任务」标签，直接跳过 /links 检查（防兄弟子单互链误拦）
+        self.glab.issue_labels = ["子任务", "状态:待上线"]
+        self.glab.links_queries.clear()
+        self.assertEqual(WR.fetch_parent_child_issues(WR.parse_issue(ISSUE)), [])
+        self.assertEqual(self.glab.links_queries, [])
+
+    def test_shared_split_plan_done_children_auto_close_while_unfinished_blocks_and_keep_wins(self) -> None:
+        self._add_child_link(10, title="[父#47 · 子1] 已合 release")
+        self._add_child_link(11, title="[父#47 · 子2] 已合 release 但用户要求保留")
+        self._add_child_link(12, title="[父#47 · 子3] 未完成")
+        prog = Path(self.repo, f".hwf/tmp/{TASK}/progress.json")
+        prog.parent.mkdir(parents=True, exist_ok=True)
+        prog.write_text(json.dumps({
+            "release_mode": "shared",
+            "steps": [
+                {"child": 10, "state": "done"},
+                {"child": 11, "state": "done"},
+                {"child": 12, "state": "pending"},
+            ],
+        }), encoding="utf-8")
+        # #12 未完成 -> 仍拦下，仅要求对 #12 表态（#10/#11 已由 shared+done 自动涵盖）
+        err = io.StringIO()
+        with patch("sys.stderr", err):
+            code, _ = self.run_wrapup(FakeHerdr([agent(SCHED, "w1:pS")]), "--close-request", f"{ISSUE}#note_50")
+        self.assertEqual(code, 1)
+        self.assertIn("#12", err.getvalue())
+        self.assertNotIn("--close-child 10", err.getvalue())
+
+        # 对 #12 显式 --close-child 且对已完成 #11 显式 --keep-child -> #10/#12 关闭，#11 尊重显式保留
+        code2, out2 = self.run_wrapup(
+            FakeHerdr([agent(SCHED, "w1:pS")]),
+            "--close-request", f"{ISSUE}#note_50", "--close-child", "12", "--keep-child", "11",
+        )
+        self.assertEqual(code2, 0, out2)
+        self.assertEqual(self.glab.children["10"]["state"], "closed")
+        self.assertEqual(self.glab.children["12"]["state"], "closed")
+        self.assertEqual(self.glab.children["11"]["state"], "opened")
+
+    def test_child_flags_reject_invalid_combos_foreign_id_and_readback_failure(self) -> None:
+        self._add_child_link(16)
+        # 未传 --close-request 不能传 --close-child / --keep-child
+        with patch("sys.stderr", io.StringIO()):
+            code, _ = self.run_wrapup(FakeHerdr([agent(SCHED, "w1:pS")]), "--close-child", "16")
+        self.assertEqual(code, 1)
+        # 同一子单不能既关又留
+        with patch("sys.stderr", io.StringIO()):
+            code2, _ = self.run_wrapup(
+                FakeHerdr([agent(SCHED, "w1:pS")]),
+                "--close-request", f"{ISSUE}#note_50", "--close-child", "16", "--keep-child", "16",
+            )
+        self.assertEqual(code2, 1)
+        # 非本父单子单拒绝误关
+        err3 = io.StringIO()
+        with patch("sys.stderr", err3):
+            code3, _ = self.run_wrapup(
+                FakeHerdr([agent(SCHED, "w1:pS")]),
+                "--close-request", f"{ISSUE}#note_50", "--close-child", "16", "--close-child", "999",
+            )
+        self.assertEqual(code3, 1)
+        self.assertIn("#999", err3.getvalue())
+        # /links 接口返回异常时显式报错不静默放行
+        self.glab.issue_links = {"error": "bad"}
+        with patch("sys.stderr", io.StringIO()):
+            code4, _ = self.run_wrapup(FakeHerdr([agent(SCHED, "w1:pS")]), "--close-request", f"{ISSUE}#note_50")
+        self.assertEqual(code4, 1)
+        # 子单关闭回读失败时不改 INDEX
+        self.glab.issue_links = []
+        self._add_child_link(16)
+        self.glab.child_close_sticks["16"] = False
+        code5, out5 = self.run_wrapup(
+            FakeHerdr([agent(SCHED, "w1:pS")]), "--close-request", f"{ISSUE}#note_50", "--close-child", "16",
+        )
+        self.assertEqual(code5, 1, out5)
+        self.assertIn("关闭子单 #16", out5)
+        self.assertEqual(self.index_status(), "in-progress（开发中）")
 
 
 if __name__ == "__main__":

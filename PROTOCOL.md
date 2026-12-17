@@ -61,7 +61,7 @@
 ### 门槛 4：版本同源一致与干净收尾
 - 待上线分支 `release-<根编号>` 必须基于 `origin/main` 创建，开发分支从它切出；冒烟通过后将同一开发分支合入 `release-<根编号>`。
 - 发交卷前运行 `task-record.py release-check`，确认待上线分支与 `develop` 已测改动文件一致、无夹带无关提交；再建 `release-<根编号> → main` 的 MR（不合并，回读 `closes_issues` 为空）。
-- 进入 `状态:待上线` 或长阻塞等待前，立即运行 `stop-test-services.py` 与 `member-release.py --issue <编号> --all-idle` 释放服务与空闲窗格；全部结束或用户要求关闭时统一用 `wrapup.py` 收尾回执并清理无用 worktree。
+- 进入 `状态:待上线` 或长阻塞等待前，立即运行 `stop-test-services.py` 与 `member-release.py --issue <编号> --all-idle` 释放服务与空闲窗格；全部结束或用户要求关闭时用 `wrapup.py` 收尾清 worktree，父单若存在同仓未关子单须在交卷写明去向并在关单时经 `--close-child` / `--keep-child` 显式处置（`split-plan` 已完成 `shared` 子单自动随关）。
 
 ### 大任务拆分与防爆上下文
 1. **自主评估拆单**：`arch` 起草验收卡时决定是否拆单；大任务列出子单清单（目标、可写文件边界、前置依赖、对应验收项）与发布方式，用户确认后父调度者用 `task-record.py split-plan` 登记，交收件箱自动编排。
@@ -107,6 +107,6 @@
 - **派活、自动闭环与收稿（禁裸 `hc wait` / `hc send --wait`，单条 prompt ≤2500 字，禁终端弹 `ask_question` 或私开内置子代理）**：
   - **常规开发+评审闭环**：`dev-review-loop.py`（后台挂起：`agy` 设 `WaitMsBeforeAsync: 500, IsDaemon: false`，`omp` 设 `bash async: true`），允许与单步评审自由切换。连续打回满 2 轮或触发升级即熔断退出 `3`，须凭 `--arch-ruling <裁定文件>`（核验 `role-ledger` 含 `arch` 记录）或 `--user-ruling <评论链接>` 解锁；成员阻塞/鉴权问题退出 `5` 交用户。
   - **单步派活与回收**：`member-start.py <role> --task <任务> --cwd <目录>`（长上下文先写 `.hwf/tmp/<任务>/dispatch-<角色>.md` 再传路径，只给目标、范围、验收标准与交付路径，不教步骤）→ 同轮必挂 `member-wait.py <成员> --repo <主仓库> --task <任务>`（同上后台挂起；退出 `3` 续挂、`4` 卡住换会话重派、`5` 报阻塞）→ `member-settle.py <成员> <落盘路径>` 收稿（校验 `finished: yes` 且非 `screen`；终端回复收到独立 `*-terminal.md`，勿覆写成员落盘报告，撞名先从原会话恢复再派回改）→ `member-release.py --issue <编号> --all-idle` 释放空闲成员。
-- **测试、红线与收尾**：领/还测试号 `test-account.py claim/release`；等部署 `wait-pipeline.py`；红线预检 `semantic-lint.py`；传/验录屏 `upload-media.py create/check`；版本同源校验 `task-record.py release-check`；停测试服务 `stop-test-services.py <worktree>...` → `wrapup.py` 整项收尾（仅用户明确说关单才加 `--close-request <评论链接>`）。
+- **测试、红线与收尾**：领/还测试号 `test-account.py claim/release`；等部署 `wait-pipeline.py`；红线预检 `semantic-lint.py`；传/验录屏 `upload-media.py create/check`；版本同源校验 `task-record.py release-check`；停测试服务 `stop-test-services.py <worktree>...` → `wrapup.py` 整项收尾（仅用户明确说关单才加 `--close-request <评论链接>`，子单处置见门槛 4）。
 - **记忆沉淀**：收到用户纠正、通用偏好、关键拍板或有跨会话价值的避坑根因时，按 `~/.agents/rules/topics/11-memory.md` 写入 `~/.agents/memory/<项目>/`，并用 `python3 ~/.agents/memory/memory-sync.py -m "<说明>"` 体检推送。
 - **终态/阻塞止步**：需要用户介入或整项交卷时，先完成 GitLab 评论回读与 `STATE.md` 更新再停下。进行中且 `待用户事项：无` 时，严禁零活跃成员、零后台等待静默结束回合。

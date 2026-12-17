@@ -19,8 +19,8 @@ from hwf_core.io import (
     file_lock, iso_utc, load_script, locked_json, parse_iso_ts, read_json, read_json_dict,
 )
 from hwf_core.state_docs import (
-    ISSUE_URL_RE, IndexRow, ROLE_LEDGER_INDEX, is_cancelled_status, is_terminal_status,
-    normalize_step_commits, normalize_wait_for_packages, parent_subtask_wait, step_child_key,
+    ISSUE_URL_RE, IndexRow, ROLE_LEDGER_INDEX, is_cancelled_status, is_no_user_todo, is_terminal_status,
+    normalize_step_commits, normalize_wait_for_packages, parent_subtask_wait, read_state_top, step_child_key,
     strip_kind_tag, task_id_candidates,
 )
 
@@ -1949,6 +1949,26 @@ class Inbox:
             self._snap and [self._snap.__setitem__(k, [x for x in self._snap[k] if _s(x, "pane_id") != pn])
                             for k in ("panes", "agents") if k in self._snap]
 
+    def _sync_parent_running_stage(self, parent_url: str, po: dict, repo: str, task: str) -> None:
+        if po.get("state") == "closed":
+            return
+        if repo and task:
+            st_txt = _try(lambda: (Path(repo) / ".hwf/tmp" / task / "STATE.md").read_text("utf-8"), "")
+            if st_txt and not is_no_user_todo(read_state_top(st_txt).get("待用户事项", "")):
+                return
+        base = _ep(po)
+        cur = po["labels"] if po.get("labels") is not None else self.labels_seen.get(parent_url)
+        if cur is None:
+            det = _try_api(self, base, err=f"parent labels {parent_url}")
+            if not _isd(det) or det.get("state") == "closed" or not isinstance(det.get("labels"), list):
+                return
+            cur = det["labels"]
+        add, rm, nxt = GP.plan_stage_label_update(
+            cur, GP.DEV_STAGE_LABEL, ensure_type=True, remove_memo=True, keep_existing_stage=False)
+        if (add or rm) and _guard(lambda: (_put_labels(self, base, add=add, remove=rm), True)[1],
+                                  f"parent labels {parent_url}", False):
+            self.labels_seen[parent_url] = list(nxt)
+
     def orchestrate_split_plans(self) -> int:
         st, og, subs, raw_c = self.state, self.state["origins"], self.state["subtasks"], []
         if (rp := _sdir() / "split-plans.json").is_file():
@@ -2077,21 +2097,28 @@ class Inbox:
                     act += int(_record_step_fail(self, po, pl, pp, sp, idx, "boot",
                                                  f"{reason}; relaunch failed: {lerr or f'launch #{ci} False'}"))
                     chg = True
-        slots = sum(
-            (not _isd(iss := _try_api(self, _ep(o))))
-            or (iss.get("state") != "closed" and READY_TO_SHIP_LABEL not in set(iss.get("labels") or ()))
-            for cu, m in list(subs.items()) if _d(m).get("status") == "running" and (o := og.get(cu)))
+        global_slots, plan_slots = 0, {}
+        for cu, m in list(subs.items()):
+            if _d(m).get("status") != "running" or not (o := og.get(cu)):
+                continue
+            iss = _try_api(self, _ep(o))
+            if (not _isd(iss)) or (iss.get("state") != "closed" and READY_TO_SHIP_LABEL not in set(iss.get("labels") or ())):
+                global_slots += 1
+                if cpu := _canon(_s(_d(m), "parent_url") or _s(o, "parent_url")):
+                    plan_slots[cpu] = plan_slots.get(cpu, 0) + 1
         for pp, pl, po, rt, dirty, upds in plans:
             nat, steps = None, pl["steps"]
-            cap = min(self.max_active_subtasks, max(1, int(pl.get("max_concurrency") or self.max_active_subtasks)))
+            plan_cap = max(1, int(pl.get("max_concurrency") or self.max_active_subtasks))
             done_s = {i for i, s in enumerate(steps, 1) if _s(s, "state") == "done"}
             pu, rm, mb, pi = _s(pl, "issue"), _s(pl, "release_mode", "shared"), _s(pl, "main_branch", "main"), po["iid"]
+            p_key = _canon(pu)
+            p_slots, launched_any = plan_slots.get(p_key, 0), False
             for idx, sp in enumerate(steps, 1):
                 if _s(sp, "state", "pending") != "pending" or not all(int(d) in done_s for d in (sp.get("blocked_by") or ())):
                     continue
                 if not self._step_packages_ready(po, pl, sp, pkg_c):
                     continue
-                if slots >= cap:
+                if global_slots >= self.max_active_subtasks or p_slots >= plan_cap:
                     break
                 tgt = self._step_target(po, pl, sp)
                 eff_rm = "shared" if (rm == "shared" and tgt["same_project"]) else "independent"
@@ -2136,7 +2163,9 @@ class Inbox:
                                 "launched_at": float(self.now()), **self._last_launch}
                     self.promote_watched_active(cu)
                     _clear_fails(self, pu, idx)
-                    slots, act = slots + 1, act + 1
+                    global_slots, p_slots, act = global_slots + 1, p_slots + 1, act + 1
+                    plan_slots[p_key] = p_slots
+                    launched_any = True
                 else:
                     act += int(_record_step_fail(self, po, pl, pp, sp, idx, "launch", lerr or f"launch #{ci} False"))
             if steps and all(_s(s, "state") == "done" for s in steps) and not pl.get("parent_notified_at"):
@@ -2155,6 +2184,8 @@ class Inbox:
                 sv = self._save_progress_plan(pp, pl, orig_raw=rt, step_updates=upds, set_parent_notified_at=nat)
                 if (sr := _s(sv, "repo")) and (st_t := _s(sv, "task")) and (si := _s(sv, "issue")):
                     _py(self, TASK_RECORD, "progress", "--repo", sr, "--task", st_t, "--issue", si)
+                if launched_any:
+                    self._sync_parent_running_stage(p_key, po, _s(sv, "repo") or _s(po, "repo"), _s(sv, "task") or _def_tid(po))
         chg and save_state(st)
         return act
 

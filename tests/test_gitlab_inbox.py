@@ -3202,7 +3202,7 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 0, json.dumps(issues_db[iid]), "")
                 if method == "GET" and re.fullmatch(r"projects/10/issues/\d+", endpoint):
                     iid = int(endpoint.split("/")[-1])
-                    return subprocess.CompletedProcess(cmd, 0, json.dumps(issues_db[iid]), "")
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(issues_db.get(iid, {"iid": iid, "state": "opened", "labels": []})), "")
                 if method == "GET" and "merge_requests?state=merged" in endpoint and "target_branch=main" in endpoint:
                     return subprocess.CompletedProcess(cmd, 0, json.dumps(merged_main), "")
                 return subprocess.CompletedProcess(cmd, 0, "[]", "")
@@ -5356,6 +5356,147 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         now_box[0] = 1200.0
         inbox.orchestrate_split_plans()
         self.assertNotIn(fkey, state["split_step_failures"])
+
+    def test_split_plan_per_plan_concurrency_not_starved_by_other_plan_and_syncs_parent_label(self) -> None:
+        """其他父单占满 1 个全局名额时，不得饿死 max_concurrency=1 的父单；拉起子单时校准父单残留标签。"""
+        url_a = "https://git.example/frontend/web-v1/-/issues/733"
+        url_b = "https://git.example/frontend/web-v1/-/issues/727"
+        url_a1 = "https://git.example/frontend/web-v1/-/issues/734"
+        url_a2 = "https://git.example/frontend/web-v1/-/issues/735"
+        self._write_plan("frontend-web-v1-733", {
+            "issue": url_a,
+            "repo": str(self.repo),
+            "task": "frontend-web-v1-733",
+            "release_mode": "independent",
+            "main_branch": "main",
+            "max_concurrency": 2,
+            "approved_by": f"{url_a}#note_1",
+            "steps": [
+                {"id": 1, "title": "A1", "state": "running", "status": "进行中", "child": 734, "child_url": url_a1, "blocked_by": []},
+                {"id": 2, "title": "A2", "state": "running", "status": "进行中", "child": 735, "child_url": url_a2, "blocked_by": []},
+            ],
+        })
+        p_b = self._write_plan("frontend-web-v1-727", {
+            "issue": url_b,
+            "repo": str(self.repo),
+            "task": "frontend-web-v1-727",
+            "release_mode": "independent",
+            "main_branch": "main",
+            "max_concurrency": 1,
+            "approved_by": f"{url_b}#note_1",
+            "steps": [
+                {"id": 1, "title": "B1", "state": "done", "status": "已完成", "child": 728, "merged_to_main": True, "blocked_by": []},
+                {"id": 2, "title": "B2", "state": "done", "status": "已完成", "child": 732, "merged_to_main": True, "blocked_by": [1]},
+                {"id": 3, "title": "B3", "state": "pending", "status": "未开始", "blocked_by": [2]},
+                {"id": 4, "title": "B4", "state": "pending", "status": "未开始", "blocked_by": [2]},
+            ],
+        })
+        # 父单 #727 STATE.md 已清空待用户事项，但 GitLab 标签滞留在「状态:等你处理」
+        state_b = self.repo / ".hwf/tmp/frontend-web-v1-727/STATE.md"
+        state_b.write_text(
+            "# frontend-web-v1-727 调度记录\n\n<!-- hwf:top -->\n"
+            "- 当前阶段：交付模式-第2批进行中（#732）\n- 待用户事项：无\n<!-- /hwf:top -->\n",
+            encoding="utf-8",
+        )
+
+        next_iid = 742
+        issues_db: dict[int, dict[str, Any]] = {
+            727: {"iid": 727, "state": "opened", "labels": ["状态:等你处理", "需求"]},
+            733: {"iid": 733, "state": "opened", "labels": ["状态:开发中", "需求"]},
+            734: {"iid": 734, "state": "opened", "labels": ["子任务", "状态:待上线"]},
+            735: {"iid": 735, "state": "opened", "labels": ["子任务", "状态:开发中"]},
+        }
+        put_calls: list[str] = []
+        launched: list[str] = []
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal next_iid
+            if cmd[:2] == ["glab", "api"]:
+                method = cmd[cmd.index("-X") + 1] if "-X" in cmd else "GET"
+                endpoint = cmd[6]
+                if method == "POST" and endpoint == "projects/10/issues":
+                    FakeWorld._read_json_input(cmd)
+                    next_iid += 1
+                    iid = next_iid
+                    issues_db[iid] = {
+                        "iid": iid, "state": "opened", "labels": ["子任务", "状态:待开始"],
+                        "web_url": f"https://git.example/frontend/web-v1/-/issues/{iid}",
+                    }
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(issues_db[iid]), "")
+                if method == "GET" and re.fullmatch(r"projects/10/issues/\d+", endpoint):
+                    iid = int(endpoint.split("/")[-1])
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(issues_db[iid]), "")
+                if method == "PUT":
+                    put_calls.append(endpoint)
+                    return subprocess.CompletedProcess(cmd, 0, "{}", "")
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        state: dict[str, Any] = {
+            "origins": {
+                url_a: {"project": "frontend/web-v1", "project_id": 10, "iid": 733, "repo": str(self.repo), "initiator": "pengjh", "last_note_id": 1, "mode": INBOX.DELIVER, "notify": INBOX.QUIET},
+                url_b: {"project": "frontend/web-v1", "project_id": 10, "iid": 727, "repo": str(self.repo), "initiator": "pengjh", "last_note_id": 1, "mode": INBOX.DELIVER, "notify": INBOX.QUIET},
+                url_a1: {"project": "frontend/web-v1", "project_id": 10, "iid": 734, "repo": str(self.repo), "initiator": "pengjh", "last_note_id": 1, "mode": INBOX.DELIVER, "notify": INBOX.QUIET, "is_subtask": True, "parent_url": url_a, "parent_iid": 733},
+                url_a2: {"project": "frontend/web-v1", "project_id": 10, "iid": 735, "repo": str(self.repo), "initiator": "pengjh", "last_note_id": 1, "mode": INBOX.DELIVER, "notify": INBOX.QUIET, "is_subtask": True, "parent_url": url_a, "parent_iid": 733},
+            },
+            "subtasks": {
+                url_a1: {"parent_url": url_a, "parent_iid": 733, "child_iid": 734, "step_index": 1, "release_mode": "independent", "status": "running"},
+                url_a2: {"parent_url": url_a, "parent_iid": 733, "child_iid": 735, "step_index": 2, "release_mode": "independent", "status": "running"},
+            },
+        }
+        inbox = INBOX.Inbox({**CONFIG, "max_active_subtasks": 2}, state, run=fake_run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.launch = lambda repo, prompt, key, url=None: (launched.append(url or "") or True)  # type: ignore[method-assign]
+
+        # 1. 全局上限=2，Plan A 仅占 1 槽（#734 已待上线不占槽，#735 开发中占 1 槽）：
+        #    Plan B（max_concurrency=1，自身占 0 槽）必须正常启动 B3，同时 B4 受自身并发=1 保护保持 pending。
+        inbox.orchestrate_split_plans()
+        self.assertEqual(launched, ["https://git.example/frontend/web-v1/-/issues/743"])
+        plan_b = json.loads(p_b.read_text(encoding="utf-8"))
+        self.assertEqual([s["state"] for s in plan_b["steps"]], ["done", "done", "running", "pending"])
+        # 父单 #727 标签同步切回「状态:开发中」并清掉「状态:等你处理」
+        self.assertTrue(any("projects/10/issues/727?" in u and "remove_labels=" in u and "add_labels=" in u for u in put_calls), put_calls)
+        self.assertEqual(inbox.labels_seen.get(url_b), ["需求", "状态:开发中"])
+
+        # 2. 若全局上限已满（#734 与 #735 均在开发中，占满 2/2 槽），新父单不得突破全局上限
+        url_c = "https://git.example/frontend/web-v1/-/issues/750"
+        self._write_plan("frontend-web-v1-750", {
+            "issue": url_c,
+            "repo": str(self.repo),
+            "task": "frontend-web-v1-750",
+            "release_mode": "independent",
+            "main_branch": "main",
+            "max_concurrency": 1,
+            "approved_by": f"{url_c}#note_1",
+            "steps": [
+                {"id": 1, "title": "C1", "state": "pending", "status": "未开始", "blocked_by": []},
+                {"id": 2, "title": "C2", "state": "pending", "status": "未开始", "blocked_by": [1]},
+            ],
+        })
+        issues_db[750] = {"iid": 750, "state": "opened", "labels": ["状态:等你处理", "需求"]}
+        issues_db[734]["labels"] = ["子任务", "状态:开发中"]
+        state["origins"][url_c] = {
+            "project": "frontend/web-v1", "project_id": 10, "iid": 750, "repo": str(self.repo),
+            "initiator": "pengjh", "last_note_id": 1, "mode": INBOX.DELIVER, "notify": INBOX.QUIET,
+        }
+        # 同时验证：若父单 STATE.md 确有待用户事项，即使拉起子单也不得擅自覆盖「状态:等你处理」
+        (self.repo / ".hwf/tmp/frontend-web-v1-750/STATE.md").write_text(
+            "# frontend-web-v1-750\n\n<!-- hwf:top -->\n- 当前阶段：拆单编排中\n- 待用户事项：请先确认发布窗口\n<!-- /hwf:top -->\n",
+            encoding="utf-8",
+        )
+        launched.clear()
+        put_calls.clear()
+        inbox.orchestrate_split_plans()
+        self.assertEqual(launched, [])
+
+        # 释放 Plan A 的全局槽位（#734/#735 待上线，#743 仍在开发中占 Plan B 的 1/1 槽）：
+        # B4 继续受 Plan B 自身并发=1 约束不启动；C1 占第 2 个全局槽位启动，且父单 #750 因有待用户事项保留「状态:等你处理」
+        for iid in (734, 735):
+            issues_db[iid]["labels"] = ["子任务", "状态:待上线"]
+        inbox.orchestrate_split_plans()
+        self.assertEqual(launched, ["https://git.example/frontend/web-v1/-/issues/744"])
+        self.assertEqual(json.loads(p_b.read_text(encoding="utf-8"))["steps"][3]["state"], "pending")
+        self.assertFalse(any("projects/10/issues/750" in u for u in put_calls), put_calls)
 
 
 class ClosedFollowedSchedulerTests(unittest.TestCase):

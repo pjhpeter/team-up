@@ -327,7 +327,8 @@ class Secretary:
                 sn = self.standby_note_since(kn)
                 "last_note" not in kn and (sn is not None or it.get("standby")) and kn.__setitem__(
                     "standby_since", sn if sn is not None else int(b.now()))
-                kn.update(it, title=iss.get("title") or it.get("title", ""), state=iss.get("state", "opened"), labels=lbs)
+                kn.update(it, title=iss.get("title") or it.get("title", ""), state=iss.get("state", "opened"))
+                self._sync_issue_labels(kn, lbs)
                 if not self.is_patrol_paused(u) and not it.get("standby"):
                     ns = []
                     if kn.get("note_stamp") != stp or "last_note" not in kn:
@@ -412,18 +413,31 @@ class Secretary:
         return bool(r and p and i and _try(
             lambda: _ST_VB.search((Path(str(r)) / ".hwf/tmp" / f"{str(p).replace('/', '-')}-{i}/STATE.md").read_text())))
 
+    @staticmethod
+    def _sync_issue_labels(kn, lbs):
+        was_wait, now_wait = bool(kn.get("waiting_user")), WAITING_LABEL in lbs
+        kn["labels"], kn["waiting_user"] = lbs, now_wait
+        if was_wait and not now_wait:
+            kn.pop("last_question", None)
+            kn.pop("last_question_at", None)
+
     def fresh_entries(self, url, kn, ns, forward):
         if "last_note" not in kn:
             kn["last_note"] = max((n["id"] for n in ns), default=0)
             return []
-        fr, vb, b = [], self._is_vb(kn), self.bridge
+        fr, vb, b, gp = [], self._is_vb(kn), self.bridge, _mod("_GP")
         for n in sorted((n for n in ns if n["id"] > kn["last_note"]), key=lambda x: x["id"]):
             cl, kd = strip_kind_tag(n.get("body") or "")
-            if not n.get("system") and (n.get("author") or {}).get("username") == b.agent and not RECEIPT.match(cl):
-                now = kn["last_agent_at"] = b.now()
-                stx = _FOLD.sub("", cl).strip()
-                if kd in ("todo", "risk") or _UACT.search(stx) or "?" in stx or "？" in stx:
-                    kn["last_question_at"], kn["last_question"] = now, self.brief(stx)
+            if not n.get("system") and not RECEIPT.match(cl):
+                au = (n.get("author") or {}).get("username")
+                if au == b.agent:
+                    now = kn["last_agent_at"] = b.now()
+                    stx = _FOLD.sub("", cl).strip()
+                    if kd in ("todo", "risk") or _UACT.search(stx) or "?" in stx or "？" in stx:
+                        kn["last_question_at"], kn["last_question"] = now, self.brief(stx)
+                elif not gp.is_addressed_to_others(cl, b.agent):
+                    kn.pop("last_question", None)
+                    kn.pop("last_question_at", None)
             if forward and self.should_forward(n, include_users=kn.get("private_thread", False), verbose=vb, issue=kn):
                 bd = _FOLD.sub("", cl).strip()
                 self.state["recent"] = (self.state["recent"] + [f"{self._dref(kn)} {kn.get('title', '')}：{bd[:200]}"])[-20:]
@@ -637,7 +651,8 @@ class Secretary:
                 if (info := _try(lambda: b.api(_ip(iss["project"], iss["iid"])))) is None:
                     continue
                 al = list(info.get("labels") or ())
-                iss.update(state=info.get("state") or iss.get("state", ""), labels=al, waiting_user=WAITING_LABEL in al)
+                iss["state"] = info.get("state") or iss.get("state", "")
+                self._sync_issue_labels(iss, al)
                 if info.get("state") != "opened" or WAITING_LABEL in al or SHIP_LABEL in al:
                     continue
                 ls, ref = [l for l in al if l.startswith("状态:")], self.ref(str(iss.get("project") or ""), int(iss["iid"]))
@@ -658,7 +673,8 @@ class Secretary:
             if (info := _try(lambda: b.api(_ip(iss["project"], iss["iid"])))) is None:
                 continue
             al = list(info.get("labels") or ())
-            iss.update(state=info.get("state") or iss.get("state", ""), labels=al, waiting_user=WAITING_LABEL in al)
+            iss["state"] = info.get("state") or iss.get("state", "")
+            self._sync_issue_labels(iss, al)
             if info.get("state") != "opened" or WAITING_LABEL in al or SHIP_LABEL in al or (ph == "nudge" and self._nudge(iss, pane, la, now)):
                 continue
             ls, ref, nd = [l for l in al if l.startswith("状态:")], self.ref(str(iss.get("project") or ""), int(iss["iid"])), self._nnote(iss, now, la)
@@ -812,7 +828,9 @@ class Secretary:
         b = self.bridge
         info = b.api(_ip(iss["project"], iss["iid"]))
         al = list(info.get("labels") or ())
-        _isd(iss) and iss.update(state=info.get("state") or iss.get("state", ""), labels=al, waiting_user=WAITING_LABEL in al)
+        if _isd(iss):
+            iss["state"] = info.get("state") or iss.get("state", "")
+            self._sync_issue_labels(iss, al)
         if info.get("state") == "closed":
             self.state["patrol_paused"].pop(canon(url), None)
             return None

@@ -2522,6 +2522,38 @@ class SecretaryTest(unittest.TestCase):
             "父#720 → 子#722",
         )
 
+    def test_last_question_cleared_on_user_reply_and_waiting_exit(self) -> None:
+        self.idle_scheduler()
+        self.w.issues[7]["labels"] = ["状态:等你处理", "需求"]
+        self.w.agent_note(7, "需要你决定：选方案 1 还是方案 2？\n\n<!-- hwf-kind:todo -->")
+        self.sec.poll()
+        iss = self.state["secretary"]["issues"][URL7]
+        self.assertTrue(iss.get("waiting_user"))
+        self.assertIn("需要你决定", iss.get("last_question", ""))
+        self.assertTrue(iss.get("last_question_at"))
+
+        # 仅 @他人 的评论不清除待答提问缓存
+        self.w.gitlab_comment(7, "@alice 你看下这个方案")
+        self.sec.poll()
+        self.assertIn("需要你决定", iss.get("last_question", ""))
+
+        # 用户正式答复后，必须清空旧提问缓存，防止后续即使标签残留也翻出过期拍板文案
+        self.w.gitlab_comment(7, "@pjhagent 同意")
+        self.sec.poll()
+        self.assertNotIn("last_question", iss)
+        self.assertNotIn("last_question_at", iss)
+        self.assertEqual(self.sec.user_todo(iss), "")
+
+        # 再次提问后，若标签直接离开「状态:等你处理」（例如合并 MR 或自动切回开发中），同样清空缓存
+        self.w.agent_note(7, "请确认是否合并上线？\n\n<!-- hwf-kind:todo -->")
+        self.sec.poll()
+        self.assertIn("请确认是否合并上线", iss.get("last_question", ""))
+        self.w.issues[7]["labels"] = ["状态:开发中", "需求"]
+        self.sec.poll()
+        self.assertFalse(iss.get("waiting_user"))
+        self.assertNotIn("last_question", iss)
+        self.assertNotIn("last_question_at", iss)
+
 
 if __name__ == "__main__":
     unittest.main()

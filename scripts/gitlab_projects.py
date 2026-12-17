@@ -405,7 +405,7 @@ STAGE_LABELS = (
 DEMAND_LABEL, SUBTASK_LABEL, MEMO_LABEL = "需求", "子任务", "备忘"
 TYPE_LABELS = frozenset({DEMAND_LABEL, SUBTASK_LABEL, MEMO_LABEL})
 
-_DELIVERY_KWS = ("开发", "评审", "测试", "冒烟", "待上线", "汇总", "上线", "交付", "已合", "已收尾")
+_DELIVERY_KWS = ("开发", "评审", "测试", "冒烟", "待上线", "汇总", "上线", "交付", "已合", "已收尾", "拆单编排")
 _CHAT_ONLY_KWS = ("只读", "对话", "未开工", "待开始")
 _DELIVERY_MARKER_RE = re.compile(
     r"(?m)^##\s*交付模式|^\s*-\s*(?:\*\*)?(?:授权进入交付|开工授权|开工授权来源|开工指令|确认开工授权)(?:\*\*)?[：:]"
@@ -420,7 +420,8 @@ _STAGE_RULES = tuple((re.compile(p, re.I), lbl) for p, lbl in (
     (r"正在[^，。,；;]{0,40}(?:开发|修复|实现|解[^，。,；;]{0,12}冲突|cherry-pick|评审|回改)", DEV_STAGE_LABEL),
     (r"测试中|冒烟中|验收中|真机|录屏|自动化验收|浏览器验收|部署中|等待部署|等部署|部署流水线|deploy_web|\bdeploy\b|已部署",
      TEST_STAGE_LABEL),
-    (r"开发中|开发|代码评审|评审中|dev-review|code-review|解[^，。,；;]{0,12}冲突|cherry-pick|回改|修复中|实现中|单测|semantic-lint|集成分支",
+    (r"开发中|开发|代码评审|评审中|dev-review|code-review|解[^，。,；;]{0,12}冲突|cherry-pick|回改|修复中|实现中|单测|semantic-lint|集成分支"
+     r"|拆单编排|子单编排|等待子单|等子单|子单[^，。,；;]{0,16}(?:进行中|推进中|执行中|拉起)|第\s*\d+\s*批[^，。,；;]{0,12}(?:进行中|推进中|执行中)",
      DEV_STAGE_LABEL),
     (r"方案中|方案|验收卡|拆单|拆解|用例评审|摸底", PLANNING_STAGE_LABEL),
     (r"待开始|已排好|排队", TODO_STAGE_LABEL),

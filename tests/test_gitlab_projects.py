@@ -412,9 +412,24 @@ class GitLabProjectsTest(unittest.TestCase):
             GP.infer_delivery_stage_from_text("验收卡已发出，等待用户确认开工"),
             GP.WAITING_LABEL,
         )
+        # 父单拆单编排 / 第 N 批进行中 / 等待子单应识别为「状态:开发中」，避免清完待用户事项后标签滞留「状态:等你处理」
+        for split_dev in (
+            "交付模式-第2批进行中（#732）",
+            "交付模式-第 3 批推进中",
+            "拆单编排中（等待子单 #732）",
+            "等待子单（1/3 已完成，进行中：#732）",
+            "子单 #732 执行中",
+        ):
+            self.assertEqual(GP.infer_delivery_stage_from_text(split_dev), GP.DEV_STAGE_LABEL, split_dev)
+        self.assertEqual(GP.infer_delivery_stage_from_text("第 2 批待上线"), GP.READY_TO_SHIP_LABEL)
+        self.assertEqual(GP.infer_delivery_stage_from_text("第 2 批测试中"), GP.TEST_STAGE_LABEL)
+        self.assertEqual(GP.infer_delivery_stage_from_text("子单阻塞，等待用户确认"), GP.WAITING_LABEL)
+        self.assertEqual(GP.infer_delivery_stage_from_text("起草拆单方案"), GP.PLANNING_STAGE_LABEL)
+        self.assertTrue(GP.is_delivery_state_text("<!-- hwf:top -->\n- 当前阶段：拆单编排中\n<!-- /hwf:top -->\n"))
         # 对话态与终态绝不推断为交付进度标签
         for skip in (
             "对话模式-arch 只读分析中",
+            "对话模式-第2批只读分析进行中",
             "只读分析已完成，等决定是否开工",
             "已收尾：closed（用户已合并 main MR）",
             "cancelled（对话模式未开工）",

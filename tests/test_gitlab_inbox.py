@@ -5498,6 +5498,33 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         self.assertEqual(json.loads(p_b.read_text(encoding="utf-8"))["steps"][3]["state"], "pending")
         self.assertFalse(any("projects/10/issues/750" in u for u in put_calls), put_calls)
 
+        # 3. 回归 #15 排队饿死：#734/#735 处于「状态:等你处理」时同样不占全局并发槽位，新父单 #760 必须正常启动
+        url_d = "https://git.example/frontend/web-v1/-/issues/760"
+        self._write_plan("frontend-web-v1-760", {
+            "issue": url_d,
+            "repo": str(self.repo),
+            "task": "frontend-web-v1-760",
+            "release_mode": "shared",
+            "main_branch": "main",
+            "max_concurrency": 1,
+            "approved_by": f"{url_d}#note_1",
+            "steps": [
+                {"id": 1, "title": "D1", "state": "pending", "status": "未开始", "blocked_by": []},
+                {"id": 2, "title": "D2", "state": "pending", "status": "未开始", "blocked_by": [1]},
+            ],
+        })
+        issues_db[760] = {"iid": 760, "state": "opened", "labels": ["状态:方案中", "需求"]}
+        issues_db[734]["labels"] = ["子任务", "状态:等你处理"]
+        issues_db[735]["labels"] = ["子任务", "状态:等你处理"]
+        issues_db[744]["labels"] = ["子任务", "状态:待上线"]
+        state["origins"][url_d] = {
+            "project": "frontend/web-v1", "project_id": 10, "iid": 760, "repo": str(self.repo),
+            "initiator": "pengjh", "last_note_id": 1, "mode": INBOX.DELIVER, "notify": INBOX.QUIET,
+        }
+        launched.clear()
+        inbox.orchestrate_split_plans()
+        self.assertEqual(launched, ["https://git.example/frontend/web-v1/-/issues/745"])
+
 
 class ClosedFollowedSchedulerTests(unittest.TestCase):
     """回归 #686：非 origin 的 followed 对话单手动关闭后，须通知专属在线调度者静默收尾且防重、防误杀、防漏检。"""

@@ -266,8 +266,11 @@ def _sync_labels(url: str, stage, *, req_type=False, rm_memo=False):
 def _sync_stage_after_state_set(repo: str, task: str, state_text: str, top) -> None:
     st, w, gp = top.get("当前阶段", "").strip(), top.get("待用户事项", "").strip(), _m("_GP")
     if "对话模式" not in st and gp.is_delivery_state_text(state_text) and (url := _find_url(repo, task, state_text)):
-        tgt = ("状态:等你处理" if not is_no_user_todo(w)
-               else gp.infer_delivery_stage_from_text(st))
+        inferred = gp.infer_delivery_stage_from_text(st)
+        # 已进入「待上线」交卷待合并阶段时，待用户事项写的是验收/合 MR 指引，不得反手覆盖成「等你处理」
+        tgt = (inferred if inferred == gp.READY_TO_SHIP_LABEL
+               else "状态:等你处理" if not is_no_user_todo(w)
+               else inferred)
         tgt and _sync_labels(url, tgt)
 
 

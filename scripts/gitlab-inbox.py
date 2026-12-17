@@ -2102,7 +2102,8 @@ class Inbox:
             if _d(m).get("status") != "running" or not (o := og.get(cu)):
                 continue
             iss = _try_api(self, _ep(o))
-            if (not _isd(iss)) or (iss.get("state") != "closed" and READY_TO_SHIP_LABEL not in set(iss.get("labels") or ())):
+            lbs = set(iss.get("labels") or ()) if _isd(iss) else set()
+            if (not _isd(iss)) or (iss.get("state") != "closed" and not (lbs & {READY_TO_SHIP_LABEL, WAITING_LABEL})):
                 global_slots += 1
                 if cpu := _canon(_s(_d(m), "parent_url") or _s(o, "parent_url")):
                     plan_slots[cpu] = plan_slots.get(cpu, 0) + 1

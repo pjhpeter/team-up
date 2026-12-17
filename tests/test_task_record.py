@@ -2119,6 +2119,20 @@ class StageLabelSyncTests(Case):
             TR.state_set(self.repo, TASK, "待用户事项", real_todo)
             self.assertEqual(self.glab.issue_labels, ["需求", "状态:等你处理"], msg=f"failed for {real_todo!r}")
 
+    def test_ready_to_ship_stage_keeps_ready_label_when_user_todo_describes_merge_review(self) -> None:
+        TR.index_add(self.repo, TASK, f"{ISSUE} 交卷待上线", "in-progress", False, None)
+        self.glab.issue_labels = ["子任务", "状态:待上线"]
+        TR.state_set(self.repo, TASK, "当前阶段", "待上线（已部署 develop，MR !286 待用户验收合并）")
+        self.assertEqual(self.glab.issue_labels, ["子任务", "状态:待上线"])
+
+        # 交卷后写入「待用户事项」提醒验收/合 MR，标签必须保持「状态:待上线」，不得反手覆盖成「状态:等你处理」
+        TR.state_set(self.repo, TASK, "待用户事项", "请审阅录屏并决定是否合并 main MR !286 及关单")
+        self.assertEqual(self.glab.issue_labels, ["子任务", "状态:待上线"])
+
+        # 若阶段退回开发中/阻塞且仍有待用户事项，照常切回「状态:等你处理」
+        TR.state_set(self.repo, TASK, "当前阶段", "开发中（MR 流水线失败回改）")
+        self.assertEqual(self.glab.issue_labels, ["子任务", "状态:等你处理"])
+
 
 if __name__ == "__main__":
     unittest.main()

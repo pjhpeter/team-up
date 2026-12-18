@@ -125,12 +125,57 @@ _norm_mode = lambda raw: (
     h if (h := next((m for m in MODES if (fl := " ".join(raw.split())) == m
                      or fl.startswith((m + "（", m + "(", m + " "))), ""))
     else _req(False, f"通知模式须为免打扰/详尽：{raw!r}"))
-_find_url = lambda r, t, txt: (
-    m[0] if (m := ISSUE_URL_RE.search(txt)) else
-    next((str(x["issue"]) for x in reversed(read_jsonl(state_path(r, t).with_name("notes.jsonl")))
-          if x.get("issue")), None)
-    or next((m[0] for ln in reversed(_read(Path(r) / INDEX_RELATIVE).splitlines())
-             if f"`{t}`" in ln and (m := ISSUE_URL_RE.search(ln))), None))
+_TAIL_PARENS_RE = _rc(r"(?:\s*(?:（[^）]*）|\([^)]*\))|[。.;；\s])+$")
+_INTERNAL_WAIT_TODO_RE = _rc(
+    r"^(?:当前|目前|暂|暂时)?(?:正(?:在)?)?"
+    r"(?:"
+    r"(?:等待?|由)(?:收件箱|自动编排|子任务编排|拆单编排|(?:首批|本批|全部|上游|下游|后续)?子单|子任务)"
+    r"(?:（[^）]{1,40}）|\([^)]{1,40}\)|[A-Za-z0-9#/_、,，\s-]{0,80})?"
+    r"(?:全部|均已|均|已|都)?(?:自动)?(?:拉起|编排|推进|执行|开发|测试|交卷|完成|合入|汇总|唤醒|运行|进行中)"
+    r"|(?:收件箱|自动编排|拆单编排)(?:自动)?(?:拉起|编排|推进|执行|运行|进行中)"
+    r"|(?:首批|本批|全部|上游|下游|后续)?(?:子单|子任务)"
+    r"(?:（[^）]{1,40}）|\([^)]{1,40}\)|[A-Za-z0-9#/_、,，\s-]{0,80})?"
+    r"(?:全部|均已|均|已|都)?(?:自动)?(?:推进中|进行中|执行中|开发中|测试中|排队中|编排中|待拉起)"
+    r")",
+)
+_USER_ACTION_OR_FAULT_RE = _rc(
+    r"失败|熔断|卡在|阻塞|报错|异常|超时|请确认|请拍板|请提供|请授权|请合并|请检查|请处理|请回复|请决定|请验收"
+)
+
+
+def _is_internal_wait_todo(text: str) -> bool:
+    """识别误将「等收件箱/子单自动推进」写入待用户事项的非阻塞写法。"""
+    if is_no_user_todo(text):
+        return False
+    core = _TAIL_PARENS_RE.sub("", " ".join(str(text or "").split())).strip()
+    return bool(core and _INTERNAL_WAIT_TODO_RE.match(core) and not _USER_ACTION_OR_FAULT_RE.search(core))
+
+
+def _find_url(r: str, t: str, txt: str) -> str | None:
+    """按 task 身份精确解析所属 issue URL，防止子单 STATE.md 先引用父单链接时串改父单标签。"""
+    cands, seen = [], set()
+    def _add(u) -> None:
+        if (cu := canon_issue_url(u)) and cu not in seen:
+            seen.add(cu)
+            cands.append(cu)
+    if pu := read_progress_json(r, t).get("issue"):
+        _add(pu)
+    for x in reversed(read_jsonl(state_path(r, t).with_name("notes.jsonl"))):
+        x.get("issue") and _add(x["issue"])
+    for ln in reversed(_read(Path(r) / INDEX_RELATIVE).splitlines()):
+        if f"`{t}`" in ln:
+            for m in ISSUE_URL_RE.finditer(ln):
+                _add(m[0])
+    for m in ISSUE_URL_RE.finditer(txt or ""):
+        _add(m[0])
+    if not cands:
+        return None
+    tl = str(t or "").strip().lower()
+    if hit := next((u for u in cands if any(cid.lower() == tl for cid in task_id_candidates(u))), None):
+        return hit
+    if tid := _iid_of(t):
+        return next((u for u in cands if (tr := parse_issue_triple(u)) and tr[2] == tid), None)
+    return cands[0]
 
 
 def _mr_closing(h: str, p: str, i: str) -> list[str]:
@@ -293,7 +338,9 @@ def _is_shared_subtask_url(issue_url: str) -> bool:
 
 def _sync_stage_after_state_set(repo: str, task: str, state_text: str, top, *, field: str = "") -> None:
     st, w, gp = top.get("当前阶段", "").strip(), top.get("待用户事项", "").strip(), _m("_GP")
-    if "对话模式" not in st and gp.is_delivery_state_text(state_text) and (url := _find_url(repo, task, state_text)):
+    if ("对话模式" not in st
+            and (gp.is_delivery_state_text(state_text) or bool(read_progress_json(repo, task).get("approved_by")))
+            and (url := _find_url(repo, task, state_text))):
         inferred = gp.infer_delivery_stage_from_text(st)
         has_todo = not is_no_user_todo(w)
         if not has_todo and inferred is None and gp._NON_STAGE_RE.search(st):
@@ -303,7 +350,7 @@ def _sync_stage_after_state_set(repo: str, task: str, state_text: str, top, *, f
             if not (_isd(d := _glab(iss.host, "GET", ep := _ep(iss))) and d.get("state") != "closed"):
                 return
             cur = d.get("labels") or ()
-            active_stages = (gp.PLANNING_STAGE_LABEL, gp.DEV_STAGE_LABEL, gp.TEST_STAGE_LABEL)
+            active_stages = (gp.TODO_STAGE_LABEL, gp.PLANNING_STAGE_LABEL, gp.DEV_STAGE_LABEL, gp.TEST_STAGE_LABEL)
             if inferred == gp.READY_TO_SHIP_LABEL:
                 # 已进入「待上线」交卷待合并阶段时，待用户事项写的是验收/合 MR 指引，不得反手覆盖成「等你处理」
                 tgt = inferred
@@ -330,12 +377,7 @@ def _sync_stage_after_state_set(repo: str, task: str, state_text: str, top, *, f
         _try(_go)
 
 
-def state_set(repo: str, task: str, field: str, value: str) -> Path:
-    task = normalize_task_id(repo, task)
-    _req(field in TOP_FIELDS, f"STATE 顶部只支持：{', '.join(TOP_FIELDS)}")
-    clean = _norm_mode(value) if field == "通知模式" else " ".join(str(value or "").split())
-    lim = NOW_LIMIT if field == "当前阶段" else (120 if field == "待用户事项" else 0)
-    _req(not lim or len(clean) <= lim, f"{field}最多 {lim} 字（现 {len(clean)} 字）")
+def _write_state_top_field(repo: str, task: str, field: str, clean: str) -> tuple[Path, str, dict[str, str]]:
     (sp := state_path(repo, task)).parent.mkdir(parents=True, exist_ok=True)
     with file_lock(sp.with_name("STATE.lock")):
         txt, title = _read(sp), f"# {task} 调度记录"
@@ -355,6 +397,16 @@ def state_set(repo: str, task: str, field: str, value: str) -> Path:
         blk = "\n".join([TOP_OPEN, *(f"- {k}：{top[k]}" for k in ks), TOP_CLOSE])
         doc = "\n".join([title.rstrip(), "", blk, *(["", body.rstrip()] if body.strip() else [])]) + "\n"
         atomic_write_text(sp, doc)
+    return sp, doc, top
+
+
+def state_set(repo: str, task: str, field: str, value: str) -> Path:
+    task = normalize_task_id(repo, task)
+    _req(field in TOP_FIELDS, f"STATE 顶部只支持：{', '.join(TOP_FIELDS)}")
+    clean = _norm_mode(value) if field == "通知模式" else " ".join(str(value or "").split())
+    lim = NOW_LIMIT if field == "当前阶段" else (120 if field == "待用户事项" else 0)
+    _req(not lim or len(clean) <= lim, f"{field}最多 {lim} 字（现 {len(clean)} 字）")
+    sp, doc, top = _write_state_top_field(repo, task, field, clean)
     if len(doc.splitlines()) > 220 or len(doc.encode("utf-8")) > 28_000:
         state_compact(repo, task)
         doc = sp.read_text(encoding="utf-8")
@@ -1186,7 +1238,15 @@ def split_plan(repo: str, task: str, issue_url: str, plan, *, sync_issue=True, a
         "host": ps.host, "project": ps.project, "iid": ps.iid, "release_mode": rec["release_mode"],
         "max_concurrency": rec["max_concurrency"], "approved_by": rec["approved_by"], "updated_at": iso_utc(),
     })
-    sync_issue and progress(repo, task, cu)
+    has_unfinished = any(s.get("state") != "done" for s in mg)
+    is_new_approval = not old.get("approved_by") or old.get("approved_by") != val["approved_by"]
+    if has_unfinished and is_new_approval and (sp := state_path(repo, task)).is_file():
+        if not is_no_user_todo(read_top(_read(sp)).get("待用户事项", "")):
+            _write_state_top_field(repo, task, "待用户事项", "无")
+    if sync_issue:
+        progress(repo, task, cu)
+        if has_unfinished and is_new_approval:
+            _sync_labels(cu, "状态:开发中", req_type=True, rm_memo=True)
     return rec
 
 
@@ -1228,6 +1288,12 @@ def _brief_html(o) -> Path:
 
 def _cli_state_set(o) -> tuple[int, str]:
     cl = " ".join(str(o.value or "").split())
+    if o.field == "待用户事项" and _is_internal_wait_todo(cl):
+        return EXIT_HELD, (
+            "不能将「等待收件箱/子单自动推进」写入「待用户事项」（否则会自动切为「状态:等你处理」）。"
+            "当前无需用户阻塞处理请设为「无」（可写「无（可选补充说明）」），把等待子单进度写入「下一动作」；"
+            "若确有阻塞项须用户介入，请直接以用户需执行的动作开头（如「请确认…」）。"
+        )
     ent = (o.field == "待用户事项" and not is_no_user_todo(cl)) or (
         o.field == "当前阶段" and bool(re.search(r"等你处理|等用户|待用户|待上线|待合并|待确认|待拍板|waiting", cl, re.I)))
     if ent and (url := _find_url(o.repo, o.task, _read(state_path(o.repo, o.task)))):

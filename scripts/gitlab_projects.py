@@ -13,7 +13,7 @@ if (p := str(Path(__file__).resolve().parent)) not in sys.path:
 
 from hwf_core.io import atomic_write_json, parse_iso_ts, read_json_dict, read_jsonl, read_keychain
 from hwf_core.proc import git as run_git, parse_git_remote, read_git_origin_url, run_cmd
-from hwf_core.state_docs import read_state_top
+from hwf_core.state_docs import read_progress_json, read_state_top
 import poll_backoff as PB
 
 Runner = Callable[..., "subprocess.CompletedProcess[Any]"]
@@ -470,6 +470,7 @@ def task_in_delivery_mode(repo: str, task: str | None) -> bool:
         return False
     return (
         any(r.get("kind") in ("step-done", "delivery-done") for r in read_jsonl(tdir / "notes.jsonl"))
+        or bool(read_progress_json(repo, task).get("approved_by"))
         or is_delivery_state_text(_read_task_state(repo, task))
     )
 

@@ -47,6 +47,7 @@ class FakeGlab:
         self.issue_state: str = "opened"
         self.issue_description: str = ""
         self.label_updates: list[tuple[str, ...]] = []
+        self.put_paths: list[str] = []
         self.label_update_error: Any = None
 
     def __call__(self, host: str, method: str, path: str, *fields: str) -> Any:
@@ -74,6 +75,7 @@ class FakeGlab:
                 "description": self.issue_description,
             }
         if "/issues/" in path and method == "PUT":
+            self.put_paths.append(path)
             for item in fields:
                 k, _, v = item.partition("=")
                 if k == "description":
@@ -2282,6 +2284,136 @@ class StageLabelSyncTests(Case):
         # 3. 父单汇总发出后，未出现更新子单交卷或新用户留言 -> 再次发 answer 重新被拦截
         code_dup, msg_dup = self.note("answer", "再提醒一遍")
         self.assertEqual(code_dup, TR.EXIT_HELD, msg_dup)
+
+    def test_find_url_matches_own_task_and_never_mutates_parent_issue_labels(self) -> None:
+        """回归 #759 -> #758：子单 STATE.md 顶栏先引用父单批准链接时，state-set 只能同步本子单，绝不串改父单标签。"""
+        child_task = "group-proj-759"
+        parent_url = "https://git.example.com/group/proj/-/issues/758"
+        child_url = "https://git.example.com/group/proj/-/issues/759"
+        sp = TR.state_path(self.repo, child_task)
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        sp.write_text(
+            f"# 任务状态：{child_task}\n\n"
+            f"{TR.TOP_OPEN}\n"
+            "- 通知模式：免打扰\n"
+            "- 当前阶段：摸底中\n"
+            "- 下一动作：开工\n"
+            "- 待用户事项：无\n"
+            f"- 最近用户通知：无（子单批准沿用父单 {parent_url}#note_41690）\n"
+            f"{TR.TOP_CLOSE}\n\n"
+            "## 基本信息\n"
+            f"- Issue：{child_url}（父单 {parent_url} 子 1）\n"
+            "- 发布模式：`independent`\n",
+            encoding="utf-8",
+        )
+        self.glab.issue_labels = ["子任务", "状态:待开始"]
+        TR.state_set(self.repo, child_task, "当前阶段", "开发中(i759-dev)")
+        self.assertEqual(self.glab.issue_labels, ["子任务", "状态:开发中"])
+        self.assertTrue(self.glab.put_paths)
+        self.assertTrue(all(p.endswith("/issues/759") for p in self.glab.put_paths), self.glab.put_paths)
+
+        # 若子单 STATE.md 仅提及父单链接而缺失本子单链接，绝不降级命中父单
+        only_parent_task = "group-proj-760"
+        sp2 = TR.state_path(self.repo, only_parent_task)
+        sp2.parent.mkdir(parents=True, exist_ok=True)
+        sp2.write_text(
+            f"# {only_parent_task}\n\n{TR.TOP_OPEN}\n- 当前阶段：开发中\n- 待用户事项：无\n"
+            f"- 最近用户通知：沿用父单 {parent_url}#note_41690\n{TR.TOP_CLOSE}\n",
+            encoding="utf-8",
+        )
+        self.assertIsNone(TR._find_url(self.repo, only_parent_task, sp2.read_text(encoding="utf-8")))
+
+    def test_split_plan_clears_stale_user_todo_and_promotes_parent_to_developing(self) -> None:
+        """回归 #758：新批准拆单登记后自动清空审批前残留的「待用户事项」，刷新顶栏并把父单切入「状态:开发中」。"""
+        state_dir = Path(self.repo) / ".test-hwf-state-split-sync"
+        TR.index_add(self.repo, TASK, f"{ISSUE} 父单拆单", "in-progress", False, None)
+        self.glab.issue_labels = ["需求", "状态:等你处理"]
+        TR.state_set(self.repo, TASK, "当前阶段", "方案中：已发验收卡待确认")
+        TR.state_set(self.repo, TASK, "待用户事项", "请确认 8 条验收条件与拆单计划")
+        self.assertEqual(self.glab.issue_labels, ["需求", "状态:等你处理"])
+
+        # 用户回复同意后收件箱先把标签切回「状态:待开始」，父单随后登记 split-plan
+        self.glab.issue_labels = ["需求", "状态:待开始"]
+        with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir)}):
+            TR.split_plan(self.repo, TASK, ISSUE, {
+                "release_mode": "independent",
+                "approved_by": f"{ISSUE}#note_41690",
+                "steps": [
+                    {"title": "一期 A：CI 上传顺序"},
+                    {"title": "一期 B1：服务端字段兼容"},
+                ],
+            }, sync_issue=True)
+
+        top = TR.read_top(self.state())
+        self.assertEqual(top["待用户事项"], "无")
+        self.assertEqual(self.glab.issue_labels, ["需求", "状态:开发中"])
+        self.assertIn("- **现在**：交付中：等待子单（0/2 已完成，待拉起 2 个）", self.glab.issue_description)
+        self.assertIn("- **等你处理**：无", self.glab.issue_description)
+
+        # 拆单推进期若真遇阻塞，仍可正常切回「状态:等你处理」
+        TR.state_set(self.repo, TASK, "待用户事项", "子单 #759 启动失败熔断，请检查终端后回复继续")
+        self.assertEqual(self.glab.issue_labels, ["需求", "状态:等你处理"])
+
+    def test_state_set_from_todo_stage_no_waiting_flicker_and_rejects_internal_wait_todo(self) -> None:
+        """回归 #758：恢复到「状态:待开始」后先改当前阶段不翻回等你处理；拦截把等收件箱/子单推进误写入待用户事项。"""
+        TR.index_add(self.repo, TASK, f"{ISSUE} 父单状态护栏", "in-progress", False, None)
+        self.glab.issue_labels = ["需求", "状态:等你处理"]
+        TR.state_set(self.repo, TASK, "当前阶段", "方案中：待确认拆单")
+        TR.state_set(self.repo, TASK, "待用户事项", "请确认拆单方案")
+        self.assertEqual(self.glab.issue_labels, ["需求", "状态:等你处理"])
+
+        # 1. 收件箱恢复为「状态:待开始」后，调度者先改当前阶段为「开发中」，绝不拿旧待办反手打回「状态:等你处理」
+        self.glab.issue_labels = ["需求", "状态:待开始"]
+        TR.state_set(self.repo, TASK, "当前阶段", "开发中（已登记分开上线拆单，由收件箱编排首批子单 A/B1）")
+        self.assertEqual(self.glab.issue_labels, ["需求", "状态:开发中"])
+
+        # 2. CLI 拒绝把「等待收件箱/子单自动推进（含非阻塞括号备注）」写入「待用户事项」
+        for bad_todo in (
+            "等待收件箱自动拉起并推进子单（另：运维/后端确认项有结论可随时在 #758 补充）",
+            "等待首批子单（#759、backend/admin#1）推进",
+            "等子单全部交卷后统一汇总",
+            "子单推进中",
+        ):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = TR.main([
+                    "state-set", "--repo", self.repo, "--task", TASK,
+                    "--field", "待用户事项", "--value", bad_todo,
+                ])
+            self.assertEqual(rc, TR.EXIT_HELD, msg=f"should hold {bad_todo!r}, got {out.getvalue()}")
+            self.assertIn("待用户事项", out.getvalue())
+            self.assertEqual(self.glab.issue_labels, ["需求", "状态:开发中"])
+
+        # 3. 明确无待办语义（含「无需处理」「暂无需用户操作」「无（可随时补充）」）正常放行并维持「状态:开发中」
+        for ok_empty in (
+            "无（运维/后端确认项有结论可随时在 #758 补充）",
+            "无需处理",
+            "暂无需用户操作（等子单推进）",
+            "暂无待用户事项",
+        ):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = TR.main([
+                    "state-set", "--repo", self.repo, "--task", TASK,
+                    "--field", "待用户事项", "--value", ok_empty,
+                ])
+            self.assertEqual(rc, TR.EXIT_OK, msg=f"should allow {ok_empty!r}, got {out.getvalue()}")
+            self.assertEqual(self.glab.issue_labels, ["需求", "状态:开发中"])
+
+        # 4. 真实阻塞或故障升级待办照常放行并切为「状态:等你处理」
+        for real_todo in (
+            "子单 #759 启动失败熔断，请检查终端后回复继续",
+            "请确认运维缓存策略后回复",
+        ):
+            self.glab.issue_labels = ["需求", "状态:开发中"]
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = TR.main([
+                    "state-set", "--repo", self.repo, "--task", TASK,
+                    "--field", "待用户事项", "--value", real_todo,
+                ])
+            self.assertEqual(rc, TR.EXIT_OK, msg=f"should allow {real_todo!r}, got {out.getvalue()}")
+            self.assertEqual(self.glab.issue_labels, ["需求", "状态:等你处理"])
 
 
 if __name__ == "__main__":

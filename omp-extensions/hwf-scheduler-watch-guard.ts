@@ -25,7 +25,7 @@ const TASK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const SCHEDULER_NAME_RE = /delivery-scheduler-[A-Za-z0-9_-]+/;
 const TOP_OPEN_RE = /<!--\s*hwf:top\b[^>]*-->/;
 const TOP_CLOSE = "<!-- /hwf:top -->";
-const NO_USER_TODO_RE = /^(?:无|暂无|没有|none|n\/?a|[-—–]+)(?:[。.;；\s]|（[^）]*）|\([^)]*\))*$/i;
+const NO_USER_TODO_RE = /^(?:(?:当前|目前|暂|暂时)?(?:无|暂无|没有)(?:待用户(?:事项|处理))?|(?:当前|目前|暂|暂时)?(?:无需|暂无需|不需要|不用)(?:用户|你|人工)?(?:处理|操作|介入|确认|拍板|动作)|none|n\/?a|[-—–]+)(?:[。.;；\s]|（[^）]*）|\([^)]*\))*$/i;
 const WAITING_STAGE_RE = /待上线|等待?(?:用户|发起人)|等你处理|待用户|对话模式|只读分析|已交付|已关闭|已取消|收尾完成/;
 
 function issuePrefixOf(name) {

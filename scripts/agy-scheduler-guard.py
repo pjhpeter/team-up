@@ -14,7 +14,12 @@ HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
 STATE_DIR = Path(os.environ.get("HWF_STATE_DIR", HWF_HOME / "state"))
 SCRIPT = "python3 ~/.hwf/scripts/task-record.py"
 _fs, _rc = (lambda s: frozenset(s.split())), (lambda p, f=0: re.compile(p, f))
-NO_USER_TODO_RE = _rc(r"^(?:无|暂无|没有|none|n/?a|[-—–]+)(?:[。.;；\s]|（[^）]*）|\([^)]*\))*$", re.I)
+NO_USER_TODO_RE = _rc(
+    r"^(?:(?:当前|目前|暂|暂时)?(?:无|暂无|没有)(?:待用户(?:事项|处理))?"
+    r"|(?:当前|目前|暂|暂时)?(?:无需|暂无需|不需要|不用)(?:用户|你|人工)?(?:处理|操作|介入|确认|拍板|动作)"
+    r"|none|n/?a|[-—–]+)(?:[。.;；\s]|（[^）]*）|\([^)]*\))*$",
+    re.I,
+)
 WAITING_STAGE_RE = _rc(r"等(?:待)?用户|待用户|待确认|待拍板|待授权|待上线|待收尾|待合并")
 _T = {
     "sep": _fs("; | || & &&") | {"\n"}, "allow": _fs("task-record.py wrapup.py"),

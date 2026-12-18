@@ -499,6 +499,34 @@ def _split_escalated_at(inbox: Mapping[str, Any], parent_cu: str) -> float:
     return ea
 
 
+def format_split_steps_wait_summary(steps: Sequence[Any], *, default_project: str = "") -> str:
+    """将拆单步骤列表格式化为「等待子单（done/total 已完成，...）」摘要；全部完成时返回空串。"""
+    if not steps:
+        return ""
+    svs = [str(s.get("state") or "pending").strip().lower() if isinstance(s, Mapping) else "pending" for s in steps]
+    dn, rn = svs.count("done"), svs.count("running")
+    if dn >= len(steps):
+        return ""
+    dp_low = str(default_project or "").strip().strip("/").lower()
+    refs: list[str] = []
+    for s, sv in zip(steps, svs):
+        if sv != "running" or not isinstance(s, Mapping):
+            continue
+        c = s.get("child")
+        cid = c if type(c) is int and c > 0 else (int(c.strip()) if isinstance(c, str) and c.strip().isdigit() else None)
+        if cid is None:
+            continue
+        sp = str(s.get("project") or "").strip().strip("/")
+        ref = f"{sp}#{cid}" if (sp and dp_low and sp.lower() != dp_low) else f"#{cid}"
+        if ref not in refs:
+            refs.append(ref)
+    tl = (
+        f"进行中：{'、'.join(refs)}" if refs
+        else (f"进行中 {rn} 个" if rn else f"待拉起 {len(steps) - dn - rn} 个")
+    )
+    return f"等待子单（{dn}/{len(steps)} 已完成，{tl}）"
+
+
 def parent_subtask_wait(
     url: str = "",
     *,
@@ -549,23 +577,13 @@ def parent_subtask_wait(
         if not cu and ld_cu:
             cu = ld_cu
             ea = _split_escalated_at(inb, cu)
-        svs = [str(s.get("state") or "pending").strip().lower() if isinstance(s, Mapping) else "pending" for s in stps]
-        dn, rn = svs.count("done"), svs.count("running")
         pna = parse_iso_ts(ld.get("parent_notified_at"))
         anc = max(0.0 if pna is None else pna, ea)
-        if dn >= len(stps) or ea != 0.0:
+        dp = str(project or "").strip() or (tr[1] if (tr := parse_issue_triple(cu)) else "")
+        summary = format_split_steps_wait_summary(stps, default_project=dp)
+        if not summary or ea != 0.0:
             return {"waiting": False, "summary": "", "anchor_at": anc}
-        rids = list(dict.fromkeys(
-            c if type(c) is int and c > 0 else int(c.strip())
-            for s, sv in zip(stps, svs) if sv == "running" and isinstance(s, Mapping)
-            for c in (s.get("child"),)
-            if (type(c) is int and c > 0) or (isinstance(c, str) and c.strip().isdigit())
-        ))
-        tl = (
-            f"进行中：{'、'.join(f'#{c}' for c in rids)}" if rids
-            else (f"进行中 {rn} 个" if rn else f"待拉起 {len(stps) - dn - rn} 个")
-        )
-        return {"waiting": True, "summary": f"等待子单（{dn}/{len(stps)} 已完成，{tl}）", "anchor_at": anc}
+        return {"waiting": True, "summary": summary, "anchor_at": anc}
 
     an, aids, p_low, h_low = 0, [], str(project or "").strip("/").lower(), str(host or "").strip().lower()
     for rcu, m in (inb.get("subtasks") or {}).items():

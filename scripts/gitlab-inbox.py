@@ -1949,6 +1949,39 @@ class Inbox:
             self._snap and [self._snap.__setitem__(k, [x for x in self._snap[k] if _s(x, "pane_id") != pn])
                             for k in ("panes", "agents") if k in self._snap]
 
+    def _sync_shared_done_child_label(self, cu: str, pid, ci: int, sm=None, *, force_check: bool = False) -> bool:
+        """shared 子单合入父单发布分支完成后，将仍打开的子单标签切为「状态:待上线」（保留「子任务」，不覆写人工「等你处理」）。"""
+        if _cget(_d(self.state.get("closed_origins")), cu) is not None:
+            return False
+        cur = self.labels_seen.get(cu) if _cget(_d(self.state.get("origins")), cu) is not None else None
+        if cur is None:
+            if not force_check and _isd(sm) and sm.get("ship_label_synced"):
+                return False
+            det = _try_api(self, f"projects/{pid}/issues/{ci}", None, err=f"shared child labels #{ci}")
+            if not _isd(det):
+                return False
+            if det.get("state") != "opened":
+                if _isd(sm) and not sm.get("ship_label_synced"):
+                    sm["ship_label_synced"] = True
+                    return True
+                return False
+            cur = det.get("labels") if isinstance(det.get("labels"), list) else []
+        if WAITING_LABEL in cur:
+            return False
+        add, rm, nxt = GP.plan_stage_label_update(
+            cur, READY_TO_SHIP_LABEL, ensure_type=False, remove_memo=False, keep_existing_stage=False)
+        if not (add or rm):
+            if _isd(sm) and not sm.get("ship_label_synced"):
+                sm["ship_label_synced"] = True
+                return True
+            return False
+        if _guard(lambda: (_put_labels(self, f"projects/{pid}/issues/{ci}", add=add, remove=rm), True)[1],
+                  f"shared child labels #{ci}", False):
+            self.labels_seen[cu] = list(nxt)
+            _isd(sm) and sm.__setitem__("ship_label_synced", True)
+            return True
+        return False
+
     def _sync_parent_running_stage(self, parent_url: str, po: dict, repo: str, task: str) -> None:
         if po.get("state") == "closed":
             return
@@ -2006,26 +2039,33 @@ class Inbox:
             for idx, sp in enumerate(pl["steps"], 1):
                 sv, rc, ci = _s(sp, "state", "pending"), _s(sp, "child_url").strip(), self._step_child_iid(sp)
                 tgt = self._step_target(o, pl, sp)
+                eff_rm = "shared" if (_s(pl, "release_mode", "shared") == "shared" and tgt["same_project"]) else "independent"
                 sk = next((k for k in (rc, _canon(rc) if rc else "") if k and k in subs), "") or next(
                     (k for k, m in subs.items() if ci is not None and _canon(_s(_d(m), "parent_url")) == cp
                      and str(_d(m).get("child_iid")) == str(ci)
                      and (not _s(_d(m), "project") or _s(_d(m), "project").lower() == tgt["project"].lower())), "")
                 sm = subs.get(sk) if sk else None
+                cu_step = _canon(rc or sk or (f"{tgt['base']}/-/issues/{ci}" if ci is not None else ""))
                 if sv == "done":
                     chg = _clear_fails(self, cp, idx) or chg
-                    if _isd(sm) and sm.get("status") != "done":
+                    was_not_done = _isd(sm) and sm.get("status") != "done"
+                    if was_not_done:
                         sm["status"], chg, act = "done", True, act + 1
+                    if eff_rm == "shared" and ci is not None and cu_step:
+                        if self._sync_shared_done_child_label(cu_step, tgt["project_id"], ci, sm, force_check=was_not_done):
+                            chg, act = True, act + 1
                 elif sv == "running" and self._step_merged_in_gitlab(o, pl, sp, mr_c):
-                    fk = "merged_to_release" if (pl.get("release_mode") == "shared" and tgt["same_project"]) else "merged_to_main"
+                    fk = "merged_to_release" if eff_rm == "shared" else "merged_to_main"
                     sp.update({"state": "done", "status": "已完成", fk: True})
-                    cu_done = _canon(rc or sk or (f"{tgt['base']}/-/issues/{ci}" if ci else ""))
                     upds.append({
                         "kind": "mark_done", "step_index": idx, "title": sp.get("title"), "child": ci,
-                        **({"child_url": cu_done} if cu_done else {}),
+                        **({"child_url": cu_step} if cu_step else {}),
                         **({"project": tgt["project"]} if not tgt["same_project"] else {}),
                         fk: True,
                     })
                     _isd(sm) and sm.__setitem__("status", "done")
+                    if eff_rm == "shared" and ci is not None and cu_step:
+                        self._sync_shared_done_child_label(cu_step, tgt["project_id"], ci, sm, force_check=True)
                     _clear_fails(self, cp, idx)
                     chg = dirty = True
                     act += 1

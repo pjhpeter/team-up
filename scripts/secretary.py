@@ -731,7 +731,7 @@ class Secretary:
                 continue
             own = _try(lambda: (None if (r := self._stby_own(u, iss, _oc=obox))[0] else (
                 r[1] if r[1] is not None else self.owner(iss.get("repo") or "", u, _oc=obox))))
-            if not own:
+            if not own or self._completed_shared_subtask(u, iss, own):
                 continue
             if not own.get("task"):
                 bf, banchor, bmsg = self._boot_stall_info(u, iss, now, _ac=sbox)
@@ -789,7 +789,7 @@ class Secretary:
             except Exception as e:
                 st = dict(url=canon(u), ref=ref, title=str(it.get("title") or ""), asks=[], alerts=["这次没查到"],
                           other_alerts=[], line=f"- [{ref}]({u}) {it.get('title', '')}：这次没查到（{str(e)[:80]}）")
-            if st:
+            if st and not st.get("hide_in_patrol"):
                 include_paused and self.is_patrol_paused(u) and st.__setitem__("line", st["line"] + "（已暂停巡检）")
                 ls.append(st["line"])
                 us.append(canon(u))
@@ -915,6 +915,44 @@ class Secretary:
             return True, lt, f"已派单 {mins} 分钟仍未建档开工（调度者可能启动失败、撞风控或已退出）"
         return False, 0.0, ""
 
+    def _completed_shared_subtask(self, url, iss, own=None):
+        """判断是否为已合入父单发布分支并完成的 shared 子单；若是则返回父单引用信息。"""
+        if not _isd(iss):
+            return None
+        cu, inb = canon(url), self._inb()
+        subs, origs = inb.get("subtasks") or {}, inb.get("origins") or {}
+        sm = subs.get(cu) if _isd(subs.get(cu)) else next(
+            (m for k, m in subs.items() if _isd(m) and canon(str(k)) == cu), {})
+        orig = origs.get(cu) if _isd(origs.get(cu)) else next(
+            (o for k, o in origs.items() if _isd(o) and canon(str(k)) == cu), {})
+        is_sub = bool(iss.get("is_subtask") or iss.get("parent_iid") or sm or orig.get("is_subtask") or orig.get("parent_iid"))
+        rm = (_s(iss.get("release_mode")) or _s(sm.get("release_mode")) or _s(orig.get("release_mode"))).lower()
+        if not (is_sub and rm == "shared"):
+            return None
+        pu = canon(_s(iss.get("parent_url")) or _s(sm.get("parent_url")) or _s(orig.get("parent_url")))
+        pi = iss.get("parent_iid") or sm.get("parent_iid") or orig.get("parent_iid")
+        done_flag = _s(sm.get("status")).lower() == "done"
+        if not done_flag and _isd(own):
+            ost = own.get("status")
+            done_flag = is_terminal_status(ost) and not is_cancelled_status(ost)
+        if not done_flag and pu:
+            reg = JSON_CACHE.get(self.home / "state" / "split-plans.json", default={}, copy=False)
+            ent = next((v for k, v in (reg.items() if _isd(reg) else ()) if _isd(v) and canon(str(k)) == pu), None)
+            pf = _s(ent.get("progress_file") or ent.get("progress_path")) if _isd(ent) else ""
+            if pf:
+                pl = JSON_CACHE.get(Path(pf), default={}, copy=False)
+                ci = iss.get("iid")
+                for sp in (pl.get("steps") or () if _isd(pl) else ()):
+                    if not _isd(sp) or _s(sp.get("state")).lower() != "done":
+                        continue
+                    scu = canon(_s(sp.get("child_url")))
+                    if (scu and scu == cu) or (ci is not None and str(sp.get("child") or "") == str(ci)):
+                        done_flag = True
+                        break
+        if not done_flag:
+            return None
+        return {"parent_iid": pi, "parent_url": pu}
+
     def _task_status(self, url, iss, *, act=True, _ac=None, _oc=None):
         b = self.bridge
         info = b.api(_ip(iss["project"], iss["iid"]))
@@ -927,21 +965,28 @@ class Secretary:
             return None
         ls, ref, ttl = [l for l in al if l.startswith("状态:")], self.ref(str(iss.get("project") or ""), int(iss["iid"])), str(iss.get("title") or "")
         asks, aal = [], []
-        done = lambda ps, als, t="": dict(
+        done = lambda ps, als, t="", **kw: dict(
             url=canon(url), ref=ref, title=ttl, parts=ps, alerts=als, asks=asks, task=t,
             other_alerts=[a for a in als if a not in aal],
-            line=f"- [{ref}]({url}) {ttl}：{'；'.join(ps)}" + (f"\n  ⚠️ {'；'.join(als)}" if als else ""))
+            line=f"- [{ref}]({url}) {ttl}：{'；'.join(ps)}" + (f"\n  ⚠️ {'；'.join(als)}" if als else ""),
+            **kw)
         sb, own = self._stby_own(url, iss, _oc=_oc)
         if sb:
             return done(["、".join(ls) or "待你发话启动", *(["暂未拉起 Agent"] if info.get("state") == "opened" else [])], [])
+        own = own if own is not None else self.owner(iss.get("repo") or "", url, _oc=_oc)
+        task = str(own.get("task") or "")
+        if (comp_shared := self._completed_shared_subtask(url, iss, own)) is not None and WAITING_LABEL not in ls:
+            pane = own.get("live_pane")
+            if not pane or self.agent_status(pane) not in ("working", "blocked", "error"):
+                pi = comp_shared.get("parent_iid")
+                msg = f"已合入父单 #{pi} 发布分支，待父单统一上线" if pi else "已合入父单发布分支，待父单统一上线"
+                return done([msg], [], task, hide_in_patrol=True)
         ps, als, wa, sa = ["、".join(ls) or "没有进度标签"], [], False, False
         add_a = lambda m: (als.append(m), aal.append(m), asks.append(m))
         if WAITING_LABEL in ls:
             ps.append("你已回复，等调度者接着处理") if self._uspk(iss) else (als.append("等你处理"), aal.append("等你处理"), (wa := True))
         if SHIP_LABEL in ls and info.get("state") == "opened" and not self._uspk(iss):
             add_a("已待上线，但调度者没 @你 请求授权合并") if self._ship_nr(iss, info) else (sa := True)
-        own = own if own is not None else self.owner(iss.get("repo") or "", url, _oc=_oc)
-        task = str(own.get("task") or "")
         wa and asks.insert(0, self.user_todo(iss, task) or "看最新评论并答复")
         sa and asks.append(self.user_todo(iss, task) or "验收后授权合并上线")
         if task:
@@ -981,10 +1026,12 @@ class Secretary:
                 als.append("调度者已退出，任务还没做完")
             elif is_cancelled_status(own.get("status")):
                 ps.append("调度已取消")
+            else:
+                ps.append("已收尾")
             mt = _try(lambda: (Path(iss.get("repo") or "") / ".hwf/tmp" / task / "STATE.md").stat().st_mtime, 0.0)
             lt = max(float(iss.get("last_agent_at") or 0), float(iss.get("patrol_resumed_at") or 0), float(sw.get("anchor_at") or 0), mt)
-            (info.get("state") == "opened" and WAITING_LABEL not in ls and not sw["waiting"]
-             and not is_cancelled_status(own.get("status")) and b.now() - lt > 10800 and als.append("超过 3 小时没有动静"))
+            (info.get("state") == "opened" and WAITING_LABEL not in ls and SHIP_LABEL not in ls and not sw["waiting"]
+             and not is_terminal_status(own.get("status")) and b.now() - lt > 10800 and als.append("超过 3 小时没有动静"))
         elif info.get("state") == "opened" and WAITING_LABEL not in ls and SHIP_LABEL not in ls:
             bf, _, bmsg = self._boot_stall_info(url, iss, b.now(), _ac=_ac)
             bf and als.append(bmsg)

@@ -18,10 +18,10 @@ from hwf_core.io import (
 from hwf_core.proc import parse_git_remote, run_cmd
 from hwf_core.state_docs import (
     BARE_ISSUE_TASK_RE, INDEX_RELATIVE, INDEX_STORE, ISSUE_URL_RE, ROLE_LEDGER_INDEX,
-    TOP_CLOSE, TOP_OPEN, IndexRow, canon_issue_url, format_kind_tag, is_no_user_todo,
-    merge_progress_steps, normalize_step_commits, normalize_wait_for_packages, parse_issue_triple,
-    read_progress_json, read_state_top, sanitize_cell, state_history_path, state_path,
-    step_child_key, validate_step_dag,
+    TOP_CLOSE, TOP_OPEN, IndexRow, canon_issue_url, format_kind_tag, format_split_steps_wait_summary,
+    is_no_user_todo, merge_progress_steps, normalize_step_commits, normalize_wait_for_packages,
+    parse_issue_triple, read_progress_json, read_state_top, sanitize_cell, state_history_path,
+    state_path, step_child_key, validate_step_dag,
 )
 
 _LAZY = {
@@ -263,15 +263,71 @@ def _sync_labels(url: str, stage, *, req_type=False, rm_memo=False):
     (stage or req_type or rm_memo) and _try(_go)
 
 
-def _sync_stage_after_state_set(repo: str, task: str, state_text: str, top) -> None:
+def _is_shared_subtask_url(issue_url: str) -> bool:
+    """判断 issue_url 是否为 split-plans.json 中登记的 shared（一起上线）子单。"""
+    cu = canon_issue_url(issue_url)
+    tr = parse_issue_triple(cu)
+    reg_path = _sdir() / "split-plans.json"
+    if not cu or not reg_path.is_file():
+        return False
+    for pu, ent in read_json_dict(reg_path).items():
+        if not (_isd(ent) and _s(ent, "release_mode").lower() == "shared"):
+            continue
+        pf = Path(_s(ent, "progress_file") or _s(ent, "progress_path"))
+        if not pf.is_file():
+            continue
+        pl = read_json_dict(pf)
+        if _s(pl, "release_mode").lower() != "shared":
+            continue
+        ptr = parse_issue_triple(canon_issue_url(_s(pl, "issue", pu)))
+        for sp in (pl.get("steps") or ()):
+            if not _isd(sp):
+                continue
+            scu = canon_issue_url(_s(sp, "child_url"))
+            if scu and scu == cu:
+                return True
+            if tr and ptr and tr[0] == ptr[0] and tr[1] == ptr[1] and sp.get("child") and str(sp["child"]) == str(tr[2]):
+                return True
+    return False
+
+
+def _sync_stage_after_state_set(repo: str, task: str, state_text: str, top, *, field: str = "") -> None:
     st, w, gp = top.get("当前阶段", "").strip(), top.get("待用户事项", "").strip(), _m("_GP")
     if "对话模式" not in st and gp.is_delivery_state_text(state_text) and (url := _find_url(repo, task, state_text)):
         inferred = gp.infer_delivery_stage_from_text(st)
-        # 已进入「待上线」交卷待合并阶段时，待用户事项写的是验收/合 MR 指引，不得反手覆盖成「等你处理」
-        tgt = (inferred if inferred == gp.READY_TO_SHIP_LABEL
-               else "状态:等你处理" if not is_no_user_todo(w)
-               else inferred)
-        tgt and _sync_labels(url, tgt)
+        has_todo = not is_no_user_todo(w)
+        if not has_todo and inferred is None and gp._NON_STAGE_RE.search(st):
+            return
+        def _go():
+            iss = _wr().parse_issue(url)
+            if not (_isd(d := _glab(iss.host, "GET", ep := _ep(iss))) and d.get("state") != "closed"):
+                return
+            cur = d.get("labels") or ()
+            active_stages = (gp.PLANNING_STAGE_LABEL, gp.DEV_STAGE_LABEL, gp.TEST_STAGE_LABEL)
+            if inferred == gp.READY_TO_SHIP_LABEL:
+                # 已进入「待上线」交卷待合并阶段时，待用户事项写的是验收/合 MR 指引，不得反手覆盖成「等你处理」
+                tgt = inferred
+            elif has_todo:
+                # 仅改「当前阶段」且 GitLab 已被恢复到在途阶段时，不拿尚未清空的旧「待用户事项」反手覆写回「等你处理」
+                if (field == "当前阶段" and inferred != gp.WAITING_LABEL
+                        and gp.WAITING_LABEL not in cur and gp.READY_TO_SHIP_LABEL not in cur
+                        and any(lb in cur for lb in active_stages)):
+                    tgt = inferred
+                else:
+                    tgt = gp.WAITING_LABEL
+            elif inferred:
+                tgt = inferred
+            elif gp.WAITING_LABEL in cur:
+                # 显式清空「待用户事项」后，即使阶段文案未命中具体关键词，也不得继续滞留「状态:等你处理」
+                tgt = gp.DEV_STAGE_LABEL
+            else:
+                tgt = None
+            if not tgt:
+                return
+            a, r, _ = gp.plan_stage_label_update(cur, tgt, ensure_type=False, remove_memo=False)
+            fs = ([f"remove_labels={','.join(r)}"] if r else []) + ([f"add_labels={','.join(a)}"] if a else [])
+            fs and _glab(iss.host, "PUT", ep, *fs)
+        _try(_go)
 
 
 def state_set(repo: str, task: str, field: str, value: str) -> Path:
@@ -304,7 +360,7 @@ def state_set(repo: str, task: str, field: str, value: str) -> Path:
         doc = sp.read_text(encoding="utf-8")
     if field in ("当前阶段", "待用户事项"):
         progress_path(repo, task).is_file() and _try(lambda: progress(repo, task))
-        _sync_stage_after_state_set(repo, task, doc, top)
+        _sync_stage_after_state_set(repo, task, doc, top, field=field)
     return sp
 
 
@@ -713,6 +769,8 @@ def note(repo: str, task: str, issue_url: str, kind: str, body: str, wills, *, j
         in_d = "对话模式" not in top.get("当前阶段", "") and _m("_GP").is_delivery_state_text(st)
         _sync_labels(issue_url, "状态:等你处理" if kind == "todo" else "状态:待上线",
                      req_type=in_d or kind == "delivery-done", rm_memo=kind == "delivery-done")
+    elif kind == "step-done" and _is_shared_subtask_url(issue_url):
+        _sync_labels(issue_url, "状态:待上线", req_type=False, rm_memo=False)
     return EXIT_OK, lnk
 
 
@@ -977,13 +1035,23 @@ def progress(repo: str, task: str, issue_url=None, steps=None) -> str:
         iss.host, f"release-{iss.iid}", rec["steps"], release_mode=_s(rec, "release_mode", "shared"),
         main_branch=_s(rec, "main_branch", "main"), default_project=iss.project)
     top, ep = read_top(_read(state_path(repo, task))), _ep(iss)
+    now_s, todo_s = top.get("当前阶段", "未登记"), top.get("待用户事项", "无")
+    if (
+        rec.get("approved_by")
+        and _s(rec, "release_mode").lower() in ("shared", "independent")
+        and len(rec["steps"]) >= 2
+        and is_no_user_todo(todo_s)
+        and not _m("_GP")._NON_STAGE_RE.search(now_s)
+    ):
+        if sw := format_split_steps_wait_summary(rec["steps"], default_project=iss.project):
+            now_s = f"交付中：{sw}"
     old = _s(_glab(iss.host, "GET", ep) or {}, "description")
     ha = AREA_OPEN in old and AREA_CLOSE in old
     area = old[old.index(AREA_OPEN) : old.index(AREA_CLOSE)] if ha else ""
     chk = area[area.index("## 上线清单") :].strip().split("\n---", 1)[0].strip() if "## 上线清单" in area else ""
     blk = "\n".join([
-        AREA_OPEN, "## 进度", f"- **现在**：{top.get('当前阶段', '未登记')}",
-        f"- **等你处理**：{top.get('待用户事项', '无')}", "", *rd, *(["", chk] if chk else []), "", "---", AREA_CLOSE])
+        AREA_OPEN, "## 进度", f"- **现在**：{now_s}",
+        f"- **等你处理**：{todo_s}", "", *rd, *(["", chk] if chk else []), "", "---", AREA_CLOSE])
     pre, tail = (old[: old.index(AREA_OPEN)], old[old.index(AREA_CLOSE) + len(AREA_CLOSE) :]) if ha else ("", "")
     new = ((pre.rstrip() + ("\n\n" if pre.strip() else "") + blk + tail) if ha
            else (blk + ("\n\n" + old.strip() if old.strip() else ""))).strip()

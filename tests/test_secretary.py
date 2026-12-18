@@ -2577,6 +2577,106 @@ class SecretaryTest(unittest.TestCase):
         self.assertNotIn("last_question", iss)
         self.assertNotIn("last_question_at", iss)
 
+    def test_completed_shared_subtask_hidden_from_patrol_and_3h_silence_exempts_ship_and_done(self) -> None:
+        """回归 #19/#20：已完成的 shared 子单在巡检与空转快检中退场（问单号仍如实答），待上线与已收尾单不报 3 小时静默。"""
+        u15 = "https://git.example.com/frontend/web-v1/-/issues/15"
+        u19 = "https://git.example.com/frontend/web-v1/-/issues/19"
+        u20 = "https://git.example.com/frontend/web-v1/-/issues/20"
+        u21 = "https://git.example.com/frontend/web-v1/-/issues/21"
+        self.w.issues[15] = {"iid": 15, "title": "父单", "state": "opened", "labels": ["需求", "状态:开发中"], "notes": []}
+        self.w.issues[19] = {"iid": 19, "title": "[父#15 · 子1] 迁入代码", "state": "opened", "labels": ["子任务", "状态:待上线"], "notes": []}
+        self.w.issues[20] = {"iid": 20, "title": "[父#15 · 子2] 迁入 CI", "state": "opened", "labels": ["子任务", "状态:开发中"], "notes": []}
+        self.w.issues[21] = {"iid": 21, "title": "[父#15 · 子3] 终验切换", "state": "opened", "labels": ["子任务", "状态:开发中"], "notes": []}
+
+        pf = self.home / "repo/.hwf/tmp/frontend-web-v1-15/progress.json"
+        pf.parent.mkdir(parents=True, exist_ok=True)
+        pf.write_text(json.dumps({
+            "issue": u15, "release_mode": "shared", "approved_by": f"{u15}#note_1",
+            "steps": [
+                {"id": 1, "title": "子1", "child": 19, "child_url": u19, "state": "done"},
+                {"id": 2, "title": "子2", "child": 20, "child_url": u20, "state": "done"},
+                {"id": 3, "title": "子3", "child": 21, "child_url": u21, "state": "running"},
+            ],
+        }), encoding="utf-8")
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {
+                u15: {"project": "frontend/web-v1", "iid": 15, "repo": str(self.home / "repo")},
+                u19: {"project": "frontend/web-v1", "iid": 19, "repo": str(self.home / "repo"),
+                      "is_subtask": True, "parent_iid": 15, "parent_url": u15, "release_mode": "shared"},
+                u20: {"project": "frontend/web-v1", "iid": 20, "repo": str(self.home / "repo"),
+                      "is_subtask": True, "parent_iid": 15, "parent_url": u15, "release_mode": "shared"},
+                u21: {"project": "frontend/web-v1", "iid": 21, "repo": str(self.home / "repo"),
+                      "is_subtask": True, "parent_iid": 15, "parent_url": u15, "release_mode": "shared"},
+            },
+            "subtasks": {
+                u19: {"parent_url": u15, "parent_iid": 15, "child_iid": 19, "release_mode": "shared", "status": "done"},
+                u20: {"parent_url": u15, "parent_iid": 15, "child_iid": 20, "release_mode": "shared", "status": "done"},
+                u21: {"parent_url": u15, "parent_iid": 15, "child_iid": 21, "release_mode": "shared", "status": "running"},
+            },
+        }), encoding="utf-8")
+        self.state["secretary"]["issues"].pop(URL7, None)
+        self.sec.poll()
+
+        owners = {
+            u15: {"task": "frontend-web-v1-15", "live_pane": "w1:p15", "status": "in-progress"},
+            u19: {"task": "frontend-web-v1-19", "live_pane": None, "status": "done（已合入 release-15）"},
+            u20: {"task": "frontend-web-v1-20", "live_pane": "w1:p20", "status": "done（已合入 release-15）"},
+            u21: {"task": "frontend-web-v1-21", "live_pane": "w1:p21", "status": "in-progress"},
+        }
+        self.sec.owner = lambda repo, url, _oc=None: owners.get(self.sec._canon(url), {"task": None, "live_pane": None, "status": ""})
+        self.w.agents = [
+            {"pane_id": "w1:p15", "name": "delivery-scheduler-15", "agent_status": "done"},
+            {"pane_id": "w1:p20", "name": "delivery-scheduler-20", "agent_status": "done"},
+            {"pane_id": "w1:p21", "name": "delivery-scheduler-21", "agent_status": "working"},
+        ]
+        self.sec.agent_status = lambda p: {"w1:p15": "done", "w1:p20": "done", "w1:p21": "working"}.get(p, "unknown")
+
+        self.now += 4 * 3600
+        self.state["secretary"]["issues"][u21]["last_agent_at"] = self.now - 600
+        self.assertEqual(self.sec.check_idle_stalls(force=True), [])
+        patrol = self.sec.patrol(force=True)
+        self.assertIsNotNone(patrol)
+        self.assertIn("调度者等待子单（2/3 已完成，进行中：#21）", patrol)
+        self.assertIn("#21", patrol)
+        # 已完成 shared 子单 #19（即使带 状态:待上线）与 #20（即使旧标签开发中、窗格未回收）均不出现在巡检与等你处理中
+        self.assertNotIn("[#19]", patrol)
+        self.assertNotIn("[#20]", patrol)
+        self.assertNotIn("超过 3 小时没有动静", patrol)
+        self.assertNotIn("已待上线，但调度者没 @你", patrol)
+        self.assertEqual(self.sec.pending_review_count(self.sec.overview()), 0)
+
+        # 但直接查询 #19 时（status_facts），仍须如实告知「已合入父单 #15 发布分支，待父单统一上线」，不得误报已关闭
+        facts = self.sec.status_facts("19 怎么样了", [{"project": "frontend/web-v1", "iid": 19}], linked_issue=19)
+        self.assertIn("已合入父单 #15 发布分支，待父单统一上线", facts)
+        self.assertNotIn("issue 已关闭", facts)
+
+        # 若人工把已完成 shared 子单切回「状态:等你处理」，必须重新浮出到巡检等你处理区
+        self.w.issues[19]["labels"] = ["子任务", "状态:等你处理"]
+        patrol_reask = self.sec.patrol(force=True)
+        self.assertIn("#19", patrol_reask)
+        self.assertIn("等你处理", patrol_reask)
+
+        # 普通独立单：状态:待上线 与 INDEX=done 已收尾均不触发「超过 3 小时没有动静」
+        u744 = "https://git.example.com/frontend/web-v1/-/issues/744"
+        u745 = "https://git.example.com/frontend/web-v1/-/issues/745"
+        self.w.issues[744] = {"iid": 744, "title": "待上线单", "state": "opened", "labels": ["需求", "状态:待上线"], "notes": []}
+        self.w.issues[745] = {"iid": 745, "title": "已收尾单", "state": "opened", "labels": ["需求", "状态:开发中"], "notes": []}
+        self.state["secretary"]["issues"][u744] = {
+            "project": "frontend/web-v1", "iid": 744, "title": "待上线单", "repo": str(self.home / "repo"),
+            "last_agent_at": self.now - 5 * 3600, "state": "opened", "labels": ["需求", "状态:待上线"],
+        }
+        self.state["secretary"]["issues"][u745] = {
+            "project": "frontend/web-v1", "iid": 745, "title": "已收尾单", "repo": str(self.home / "repo"),
+            "last_agent_at": self.now - 5 * 3600, "state": "opened", "labels": ["需求", "状态:开发中"],
+        }
+        owners[u744] = {"task": "frontend-web-v1-744", "live_pane": "w1:p21", "status": "待上线"}
+        owners[u745] = {"task": "frontend-web-v1-745", "live_pane": None, "status": "done（已合并 main）"}
+        line744 = self.sec.task_line(u744, self.state["secretary"]["issues"][u744])
+        line745 = self.sec.task_line(u745, self.state["secretary"]["issues"][u745])
+        self.assertNotIn("超过 3 小时没有动静", line744)
+        self.assertIn("已收尾", line745)
+        self.assertNotIn("超过 3 小时没有动静", line745)
+
 
 if __name__ == "__main__":
     unittest.main()

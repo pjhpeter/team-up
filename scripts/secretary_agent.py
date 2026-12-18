@@ -358,6 +358,12 @@ class SecretaryAgent:
             labels = [l for l in (full.get("labels") or ()) if isinstance(l, str) and l.startswith("状态:")]
             if labels:
                 row["labels"] = labels
+            cu = self.secretary._canon(self.bridge.issue_url(proj, iid))
+            kn = self.secretary.state.get("issues", {}).get(cu) or full
+            if comp := self.secretary._completed_shared_subtask(cu, kn):
+                row["shared_subtask_done"] = True
+                if comp.get("parent_iid"):
+                    row["parent_iid"] = comp["parent_iid"]
             if it.get("waiting_user"):
                 row["waiting_user"] = True
             if it.get("patrol_paused"):

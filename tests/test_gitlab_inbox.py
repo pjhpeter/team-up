@@ -3777,6 +3777,126 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         self.assertEqual(state["subtasks"], {})
         self.assertEqual(json.loads(reg_path.read_text(encoding="utf-8")), {})
 
+    def test_orchestrate_syncs_done_shared_subtask_label_to_ready_to_ship_and_skips_closed_or_waiting(self) -> None:
+        """回归 #19/#20：已合入完成的 shared 子单自动从「状态:开发中」切为「状态:待上线」，不覆写已关闭或「等你处理」子单。"""
+        parent_url = "https://git.example/frontend/web-v1/-/issues/15"
+        c1_url = "https://git.example/frontend/web-v1/-/issues/19"
+        c2_url = "https://git.example/frontend/web-v1/-/issues/20"
+        c3_url = "https://git.example/frontend/web-v1/-/issues/21"
+        c4_url = "https://git.example/frontend/web-v1/-/issues/22"
+        task = "frontend-web-v1-15"
+        progress_path = self.repo / ".hwf" / "tmp" / task / "progress.json"
+        progress_path.parent.mkdir(parents=True, exist_ok=True)
+        progress_path.write_text(json.dumps({
+            "issue": parent_url,
+            "repo": str(self.repo),
+            "task": task,
+            "release_mode": "shared",
+            "main_branch": "main",
+            "max_concurrency": 1,
+            "approved_by": f"{parent_url}#note_1",
+            "steps": [
+                {"id": 1, "title": "子1", "state": "done", "child": 19, "child_url": c1_url, "merged_to_release": True},
+                {"id": 2, "title": "子2", "state": "done", "child": 20, "child_url": c2_url, "merged_to_release": True},
+                {"id": 3, "title": "子3", "state": "done", "child": 21, "child_url": c3_url, "merged_to_release": True},
+                {"id": 4, "title": "子4", "state": "running", "child": 22, "child_url": c4_url},
+            ],
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+        (self.state_dir / "split-plans.json").write_text(json.dumps({
+            parent_url: {"repo": str(self.repo), "task": task, "progress_file": str(progress_path), "release_mode": "shared"},
+        }, ensure_ascii=False), encoding="utf-8")
+
+        issues_db: dict[int, dict[str, Any]] = {
+            19: {"iid": 19, "state": "opened", "labels": ["子任务", "状态:开发中"]},
+            20: {"iid": 20, "state": "opened", "labels": ["子任务", "状态:等你处理"]},
+            21: {"iid": 21, "state": "closed", "labels": ["子任务"]},
+            22: {"iid": 22, "state": "opened", "labels": ["子任务", "状态:开发中"]},
+        }
+        put_calls: list[str] = []
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["glab", "api"]:
+                method = cmd[cmd.index("-X") + 1] if "-X" in cmd else "GET"
+                endpoint = cmd[-1]
+                m = re.search(r"/issues/(\d+)", endpoint)
+                iid = int(m.group(1)) if m else 0
+                if method == "PUT":
+                    put_calls.append(endpoint)
+                    if iid in issues_db:
+                        from urllib.parse import parse_qs, urlsplit
+                        qs = parse_qs(urlsplit(endpoint).query)
+                        cur = list(issues_db[iid]["labels"])
+                        for r in ",".join(qs.get("remove_labels", [])).split(","):
+                            if r and r in cur:
+                                cur.remove(r)
+                        for a in ",".join(qs.get("add_labels", [])).split(","):
+                            if a and a not in cur:
+                                cur.append(a)
+                        issues_db[iid]["labels"] = cur
+                    return subprocess.CompletedProcess(cmd, 0, "{}", "")
+                if "merge_requests?state=merged" in endpoint:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps([
+                        {"source_branch": "feat/issue-22", "title": "feat: 子4（#22）"},
+                    ]), "")
+                if iid in issues_db:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(issues_db[iid]), "")
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        state: dict[str, Any] = {
+            "origins": {
+                parent_url: {
+                    "project": "frontend/web-v1", "project_id": 10, "iid": 15,
+                    "repo": str(self.repo), "initiator": "pengjh", "last_note_id": 10, "mode": INBOX.DELIVER,
+                },
+                c1_url: {
+                    "project": "frontend/web-v1", "project_id": 10, "iid": 19, "repo": str(self.repo),
+                    "initiator": "pengjh", "last_note_id": 0, "mode": INBOX.DELIVER,
+                    "is_subtask": True, "parent_url": parent_url, "parent_iid": 15, "release_mode": "shared",
+                },
+                c2_url: {
+                    "project": "frontend/web-v1", "project_id": 10, "iid": 20, "repo": str(self.repo),
+                    "initiator": "pengjh", "last_note_id": 0, "mode": INBOX.DELIVER,
+                    "is_subtask": True, "parent_url": parent_url, "parent_iid": 15, "release_mode": "shared",
+                },
+                c4_url: {
+                    "project": "frontend/web-v1", "project_id": 10, "iid": 22, "repo": str(self.repo),
+                    "initiator": "pengjh", "last_note_id": 0, "mode": INBOX.DELIVER,
+                    "is_subtask": True, "parent_url": parent_url, "parent_iid": 15, "release_mode": "shared",
+                },
+            },
+            "closed_origins": {
+                c3_url: {"project": "frontend/web-v1", "project_id": 10, "iid": 21, "closed_at": 1.0},
+            },
+            "subtasks": {
+                c1_url: {"parent_url": parent_url, "parent_iid": 15, "child_iid": 19, "release_mode": "shared", "status": "done"},
+                c2_url: {"parent_url": parent_url, "parent_iid": 15, "child_iid": 20, "release_mode": "shared", "status": "done"},
+                c4_url: {"parent_url": parent_url, "parent_iid": 15, "child_iid": 22, "release_mode": "shared", "status": "running"},
+            },
+        }
+        inbox = INBOX.Inbox(CONFIG, state, run=fake_run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.deliver = lambda *_a, **_kw: "sent"  # type: ignore[method-assign]
+        # 模拟 poll_origins 已缓存过 labels_seen（含同轮刚关闭的 #21）
+        inbox.labels_seen[c1_url] = ["子任务", "状态:开发中"]
+        inbox.labels_seen[c2_url] = ["子任务", "状态:等你处理"]
+        inbox.labels_seen[c3_url] = ["子任务"]
+
+        inbox.orchestrate_split_plans()
+        # #19（已 done 旧标签开发中）与 #22（刚合入转 done）均自动切为「状态:待上线」且不加「需求」
+        self.assertEqual(issues_db[19]["labels"], ["子任务", "状态:待上线"])
+        self.assertEqual(issues_db[22]["labels"], ["子任务", "状态:待上线"])
+        # #20 保持人工「状态:等你处理」不被覆盖；#21 已关闭绝不被重新打标签
+        self.assertEqual(issues_db[20]["labels"], ["子任务", "状态:等你处理"])
+        self.assertEqual(issues_db[21]["labels"], ["子任务"])
+        self.assertFalse(any("/issues/20" in ep for ep in put_calls))
+        self.assertFalse(any("/issues/21" in ep for ep in put_calls))
+
+        # 幂等：下一轮不再对已同步的 #19 / #22 发 PUT
+        puts_before = len(put_calls)
+        inbox.orchestrate_split_plans()
+        self.assertEqual(len(put_calls), puts_before)
+
     def test_reap_idle_schedulers_closes_all_finished_by_default_and_supports_explicit_keep(self) -> None:
         """默认每仓保留 0 个：已完工的子单与普通单调度者全部自动关闭；显式配置保留 1 个时兼容保留最近活跃者；在途/多窗格 tab/未关单绝不误关。"""
         # 造 6 个调度者：
@@ -6516,6 +6636,7 @@ class LinkedParentAndCancelledReapTests(unittest.TestCase):
             })
             self.assertEqual(cnt, 0)
             self.assertEqual(st2["watched_issues"], {})
+
 
 
 

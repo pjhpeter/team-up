@@ -419,8 +419,12 @@ class GitLabProjectsTest(unittest.TestCase):
             "拆单编排中（等待子单 #732）",
             "等待子单（1/3 已完成，进行中：#732）",
             "子单 #732 执行中",
+            "交付中：已创建 release-15 并登记 shared 拆单（#19→#20→#21），等待子1 #19 推进",
+            "交付中：@pengjh 已拍板放宽 node 版本至 >=24.14.0 <25 并完成 Runner 绑定，正派 dev-fe 修改并准备重跑 stage",
+            "交付中：推进阶段 2 联调",
         ):
             self.assertEqual(GP.infer_delivery_stage_from_text(split_dev), GP.DEV_STAGE_LABEL, split_dev)
+        self.assertEqual(GP.infer_delivery_stage_from_text("交付中：起草验收卡"), GP.PLANNING_STAGE_LABEL)
         self.assertEqual(GP.infer_delivery_stage_from_text("第 2 批待上线"), GP.READY_TO_SHIP_LABEL)
         self.assertEqual(GP.infer_delivery_stage_from_text("第 2 批测试中"), GP.TEST_STAGE_LABEL)
         self.assertEqual(GP.infer_delivery_stage_from_text("子单阻塞，等待用户确认"), GP.WAITING_LABEL)

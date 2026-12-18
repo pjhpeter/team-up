@@ -45,6 +45,7 @@ class FakeGlab:
         self.issue_notes: list[dict[str, Any]] = []
         self.issue_labels: Any = None
         self.issue_state: str = "opened"
+        self.issue_description: str = ""
         self.label_updates: list[tuple[str, ...]] = []
         self.label_update_error: Any = None
 
@@ -66,22 +67,35 @@ class FakeGlab:
             if isinstance(self.protected_tags, Exception):
                 raise self.protected_tags
             return self.protected_tags
-        if "/issues/" in path and method == "GET" and self.issue_labels is not None:
-            return {"state": self.issue_state, "labels": list(self.issue_labels)}
-        if "/issues/" in path and method == "PUT" and self.issue_labels is not None:
-            if isinstance(self.label_update_error, Exception):
-                raise self.label_update_error
-            self.label_updates.append(tuple(fields))
+        if "/issues/" in path and method == "GET" and (self.issue_labels is not None or self.issue_description is not None):
+            return {
+                "state": self.issue_state,
+                "labels": list(self.issue_labels or ()),
+                "description": self.issue_description,
+            }
+        if "/issues/" in path and method == "PUT":
             for item in fields:
                 k, _, v = item.partition("=")
-                names = [x for x in v.split(",") if x]
-                if k == "remove_labels":
-                    self.issue_labels = [lb for lb in self.issue_labels if lb not in names]
-                elif k == "add_labels":
-                    for lb in names:
-                        if lb not in self.issue_labels:
-                            self.issue_labels.append(lb)
-            return {"state": self.issue_state, "labels": list(self.issue_labels)}
+                if k == "description":
+                    self.issue_description = v
+            if self.issue_labels is not None:
+                if isinstance(self.label_update_error, Exception):
+                    raise self.label_update_error
+                self.label_updates.append(tuple(fields))
+                for item in fields:
+                    k, _, v = item.partition("=")
+                    names = [x for x in v.split(",") if x]
+                    if k == "remove_labels":
+                        self.issue_labels = [lb for lb in self.issue_labels if lb not in names]
+                    elif k == "add_labels":
+                        for lb in names:
+                            if lb not in self.issue_labels:
+                                self.issue_labels.append(lb)
+            return {
+                "state": self.issue_state,
+                "labels": list(self.issue_labels or ()),
+                "description": self.issue_description,
+            }
         return {"permissions": {"project_access": None, "group_access": {"access_level": self.level}}}
 
 
@@ -2132,6 +2146,107 @@ class StageLabelSyncTests(Case):
         # 若阶段退回开发中/阻塞且仍有待用户事项，照常切回「状态:等你处理」
         TR.state_set(self.repo, TASK, "当前阶段", "开发中（MR 流水线失败回改）")
         self.assertEqual(self.glab.issue_labels, ["子任务", "状态:等你处理"])
+
+    def test_state_set_resumed_stage_no_waiting_flicker_and_clear_todo_exits_waiting(self) -> None:
+        """回归 #21：收件箱已把标签恢复到「开发中」后，先改「当前阶段」不拿旧待办覆写回「等你处理」；清空待办必退出「等你处理」。"""
+        TR.index_add(self.repo, TASK, f"{ISSUE} 恢复执行防翻回", "in-progress", False, None)
+        self.glab.issue_labels = ["子任务", "状态:等你处理"]
+        TR.state_set(self.repo, TASK, "当前阶段", "交付中：阶段 1 完成，等用户确认 Runner")
+        TR.state_set(self.repo, TASK, "待用户事项", "请确认 Runner 与 Node 版本")
+        self.assertEqual(self.glab.issue_labels, ["子任务", "状态:等你处理"])
+
+        # 模拟用户回复后收件箱已将 GitLab 标签切回「状态:开发中」，但 STATE.md 的旧「待用户事项」尚未清空
+        self.glab.issue_labels = ["子任务", "状态:开发中"]
+        TR.state_set(
+            self.repo, TASK, "当前阶段",
+            "交付中：@pengjh 已拍板放宽 node 版本至 >=24.14.0 <25 并完成 Runner 绑定，正派 dev-fe 修改并准备重跑 stage",
+        )
+        self.assertEqual(self.glab.issue_labels, ["子任务", "状态:开发中"])
+
+        # 即便 GitLab 仍滞留「状态:等你处理」且阶段文案未命中具体关键词，子单清空「待用户事项」也必须切回「状态:开发中」
+        sp = TR.state_path(self.repo, TASK)
+        sp.write_text(sp.read_text(encoding="utf-8") + "\n## 任务上下文\n- 发布模式：`shared`\n", encoding="utf-8")
+        self.glab.issue_labels = ["子任务", "状态:等你处理"]
+        TR.state_set(self.repo, TASK, "当前阶段", "阶段 2 核验处理")
+        TR.state_set(self.repo, TASK, "待用户事项", "无（stage 第二轮演练推进中）")
+        self.assertEqual(self.glab.issue_labels, ["子任务", "状态:开发中"])
+
+    def test_step_done_marks_shared_subtask_ready_to_ship_without_touching_root_issue(self) -> None:
+        """shared 子单发 step-done 自动切「状态:待上线」（保「子任务」）；普通根单多步骤 step-done 保持原标签。"""
+        state_dir = Path(self.repo) / ".test-hwf-state-step-done"
+        parent_url = "https://git.example.com/group/proj/-/issues/15"
+        child_url = ISSUE  # https://git.example.com/group/proj/-/issues/47
+        parent_pf = TR.progress_path(self.repo, "group-proj-15")
+        parent_pf.parent.mkdir(parents=True, exist_ok=True)
+        parent_pf.write_text(json.dumps({
+            "issue": parent_url,
+            "release_mode": "shared",
+            "approved_by": f"{parent_url}#note_1",
+            "steps": [
+                {"id": 1, "title": "子1", "child": 47, "child_url": child_url, "state": "running"},
+                {"id": 2, "title": "子2", "child": 48, "state": "pending"},
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / "split-plans.json").write_text(json.dumps({
+            parent_url: {"release_mode": "shared", "progress_file": str(parent_pf)},
+        }, ensure_ascii=False), encoding="utf-8")
+
+        valid_table = (
+            "| 验收标准 | 结果 | 过程录屏与时间段 / 验证证据 |\n"
+            "| --- | --- | --- |\n"
+            "| 1. 核心单测与门禁通过 | 通过 | 免录屏（shared 子单由父单统一录屏）。单测全绿。 |"
+        )
+        TR.index_add(self.repo, TASK, f"{child_url} shared 子1", "in-progress", False, None)
+        TR.state_set(self.repo, TASK, "当前阶段", "开发中")
+        self.glab.issue_labels = ["子任务", "状态:开发中"]
+        with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir)}):
+            code, _ = self.note("step-done", f"步骤完成\n\n{valid_table}")
+        self.assertEqual(code, TR.EXIT_OK)
+        self.assertEqual(self.glab.issue_labels, ["子任务", "状态:待上线"])
+
+        # 非 shared 子单（无 split-plans 命中）的普通多步骤 step-done 不切「状态:待上线」
+        self.glab.issue_labels = ["需求", "状态:开发中"]
+        with patch.dict(os.environ, {"HWF_STATE_DIR": str(Path(self.repo) / ".empty-state-dir")}):
+            code2, _ = self.note("step-done", f"普通步骤 2 完成\n\n{valid_table}")
+        self.assertEqual(code2, TR.EXIT_OK)
+        self.assertEqual(self.glab.issue_labels, ["需求", "状态:开发中"])
+
+    def test_progress_syncs_live_split_summary_into_parent_now_line(self) -> None:
+        """拆单父单未齐活时，progress 描述顶部「现在」动态反映子单进度；全部完成后回归父单自身 STATE 阶段。"""
+        TR.index_add(self.repo, TASK, f"{ISSUE} 父单", "in-progress", False, None)
+        TR.state_set(self.repo, TASK, "当前阶段", "交付中：已创建 release-47 并登记 shared 拆单，等待子1 #19 推进")
+        TR.state_set(self.repo, TASK, "待用户事项", "无（后续阶段再配合验证）")
+        pf = TR.progress_path(self.repo, TASK)
+        pf.parent.mkdir(parents=True, exist_ok=True)
+        pf.write_text(json.dumps({
+            "issue": ISSUE,
+            "release_mode": "shared",
+            "approved_by": f"{ISSUE}#note_1",
+            "steps": [
+                {"id": 1, "title": "子1", "child": 19, "state": "done", "merged_to_release": True},
+                {"id": 2, "title": "子2", "child": 20, "state": "done", "merged_to_release": True},
+                {"id": 3, "title": "子3", "child": 21, "state": "running", "status": "进行中"},
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+
+        TR.progress(self.repo, TASK, ISSUE)
+        self.assertIn("- **现在**：交付中：等待子单（2/3 已完成，进行中：#21）", self.glab.issue_description)
+
+        # 全部子单完成后，顶部「现在」回归父单自身 STATE「当前阶段」
+        pf.write_text(json.dumps({
+            "issue": ISSUE,
+            "release_mode": "shared",
+            "approved_by": f"{ISSUE}#note_1",
+            "steps": [
+                {"id": 1, "title": "子1", "child": 19, "state": "done", "merged_to_release": True},
+                {"id": 2, "title": "子2", "child": 20, "state": "done", "merged_to_release": True},
+                {"id": 3, "title": "子3", "child": 21, "state": "done", "merged_to_release": True},
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+        TR.state_set(self.repo, TASK, "当前阶段", "测试中：父单统一合 develop 真机录屏")
+        TR.progress(self.repo, TASK, ISSUE)
+        self.assertIn("- **现在**：测试中：父单统一合 develop 真机录屏", self.glab.issue_description)
 
 
 if __name__ == "__main__":

@@ -410,6 +410,7 @@ _CHAT_ONLY_KWS = ("只读", "对话", "未开工", "待开始")
 _DELIVERY_MARKER_RE = re.compile(
     r"(?m)^##\s*交付模式|^\s*-\s*(?:\*\*)?(?:授权进入交付|开工授权|开工授权来源|开工指令|确认开工授权)(?:\*\*)?[：:]"
     r"|^\s*-\s*(?:\*\*)?(?:模式|交付路径|路径口径)(?:\*\*)?[：:]\s*(?:交付模式|常规|极简|debug)"
+    r"|^\s*-\s*(?:\*\*)?发布模式(?:\*\*)?[：:]\s*(?:`?(?:shared|independent)`?|一起上线|分开上线)"
 )
 _NON_STAGE_RE = re.compile(r"已收尾|已关闭|已取消|\bcancelled\b|\bclosed\b|对话模式|只读|未开工", re.I)
 _FUTURE_CUT_RE = re.compile(r"(?:准备|即将|随后|之后再|以便|完成后再|解完[^，。,；;]*后)")
@@ -417,14 +418,15 @@ _EXPLICIT_STAGE_RE = re.compile("|".join(re.escape(l) for l in STAGE_LABELS))
 _STAGE_RULES = tuple((re.compile(p, re.I), lbl) for p, lbl in (
     (r"待上线|等待上线|待合\s*main|等合\s*main|等待合并\s*main|已交卷|delivery-done", READY_TO_SHIP_LABEL),
     (r"等你处理|等待用户|待用户|等待确认|待确认|待拍板|阻塞", WAITING_LABEL),
-    (r"正在[^，。,；;]{0,40}(?:开发|修复|实现|解[^，。,；;]{0,12}冲突|cherry-pick|评审|回改)", DEV_STAGE_LABEL),
+    (r"正在[^，。,；;]{0,40}(?:开发|修复|实现|修改|重构|改造|调整|解[^，。,；;]{0,12}冲突|cherry-pick|评审|回改)", DEV_STAGE_LABEL),
     (r"测试中|冒烟中|验收中|真机|录屏|自动化验收|浏览器验收|部署中|等待部署|等部署|部署流水线|deploy_web|\bdeploy\b|已部署",
      TEST_STAGE_LABEL),
-    (r"开发中|开发|代码评审|评审中|dev-review|code-review|解[^，。,；;]{0,12}冲突|cherry-pick|回改|修复中|实现中|单测|semantic-lint|集成分支"
-     r"|拆单编排|子单编排|等待子单|等子单|子单[^，。,；;]{0,16}(?:进行中|推进中|执行中|拉起)|第\s*\d+\s*批[^，。,；;]{0,12}(?:进行中|推进中|执行中)",
+    (r"开发中|开发|代码评审|评审中|dev-review|code-review|\bdev(?:-fe|-be)?\b|解[^，。,；;]{0,12}冲突|cherry-pick|回改|修复中|实现中|修改中|单测|semantic-lint|集成分支"
+     r"|拆单编排|子单编排|等待?子(?:单|\s*\d+)|子单[^，。,；;]{0,16}(?:进行中|推进中|执行中|拉起)|第\s*\d+\s*批[^，。,；;]{0,12}(?:进行中|推进中|执行中)",
      DEV_STAGE_LABEL),
     (r"方案中|方案|验收卡|拆单|拆解|用例评审|摸底", PLANNING_STAGE_LABEL),
     (r"待开始|已排好|排队", TODO_STAGE_LABEL),
+    (r"交付中", DEV_STAGE_LABEL),
 ))
 
 

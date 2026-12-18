@@ -238,7 +238,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 - **替换账号、白名单或忽略机器人**：在 `~/.hwf/gitlab-inbox.local.json`（不入库）覆盖 `allowed_users` 等字段；若团队内有非原生 `bot` 标记的自动化服务账号，可配置 `"ignored_actors": ["service-bot"]`，自动跳过其发给机器人的待办以及对本人的纯 `@` 提及待命提醒（仍保留其指派给本人的正式登记单；GitLab 原生 `bot=true` 账号默认适用同样规则）。
 - **调整本机角色模型**：编辑 `~/.hwf/roles.local.yaml`（不入库），仅写要覆盖的角色，全部角色与后台服务免重启热生效。
 - **任务记录与证据目录**：统一保存在各业务仓的 `.hwf/tmp/<任务标识>/`（不提交；大包拆检放 `/tmp/hwf-inspect-<编号>/` 用完即删），`STATE.md` 写长后自动把历史阶段无损归档至 `STATE-history.md`。
-- **修改流程或文档**：按 [`AGENTS.md`](../AGENTS.md)「规则维护方式」保持单一出处、不写事故流水账，改动代码与协议时同步核对 `README.md` 与 `docs/`；常驻的 `gitlab-inbox.py` 与 `feishu-bridge.py` 检测到自身及依赖模块更新会在空闲轮次自动热重载。
+- **修改流程或文档**：按 [`AGENTS.md`](../AGENTS.md)「规则维护方式」保持单一出处、不写事故流水账，改动代码与协议时同步核对 `README.md` 与 `docs/`；常驻的 `gitlab-inbox.py` 与 `feishu-bridge.py` 检测到自身及依赖模块更新时，会先在独立子进程校验语法、导入与核心入口，确认完整且文件稳定后再于空闲轮次自动热重载（未通过则跳过本轮，避免半成品写盘导致停机）。
 
 ## 已知限制
 

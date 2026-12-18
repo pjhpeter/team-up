@@ -1914,6 +1914,90 @@ class HotReloadTest(unittest.TestCase):
             os.utime(s1, ns=(os_utime_ns + 2_000_000, os_utime_ns + 2_000_000))
             self.assertEqual(INBOX.reloadable_changes(base, paths), [s1])
 
+    def test_skips_reload_when_entry_symbol_or_import_broken_and_recovers(self) -> None:
+        import os
+        with tempfile.TemporaryDirectory(prefix="hwf-inbox-verify-") as tmp:
+            root = Path(tmp)
+            pkg = root / "hwf_core"
+            pkg.mkdir()
+            (pkg / "__init__.py").write_text("VAL = 1\n", encoding="utf-8")
+            sub = pkg / "sub.py"
+            sub.write_text("from . import VAL\nX = VAL\n", encoding="utf-8")
+            gi = root / "gitlab-inbox.py"
+            gi.write_text(
+                "from hwf_core.sub import X\n"
+                "class Inbox:\n"
+                "    def poll(self): return X\n"
+                "def main(): return 0\n",
+                encoding="utf-8",
+            )
+            paths = (gi, sub)
+            verify = ((gi, ("Inbox.poll", "main")),)
+            base = INBOX.snapshot_mtimes(paths)
+            logs: list[str] = []
+
+            # 1. 语法合法但缺少 Inbox.poll（复现编辑中途保存的半成品）→ 拦下并记录日志。
+            gi.write_text("class Inbox:\n    pass\ndef main(): return 0\n", encoding="utf-8")
+            t1 = base[gi] + 1_000_000
+            os.utime(gi, ns=(t1, t1))
+            with patch.object(INBOX, "log", side_effect=logs.append):
+                self.assertEqual(INBOX.reloadable_changes(base, paths, verify=verify), [])
+            self.assertTrue(any("Inbox" in msg and "poll" in msg for msg in logs), logs)
+
+            # 2. 依赖包内子模块改坏（语法合法但导入报 ImportError）→ 同样拦下。
+            gi.write_text(
+                "from hwf_core.sub import X\n"
+                "class Inbox:\n"
+                "    def poll(self): return X\n"
+                "def main(): return 0\n",
+                encoding="utf-8",
+            )
+            sub.write_text("from . import MISSING_SYM\nX = MISSING_SYM\n", encoding="utf-8")
+            t2 = t1 + 2_000_000
+            os.utime(gi, ns=(t2, t2))
+            os.utime(sub, ns=(t2, t2))
+            logs.clear()
+            with patch.object(INBOX, "log", side_effect=logs.append):
+                self.assertEqual(INBOX.reloadable_changes(base, paths, verify=verify), [])
+            self.assertTrue(any("ImportError" in msg for msg in logs), logs)
+
+            # 3. 恢复合法实现后（沿用原 base），自动放行热重载。
+            sub.write_text("from . import VAL\nX = VAL + 1\n", encoding="utf-8")
+            t3 = t2 + 2_000_000
+            os.utime(sub, ns=(t3, t3))
+            self.assertEqual(INBOX.reloadable_changes(base, paths, verify=verify), [gi, sub])
+
+    def test_skips_reload_when_file_changes_during_verification(self) -> None:
+        import os
+        with tempfile.TemporaryDirectory(prefix="hwf-inbox-race-") as tmp:
+            root = Path(tmp)
+            gi = root / "gitlab-inbox.py"
+            gi.write_text("class Inbox:\n    def poll(self): return 1\n", encoding="utf-8")
+            paths = (gi,)
+            base = INBOX.snapshot_mtimes(paths)
+            gi.write_text("class Inbox:\n    def poll(self): return 2\n", encoding="utf-8")
+            t1 = base[gi] + 1_000_000
+            os.utime(gi, ns=(t1, t1))
+
+            from hwf_core import io as core_io
+            orig_verify = core_io.verify_reload_targets
+
+            def mutate_during_probe(*args, **kwargs):
+                res = orig_verify(*args, **kwargs)
+                gi.write_text("class Inbox:\n    def poll(self): return 3\n", encoding="utf-8")
+                os.utime(gi, ns=(t1 + 2_000_000, t1 + 2_000_000))
+                return res
+
+            logs: list[str] = []
+            with patch.object(core_io, "verify_reload_targets", side_effect=mutate_during_probe), \
+                 patch.object(INBOX, "log", side_effect=logs.append):
+                self.assertEqual(INBOX.reloadable_changes(base, paths, verify=((gi, ("Inbox.poll",)),)), [])
+            self.assertTrue(any("changed during verification" in msg for msg in logs), logs)
+
+    def test_real_reload_targets_pass_verification(self) -> None:
+        from hwf_core.io import verify_reload_targets
+        self.assertIsNone(verify_reload_targets(INBOX.reload_targets()))
+
 
 class ClosedChatOriginAndBackoffTest(unittest.TestCase):
     def setUp(self) -> None:

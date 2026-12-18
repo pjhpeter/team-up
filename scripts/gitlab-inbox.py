@@ -17,6 +17,7 @@ import jev_client as JC, jev_gates as JG, poll_backoff as PB, role_config as RC
 from hwf_core.io import (
     BoundedListIndex, JSON_CACHE, append_event_log as _core_log, atomic_write_json,
     file_lock, iso_utc, load_script, locked_json, parse_iso_ts, read_json, read_json_dict, read_jsonl,
+    reloadable_changes as _core_reloadable_changes, snapshot_mtimes,
 )
 from hwf_core.state_docs import (
     ISSUE_URL_RE, IndexRow, ROLE_LEDGER_INDEX, is_cancelled_status, is_no_user_todo, is_terminal_status,
@@ -2578,7 +2579,6 @@ def find_scheduler_module():
 parse_time = lambda text: float(parse_iso_ts(text) or 0.0)
 load_json = lambda path, default: read_json(path, default=default, strict=True)
 save_state = lambda state: atomic_write_json(STATE_PATH, state, compact=True)
-snapshot_mtimes = lambda paths: {p: p.stat().st_mtime_ns for p in paths if p.exists()}
 
 
 def load_config(shared_path=CONFIG_PATH, local_path=LOCAL_CONFIG_PATH):
@@ -2607,17 +2607,19 @@ def watched_scripts(base_dir=None) -> tuple[Path, ...]:
         "poll_backoff.py", "role_config.py")) + core
 
 
-def reloadable_changes(baseline, paths) -> list[Path]:
-    cur = snapshot_mtimes(paths)
-    if not (chg := [p for p in paths if baseline.get(p) != cur.get(p)]):
-        return []
-    for p in (x for x in paths if x.exists()):
-        try:
-            compile(p.read_bytes(), str(p), "exec")
-        except (OSError, SyntaxError) as err:
-            log(f"skip reload {p.name}: {err}")
-            return []
-    return chg
+def reload_targets(base_dir=None) -> tuple[tuple[Path, tuple[str, ...]], ...]:
+    root = base_dir or Path(__file__).resolve().parent
+    return (
+        (root / "gitlab-inbox.py", ("Inbox.poll", "main", "load_config", "watched_scripts")),
+        (root / "find-scheduler.py", ("owner_of",)),
+        (root / "proactive.py", ("Scout.tick_in_background",)),
+        (root / "retrospect.py", ("Retrospect.tick_in_background",)),
+        (root / "start-scheduler.py", ("main",)),
+    )
+
+
+def reloadable_changes(baseline, paths, *, verify=()) -> list[Path]:
+    return _core_reloadable_changes(baseline, paths, verify=verify, logger=log)
 
 
 def main(argv=None) -> int:
@@ -2658,7 +2660,7 @@ def main(argv=None) -> int:
                 if args.once:
                     return 0
                 if not any((t := getattr(pl, "_thread", None)) is not None and t.is_alive() for pl in pls) and (
-                    chg := reloadable_changes(base, watched)
+                    chg := reloadable_changes(base, watched, verify=reload_targets())
                 ):
                     log(f"reloading: {', '.join(x.name for x in chg)}")
                     os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])

@@ -981,6 +981,36 @@ class BridgeTest(unittest.TestCase):
             os.utime(sec_py, ns=(t1 + 2_000_000, t1 + 2_000_000))
             self.assertEqual(FB.reloadable_changes(base, paths), [sec_py])
 
+    def test_hot_reload_rejects_missing_entry_or_import_error_and_verifies_real_targets(self):
+        import os
+        from unittest.mock import patch
+        from hwf_core.io import verify_reload_targets
+        with tempfile.TemporaryDirectory(prefix="hwf-fb-verify-") as tmp:
+            root = Path(tmp)
+            fb_py = root / "feishu-bridge.py"
+            sec_py = root / "secretary.py"
+            fb_py.write_text("class Bridge:\n    def poll_gitlab(self): pass\n", encoding="utf-8")
+            sec_py.write_text("class Secretary:\n    def poll(self): pass\n", encoding="utf-8")
+            paths = (fb_py, sec_py)
+            verify = ((fb_py, ("Bridge.poll_gitlab",)), (sec_py, ("Secretary.poll",)))
+            base = FB.snapshot_mtimes(paths)
+            logs: list[str] = []
+
+            # secretary.py 语法合法但缺 Secretary.poll → 拦下不重载。
+            sec_py.write_text("class Secretary:\n    pass\n", encoding="utf-8")
+            t1 = base[sec_py] + 1_000_000
+            os.utime(sec_py, ns=(t1, t1))
+            with patch.object(FB, "log", side_effect=logs.append):
+                self.assertEqual(FB.reloadable_changes(base, paths, verify=verify), [])
+            self.assertTrue(any("Secretary" in m and "poll" in m for m in logs), logs)
+
+            # 修好后自动放行重载。
+            sec_py.write_text("class Secretary:\n    def poll(self): return 1\n", encoding="utf-8")
+            os.utime(sec_py, ns=(t1 + 2_000_000, t1 + 2_000_000))
+            self.assertEqual(FB.reloadable_changes(base, paths, verify=verify), [sec_py])
+
+        self.assertIsNone(verify_reload_targets(FB.reload_targets()))
+
     def test_closed_issue_prunes_thread_cursor_and_stale_open_thread_archives_and_resumes(self):
         clock = [1_000_000.0]
         self.b.now = lambda: clock[0]

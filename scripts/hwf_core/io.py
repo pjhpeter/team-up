@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 from types import ModuleType
-from typing import Any, Callable, Iterator, Optional, Sequence
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 import zlib
 
 from . import SCRIPTS_DIR
@@ -437,3 +437,121 @@ class ScriptReloader:
 
     def changed(self) -> list[Path]:
         return [p for p, prev in self._snap.items() if file_stat_key(p) != prev]
+
+
+_RELOAD_PROBE_CODE = """
+import importlib, importlib.util, json, sys
+from pathlib import Path
+
+targets = json.loads(sys.argv[1])
+seen_dirs = set()
+specs = []
+for raw_path, attrs in targets:
+    p = Path(raw_path).resolve()
+    if not p.is_file():
+        print(f"{p.name}: file missing", file=sys.stderr)
+        sys.exit(2)
+    pkg_parts = []
+    cur = p.parent
+    while (cur / "__init__.py").is_file():
+        pkg_parts.append(cur.name)
+        cur = cur.parent
+    if pkg_parts:
+        pkg_parts.reverse()
+        mod_name = ".".join(pkg_parts if p.name == "__init__.py" else [*pkg_parts, p.stem])
+        root_dir = str(cur)
+        specs.append((p, mod_name, attrs, True))
+    else:
+        root_dir = str(p.parent)
+        specs.append((p, None, attrs, False))
+    if root_dir not in seen_dirs:
+        seen_dirs.add(root_dir)
+        sys.path.insert(0, root_dir)
+
+for idx, (p, mod_name, attrs, is_pkg) in enumerate(specs):
+    try:
+        if is_pkg:
+            mod = importlib.import_module(mod_name)
+        else:
+            name = f"_hwf_reload_probe_{idx}_{p.stem.replace('-', '_')}"
+            spec = importlib.util.spec_from_file_location(name, str(p))
+            if spec is None or spec.loader is None:
+                raise ImportError("failed to create module spec")
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mod
+            spec.loader.exec_module(mod)
+        for attr in attrs:
+            obj = mod
+            for part in attr.split("."):
+                obj = getattr(obj, part)
+            if not callable(obj):
+                raise TypeError(f"{attr} is not callable")
+    except BaseException as exc:
+        print(f"{p.name}: {type(exc).__name__}: {exc}", file=sys.stderr)
+        sys.exit(1)
+""".strip()
+
+
+def snapshot_mtimes(paths: Sequence[Path]) -> dict[Path, int]:
+    return {p: p.stat().st_mtime_ns for p in paths if p.exists()}
+
+
+def verify_reload_targets(
+    targets: Sequence[tuple[Path, Sequence[str]]],
+    *,
+    python: Optional[str] = None,
+    timeout: float = 15.0,
+) -> Optional[str]:
+    """在独立子进程导入目标脚本并校验关键可调用入口，返回 None 表示通过，否则返回失败摘要。"""
+    if not targets:
+        return None
+    payload = [[str(Path(p)), list(attrs)] for p, attrs in targets]
+    try:
+        res = subprocess.run(
+            [python or sys.executable, "-c", _RELOAD_PROBE_CODE, json.dumps(payload, ensure_ascii=False)],
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as err:
+        return f"probe failed: {err}"
+    if res.returncode == 0:
+        return None
+    lines = (res.stderr or res.stdout or f"exit {res.returncode}").strip().splitlines()
+    return lines[-1] if lines else f"probe exit {res.returncode}"
+
+
+def reloadable_changes(
+    baseline: Mapping[Path, int],
+    paths: Sequence[Path],
+    *,
+    verify: Sequence[tuple[Path, Sequence[str]]] = (),
+    logger: Optional[Callable[[str], Any]] = None,
+    python: Optional[str] = None,
+    timeout: float = 15.0,
+) -> list[Path]:
+    """检测脚本变更，并在允许热重载前完成编译检查、可选子进程导入与入口校验及文件稳定性复核。"""
+    cur = snapshot_mtimes(paths)
+    if not (chg := [p for p in paths if baseline.get(p) != cur.get(p)]):
+        return []
+    for p in paths:
+        if p.exists():
+            try:
+                compile(p.read_bytes(), str(p), "exec")
+            except (OSError, SyntaxError) as err:
+                logger and logger(f"skip reload {p.name}: {err}")
+                return []
+    if verify:
+        # 校验固定入口及关键符号的同时，也把本轮变动的其他 .py（含懒加载模块和 hwf_core 子模块）一并导入验证。
+        planned: list[tuple[Path, tuple[str, ...]]] = [(Path(p), tuple(attrs)) for p, attrs in verify]
+        seen = {Path(p).resolve() for p, _ in planned if Path(p).exists()}
+        for p in chg:
+            if p.exists() and p.suffix == ".py" and p.resolve() not in seen:
+                planned.append((p, ()))
+                seen.add(p.resolve())
+        if err := verify_reload_targets(planned, python=python, timeout=timeout):
+            logger and logger(f"skip reload {err}")
+            return []
+        # 防止预检期间文件继续被编辑导致 os.execv 撞上新的中间态。
+        if snapshot_mtimes(paths) != cur:
+            logger and logger("skip reload: files changed during verification")
+            return []
+    return chg

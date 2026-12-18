@@ -15,6 +15,7 @@ import gitlab_projects as GP, poll_backoff as PB
 from hwf_core.io import (
     BoundedListIndex, append_event_log as _hwf_log, atomic_write_text,
     iso_local, load_script, parse_iso_ts, read_keychain,
+    reloadable_changes as _core_reloadable_changes, snapshot_mtimes,
 )
 
 HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
@@ -1418,26 +1419,27 @@ def watched_scripts(bd=None):
         "feishu-bridge.py active_locks.py gitlab_projects.py secretary.py secretary_agent.py task_intent.py "
         "jev_client.py jev_gates.py poll_backoff.py role_config.py"
     ).split()) + core
-snapshot_mtimes = lambda ps: {p: p.stat().st_mtime_ns for p in ps if p.exists()}
-
-
 def _term_kids(*_):
     [p.terminate() for p in CHILDREN if p.poll() is None]
     for p in CHILDREN:
         _try(lambda p=p: p.wait(timeout=10)) is None and p.poll() is None and p.kill()
 
 
-def reloadable_changes(base, paths):
-    cur = snapshot_mtimes(paths)
-    if not (ch := [p for p in paths if base.get(p) != cur.get(p)]):
-        return []
-    for p in paths:
-        if p.exists():
-            try:
-                compile(p.read_bytes(), str(p), "exec")
-            except (OSError, SyntaxError) as err:
-                return log(f"skip hot-reload {p.name}: {err}") or []
-    return ch
+def reload_targets(bd=None) -> tuple[tuple[Path, tuple[str, ...]], ...]:
+    root = bd or Path(__file__).resolve().parent
+    return (
+        (root / "feishu-bridge.py", (
+            "Bridge.handle", "Bridge.poll_gitlab", "Bridge.gitlab_poll_snapshot",
+            "Bridge.poll_history", "Bridge.poll_recalls", "main", "watched_scripts",
+        )),
+        (root / "secretary.py", ("Secretary.poll", "Secretary.patrol", "Secretary.watched")),
+        (root / "secretary_agent.py", ("SecretaryAgent.run",)),
+        (root / "task_intent.py", ("validate_intent",)),
+    )
+
+
+def reloadable_changes(base, paths, *, verify=()):
+    return _core_reloadable_changes(base, paths, verify=verify, logger=log)
 
 
 def read_event_status(lines, hreq):
@@ -1534,7 +1536,7 @@ def main(argv=None):
             (rc := ptr.record_success()) and log(rc)
             npoll = time.time() + poll
         save_json(STATE_PATH, st)
-        if evs.empty() and (ch := reloadable_changes(base, ws)):
+        if evs.empty() and (ch := reloadable_changes(base, ws, verify=reload_targets())):
             log(f"reloading: {', '.join(p.name for p in ch)}")
             _term_kids()
             lk is not None and lk.close()

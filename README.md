@@ -130,4 +130,4 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
    python3 ~/.hwf/verification/run_all.py
    ```
 
-协议、`skills/`、`roles.yaml` 与 `jev-gates.json` 修改后立即热读生效（收件箱也会自动提醒在途调度者查阅协议差异）；新增 skill 需重跑一次 `sh ~/.hwf/install.sh`；常驻的 `gitlab-inbox.py` 与 `feishu-bridge.py` 会在空闲时自动热重载代码变更（改本机 JSON 配置仍需在原标签页 `Ctrl+C` 重启）。
+协议、`skills/`、`roles.yaml` 与 `jev-gates.json` 修改后立即热读生效（收件箱也会自动提醒在途调度者查阅协议差异）；新增 skill 需重跑一次 `sh ~/.hwf/install.sh`；常驻的 `gitlab-inbox.py` 与 `feishu-bridge.py` 会在空闲时先经独立子进程校验语法、模块导入与核心入口再自动热重载代码变更，校验未通过时跳过本轮保留当前进程（改本机 JSON 配置仍需在原标签页 `Ctrl+C` 重启）。

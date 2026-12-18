@@ -211,7 +211,7 @@ class Bridge:
         pc = GP.ProjectActivityCache()
         pc.mark(config["default_project"], True)
         self.__dict__.update(
-            cfg=config, state=state, run=run, now=now, sleep=time.sleep, upload=upload or self.http_upload,
+            cfg=config, state=state, run=run, now=now, sleep=time.sleep, log=log, upload=upload or self.http_upload,
             persist=persist or (lambda: None), media_dir=media_dir, relay_summary=None, _secretary=None, _agent=None,
             _bot_app_id=None, delivered=None, _current_mid="", host=config["gitlab_host"], project=config["default_project"],
             label=config.get("label", "herdr-auto"), users=dict(config["users"]), user_token=user_token,
@@ -869,7 +869,7 @@ class Bridge:
             ls.append(f"[{ref}]({u}){' ' + ts if ts else ''}：{nt}")
             aff.append(u)
             self.remember_target(msg, {"project": p, "iid": i, "title": ts})
-        ap and ls.append("后续半小时巡检与空转告警不再提醒这些任务；发「/恢复巡检」或直接给任务发消息即可恢复。")
+        ap and ls.append("后续半小时巡检与空转告警不再提醒这些任务（交卷、待办、风险与回复仍会照常转发）；发「/恢复巡检」或直接给任务发消息即可恢复。")
         self.persist()
         if send_reply:
             rep_txt = "\n".join(ls) or "巡检状态未变更。"
@@ -1226,7 +1226,7 @@ class Bridge:
         for u, it in (s.state["issues"] | watched).items():
             kn, rf = s.state["issues"].get(u) or {}, (it["project"], it["iid"])
             tgts.append((rf, kn.get("last_note")))
-            if not it.get("standby") and not s.is_patrol_paused(u) and (st := s.standby_note_since(kn)) is not None:
+            if not it.get("standby") and (st := s.standby_note_since(kn)) is not None:
                 fls[rf] = min(st, fls.get(rf, st))
         snap = GP.IssuePoll(lambda p: self.api(p, polling=True), tgts, time_floors=fls)
         [log(f"GitLab issue batch failed for {p}: {err}") for p, err in snap.project_errors.items()]
@@ -1245,7 +1245,7 @@ class Bridge:
                 continue
             u, priv = GP.canon_issue_url(self.issue_url(*rf)), t["chat_id"] == s.chat and t["chat_id"] not in st["group_chats"]
             stp, ns = GP.issue_stamp(iss), []
-            if not priv or (not s.is_patrol_paused(u) and not wi.get(u, {}).get("standby")):
+            if not priv or not wi.get(u, {}).get("standby"):
                 if t.get("note_stamp") != stp:
                     try:
                         ns = [n for n in snap.notes_for(rf) if n["id"] > t.get("last_note", 0)]

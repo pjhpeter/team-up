@@ -71,6 +71,7 @@ class SecretaryAgentTest(unittest.TestCase):
                "users": {ME: "pengjh"}, "bot_open_id": TFB.BOT}
         self.b = FB.Bridge(cfg, self.state, run=self.w, user_token="tok", now=lambda: self.now,
                            upload=lambda p, f: "", media_dir=self.home / "media")
+        self.b.sleep = lambda _: None
         self.b._secretary = SEC.Secretary(self.b, home=self.home)
         self.b.handle(msg("om_init", "帮助"))
         self.sec = self.b.secretary
@@ -299,6 +300,25 @@ class SecretaryAgentTest(unittest.TestCase):
         self.b.handle(msg("om_grp_q", "静音到明早9点", chat="oc_group", chat_type="group", mentions=[{"id": TFB.BOT}]))
         self.assertIsNone(self.sec.active_quiet_mode(self.now))
         self.assertIn("私聊", self.w.replies[-1]["text"])
+
+    def test_malformed_json_response_retries_once_and_logs(self) -> None:
+        """模型返回非 JSON 格式时，秘书先记日志并自动重试 1 次，不直接甩「请回复重试」。"""
+        logs: list[str] = []
+        self.b.log = logs.append
+        calls = 0
+
+        def flaky_turn(*_a, **_k):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return "not valid json"
+            return json.dumps({"reply": "已查到，两个子单都做好了。"}, ensure_ascii=False)
+
+        self.sec.run_agent_turn = flaky_turn
+        self.b.handle(msg("om_badjson", "现在什么情况"))
+        self.assertEqual(calls, 2)
+        self.assertIn("两个子单都做好了", self.w.replies[-1]["text"])
+        self.assertTrue(any("invalid response" in l for l in logs), logs)
 
 
 if __name__ == "__main__":

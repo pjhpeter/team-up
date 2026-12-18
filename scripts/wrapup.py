@@ -131,7 +131,7 @@ def latest_note_watermark(issue, *, exclude_note_ids=(), extra_cmds=(), max_page
     if not (me := _s(glab_api(issue.host, "GET", "user") or {}, "username")):
         return None
     excl, cmds = {int(n) for n in exclude_note_ids}, (_C["cmds"] | frozenset(extra_cmds) if extra_cmds else _C["cmds"])
-    base, seen, lu, aid, ufid = _ep(issue, "/notes"), set(), None, 0, 0
+    base, seen, lu, aid, ufid, ufat = _ep(issue, "/notes"), set(), None, 0, 0, ""
     for pg in range(1, max_pages + 1):
         q = f"{base}?sort=desc&per_page=100" + (f"&page={pg}" if pg > 1 else "")
         if not isinstance(notes := glab_api(issue.host, "GET", q), list) or not notes:
@@ -145,7 +145,9 @@ def latest_note_watermark(issue, *, exclude_note_ids=(), extra_cmds=(), max_page
                 continue
             bd = _s(it, "body")
             if au == me:
-                aid, ufid = max(aid, nid if _is_sub(bd) else 0), max(ufid, nid if _is_sub(bd, False) else 0)
+                aid = max(aid, nid if _is_sub(bd) else 0)
+                if _is_sub(bd, False) and nid > ufid:
+                    ufid, ufat = nid, _s(it, "created_at")
             elif nid not in excl:
                 if _GP.is_addressed_to_others(bd, me):
                     continue
@@ -156,7 +158,12 @@ def latest_note_watermark(issue, *, exclude_note_ids=(), extra_cmds=(), max_page
                     lu = it
         if lu is not None or ufid > 0 or len(notes) < 100 or len(seen) == prev:
             break
-    return {"latest_user": lu, "latest_agent_id": aid, "latest_user_facing_agent_id": ufid}
+    return {
+        "latest_user": lu,
+        "latest_agent_id": aid,
+        "latest_user_facing_agent_id": ufid,
+        "latest_user_facing_agent_at": ufat,
+    }
 
 
 unanswered_user_note = lambda issue, *, exclude_note_ids=(): (
@@ -175,11 +182,38 @@ def check_close_request(issue, link: str) -> str:
     return au
 
 
-def _parse_child_iids(raw_values, flag_name: str) -> set[str]:
+def _child_key(project: str, iid: str | int, parent_project: str) -> str:
+    p, pp, n = str(project or "").strip().strip("/"), str(parent_project or "").strip().strip("/"), str(int(iid))
+    return n if (not p or p.lower() == pp.lower()) else f"{p}#{n}"
+
+
+def _child_key_sort(key: str) -> tuple[int, str, int]:
+    if "#" in key:
+        p, n = key.rsplit("#", 1)
+        return (1, p.lower(), int(n) if n.isdigit() else 0)
+    return (0, "", int(key) if key.isdigit() else 0)
+
+
+def _child_label(key_or_item) -> str:
+    k = key_or_item["key"] if isinstance(key_or_item, dict) and key_or_item.get("key") else (
+        key_or_item["iid"] if isinstance(key_or_item, dict) else str(key_or_item))
+    return f"#{k}" if "#" not in k else k
+
+
+def _parse_child_iids(raw_values, flag_name: str, *, default_project: str = "", host: str = "") -> set[str]:
     out: set[str] = set()
     for raw in raw_values or ():
         for tok in re.split(r"[\s,，]+", str(raw or "").strip()):
             if not tok:
+                continue
+            if um := ISSUE_URL_RE.fullmatch(tok):
+                if host:
+                    _req(um["host"].lower() == host.lower(), f"{flag_name} 域名不匹配：{tok}")
+                out.add(_child_key(um["project"], um["iid"], default_project))
+                continue
+            if pm := re.fullmatch(r"([A-Za-z0-9_.\-/]+)#(\d+)", tok):
+                _req(int(pm[2]) > 0, f"{flag_name} 编号格式错：{tok}")
+                out.add(_child_key(pm[1], pm[2], default_project))
                 continue
             iid = tok.lstrip("#")
             _req(iid.isdigit() and int(iid) > 0, f"{flag_name} 编号格式错：{tok}")
@@ -188,7 +222,7 @@ def _parse_child_iids(raw_values, flag_name: str) -> set[str]:
 
 
 def _child_belongs_to_parent(item: dict, parent) -> bool:
-    """判断 /links 返回的同仓子任务是否明确归属当前父单，避免误拦仅作前置依赖的其他父单子任务。"""
+    """判断 /links 返回的子任务（同仓或跨仓）是否明确归属当前父单，避免误拦仅作前置依赖的其他父单子任务。"""
     key = (parent.host.lower(), parent.project.lower(), str(parent.iid))
     declared: set[tuple[str, str, str]] = set()
     for m in _RX["pline"].finditer(_s(item, "description")):
@@ -208,8 +242,8 @@ def _child_belongs_to_parent(item: dict, parent) -> bool:
     return any((parent.host.lower(), rm[1].lower(), rm[2]) == key for rm in _RX["trel"].finditer(title))
 
 
-def fetch_parent_child_issues(issue) -> list[dict]:
-    """查询同仓显式归属本父单的关联子任务（若本单本身是子任务则跳过）。"""
+def fetch_parent_child_issues(issue, *, repo: str = "", task: str = "") -> list[dict]:
+    """查询显式归属本父单的关联子任务（覆盖同仓与跨仓，先读 /links 再用 progress.json 兜底；子任务自身跳过）。"""
     cur = glab_api(issue.host, "GET", _ep(issue))
     _req(isinstance(cur, dict), f"读取 issue 详情失败：{issue.url}")
     cur_lbs = {str(lb).strip() for lb in (cur.get("labels") or ()) if str(lb).strip()}
@@ -227,52 +261,101 @@ def fetch_parent_child_issues(issue) -> list[dict]:
             continue
         if wu := _s(li, "web_url"):
             m = ISSUE_URL_RE.match(wu)
-            if not m or m["host"].lower() != issue.host.lower() or m["project"].lower() != issue.project.lower():
+            if not m or m["host"].lower() != issue.host.lower():
                 continue
-            ciid = m["iid"]
+            cproj, ciid = m["project"].strip("/"), str(int(m["iid"]))
         else:
             if cur_pid is not None and li.get("project_id") is not None and li.get("project_id") != cur_pid:
                 continue
             raw_i = li.get("iid")
             if not (isinstance(raw_i, int) or (isinstance(raw_i, str) and raw_i.isdigit())):
                 continue
-            ciid = str(int(raw_i))
-        if ciid == str(issue.iid) or not _child_belongs_to_parent(li, issue):
+            cproj, ciid = issue.project, str(int(raw_i))
+        same = cproj.lower() == issue.project.lower()
+        if (same and ciid == str(issue.iid)) or not _child_belongs_to_parent(li, issue):
             continue
-        children[ciid] = {"iid": ciid, "state": _s(li, "state").lower() or "opened", "title": _s(li, "title")}
-    return sorted(children.values(), key=lambda c: int(c["iid"]))
+        ckey = _child_key(cproj, ciid, issue.project)
+        children[ckey] = {
+            "key": ckey, "iid": ciid, "project": cproj, "same_project": same,
+            "state": _s(li, "state").lower() or "opened", "title": _s(li, "title"),
+        }
+    # 兜底补充 progress.json 登记但尚未建立 /links 的同仓或跨仓子单，避免 /links 缺失时漏关子单。
+    if repo and task:
+        plan = read_json_dict(Path(repo) / ".hwf/tmp" / task / "progress.json", strict=False)
+        for sp in plan.get("steps") or ():
+            if not isinstance(sp, dict):
+                continue
+            cproj, ciid = "", ""
+            if scu := _s(sp, "child_url"):
+                if um := ISSUE_URL_RE.match(scu):
+                    if um["host"].lower() != issue.host.lower():
+                        continue
+                    cproj, ciid = um["project"].strip("/"), str(int(um["iid"]))
+            if not ciid:
+                ch = sp.get("child")
+                if not (isinstance(ch, int) or (isinstance(ch, str) and ch.isdigit())):
+                    continue
+                ciid = str(int(ch))
+                cproj = _s(sp, "project").strip("/") or issue.project
+            same = cproj.lower() == issue.project.lower()
+            if same and ciid == str(issue.iid):
+                continue
+            ckey = _child_key(cproj, ciid, issue.project)
+            if ckey in children:
+                continue
+            try:
+                det = glab_api(issue.host, "GET", f"projects/{_q(cproj)}/issues/{ciid}")
+            except WrapupError as err:
+                if _GP.is_gitlab_not_found_error(err):
+                    continue
+                raise
+            if isinstance(det, dict):
+                children[ckey] = {
+                    "key": ckey, "iid": ciid, "project": cproj, "same_project": same,
+                    "state": _s(det, "state").lower() or "opened", "title": _s(det, "title") or _s(sp, "title"),
+                }
+    return [children[k] for k in sorted(children, key=_child_key_sort)]
 
 
-def _shared_done_child_iids(repo: str, task: str, issue) -> set[str]:
+def _done_child_keys(repo: str, task: str, issue) -> set[str]:
+    """返回 progress.json 中已完成（shared 已合 release / independent 已合 main）的子单键，关闭父单时默认随关。"""
     plan = read_json_dict(Path(repo) / ".hwf/tmp" / task / "progress.json", strict=False)
-    if _s(plan, "release_mode").lower() != "shared":
+    if _s(plan, "release_mode").lower() not in ("shared", "independent"):
         return set()
     out: set[str] = set()
     for sp in plan.get("steps") or ():
         if not isinstance(sp, dict) or _s(sp, "state").lower() != "done":
             continue
-        sp_proj = _s(sp, "project").strip()
-        if sp_proj and sp_proj.lower() != issue.project.lower():
-            continue
-        ch = sp.get("child")
-        if isinstance(ch, int) or (isinstance(ch, str) and ch.isdigit()):
-            out.add(str(int(ch)))
+        cproj, ciid = "", ""
+        if scu := _s(sp, "child_url"):
+            if um := ISSUE_URL_RE.match(scu):
+                cproj, ciid = um["project"].strip("/"), str(int(um["iid"]))
+        if not ciid:
+            ch = sp.get("child")
+            if isinstance(ch, int) or (isinstance(ch, str) and ch.isdigit()):
+                ciid = str(int(ch))
+                cproj = _s(sp, "project").strip("/") or issue.project
+        if ciid:
+            out.add(_child_key(cproj, ciid, issue.project))
     return out
+
+
+_shared_done_child_iids = _done_child_keys
 
 
 def plan_child_disposition(
     children: list[dict], close_ids: set[str], keep_ids: set[str], auto_close_ids: set[str] = frozenset(),
 ) -> tuple[list[dict], list[dict]]:
-    if both := sorted(close_ids & keep_ids, key=int):
-        raise WrapupError(f"子单不能同时指定关闭和保留：{'、'.join(f'#{i}' for i in both)}")
-    by_id = {c["iid"]: c for c in children}
-    if unknown := sorted((close_ids | keep_ids) - set(by_id), key=int):
-        raise WrapupError(f"以下编号不是当前父单的同仓关联子单，拒绝处置：{'、'.join(f'#{i}' for i in unknown)}")
-    open_ids = {c["iid"] for c in children if c.get("state") == "opened"}
+    if both := sorted(close_ids & keep_ids, key=_child_key_sort):
+        raise WrapupError(f"子单不能同时指定关闭和保留：{'、'.join(_child_label(i) for i in both)}")
+    by_id = {c.get("key") or c["iid"]: c for c in children}
+    if unknown := sorted((close_ids | keep_ids) - set(by_id), key=_child_key_sort):
+        raise WrapupError(f"以下编号不是当前父单的关联子单，拒绝处置：{'、'.join(_child_label(i) for i in unknown)}")
+    open_ids = {k for k, c in by_id.items() if c.get("state") == "opened"}
     to_keep = open_ids & keep_ids
     to_close = (open_ids & close_ids) | ((open_ids & auto_close_ids) - keep_ids)
-    if unresolved := sorted(open_ids - to_close - to_keep, key=int):
-        lines = [f"  - #{i} {by_id[i].get('title') or ''}".rstrip() for i in unresolved]
+    if unresolved := sorted(open_ids - to_close - to_keep, key=_child_key_sort):
+        lines = [f"  - {_child_label(i)} {by_id[i].get('title') or ''}".rstrip() for i in unresolved]
         sample_c = " ".join(f"--close-child {i}" for i in unresolved)
         sample_k = " ".join(f"--keep-child {i}" for i in unresolved)
         raise WrapupError(
@@ -280,7 +363,8 @@ def plan_child_disposition(
             + "\n".join(lines)
             + f"\n请按各子单实际去向补充参数后重跑：已随父单完成/取消用 {sample_c}；需暂缓保留用 {sample_k}"
         )
-    return ([by_id[i] for i in sorted(to_close, key=int)], [by_id[i] for i in sorted(to_keep, key=int)])
+    return ([by_id[i] for i in sorted(to_close, key=_child_key_sort)],
+            [by_id[i] for i in sorted(to_keep, key=_child_key_sort)])
 
 
 def _close_single_issue(host: str, project: str, iid: str) -> None:
@@ -554,8 +638,8 @@ def wrapup(o) -> int:
     rows = [r for r in _FS.read_index(repo) if r.task == o.task]
     _req(rows and rows[-1].scheduler == sched, f"{o.task} 不存在或非本人任务（只能收尾自己的任务）")
     tag, probs = ("【预演】" if o.dry_run else ""), []
-    req_close_kids = _parse_child_iids(getattr(o, "close_child", ()), "--close-child")
-    req_keep_kids = _parse_child_iids(getattr(o, "keep_child", ()), "--keep-child")
+    req_close_kids = _parse_child_iids(getattr(o, "close_child", ()), "--close-child", default_project=iss.project, host=iss.host)
+    req_keep_kids = _parse_child_iids(getattr(o, "keep_child", ()), "--keep-child", default_project=iss.project, host=iss.host)
     _req(o.close_request or not (req_close_kids or req_keep_kids), "--close-child / --keep-child 仅支持与 --close-request 一同使用")
     req_u = check_close_request(iss, o.close_request) if o.close_request else ""
     silent = bool(getattr(o, "no_issue_note", False) and o.status.strip().lower().startswith("cancelled"))
@@ -565,7 +649,8 @@ def wrapup(o) -> int:
         raise WrapupError(f"未回复用户留言：{iss.url}#note_{ua['id']}（@{_s(ua.get('author') or {}, 'username', 'user')}）")
     close_kids, keep_kids = (
         plan_child_disposition(
-            fetch_parent_child_issues(iss), req_close_kids, req_keep_kids, _shared_done_child_iids(repo, o.task, iss),
+            fetch_parent_child_issues(iss, repo=repo, task=o.task), req_close_kids, req_keep_kids,
+            _done_child_keys(repo, o.task, iss),
         ) if req_u else ([], [])
     )
     wts = task_worktrees(o.task, repo, iss.iid)
@@ -611,8 +696,8 @@ def wrapup(o) -> int:
            if mem.closed else "无运行中成员") + km + (f"；**残留**：{'；'.join(mem.problems)}" if mem.problems else "")
     iln = (f"- issue：{'收尾未完成，先不关闭' if probs else f'按 @{req_u} 的要求关闭'}（{o.close_request.strip()}）"
            if req_u else "")
-    ck_ids = "、".join(f"#{c['iid']}" for c in close_kids)
-    kk_ids = "、".join(f"#{c['iid']}" for c in keep_kids)
+    ck_ids = "、".join(_child_label(c) for c in close_kids)
+    kk_ids = "、".join(_child_label(c) for c in keep_kids)
     kid_parts = [
         *([f"{'将关闭' if o.dry_run else '随父单关闭'} {ck_ids}"] if ck_ids else []),
         *([f"保留打开 {kk_ids}（如需取消请告知）"] if kk_ids else []),
@@ -637,7 +722,8 @@ def wrapup(o) -> int:
     req_u and not probs and _try_prob(_close_iss, "关闭 issue", probs)
     if req_u and not probs and close_kids:
         for ck in close_kids:
-            _try_prob(lambda ci=ck["iid"]: _close_single_issue(iss.host, iss.project, ci), f"关闭子单 #{ck['iid']}", probs)
+            cpj = ck.get("project") or iss.project
+            _try_prob(lambda p=cpj, ci=ck["iid"]: _close_single_issue(iss.host, p, ci), f"关闭子单 {_child_label(ck)}", probs)
     if probs:
         return print("收尾未完成，INDEX 未改：\n- " + "\n- ".join(probs)) or 1
     write_index_status(repo, o.task, sched, o.status)

@@ -61,13 +61,13 @@
 ### 门槛 4：版本同源一致与干净收尾
 - 待上线分支 `release-<根编号>` 必须基于 `origin/main` 创建，开发分支从它切出；冒烟通过后将同一开发分支合入 `release-<根编号>`。
 - 发交卷前运行 `task-record.py release-check`，确认待上线分支与 `develop` 已测改动文件一致、无夹带无关提交；再建 `release-<根编号> → main` 的 MR（不合并，回读 `closes_issues` 为空）。
-- 进入 `状态:待上线` 或长阻塞等待前，立即运行 `stop-test-services.py` 与 `member-release.py --issue <编号> --all-idle` 释放服务与空闲窗格；全部结束或用户要求关闭时用 `wrapup.py` 收尾清 worktree，父单若存在同仓未关子单须在交卷写明去向并在关单时经 `--close-child` / `--keep-child` 显式处置（`split-plan` 已完成 `shared` 子单自动随关）。
+- 进入 `状态:待上线` 或长阻塞等待前，立即运行 `stop-test-services.py` 与 `member-release.py --issue <编号> --all-idle` 释放服务与空闲窗格；全部结束或用户要求关闭时用 `wrapup.py` 收尾清 worktree，父单若有同仓或跨仓未关子单须在交卷写明去向，关单经 `--close-child` / `--keep-child` 显式处置（`split-plan` 已完成子单自动随关）。
 
 ### 大任务拆分与防爆上下文
 1. **自主评估拆单**：`arch` 起草验收卡时决定是否拆单；大任务列出子单清单（目标、可写文件边界、前置依赖、对应验收项）与发布方式，用户确认后父调度者用 `task-record.py split-plan` 登记，交收件箱自动编排。
 2. **双发布模式**（子单继承父单验收标准，免重走门槛 1）：
    - **一起上线（`shared`）**：子单基于父单 `release-<根编号>` 切分支，完成代码 + 单测 + 独立 `code-review` 后合回 `release-<根编号>`（默认不单合 `develop` 或单提 `main` MR）；全部合入后收件箱唤醒父调度者统一合 `develop` 真机录屏、过 `release-check` 与跨子单独立性校验，提唯一 `release-<根编号> → main` MR。
-   - **分开上线（`independent`）**：子单基于 `main` 建 `release-<子编号>` 各自完整交付并独立提 `main` MR；有前置依赖的子单待上游合 `main` 后自动解锁。支持跨仓步骤（每步可指定 `project`、绑定已有跨仓 `child_url`、`unlock_on` 及 `wait_for_package` 发包门禁，详见 [protocol/communication.md](protocol/communication.md)）。
+   - **分开上线（`independent`）**：子单基于 `main` 建 `release-<子编号>` 各自交付、过门禁并提 `main` MR（支持跨仓步骤、`child_url`、`unlock_on` 与 `wait_for_package`，见 [protocol/communication.md](protocol/communication.md)）；**无论同仓或跨仓，最终验收与关单统一归口父单**——批次可运行子单全部待上线后，收件箱自动唤醒父单汇总一条评论，用户只在父单验收并拍板合 MR 与关单。
 3. **受控并发与自动清脑**：全机活跃子单上限 **2**、各占独立会话；收尾关单或 `shared` 合入后由收件箱自动回收空闲调度窗格。长任务达阈值时，收件箱在安全断点（空闲且无活跃/阻塞成员及后台等待锁）自动压缩 `STATE.md` 并重置会话接力，详参 [protocol/communication.md](protocol/communication.md)。
 
 ---

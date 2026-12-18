@@ -182,7 +182,7 @@ class FakeGlab:
                     ch["state"] = "closed"
                 return {}
             return {"iid": int(iid), "project_id": ch.get("project_id", 155),
-                    "state": ch["state"], "labels": list(ch.get("labels", []))}
+                    "state": ch["state"], "labels": list(ch.get("labels", [])), "title": ch.get("title", "")}
         if "/notes?" in path:
             return list(self.issue_notes)
         if method == "POST":
@@ -839,8 +839,7 @@ class WrapupTest(Case):
         }
         assert isinstance(self.glab.issue_links, list)
         self.glab.issue_links.append(item)
-        if project == "group/proj":
-            self.glab.children[str(iid)] = {"state": state, "labels": list(item["labels"]), "project_id": project_id}
+        self.glab.children[str(iid)] = {"state": state, "labels": list(item["labels"]), "project_id": project_id, "title": item["title"]}
         return item
 
     def test_close_request_blocks_when_open_prebuilt_children_unaddressed(self) -> None:
@@ -895,7 +894,7 @@ class WrapupTest(Case):
         self.assertNotIn("**残留**", receipt)
         self.assertTrue(self.index_status().startswith("done"))
 
-    def test_child_matching_ignores_other_parents_non_subtasks_cross_repo_and_subtask_self(self) -> None:
+    def test_child_matching_ignores_other_parents_non_subtasks_and_subtask_self_while_closing_cross_repo(self) -> None:
         # 1. 其他父单的子单（仅前置依赖 #47，正文声明父单为 #99）-> 不应误拦
         self._add_child_link(
             19, title="[父#99 · 子1] 下阶段任务",
@@ -906,7 +905,7 @@ class WrapupTest(Case):
             20, labels=["需求", "状态:待开始"], title="下阶段父单",
             desc="关联父单：https://git.example.com/group/proj/-/issues/47",
         )
-        # 3. 跨仓子任务（不同 project）-> 不应误拦
+        # 3. 跨仓子任务（不同 project）-> 纳入父单统一收尾处置，传 --close-child group/other#23 可随父单关闭
         self._add_child_link(
             23, project="group/other", project_id=10, title="[父 group/proj#47 · 子1] 跨仓子单",
             desc="父单：https://git.example.com/group/proj/-/issues/47",
@@ -914,10 +913,12 @@ class WrapupTest(Case):
         # 4. 本父单已提前关闭的子单 -> 不阻塞，且作为幂等 --close-child 允许传入
         self._add_child_link(15, state="closed", labels=["子任务"])
         code, out = self.run_wrapup(
-            FakeHerdr([agent(SCHED, "w1:pS")]), "--close-request", f"{ISSUE}#note_50", "--close-child", "15",
+            FakeHerdr([agent(SCHED, "w1:pS")]),
+            "--close-request", f"{ISSUE}#note_50", "--close-child", "15", "--close-child", "group/other#23",
         )
         self.assertEqual(code, 0, out)
         self.assertEqual(self.glab.issue_state, "closed")
+        self.assertEqual(self.glab.children["23"]["state"], "closed")
         self.assertEqual(self.glab.children["19"]["state"], "opened")
 
         # 5. 正文无「父单：」行时回退匹配标题 [父#47 ...]；正文写「父单：#47（承接 #4）」也匹配 #47
@@ -933,6 +934,49 @@ class WrapupTest(Case):
         self.glab.links_queries.clear()
         self.assertEqual(WR.fetch_parent_child_issues(WR.parse_issue(ISSUE)), [])
         self.assertEqual(self.glab.links_queries, [])
+
+    def test_progress_json_fallback_discovers_and_auto_closes_same_and_cross_repo_independent_children(self) -> None:
+        """回归 #733：即使 GitLab /links 为空，仍从 progress.json 发现同仓与跨仓子单，已完成子单随父单自动关闭。"""
+        self.glab.issue_links = []  # 模拟旧父单未建 /links
+        self.glab.children["734"] = {
+            "state": "opened", "labels": ["子任务", "状态:待上线"], "title": "[父#47 · 子1] App", "project_id": 155,
+        }
+        self.glab.children["23"] = {
+            "state": "opened", "labels": ["子任务", "状态:待上线"], "title": "[父 group/proj#47 · 子2] 官网", "project_id": 200,
+        }
+        prog = Path(self.repo, f".hwf/tmp/{TASK}/progress.json")
+        prog.parent.mkdir(parents=True, exist_ok=True)
+        prog.write_text(json.dumps({
+            "issue": ISSUE,
+            "release_mode": "independent",
+            "steps": [
+                {"id": 1, "child": 734, "child_url": "https://git.example.com/group/proj/-/issues/734", "state": "running"},
+                {"id": 2, "project": "frontend/look-monorepo", "child": 23,
+                 "child_url": "https://git.example.com/frontend/look-monorepo/-/issues/23", "state": "done"},
+            ],
+        }), encoding="utf-8")
+
+        # #734 未完成（running）且未表态 -> 拦截，仅要求处置 #734（已完成跨仓子单 #23 自动随关）
+        err = io.StringIO()
+        with patch("sys.stderr", err):
+            code, _ = self.run_wrapup(FakeHerdr([agent(SCHED, "w1:pS")]), "--close-request", f"{ISSUE}#note_50")
+        self.assertEqual(code, 1)
+        self.assertIn("--close-child 734", err.getvalue())
+        self.assertNotIn("frontend/look-monorepo#23", err.getvalue())
+
+        # 显式 --close-child 734 -> 一次性关闭父单 #47、同仓子单 #734 与跨仓已完成子单 frontend/look-monorepo#23
+        code2, out2 = self.run_wrapup(
+            FakeHerdr([agent(SCHED, "w1:pS")]),
+            "--close-request", f"{ISSUE}#note_50", "--close-child", "734",
+        )
+        self.assertEqual(code2, 0, out2)
+        self.assertEqual(self.glab.issue_state, "closed")
+        self.assertEqual(self.glab.children["734"]["state"], "closed")
+        self.assertEqual(self.glab.children["23"]["state"], "closed")
+        self.assertEqual(self.glab.child_removed_labels.get("734"), ["状态:待上线"])
+        self.assertEqual(self.glab.child_removed_labels.get("23"), ["状态:待上线"])
+        receipt = next(iter(self.glab.notes.values()))
+        self.assertIn("随父单关闭 #734、frontend/look-monorepo#23", receipt)
 
     def test_shared_split_plan_done_children_auto_close_while_unfinished_blocks_and_keep_wins(self) -> None:
         self._add_child_link(10, title="[父#47 · 子1] 已合 release")

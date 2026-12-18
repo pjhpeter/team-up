@@ -12,8 +12,8 @@ if (_sd := str(Path(__file__).resolve().parent)) not in sys.path:
 
 from hwf_core.html_page import esc as _esc, render_page, table as _tbl, tag as _tag
 from hwf_core.io import (
-    append_jsonl, atomic_write_json, atomic_write_text, file_lock,
-    iso_utc, load_script, locked_json, read_json_dict, read_jsonl,
+    append_jsonl, atomic_write_json, atomic_write_text, file_lock, hwf_home,
+    iso_utc, load_script, locked_json, parse_iso_ts, read_json_dict, read_jsonl, state_dir,
 )
 from hwf_core.proc import parse_git_remote, run_cmd
 from hwf_core.state_docs import (
@@ -21,7 +21,7 @@ from hwf_core.state_docs import (
     TOP_CLOSE, TOP_OPEN, IndexRow, canon_issue_url, format_kind_tag, format_split_steps_wait_summary,
     is_no_user_todo, merge_progress_steps, normalize_step_commits, normalize_wait_for_packages,
     parse_issue_triple, read_progress_json, read_state_top, sanitize_cell, state_history_path,
-    state_path, step_child_key, validate_step_dag,
+    state_path, step_child_key, task_id_candidates, validate_step_dag,
 )
 
 _LAZY = {
@@ -700,7 +700,59 @@ def _latest_notes(issue_url: str):
     wr, cmds = _wr(), ("/go", "/stop", "/help", "/ping", "/pause", "/resume", "/mode")
     wm = _try(lambda: wr.latest_note_watermark(wr.parse_issue(issue_url), extra_cmds=cmds, max_pages=1))
     aid = wm["latest_user_facing_agent_id"] if wm else None
-    return (wm["latest_user"], ({"id": aid} if aid else None)) if wm else (None, None)
+    an = {"id": aid, "created_at": wm.get("latest_user_facing_agent_at") or ""} if aid else None
+    return (wm["latest_user"], an) if wm else (None, None)
+
+
+def _latest_subtask_delivery_ts(repo: str, task: str, issue_url: str) -> float:
+    """读取拆单父单各子单本地 notes.jsonl 中最新的 delivery-done / step-done 时间戳（同仓与跨仓均支持）。"""
+    plan = read_progress_json(repo, task)
+    steps = plan.get("steps") or ()
+    if not steps:
+        return 0.0
+    p_triple = parse_issue_triple(issue_url) or parse_issue_triple(_s(plan, "issue"))
+    p_host, p_proj = (p_triple[0], p_triple[1]) if p_triple else ("", "")
+    inb = read_json_dict(state_dir() / "gitlab-inbox.json", strict=False)
+    origs = inb.get("origins") if isinstance(inb.get("origins"), dict) else {}
+    origs_by_canon = {canon_issue_url(str(k)): v for k, v in origs.items() if isinstance(v, dict)}
+    loc = read_json_dict(hwf_home() / "gitlab-inbox.local.json", strict=False)
+    loc_projs = loc.get("projects") if isinstance(loc.get("projects"), dict) else {}
+    loc_projs_low = {str(k).strip().strip("/").lower(): str(v) for k, v in loc_projs.items() if str(v).strip()}
+    latest = 0.0
+    for sp in steps:
+        if not isinstance(sp, dict):
+            continue
+        cu = canon_issue_url(_s(sp, "child_url"))
+        ch = sp.get("child")
+        ciid = str(int(ch)) if (isinstance(ch, int) or (isinstance(ch, str) and ch.isdigit())) else ""
+        cproj = _s(sp, "project").strip().strip("/") or p_proj
+        if not cu and ciid and p_host and cproj:
+            cu = canon_issue_url(f"https://{p_host}/{cproj}/-/issues/{ciid}")
+        if not cu and not ciid:
+            continue
+        o = origs_by_canon.get(cu) if cu else None
+        crepo = _s(o, "repo") if isinstance(o, dict) else ""
+        if not crepo:
+            if cproj and p_proj and cproj.lower() != p_proj.lower():
+                crepo = loc_projs_low.get(cproj.lower(), "")
+            else:
+                crepo = repo
+        if not crepo:
+            continue
+        tids = list(task_id_candidates(cu)) if cu else []
+        if cproj and ciid:
+            legacy = f"{cproj.replace('/', '-')}-{ciid}"
+            legacy not in tids and tids.append(legacy)
+        for tid in tids:
+            nf = Path(crepo) / ".hwf/tmp" / tid / "notes.jsonl"
+            if not nf.is_file():
+                continue
+            for row in read_jsonl(nf):
+                if row.get("kind") in ("delivery-done", "step-done"):
+                    if (ts := parse_iso_ts(_s(row, "at")) or 0.0) > latest:
+                        latest = ts
+            break
+    return latest
 
 
 def _duplicate_delivery_reason(sent, issue_url: str, dk: str, dm):
@@ -719,15 +771,23 @@ def note(repo: str, task: str, issue_url: str, kind: str, body: str, wills, *, j
     _req(kind != "todo" or bool(wills), "--kind todo 须传 --will（如 --will none）")
     sp, st = state_path(repo, task), _read(state_path(repo, task))
     top = read_top(st)
+    nf, bh = sp.with_name("notes.jsonl"), hashlib.sha256(body.strip().encode("utf-8")).hexdigest()
+    sent = read_jsonl(nf)
     if top.get("通知模式", "免打扰") == "免打扰":
         if kind == "stage":
             return EXIT_HELD, "免打扰拦截 stage（用 --kind record）"
         if kind == "answer":
             un, an = _latest_notes(issue_url)
             if an and (un is None or int(un.get("id") or 0) <= int(an.get("id") or 0)):
-                return EXIT_HELD, f"免打扰没发：#note_{an.get('id')} 后没有新的用户留言或提问"
-    nf, bh = sp.with_name("notes.jsonl"), hashlib.sha256(body.strip().encode("utf-8")).hexdigest()
-    sent = read_jsonl(nf)
+                # 拆单父单收到子单更新的 delivery-done / step-done 后，允许在父单补发一次汇总验收答复。
+                parent_ts = max(
+                    0.0,
+                    parse_iso_ts(_s(an, "created_at")) or 0.0,
+                    *(parse_iso_ts(_s(x, "at")) or 0.0 for x in sent
+                      if x.get("issue") == issue_url and x.get("kind") in ("answer", "delivery-done", "todo", "risk")),
+                )
+                if _latest_subtask_delivery_ts(repo, task, issue_url) <= parent_ts:
+                    return EXIT_HELD, f"免打扰没发：#note_{an.get('id')} 后没有新的用户留言或提问"
     if any(x.get("issue") == issue_url and x.get("kind") == kind and x.get("sha256") == bh for x in sent):
         return EXIT_HELD, "没发：相同正文已发过"
     chk, ext = set(), []

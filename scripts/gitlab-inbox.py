@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import argparse, json, os, re, subprocess, sys, tempfile, time
+import argparse, hashlib, json, os, re, subprocess, sys, tempfile, time
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -16,7 +16,7 @@ import active_locks as AL, gitlab_projects as GP, herdr_runtime as HR
 import jev_client as JC, jev_gates as JG, poll_backoff as PB, role_config as RC
 from hwf_core.io import (
     BoundedListIndex, JSON_CACHE, append_event_log as _core_log, atomic_write_json,
-    file_lock, iso_utc, load_script, locked_json, parse_iso_ts, read_json, read_json_dict,
+    file_lock, iso_utc, load_script, locked_json, parse_iso_ts, read_json, read_json_dict, read_jsonl,
 )
 from hwf_core.state_docs import (
     ISSUE_URL_RE, IndexRow, ROLE_LEDGER_INDEX, is_cancelled_status, is_no_user_todo, is_terminal_status,
@@ -32,7 +32,21 @@ START_SCHEDULER, CLEAN_TMP, TASK_RECORD = (
 )
 DEFAULT_MAX_IDLE_SCHEDULERS_PER_REPO, SCHEDULER_MAX_DISPATCHES = 0, 8
 SUBTASK_DEAD_PANE_GRACE_S, SUBTASK_BOOT_IDLE_GRACE_S, SUBTASK_LEGACY_BOOT_GRACE_S = 60, 300, 600
+SCHED_AUTO_RESUME_PROMPT, SCHED_AUTO_RESUME_MAX, SCHED_AUTO_RESUME_WINDOW_S = "继续", 2, 900
 _BOOT_ERR_RE = re.compile(r"Verification Required|VALIDATION_REQUIRED|Eligibility check failed|Verify your account", re.I)
+_SCHED_USER_ERR_RE = re.compile(
+    r"local proxy failed|\b401\b|Unauthorized|token (?:has )?expired|"
+    r"not logged in|please (?:re-?)?log ?in|/login|usage limit|quota|rate limit exceeded", re.I,
+)
+_SCHED_TRANSIENT_ERR_RE = re.compile(
+    r"There was a network issue connecting to the server|Verification Required|VALIDATION_REQUIRED|"
+    r"503 Service Unavailable|Reconnecting|waiting for network|Connection failed|error sending request|"
+    r"stream disconnected|connection (?:reset|refused|closed)", re.I,
+)
+_SCHED_TAIL_AFTER_ERR_RE = re.compile(
+    r"^(?:Error ID:|Verify your account|https?://|[─━═\s-]+$|[>❯]\s*$|Tip:|\? for shortcuts|esc to cancel|"
+    r"accept-edits|bypass-permissions|⚠?\s*(?:There was a network issue|Verification Required)\b)", re.I,
+)
 READY_TO_SHIP_LABEL, TODO_STAGE_LABEL = GP.READY_TO_SHIP_LABEL, GP.TODO_STAGE_LABEL
 DEMAND_LABEL, SUBTASK_LABEL, MEMO_LABEL = GP.DEMAND_LABEL, GP.SUBTASK_LABEL, GP.MEMO_LABEL
 STAGE_PREFIX, WAITING_LABEL = GP.STAGE_PREFIX, GP.WAITING_LABEL
@@ -77,7 +91,7 @@ _C = {
         ("origins", {}), ("forwarded", []), ("launched_at", {}), ("closed_origins", {}),
         ("bad_params_notified", []), ("followed", {}), ("watched_issues", {}),
         ("user_todo_watermark", None), ("user_assigned_since", ""), ("subtasks", {}),
-        ("split_step_failures", {}), ("scheduler_sessions", {}),
+        ("split_step_failures", {}), ("scheduler_sessions", {}), ("scheduler_recoveries", {}),
     ),
 }
 _RX = {
@@ -176,7 +190,8 @@ def _subtask_prompt(
     rl = (f"共用 release-{pi}，合回更新 {pp} 并 --kind step-done。"
           + ("单独进 develop 录屏。" if sp.get("deploy_develop", rm == "independent")
              else "免单独合 develop 录屏，由父单全链路真机录屏验收。")
-          if (rm == "shared" and not xrepo) else f"分开上线（独立 release-{ci}），基于 origin/{mb} 开 MR。")
+          if (rm == "shared" and not xrepo) else
+          f"分开上线（独立 release-{ci}），基于 origin/{mb} 开 MR；验收对账表、真机录屏与待合 MR 经 --kind delivery-done 留档在本子单后，由父单统一向用户汇总验收（不要求用户单独来子单查结果），完工后向父单回报。")
     xnote = (f"\n跨仓接力：目标仓库 {eff_proj}，前置上游已就绪，免重复走门槛 1，直接按父单已确认范围推进。"
              if xrepo else "")
     pt = (f"[子任务自动派单] {cu}（父单 {pu} #{pi} 子{idx}，已批：{plan.get('approved_by')}，免重复走门槛 1）\n"
@@ -722,7 +737,10 @@ class Inbox:
             return hit
         if (res := _py(self, HWF_HOME / "scripts/find-scheduler.py", repo, "--owner-of", url)).returncode != 0:
             raise InboxError(f"find-scheduler exited {res.returncode}: {res.stderr.strip()}")
-        return json.loads(res.stdout)
+        try:
+            return json.loads(res.stdout)
+        except ValueError as exc:
+            raise InboxError(f"find-scheduler invalid json: {exc}") from exc
 
     def read_screen(self, pane: str, lines=0) -> str:
         r = self._exec(["hc", "read", "--json", "--lines", str(lines), pane])
@@ -813,6 +831,31 @@ class Inbox:
                 and not self._scheduler_has_active_members(nm, pn, ags)
                 and _reset_sched(self, pn, f"rotate {nm}", clear_task=True) is not None]
 
+    @staticmethod
+    def _scheduler_tail_error(screen: str) -> tuple[str, str, str]:
+        """仅检测终端屏尾的有效错误块（忽略滚屏上方历史旧报错），返回 (kind, reason, digest)。"""
+        raw = [ln.strip() for ln in (screen or "").splitlines() if ln.strip()]
+        if not raw:
+            return "", "", ""
+        tail = raw[-12:]
+        for idx in range(len(tail) - 1, -1, -1):
+            line = tail[idx]
+            after = tail[idx + 1 :]
+            if not all(_SCHED_TAIL_AFTER_ERR_RE.match(a) for a in after):
+                continue
+            is_verify = bool(re.search(r"Verification Required|VALIDATION_REQUIRED", line, re.I))
+            if not is_verify and _SCHED_USER_ERR_RE.search(line):
+                digest = hashlib.sha256("\n".join(tail[max(0, idx - 1) : idx + 3]).encode("utf-8")).hexdigest()[:16]
+                return "user", f"终端报登录/代理/额度异常（{line[:100]}）", digest
+            if _SCHED_TRANSIENT_ERR_RE.search(line):
+                digest = hashlib.sha256("\n".join(tail[max(0, idx - 1) : idx + 3]).encode("utf-8")).hexdigest()[:16]
+                reason = (
+                    "屏幕报「Verification Required」（账号风控验证中断）"
+                    if is_verify else f"终端报网络/连接中断（{line[:100]}）"
+                )
+                return "transient", reason, digest
+        return "", "", ""
+
     def auto_clear_long_schedulers(self) -> list[str]:
         st, ss = self.state, _d(self.state.get("scheduler_sessions"))
         if not ss or not (ags := _tail_panes(self, agents_only=True)):
@@ -856,6 +899,111 @@ class Inbox:
                          task=tk, repo=rp, url=_s(meta, "url"), name=nm) is not None and clr.append(nm)
         dirty and not clr and save_state(st)
         return clr
+
+    def recover_errored_schedulers(self) -> list[str]:
+        """自动续跑因瞬时网络/风控报错中断的在途调度者（15 分钟最多 2 次且屏尾不变即熔断），失败则登记升级告警并通知父单。"""
+        ags = _tail_panes(self, agents_only=True)
+        if not ags:
+            return []
+        st, now, fs = self.state, float(self.now()), find_scheduler_module()
+        recs = st.setdefault("scheduler_recoveries", {})
+        by_p = {str(a["pane_id"]): a for a in ags if a.get("pane_id")}
+        dirty, resumed = False, []
+        for stale_p in [k for k in recs if k not in by_p]:
+            recs.pop(stale_p, None)
+            dirty = True
+        u_rt = {(_rp(str(o["repo"])), t): str(u) for u, o in st["origins"].items()
+                if _isd(o) and o.get("repo") and (t := _def_tid(o))}
+        act = {str(r.scheduler): (rp, str(rt), u_rt.get((_rp(rp), str(rt)), ""))
+               for rp in self._repos() for r in fs.active_rows(rp)
+               if getattr(r, "scheduler", "") and (rt := getattr(r, "task", ""))}
+        ss = _d(st.get("scheduler_sessions"))
+        for pn, a in by_p.items():
+            if not _is_sc(a):
+                continue
+            nm, ast = _s(a, "name"), _s(a, "agent_status")
+            meta = _d(ss.get(pn))
+            rp, tk, url = act.get(nm) or (_s(meta, "repo"), _s(meta, "task"), _s(meta, "url"))
+            if not (tk or url):
+                if pn in recs:
+                    recs.pop(pn, None)
+                    dirty = True
+                continue
+            if ast == "working":
+                if pn in recs:
+                    recs.pop(pn, None)
+                    dirty = True
+                continue
+            if ast == "blocked":
+                continue
+            if ast != "error" and self._scheduler_has_active_members(nm, pn, ags, task=tk):
+                continue
+            scr = _try(lambda p=pn: self.read_screen(p, lines=25), "")
+            err_kind, err_reason, digest = self._scheduler_tail_error(scr)
+            if ast == "error" and not err_kind:
+                err_kind = "transient"
+                err_reason = "调度者进入 error 状态停住"
+                digest = hashlib.sha256((scr[-1000:] or f"error:{pn}").encode("utf-8")).hexdigest()[:16]
+            if not err_kind:
+                if pn in recs:
+                    recs.pop(pn, None)
+                    dirty = True
+                continue
+            rec = dict(_d(recs.get(pn)))
+            recent = [float(t) for t in (rec.get("auto_resumes") or ())
+                      if isinstance(t, (int, float)) and not isinstance(t, bool) and 0 <= now - float(t) < SCHED_AUTO_RESUME_WINDOW_S]
+            escalate_reason = ""
+            if err_kind == "user":
+                escalate_reason = err_reason
+            elif rec.get("last_resume_digest") == digest:
+                escalate_reason = f"{err_reason}；已自动发「{SCHED_AUTO_RESUME_PROMPT}」但终端仍停在原处"
+            elif len(recent) >= SCHED_AUTO_RESUME_MAX:
+                mins = max(int(SCHED_AUTO_RESUME_WINDOW_S // 60), 1)
+                escalate_reason = f"{err_reason}；{mins} 分钟内已自动续跑 {SCHED_AUTO_RESUME_MAX} 次仍反复中断"
+            if escalate_reason:
+                if rec.get("escalated_digest") != digest:
+                    rec.update(
+                        auto_resumes=recent, escalated_at=now, escalated_digest=digest,
+                        reason=escalate_reason, task=tk, url=url, name=nm,
+                    )
+                    recs[pn] = rec
+                    dirty = True
+                    log(f"scheduler {nm} ({pn}, task={tk or '-'}) recovery escalated: {escalate_reason}")
+                    co = _cget(st["origins"], url) if url else None
+                    if _isd(co) and co.get("is_subtask") and (pu := _canon(_s(co, "parent_url"))):
+                        po = _cget(st["origins"], pu)
+                        if _isd(po) and (prepo := _s(po, "repo")):
+                            cref = f"{_s(co, 'project')}#{co.get('iid')}" if co.get("iid") is not None else url
+                            msg = (f"[子单调度者异常中断] 子单 {cref}（{nm} / {pn}）报错中断且自动续跑未恢复："
+                                   f"{escalate_reason}。请核查或提醒用户排查。")
+                            _guard(lambda r=prepo, u=pu, m=msg: self.deliver(r, u, m, DELIVER),
+                                   f"escalate-parent {cref}")
+                continue
+            r = self._exec(["hc", "send", "--json", pn, SCHED_AUTO_RESUME_PROMPT])
+            if r.returncode == 0:
+                rec.update(
+                    auto_resumes=[*recent, now], last_resume_digest=digest, last_resume_at=now,
+                    reason=err_reason, task=tk, url=url, name=nm,
+                )
+                rec.pop("escalated_at", None)
+                rec.pop("escalated_digest", None)
+                recs[pn] = rec
+                dirty = True
+                resumed.append(nm)
+                log(f"auto-resumed scheduler {nm} ({pn}, task={tk or '-'}) "
+                    f"attempt {len(recent) + 1}/{SCHED_AUTO_RESUME_MAX} reason={err_reason}")
+            else:
+                sfail = f"{err_reason}；自动发「{SCHED_AUTO_RESUME_PROMPT}」失败：{(r.stderr or r.stdout).strip()[:120]}"
+                if rec.get("escalated_digest") != digest:
+                    rec.update(
+                        auto_resumes=recent, escalated_at=now, escalated_digest=digest,
+                        reason=sfail, task=tk, url=url, name=nm,
+                    )
+                    recs[pn] = rec
+                    dirty = True
+                    log(f"scheduler {nm} ({pn}, task={tk or '-'}) auto-resume send failed: {sfail}")
+        dirty and save_state(st)
+        return resumed
 
     def launch(self, repo: str, task: str, key: str, url=None) -> bool:
         st, now = self.state, float(self.now())
@@ -1719,7 +1867,9 @@ class Inbox:
                 return False
         return True
 
-    def _save_progress_plan(self, pp: Path, plan, *, orig_raw, step_updates, set_parent_notified_at=None):
+    def _save_progress_plan(
+        self, pp: Path, plan, *, orig_raw, step_updates, set_parent_notified_at=None, set_parent_acceptance_key=None,
+    ):
         """持锁写回 progress.json；mark_done 带 child 时严禁标题回退（INV-TASK-03）。"""
         with file_lock(pp.with_suffix(".lock")):
             lraw = pp.read_text("utf-8") if pp.is_file() else None
@@ -1753,6 +1903,8 @@ class Inbox:
                                **({"state": "running", "status": "进行中"} if kd == "launched" else {}))
             if set_parent_notified_at and steps and all(_s(_d(s), "state") == "done" for s in steps):
                 lat["parent_notified_at"] = set_parent_notified_at
+            if set_parent_acceptance_key:
+                lat["parent_acceptance_notified_key"] = set_parent_acceptance_key
             atomic_write_json(pp, lat)
             return lat
 
@@ -1812,10 +1964,9 @@ class Inbox:
                 mr_c[ck] = [m for m in (_try_api(self, q, []) or ()) if _isd(m)]
             s = str(ci)
             bre = re.compile(rf"(?:^|[/\-_])(?:release|issue|subtask|child)-{re.escape(s)}(?!\d)")
-            ire = re.compile(rf"(?<!\d)#{re.escape(s)}(?!\d)")
             is_br = (lambda b: b == f"release-{s}") if eff_rm == "independent" else (lambda b: bool(bre.search(b)))
-            if any(is_br(_s(m, "source_branch")) or ire.search(_s(m, "title")) or ire.search(_s(m, "description"))
-                   for m in mr_c[ck]):
+            # 只认来源分支名或 GitLab 关联 MR（严禁按 MR 正文/标题扫 #编号，避免「未混入 #734」被误判为已合入 main）。
+            if any(is_br(_s(m, "source_branch")) for m in mr_c[ck]):
                 merged = True
             else:
                 rel = _try_api(self, f"projects/{pid}/issues/{ci}/related_merge_requests?per_page=100", [])
@@ -1827,6 +1978,23 @@ class Inbox:
             iss = _try_api(self, f"projects/{pid}/issues/{ci}", None)
             return bool(_isd(iss) and iss.get("state") == "closed")
         return True
+
+    def _link_parent_child_issue(self, po: dict, child_pid, child_iid: int) -> None:
+        """尽力在 GitLab 上建立父子 issue 关联（/links），让 wrapup.py 与平台侧均可直接查到子单（同仓/跨仓通用）。"""
+        ppid = po.get("project_id") or (_q(_s(po, "project")) if _s(po, "project") else "")
+        pi = po.get("iid")
+        if not (ppid and pi and child_pid and child_iid):
+            return
+        try:
+            self.api(
+                f"projects/{ppid}/issues/{pi}/links",
+                "POST",
+                payload={"target_project_id": child_pid, "target_issue_iid": int(child_iid)},
+            )
+        except InboxError as exc:
+            msg = str(exc)
+            if "409" not in msg and "already" not in msg.lower():
+                log(f"link parent #{pi} -> child #{child_iid} skipped: {msg[:140]}")
 
     def _ensure_child_issue(self, po, plan, sp: dict, idx: int, existing_subtasks_cache=None) -> tuple[int, str]:
         pi, pu = po["iid"], _s(plan, "issue")
@@ -1846,6 +2014,7 @@ class Inbox:
                 notes = _try_api(self, f"projects/{eff_pid}/issues/{ci}/notes?sort=desc&per_page=1", [])
                 if _isl(notes) and notes and _isd(notes[0]) and _isi(notes[0].get("id")):
                     lni = int(notes[0]["id"])
+                self._link_parent_child_issue(po, eff_pid, ci)
             self._last_child_meta = {"project_id": eff_pid, "last_note_id": lni, "existed": True}
             return ci, eu
         pfx = f"[父#{pi}" if same else f"[父 {po['project']}#{pi}"
@@ -1881,7 +2050,9 @@ class Inbox:
         sp["child"], sp["child_url"] = ci, cu
         if not same:
             sp["project"] = proj
-        self._last_child_meta = {"project_id": cr.get("project_id") or pid, "last_note_id": 0, "existed": False}
+        cpid = cr.get("project_id") or pid
+        self._last_child_meta = {"project_id": cpid, "last_note_id": 0, "existed": False}
+        self._link_parent_child_issue(po, cpid, ci)
         ca is not None and ca.setdefault((pid, int(pi), same), []).append(
             {"iid": ci, "state": _s(cr, "state", "opened"), "title": _s(cr, "title", ti), "web_url": cu})
         return ci, cu
@@ -2001,6 +2172,34 @@ class Inbox:
         if (add or rm) and _guard(lambda: (_put_labels(self, base, add=add, remove=rm), True)[1],
                                   f"parent labels {parent_url}", False):
             self.labels_seen[parent_url] = list(nxt)
+
+    def _child_delivery_info(self, cu: str, o: dict | None, iss: dict | None, *, fallback_repo: str = "") -> dict:
+        """读取子单最新 delivery-done 记录（链接、MR、锚点），用于父单统一验收汇总唤醒。"""
+        crepo = _s(_d(o), "repo") or fallback_repo
+        tids = list(task_id_candidates(cu)) if cu else []
+        if o and (dt := _def_tid(o)) and dt not in tids:
+            tids.append(dt)
+        latest = None
+        if crepo:
+            for tid in tids:
+                nf = Path(crepo) / ".hwf/tmp" / tid / "notes.jsonl"
+                if not nf.is_file():
+                    continue
+                for row in read_jsonl(nf):
+                    if row.get("kind") == "delivery-done":
+                        latest = row
+                if latest is not None:
+                    break
+        if _isd(latest):
+            lnk = _s(latest, "link") or cu
+            dm = _d(latest.get("delivery_meta"))
+            mrs = [str(u) for u in (dm.get("mr_urls") or ()) if str(u).strip()]
+            anchor = _s(latest, "link") or _s(latest, "at") or _s(latest, "delivery_key")
+            return {"link": lnk, "mr_urls": mrs, "anchor": anchor}
+        lni = _d(o).get("last_note_id") if o else None
+        upd = _s(_d(iss), "updated_at")
+        anchor = f"note:{lni}" if lni else (f"upd:{upd}" if upd else "ship")
+        return {"link": cu, "mr_urls": [], "anchor": anchor}
 
     def orchestrate_split_plans(self) -> int:
         st, og, subs, raw_c = self.state, self.state["origins"], self.state["subtasks"], []
@@ -2137,18 +2336,20 @@ class Inbox:
                     act += int(_record_step_fail(self, po, pl, pp, sp, idx, "boot",
                                                  f"{reason}; relaunch failed: {lerr or f'launch #{ci} False'}"))
                     chg = True
-        global_slots, plan_slots = 0, {}
+        global_slots, plan_slots, child_iss_c = 0, {}, {}
         for cu, m in list(subs.items()):
             if _d(m).get("status") != "running" or not (o := og.get(cu)):
                 continue
             iss = _try_api(self, _ep(o))
+            if _isd(iss):
+                child_iss_c[_canon(cu)] = iss
             lbs = set(iss.get("labels") or ()) if _isd(iss) else set()
             if (not _isd(iss)) or (iss.get("state") != "closed" and not (lbs & {READY_TO_SHIP_LABEL, WAITING_LABEL})):
                 global_slots += 1
                 if cpu := _canon(_s(_d(m), "parent_url") or _s(o, "parent_url")):
                     plan_slots[cpu] = plan_slots.get(cpu, 0) + 1
         for pp, pl, po, rt, dirty, upds in plans:
-            nat, steps = None, pl["steps"]
+            nat, pak, steps = None, None, pl["steps"]
             plan_cap = max(1, int(pl.get("max_concurrency") or self.max_active_subtasks))
             done_s = {i for i, s in enumerate(steps, 1) if _s(s, "state") == "done"}
             pu, rm, mb, pi = _s(pl, "issue"), _s(pl, "release_mode", "shared"), _s(pl, "main_branch", "main"), po["iid"]
@@ -2217,12 +2418,69 @@ class Inbox:
                 wk = (f"[子任务全部就绪] 父单 #{pi} 全部 {len(steps)} 个子单已合入 release-{pi}：\n{sm}\n"
                       f"请合入 develop 全链路真机录屏验收、release-check 与跨子单独立性校验，开 release-{pi} → {mb} MR。"
                       if rm == "shared" else
-                      f"[子任务全部上线] 父单 #{pi} 全部 {len(steps)} 个独立子单均已合入 {mb}：\n{sm}\n请汇总确认关闭父单。")
+                      f"[子任务全部上线] 父单 #{pi} 全部 {len(steps)} 个独立子单均已合入 {mb}：\n{sm}\n"
+                      f"请汇总结果并请用户确认关闭父单（收到确认后在父单执行 wrapup.py --close-request 将自动联动关闭全部已完成子单）。")
                 if _guard(lambda: self.deliver(_s(pl, "repo") or _s(po, "repo"), pu, wk, DELIVER), f"wake #{pi}") is not None:
                     nat = pl["parent_notified_at"] = iso_utc(self.now())
                     dirty, act = True, act + 1
+            elif steps and not launched_any:
+                # 当前批次全部可运行 independent 子单均已交卷进入「状态:待上线」且无未阻塞待拉起步骤时，唤醒父单统一向用户汇总验收。
+                run_steps = [(i, s) for i, s in enumerate(steps, 1) if _s(s, "state") == "running"]
+                has_unblocked_pending = any(
+                    _s(s, "state", "pending") == "pending"
+                    and all(int(d) in done_s for d in (s.get("blocked_by") or ()))
+                    for s in steps
+                )
+                if run_steps and not has_unblocked_pending:
+                    delivered_rows, wave_parts, all_ready = [], [], True
+                    for idx, sp in run_steps:
+                        tgt = self._step_target(po, pl, sp)
+                        eff_rm = "shared" if (rm == "shared" and tgt["same_project"]) else "independent"
+                        ci = self._step_child_iid(sp)
+                        if eff_rm != "independent" or ci is None:
+                            all_ready = False
+                            break
+                        cu = _canon(_s(sp, "child_url") or f"{tgt['base']}/-/issues/{ci}")
+                        co = _cget(og, cu)
+                        ciss = child_iss_c.get(cu)
+                        if ciss is None:
+                            ciss = _try_api(self, f"projects/{tgt['project_id']}/issues/{ci}", None)
+                            if _isd(ciss):
+                                child_iss_c[cu] = ciss
+                        lbs = set(ciss.get("labels") or ()) if _isd(ciss) else set()
+                        if not _isd(ciss) or ciss.get("state") != "opened" or READY_TO_SHIP_LABEL not in lbs or WAITING_LABEL in lbs:
+                            all_ready = False
+                            break
+                        srepo = _s(_d(co), "repo") or self._step_repo(po, tgt, clone=False) or ""
+                        dinfo = self._child_delivery_info(cu, co, ciss, fallback_repo=srepo)
+                        ref = f"#{ci}" if tgt["same_project"] else f"{tgt['project']}#{ci}"
+                        mr_hint = (f" | MR: {', '.join(dinfo['mr_urls'])}" if dinfo["mr_urls"] else "")
+                        delivered_rows.append(f"- 子{idx}（{ref}）{sp.get('title')}：{dinfo['link']}{mr_hint}")
+                        wave_parts.append(f"{idx}:{ref}:{dinfo['anchor']}")
+                    if all_ready and wave_parts:
+                        wkey = "|".join(wave_parts)
+                        if wkey != _s(pl, "parent_acceptance_notified_key"):
+                            pending_blocked = [i for i, s in enumerate(steps, 1) if _s(s, "state", "pending") == "pending"]
+                            stage_note = (
+                                f"\n（后续尚有依赖本批合入主分支后自动解锁的子单：{', '.join(f'子{i}' for i in pending_blocked)}，请在父单写明合并顺序。）"
+                                if pending_blocked else ""
+                            )
+                            wk = (
+                                f"[子任务待父单统一验收] 父单 #{pi} 当前批次全部 {len(delivered_rows)} 个子单已交卷待上线：\n"
+                                + "\n".join(delivered_rows)
+                                + stage_note
+                                + "\n请立即读取上述子单交卷评论，将各子单的验收标准对账表、真机录屏/测试链接与待合 main MR 合并汇总为一条父单评论"
+                                "（用 task-record.py note --kind answer），让用户只在父单即可完成全部验收并决定合并，无需逐个打开子单查看。"
+                            )
+                            if _guard(lambda: self.deliver(_s(pl, "repo") or _s(po, "repo"), pu, wk, DELIVER),
+                                      f"wake-accept #{pi}") is not None:
+                                pak = pl["parent_acceptance_notified_key"] = wkey
+                                dirty, act = True, act + 1
             if dirty:
-                sv = self._save_progress_plan(pp, pl, orig_raw=rt, step_updates=upds, set_parent_notified_at=nat)
+                sv = self._save_progress_plan(
+                    pp, pl, orig_raw=rt, step_updates=upds,
+                    set_parent_notified_at=nat, set_parent_acceptance_key=pak,
+                )
                 if (sr := _s(sv, "repo")) and (st_t := _s(sv, "task")) and (si := _s(sv, "issue")):
                     _py(self, TASK_RECORD, "progress", "--repo", sr, "--task", st_t, "--issue", si)
                 if launched_any:
@@ -2266,6 +2524,7 @@ class Inbox:
             if not (self.max_idle_schedulers_per_repo == 0 and _in_grace(self, float(self.now()))):
                 self.rotate_oversized_idle_schedulers()
             self.auto_clear_long_schedulers()
+            self.recover_errored_schedulers()
         finally:
             self._snap = None
         self.maybe_clean_tmp(time.time())

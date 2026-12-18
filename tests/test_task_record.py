@@ -2248,6 +2248,41 @@ class StageLabelSyncTests(Case):
         TR.progress(self.repo, TASK, ISSUE)
         self.assertIn("- **现在**：测试中：父单统一合 develop 真机录屏", self.glab.issue_description)
 
+    def test_quiet_parent_answer_allowed_once_after_newer_subtask_delivery(self) -> None:
+        """回归 #733：免打扰父单发出「已转交子单」后，子单出现更新的 delivery-done 时放行一次汇总 answer，之后再度锁住防刷屏。"""
+        TR.index_add(self.repo, TASK, f"{ISSUE} 父单", "in-progress", False, None)
+        pf = TR.progress_path(self.repo, TASK)
+        pf.parent.mkdir(parents=True, exist_ok=True)
+        child_url = "https://git.example.com/group/proj/-/issues/734"
+        pf.write_text(json.dumps({
+            "issue": ISSUE,
+            "release_mode": "independent",
+            "approved_by": f"{ISSUE}#note_1",
+            "steps": [{"id": 1, "title": "子1", "child": 734, "child_url": child_url, "state": "running"}],
+        }, ensure_ascii=False), encoding="utf-8")
+
+        # 模拟用户留言 #10，父单已于 09:33 回复 #11（之后无新用户留言）
+        self.glab.issue_notes = [
+            {"id": 11, "created_at": "2026-12-18T09:33:00Z", "author": {"username": "pjhagent"}, "body": "已转子单\n<!-- hwf-kind:answer -->"},
+            {"id": 10, "created_at": "2026-12-18T09:31:00Z", "author": {"username": "pengjh"}, "body": "改开关"},
+        ]
+        # 1. 子单尚未新交卷 -> 仍被免打扰水位锁拦截
+        code_held, msg_held = self.note("answer", "中间播报")
+        self.assertEqual(code_held, TR.EXIT_HELD, msg_held)
+
+        # 2. 子单在 10:08 落盘新的 delivery-done -> 父单允许发一次汇总 answer
+        child_notes = Path(self.repo) / ".hwf/tmp/group-proj-734/notes.jsonl"
+        child_notes.parent.mkdir(parents=True, exist_ok=True)
+        child_notes.write_text(json.dumps({
+            "at": "2026-12-18T10:08:44Z", "issue": child_url, "kind": "delivery-done", "link": f"{child_url}#note_41457",
+        }) + "\n", encoding="utf-8")
+        code_ok, msg_ok = self.note("answer", "两个子单均已完成交付，请在父单统一验收")
+        self.assertEqual(code_ok, TR.EXIT_OK, msg_ok)
+
+        # 3. 父单汇总发出后，未出现更新子单交卷或新用户留言 -> 再次发 answer 重新被拦截
+        code_dup, msg_dup = self.note("answer", "再提醒一遍")
+        self.assertEqual(code_dup, TR.EXIT_HELD, msg_dup)
+
 
 if __name__ == "__main__":
     unittest.main()

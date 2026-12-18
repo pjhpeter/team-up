@@ -477,11 +477,14 @@ class TestInboxLifecycleAndClosedGuardsProperties(unittest.TestCase):
             else:
                 cid, curl = inbox._ensure_child_issue(parent_origin, plan, step, 1, cache)
                 self.assertEqual(cid, 901)
-                # Verify POST used JSON payload (commit 0f19199), not URL query params
-                post_calls = [(p, pl) for m, p, pl in api_calls if m == "POST"]
-                self.assertEqual(len(post_calls), 1)
-                self.assertIsInstance(post_calls[0][1], dict)
-                self.assertIn("description", post_calls[0][1])
+                # Verify POST used JSON payload (commit 0f19199), not URL query params,
+                # and also created the parent-child /links relation
+                create_posts = [(p, pl) for m, p, pl in api_calls if m == "POST" and p.endswith("/issues")]
+                link_posts = [(p, pl) for m, p, pl in api_calls if m == "POST" and p.endswith("/links")]
+                self.assertEqual(len(create_posts), 1)
+                self.assertIsInstance(create_posts[0][1], dict)
+                self.assertIn("description", create_posts[0][1])
+                self.assertEqual(len(link_posts), 1)
 
     @pbt.bug_property(
         commits=["f5c70e2"],

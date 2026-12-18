@@ -137,6 +137,7 @@ class SecretaryTest(unittest.TestCase):
                "users": {ME: "pengjh"}, "bot_open_id": TFB.BOT}
         self.b = FB.Bridge(cfg, self.state, run=self.w, user_token="tok", now=lambda: self.now,
                            upload=lambda p, f: "", media_dir=self.home / "media")
+        self.b.sleep = lambda _: None
         self.b._secretary = SEC.Secretary(self.b, home=self.home)
         self.b.handle(msg("om_hi", "帮助"))  # 私聊里第一次说话就记下这个窗口
         self.sec = self.b.secretary
@@ -310,7 +311,7 @@ class SecretaryTest(unittest.TestCase):
         self.assertEqual(len(self.w.reads), 1)
         self.assertIn("&iids[]=7", self.w.reads[0])
 
-    def test_paused_and_standby_issues_only_refresh_status_in_background(self) -> None:
+    def test_paused_forwards_notes_while_standby_only_refreshes_status(self) -> None:
         url8 = "https://git.example.com/frontend/web-v1/-/issues/8"
         self.w.issues[8] = {"iid": 8, "title": "待开工", "state": "opened", "notes": []}
         self.sec.state["patrol_paused"][URL7] = {}
@@ -318,17 +319,21 @@ class SecretaryTest(unittest.TestCase):
             "origins": {URL7: {"project": "frontend/web-v1", "iid": 7}},
             "watched_issues": {url8: {"project": "frontend/web-v1", "iid": 8, "status": "standby"}},
         }))
-        self.w.agent_note(7, "@pengjh 暂停期间的消息")
+        self.w.agent_note(7, "@pengjh 暂停期间的重要交卷\n<!-- hwf-kind:delivery-done -->")
         self.w.agent_note(8, "@pengjh 未启动")
         self.w.reads.clear()
         self.poll_bridge_and_secretary()
-        self.assertEqual(len(self.w.reads), 1)
+        # standby(#8) 仅刷新状态不拉评论；暂停巡检的 #7 仍会拉取并转发交卷/答复等实时评论
         self.assertIn("&iids[]=7&iids[]=8", self.w.reads[0])
-        self.assertEqual(self.forwarded(), [])
+        self.assertTrue(any("/issues/7/notes?" in p for p in self.w.reads))
+        self.assertFalse(any("/issues/8/notes?" in p for p in self.w.reads))
+        self.assertEqual(len(self.forwarded()), 1)
+        self.assertIn("暂停期间的重要交卷", self.forwarded()[0]["text"])
         self.w.issues[8]["state"] = "closed"
+        self.w.reads.clear()
         self.poll_bridge_and_secretary()
         self.assertNotIn(url8, self.sec.state["issues"])
-        self.assertFalse(any("/notes?" in path for path in self.w.reads))
+        self.assertFalse(any("/issues/8/notes?" in path for path in self.w.reads))
 
     def test_shared_round_catches_up_multiple_pages_once_for_both_consumers(self) -> None:
         self.state["group_chats"].append("oc_group")
@@ -1494,12 +1499,16 @@ class SecretaryTest(unittest.TestCase):
             note = {"id": 11, "author": {"username": "pjhagent"}, "body": f"阻塞告警\n<!-- hwf-kind:{kind} -->"}
             self.assertTrue(self.sec.should_forward(note, verbose=False, issue=shared_issue))
 
-        # 2. 分开上线子单（independent）：delivery-done 直接推私聊秘书并标明「父#100 → 子#102」
+        # 2. 分开上线子单（independent）：父单在途时 delivery-done 留子单归档、统一由父单汇总验收；
+        #    仅阻塞（todo/risk）或用户直接追问后的 answer 透传私聊并标明「父#100 → 子#102」
         indep_issue = {**watched[indep_url], "title": "独立子单"}
         done_note = {"id": 20, "author": {"username": "pjhagent"}, "body": "已验收完成，待合 main\n<!-- hwf-kind:delivery-done -->"}
-        self.assertTrue(self.sec.should_forward(done_note, verbose=False, issue=indep_issue))
+        self.assertFalse(self.sec.should_forward(done_note, verbose=False, issue=indep_issue))
+        for kind in ("todo", "risk", "answer"):
+            k_note = {"id": 21, "author": {"username": "pjhagent"}, "body": f"直接回复 {kind}\n<!-- hwf-kind:{kind} -->"}
+            self.assertTrue(self.sec.should_forward(k_note, verbose=False, issue=indep_issue))
         sent_before = len(self.w.sent)
-        self.sec.forward(indep_url, indep_issue, {"id": 20, "body": "已验收完成，待合 main"})
+        self.sec.forward(indep_url, indep_issue, {"id": 21, "body": "阻塞需要确认"})
         self.assertEqual(len(self.w.sent), sent_before + 1)
         msg_text = self.w.sent[-1]["text"]
         self.assertIn("父#100 → 子#102", msg_text)
@@ -1508,9 +1517,16 @@ class SecretaryTest(unittest.TestCase):
         msg_id = list(self.sec.state["msgs"].keys())[-1]
         self.assertEqual(self.sec.target({"reply_to": msg_id}), indep_url)
 
+        # 父单已关闭后，孤立 independent 子单的 delivery-done 兜底照常转发，避免漏通知
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {indep_url: watched[indep_url]},
+            "closed_origins": {parent_url: {"project": "frontend/web-v1", "iid": 100}},
+        }), encoding="utf-8")
+        self.assertTrue(self.sec.should_forward(done_note, verbose=False, issue=indep_issue))
+
         # 3. 跨项目分开上线子单带项目名前缀
         other_issue = {**watched[other_proj_indep_url], "title": "跨项目独立子单"}
-        self.sec.forward(other_proj_indep_url, other_issue, {"id": 30, "body": "跨项目待上线"})
+        self.sec.forward(other_proj_indep_url, other_issue, {"id": 30, "body": "跨项目阻塞"})
         self.assertIn("backend/api 父#200 → 子#202", self.w.sent[-1]["text"])
 
     def test_patrol_and_idle_stall_are_silent_overnight_and_resume_at_9am(self) -> None:
@@ -2676,6 +2692,153 @@ class SecretaryTest(unittest.TestCase):
         self.assertNotIn("超过 3 小时没有动静", line744)
         self.assertIn("已收尾", line745)
         self.assertNotIn("超过 3 小时没有动静", line745)
+
+    def test_parent_resume_and_relay_cascade_resume_paused_subtasks(self) -> None:
+        """回归 #733：恢复父单巡检或给父单发新指令时，必须联动恢复同仓与跨仓的已暂停活跃子单。"""
+        u733 = "https://git.example.com/frontend/web-v1/-/issues/733"
+        u734 = "https://git.example.com/frontend/web-v1/-/issues/734"
+        u23 = "https://git.example.com/frontend/look-monorepo/-/issues/23"
+        self.w.issues[733] = {"iid": 733, "title": "活动父单", "state": "opened", "labels": ["需求", "状态:开发中"], "notes": []}
+        self.w.issues[734] = {"iid": 734, "title": "[父#733 · 子1] App", "state": "opened", "labels": ["子任务", "状态:开发中"], "notes": []}
+        self.w.extra_issues[("frontend/look-monorepo", 23)] = {
+            "iid": 23, "title": "[父 frontend/web-v1#733 · 子2] 官网", "state": "opened",
+            "labels": ["子任务", "状态:开发中"], "notes": [],
+        }
+        self.w.projects["frontend/look-monorepo"] = {"path_with_namespace": "frontend/look-monorepo", "archived": False}
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {
+                u733: {"project": "frontend/web-v1", "iid": 733, "repo": str(self.home / "repo")},
+                u734: {"project": "frontend/web-v1", "iid": 734, "repo": str(self.home / "repo"),
+                       "is_subtask": True, "parent_iid": 733, "parent_url": u733, "release_mode": "independent"},
+                u23: {"project": "frontend/look-monorepo", "iid": 23, "repo": str(self.home / "mono"),
+                      "is_subtask": True, "parent_iid": 733, "parent_url": u733, "release_mode": "independent"},
+            },
+            "subtasks": {
+                u734: {"parent_url": u733, "parent_iid": 733, "child_iid": 734, "status": "running", "release_mode": "independent"},
+                u23: {"parent_url": u733, "parent_iid": 733, "child_iid": 23, "status": "running", "release_mode": "independent"},
+            },
+        }), encoding="utf-8")
+        self.sec.poll()
+        self.sec.pause_patrol(u733, project="frontend/web-v1", iid=733, title="活动父单")
+        self.sec.pause_patrol(u734, project="frontend/web-v1", iid=734, title="App")
+        self.sec.pause_patrol(u23, project="frontend/look-monorepo", iid=23, title="官网")
+        self.assertTrue(self.sec.is_patrol_paused(u733))
+        self.assertTrue(self.sec.is_patrol_paused(u734))
+        self.assertTrue(self.sec.is_patrol_paused(u23))
+
+        # 给父单发新指令 → 联动恢复父单 + 全部暂停子单
+        self.sec.relay(u733, msg("om_coupon", "用 promo-2026 对接"), "用 promo-2026 对接")
+        self.assertFalse(self.sec.is_patrol_paused(u733))
+        self.assertFalse(self.sec.is_patrol_paused(u734))
+        self.assertFalse(self.sec.is_patrol_paused(u23))
+
+        # 即使父单本身未暂停，只要子单暂停着，给父单再发新指令也必须联动恢复子单
+        self.sec.pause_patrol(u23, project="frontend/look-monorepo", iid=23, title="官网")
+        self.assertTrue(self.sec.is_patrol_paused(u23))
+        self.sec.relay(u733, msg("om_switch", "加环境开关"), "加环境开关")
+        self.assertFalse(self.sec.is_patrol_paused(u23))
+
+    def test_delivered_independent_subtask_hides_from_patrol_and_routes_to_parent(self) -> None:
+        """回归 #733：已交卷待上线的 independent 子单（无论同仓/跨仓）在巡检退场，统一在父单验收；查单仍如实回答。"""
+        u733 = "https://git.example.com/frontend/web-v1/-/issues/733"
+        u734 = "https://git.example.com/frontend/web-v1/-/issues/734"
+        u23 = "https://git.example.com/frontend/look-monorepo/-/issues/23"
+        self.w.issues[733] = {"iid": 733, "title": "活动父单", "state": "opened", "labels": ["需求", "状态:待上线"], "notes": []}
+        self.w.issues[734] = {"iid": 734, "title": "[父#733 · 子1] App", "state": "opened", "labels": ["子任务", "状态:待上线"], "notes": []}
+        self.w.extra_issues[("frontend/look-monorepo", 23)] = {
+            "iid": 23, "title": "[父 frontend/web-v1#733 · 子2] 官网", "state": "opened",
+            "labels": ["子任务", "状态:待上线"], "notes": [],
+        }
+        self.w.projects["frontend/look-monorepo"] = {"path_with_namespace": "frontend/look-monorepo", "archived": False}
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {
+                u733: {"project": "frontend/web-v1", "iid": 733, "repo": str(self.home / "repo")},
+                u734: {"project": "frontend/web-v1", "iid": 734, "repo": str(self.home / "repo"),
+                       "is_subtask": True, "parent_iid": 733, "parent_url": u733, "release_mode": "independent"},
+                u23: {"project": "frontend/look-monorepo", "iid": 23, "repo": str(self.home / "mono"),
+                      "is_subtask": True, "parent_iid": 733, "parent_url": u733, "release_mode": "independent"},
+            },
+            "subtasks": {
+                u734: {"parent_url": u733, "parent_iid": 733, "child_iid": 734, "status": "running", "release_mode": "independent"},
+                u23: {"parent_url": u733, "parent_iid": 733, "child_iid": 23, "status": "running", "release_mode": "independent"},
+            },
+        }), encoding="utf-8")
+        self.sec.poll()
+        self.w.agent_status = "done"
+        self.w.agents = [
+            {"pane_id": "w1:p733", "name": "delivery-scheduler-733", "agent_status": "done"},
+            {"pane_id": "w1:p734", "name": "delivery-scheduler-734", "agent_status": "done"},
+            {"pane_id": "w1:p23", "name": "delivery-scheduler-23", "agent_status": "done"},
+        ]
+        owners = {
+            u733: {"task": "frontend-web-v1-733", "live_pane": "w1:p733", "status": "in-progress"},
+            u734: {"task": "frontend-web-v1-734", "live_pane": "w1:p734", "status": "in-progress"},
+            u23: {"task": "frontend-look-monorepo-23", "live_pane": "w1:p23", "status": "in-progress"},
+        }
+        self.sec.owner = lambda repo, url, _oc=None: owners.get(url, {"task": "", "live_pane": None, "status": ""})
+        self.sec.pause_patrol(URL7, project="frontend/web-v1", iid=7, title="旧单")
+        self.now += 31 * 60
+        patrol_txt = self.sec.patrol(force=True)
+        self.assertIsNotNone(patrol_txt)
+        self.assertIn("#733", patrol_txt)
+        self.assertNotIn("#734", patrol_txt)
+        self.assertNotIn("look-monorepo#23", patrol_txt)
+        # 显式查子单状态时，如实返回「统一在父单 #733 验收」
+        line734 = self.sec.task_line(u734, self.state["secretary"]["issues"][u734])
+        self.assertIn("统一在父单 #733 验收", line734)
+
+    def test_run_agent_turn_retries_transient_failures_and_logs_diagnostics(self) -> None:
+        """回归 #733：秘书模型瞬时失败先记录诊断日志并自动重试，不直接甩「请回复重试」给用户。"""
+        logs: list[str] = []
+        self.b.log = logs.append
+        calls = 0
+
+        def flaky_run(cmd, **kw):
+            nonlocal calls
+            if cmd[0] == "omp":
+                calls += 1
+                if calls == 1:
+                    raise subprocess.TimeoutExpired(cmd, 120)
+                if calls == 2:
+                    return subprocess.CompletedProcess(cmd, 1, "", "upstream 502 bad gateway")
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"type": "turn_end", "message": {"content": [{"type": "text", "text": '{"reply":"ok"}'}]}}), ""
+                )
+            return self.w(cmd, **kw)
+
+        self.b.run = flaky_run
+        rep = self.sec.run_agent_turn('{"current_message":"hi"}', system_prompt="sys")
+        self.assertEqual(rep, '{"reply":"ok"}')
+        self.assertEqual(calls, 3)
+        self.assertIsNone(self.sec.intent_error)
+        self.assertEqual(len(logs), 2)
+        self.assertIn("attempt 1/3", logs[0])
+        self.assertIn("timeout", logs[0])
+        self.assertIn("attempt 2/3", logs[1])
+        self.assertIn("502 bad gateway", logs[1])
+
+    def test_check_idle_stalls_alerts_immediately_on_escalated_scheduler_recovery(self) -> None:
+        """回归 #23 死机 2 小时：gitlab-inbox 记录调度者异常中断升级后，即使标签仍是待上线也立即推飞书告警。"""
+        self.w.issues[7]["labels"] = ["需求", "状态:待上线"]
+        self.w.agents = [{"pane_id": "w1:p1", "name": "delivery-scheduler-demo", "agent_status": "idle"}]
+        self.w.agent_status = "idle"
+        self.sec.owner = lambda repo, url, _oc=None: {"task": "frontend-web-v1-7", "live_pane": "w1:p1", "status": "in-progress"}
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {URL7: {"project": "frontend/web-v1", "iid": 7, "repo": str(self.home / "repo")}},
+            "scheduler_recoveries": {
+                "w1:p1": {
+                    "escalated_at": self.now - 10,
+                    "reason": "终端报网络/连接中断（There was a network issue）；15 分钟内已自动续跑 2 次仍反复中断",
+                }
+            },
+        }), encoding="utf-8")
+        self.state["secretary"]["issues"][URL7]["repo"] = str(self.home / "repo")
+        alerts = self.sec.check_idle_stalls(force=True)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("调度者异常中断", alerts[0])
+        self.assertIn("There was a network issue", alerts[0])
+        # 同一 escalated_at 不重复告警
+        self.assertEqual(self.sec.check_idle_stalls(force=True), [])
 
 
 if __name__ == "__main__":

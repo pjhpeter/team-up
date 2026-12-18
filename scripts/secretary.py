@@ -117,6 +117,7 @@ def _exp_iids(text):
 
 
 class Secretary:
+    AGENT_RETRY_DELAYS = (1.0, 2.0)
     _log = lambda self, m: fn(m) if callable(fn := getattr(self.bridge, "log", None)) else None
     _canon = staticmethod(canon)
     _fmt_ago = staticmethod(_ago)
@@ -404,7 +405,8 @@ class Secretary:
                     "standby_since", sn if sn is not None else int(b.now()))
                 kn.update(it, title=iss.get("title") or it.get("title", ""), state=iss.get("state", "opened"))
                 self._sync_issue_labels(kn, lbs)
-                if not self.is_patrol_paused(u) and not it.get("standby"):
+                # 暂停巡检仅关闭半小时巡检与空转告警，不截断实时评论（交卷/待办/风险/答复）的拉取与转发。
+                if not it.get("standby"):
                     ns = []
                     if kn.get("note_stamp") != stp or "last_note" not in kn:
                         ns = snapshot.notes_for(rf)
@@ -529,6 +531,21 @@ class Secretary:
             kn["last_note"] = n["id"]
         return fr
 
+    def _parent_is_active(self, issue):
+        """判断子单所属父单是否仍在途（未关闭），用于将子单最终验收归口父单。"""
+        if not _isd(issue) or not issue.get("parent_iid"):
+            return False
+        pu = canon(_s(issue.get("parent_url")))
+        if not pu:
+            return False
+        inb = self._inb()
+        if any(canon(str(k)) == pu for k in (inb.get("closed_origins") or ())):
+            return False
+        piss = self.state.get("issues", {}).get(pu)
+        if _isd(piss) and _s(piss.get("state")).lower() == "closed":
+            return False
+        return True
+
     def should_forward(self, n, include_users=False, verbose=False, issue=None):
         if n.get("system") or n["id"] in self.bridge.state.get("posted_notes", ()):
             return False
@@ -539,8 +556,16 @@ class Secretary:
             return False
         if verbose:
             return True
-        if issue and issue.get("parent_iid") and str(issue.get("release_mode") or "") == "shared":
-            return kd in ("todo", "risk")
+        if issue and issue.get("parent_iid"):
+            rm = str(issue.get("release_mode") or "").lower()
+            if rm == "shared":
+                return kd in ("todo", "risk")
+            # 无论同仓还是跨仓，分开上线子单的交卷统一由父单汇总验收，不从子单直刷飞书（阻塞与直接答复照常透传）。
+            if rm == "independent" and self._parent_is_active(issue):
+                if kd in ("delivery-done", "step-done", "record", "stage"):
+                    return False
+                if kd in ("todo", "risk", "answer"):
+                    return True
         if kd is not None:
             return kd in _QFWD
         if INBOX_ACK.match(bd):
@@ -600,14 +625,76 @@ class Secretary:
         cu in st["issues"] and st["issues"][cu].pop("stall_alerted_activity", None)
         return True, ent
 
-    def resume_patrol(self, url):
-        cu, st = canon(url), self.state
-        if (ent := st.setdefault("patrol_paused", {}).pop(cu, None)) is None:
-            return False, None
-        now = self.bridge.now() if hasattr(self.bridge, "now") else time.time()
+    def _paused_child_urls(self, parent_url):
+        """查找属于 parent_url 且当前仍处于暂停巡检状态的活跃子单链接。"""
+        pu = canon(parent_url)
+        psd = self.state.get("patrol_paused") or {}
+        if not pu or not psd:
+            return []
+        inb = self._inb()
+        closed_keys = {canon(str(k)) for k in (inb.get("closed_origins") or ())}
+        iss_d = self.state.get("issues") or {}
+        matched = set()
+        for src in (iss_d, inb.get("subtasks") or {}, inb.get("origins") or {}):
+            if not _isd(src):
+                continue
+            for raw_u, item in src.items():
+                if not _isd(item):
+                    continue
+                if canon(_s(item.get("parent_url"))) == pu:
+                    matched.add(canon(str(raw_u)))
+        reg = JSON_CACHE.get(self.home / "state" / "split-plans.json", default={}, copy=False)
+        if _isd(reg):
+            ent = next((v for k, v in reg.items() if _isd(v) and canon(str(k)) == pu), None)
+            pf = _s(ent.get("progress_file") or ent.get("progress_path")) if _isd(ent) else ""
+            if pf and _isd(pl := JSON_CACHE.get(Path(pf), default={}, copy=False)):
+                gp, host = _mod("_GP"), str(getattr(self.bridge, "host", "") or "")
+                p_proj = ""
+                with suppress(ValueError):
+                    if host:
+                        p_proj = gp.parse_issue_url(host, pu)[0]
+                for sp in pl.get("steps") or ():
+                    if not _isd(sp):
+                        continue
+                    if scu := _s(sp.get("child_url")):
+                        matched.add(canon(scu))
+                    elif (ch := sp.get("child")) is not None and str(ch).isdigit() and host:
+                        s_proj = _s(sp.get("project")) or p_proj
+                        if s_proj:
+                            matched.add(canon(f"https://{host}/{s_proj}/-/issues/{int(ch)}"))
+        out = []
+        for raw_u in list(psd.keys()):
+            cu = canon(str(raw_u))
+            if cu not in matched or cu in closed_keys:
+                continue
+            if _isd(iss_d.get(cu)) and _s(iss_d[cu].get("state")).lower() == "closed":
+                continue
+            out.append(cu)
+        return sorted(out)
+
+    def _resume_single_patrol(self, cu, now):
+        st = self.state
+        psd = st.setdefault("patrol_paused", {})
+        if (ent := psd.pop(cu, None)) is None:
+            return None
         cu in st["issues"] and (st["issues"][cu].update(last_active_at=now, patrol_resumed_at=now),
                                 st["issues"][cu].pop("stall_alerted_activity", None))
-        return True, ent
+        return ent
+
+    def resume_patrol(self, url, *, cascade_children=True):
+        cu = canon(url)
+        now = self.bridge.now() if hasattr(self.bridge, "now") else time.time()
+        ent = self._resume_single_patrol(cu, now)
+        resumed_kids = []
+        if cascade_children:
+            for kid_u in self._paused_child_urls(cu):
+                if (ke := self._resume_single_patrol(kid_u, now)) is not None:
+                    resumed_kids.append(ke)
+        if ent is not None:
+            return True, ent
+        if resumed_kids:
+            return True, resumed_kids[0]
+        return False, None
 
     patrol_paused_items = lambda self: sorted(
         ((canon(u), dict(i)) for u, i in self.state.get("patrol_paused", {}).items()
@@ -756,6 +843,27 @@ class Secretary:
             if not (pane := own.get("live_pane")):
                 continue
             ast, busy, bg = self._inspect(pane, own, now, sbox, bg_if_nb=True)
+            rec_map = self._inb().get("scheduler_recoveries") or {}
+            srec = rec_map.get(pane) if _isd(rec_map) and _isd(rec_map.get(pane)) else None
+            esc_at = float(srec.get("escalated_at") or 0) if srec else 0.0
+            if esc_at > 0 and iss.get("stall_alerted_activity") != esc_at:
+                if (info := _try(lambda: b.api(_ip(iss["project"], iss["iid"])))) is None:
+                    continue
+                al = list(info.get("labels") or ())
+                iss["state"] = info.get("state") or iss.get("state", "")
+                self._sync_issue_labels(iss, al)
+                if info.get("state") == "opened" and WAITING_LABEL not in al:
+                    ls = [l for l in al if l.startswith("状态:")]
+                    ref = self.ref(str(iss.get("project") or ""), int(iss["iid"]))
+                    ereason = _s(srec.get("reason")) or "调度者报错中断且自动续跑未恢复"
+                    tx = (f"⚠️ **调度者异常中断：[{ref}]({u}) {iss.get('title', '')}**\n"
+                          f"标签：{'、'.join(ls) or '无'}；{ereason}。\n回复本条可让调度者继续或排查。")
+                    mid = self.say(tx, f"sec-err-{hashlib.sha256(f'{u}:{int(esc_at)}'.encode()).hexdigest()[:16]}")
+                    iss["stall_alerted_activity"] = esc_at
+                    self.remember_message(mid, u)
+                    self._record_push(mid, tx, (ref,))
+                    alr.append(tx)
+                    continue
             stld, la = self._eval_idle_stall(iss, own, ast, busy, now, url=u, background_work=bg)
             ph = self._stall_ph(iss, now)
             if not stld or iss.get("stall_alerted_activity") == la or ph == "waiting":
@@ -953,6 +1061,33 @@ class Secretary:
             return None
         return {"parent_iid": pi, "parent_url": pu}
 
+    def _delivered_independent_subtask(self, url, iss, al, own=None):
+        """判断是否为已交卷待上线/已完成的 independent 子单（且父单仍在途），以便巡检归口父单统一验收。"""
+        if not _isd(iss) or WAITING_LABEL in al:
+            return None
+        cu, inb = canon(url), self._inb()
+        subs, origs = inb.get("subtasks") or {}, inb.get("origins") or {}
+        sm = subs.get(cu) if _isd(subs.get(cu)) else next(
+            (m for k, m in subs.items() if _isd(m) and canon(str(k)) == cu), {})
+        orig = origs.get(cu) if _isd(origs.get(cu)) else next(
+            (o for k, o in origs.items() if _isd(o) and canon(str(k)) == cu), {})
+        is_sub = bool(iss.get("is_subtask") or iss.get("parent_iid") or sm or orig.get("is_subtask") or orig.get("parent_iid"))
+        rm = (_s(iss.get("release_mode")) or _s(sm.get("release_mode")) or _s(orig.get("release_mode"))).lower()
+        if not (is_sub and rm == "independent"):
+            return None
+        pu = canon(_s(iss.get("parent_url")) or _s(sm.get("parent_url")) or _s(orig.get("parent_url")))
+        pi = iss.get("parent_iid") or sm.get("parent_iid") or orig.get("parent_iid")
+        if not self._parent_is_active({"parent_iid": pi, "parent_url": pu}):
+            return None
+        delivered = (
+            SHIP_LABEL in al
+            or _s(sm.get("status")).lower() == "done"
+            or (_isd(own) and is_terminal_status(own.get("status")) and not is_cancelled_status(own.get("status")))
+        )
+        if not delivered:
+            return None
+        return {"parent_iid": pi, "parent_url": pu}
+
     def _task_status(self, url, iss, *, act=True, _ac=None, _oc=None):
         b = self.bridge
         info = b.api(_ip(iss["project"], iss["iid"]))
@@ -980,6 +1115,12 @@ class Secretary:
             if not pane or self.agent_status(pane) not in ("working", "blocked", "error"):
                 pi = comp_shared.get("parent_iid")
                 msg = f"已合入父单 #{pi} 发布分支，待父单统一上线" if pi else "已合入父单发布分支，待父单统一上线"
+                return done([msg], [], task, hide_in_patrol=True)
+        if (deliv_indep := self._delivered_independent_subtask(url, iss, al, own)) is not None:
+            pane = own.get("live_pane")
+            if not pane or self.agent_status(pane) not in ("working", "blocked", "error"):
+                pi = deliv_indep.get("parent_iid")
+                msg = f"已交卷待上线，统一在父单 #{pi} 验收" if pi else "已交卷待上线，统一在父单验收"
                 return done([msg], [], task, hide_in_patrol=True)
         ps, als, wa, sa = ["、".join(ls) or "没有进度标签"], [], False, False
         add_a = lambda m: (als.append(m), aal.append(m), asks.append(m))
@@ -1411,20 +1552,48 @@ class Secretary:
             meta={"mode": mode})
         return blt
 
-    def run_agent_turn(self, material, *, system_prompt=""):
+    _RETRYABLE_AGENT_ERRORS = frozenset({"timeout", "process_exit", "process_error", "empty_response", "interrupted_turn"})
+
+    def run_agent_turn(self, material, *, system_prompt="", before_retry=None, retry=True):
         self.intent_error, rc, cfg = None, _mod("_RC"), self._mcfg()
-        try:
-            rep, _, err, _ = rc.run_headless(
-                "secretary", prompt=material, system_prompt=system_prompt, mode="no_tools",
-                forbid_tools=True, overrides=cfg, defaults=_DEF_MDL, hwf_home=self.home, timeout_s=int(cfg["timeout_s"]),
-                run=lambda *a, **kw: self.bridge.run(*a, stdin=subprocess.DEVNULL, **kw))
-        except (rc.RoleConfigError, subprocess.SubprocessError) as e:
-            self.intent_error = "start_error" if isinstance(e, rc.RoleConfigError) else "process_error"
-            return None
-        if err or not rep:
-            self.intent_error = "start_error" if err == "exec_error" else (err or "empty_response")
-            return None
-        return rep
+        model = str(cfg.get("model") or "")
+        delays = tuple(getattr(self, "agent_retry_delays", self.AGENT_RETRY_DELAYS)) if retry else ()
+        sleep_fn = getattr(self.bridge, "sleep", time.sleep)
+        total = 1 + len(delays)
+        for attempt in range(total):
+            if attempt > 0:
+                callable(before_retry) and before_retry()
+                if (delay := float(delays[attempt - 1])) > 0:
+                    sleep_fn(delay)
+                callable(before_retry) and before_retry()
+            t0 = time.monotonic()
+            try:
+                rep, _, err, diag = rc.run_headless(
+                    "secretary", prompt=material, system_prompt=system_prompt, mode="no_tools",
+                    forbid_tools=True, overrides=cfg, defaults=_DEF_MDL, hwf_home=self.home,
+                    timeout_s=int(cfg["timeout_s"]),
+                    run=lambda *a, **kw: self.bridge.run(*a, stdin=subprocess.DEVNULL, **kw))
+            except rc.RoleConfigError as e:
+                self.intent_error = "start_error"
+                self._log(f"secretary run_agent_turn config error (model={model}): {str(e)[:300]}")
+                return None
+            except subprocess.SubprocessError as e:
+                err, diag, rep = "process_error", str(e), None
+            else:
+                if not err and rep:
+                    self.intent_error = None
+                    return rep
+                err = "start_error" if err == "exec_error" else (err or "empty_response")
+            elapsed = time.monotonic() - t0
+            self.intent_error = err
+            detail = f": {str(diag)[:300]}" if diag else ""
+            self._log(
+                f"secretary run_agent_turn failed (attempt {attempt + 1}/{total}, "
+                f"model={model}, err={err}, elapsed={elapsed:.1f}s){detail}"
+            )
+            if err not in self._RETRYABLE_AGENT_ERRORS:
+                return None
+        return None
 
     def ask_model(self, material):
-        return self.run_agent_turn(material, system_prompt=_mod("_INTENT").INTENT_PROMPT)
+        return self.run_agent_turn(material, system_prompt=_mod("_INTENT").INTENT_PROMPT, retry=False)

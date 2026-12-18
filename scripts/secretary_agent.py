@@ -1100,9 +1100,26 @@ class SecretaryAgent:
             if tool_trace:
                 payload["tool_trace"] = tool_trace
 
-            raw_resp = s.run_agent_turn(json.dumps(payload, ensure_ascii=False), system_prompt=AGENT_SYSTEM_PROMPT)
-            b.ensure_not_recalled(mid)
-            parsed = parse_agent_response(raw_resp or "")
+            parsed = None
+            for parse_attempt in range(2):
+                if parse_attempt > 0:
+                    b.ensure_not_recalled(mid)
+                raw_resp = s.run_agent_turn(
+                    json.dumps(payload, ensure_ascii=False),
+                    system_prompt=AGENT_SYSTEM_PROMPT,
+                    before_retry=lambda: b.ensure_not_recalled(mid),
+                )
+                b.ensure_not_recalled(mid)
+                if raw_resp is None:
+                    break
+                parsed = parse_agent_response(raw_resp)
+                if parsed is not None:
+                    break
+                s.intent_error = "invalid_json"
+                s._log(
+                    f"secretary_agent invalid response (attempt {parse_attempt + 1}/2): "
+                    f"{str(raw_resp)[:240]!r}"
+                )
             if parsed is None:
                 model_failed = True
                 break
@@ -1232,7 +1249,7 @@ class SecretaryAgent:
             if name == "set_patrol_tasks":
                 lines.extend(res.get("lines") or ([res["detail"]] if res.get("detail") else []))
                 if patrol_any_paused and not any("恢复巡检" in l for l in lines):
-                    lines.append("后续半小时巡检与空转告警不再提醒这些任务；发「/恢复巡检」或直接给任务发消息即可恢复。")
+                    lines.append("后续半小时巡检与空转告警不再提醒这些任务（交卷、待办、风险与回复仍会照常转发）；发「/恢复巡检」或直接给任务发消息即可恢复。")
             elif name == "set_quiet_mode":
                 lines.append(res.get("summary") or res.get("detail") or "静音状态已更新。")
             elif name == "relay_to_task":

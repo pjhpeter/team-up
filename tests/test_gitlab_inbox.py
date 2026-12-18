@@ -4187,7 +4187,7 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         self.assertEqual(child_url, "https://git.example/frontend/web-v1/-/issues/554")
         inbox.comment({"project_id": 10, "iid": 521}, long_comment)
 
-        self.assertEqual(len(captured), 2)
+        self.assertEqual(len(captured), 3)
         m1, ep1, p1, tmp1 = captured[0]
         self.assertEqual((m1, ep1), ("POST", "projects/10/issues"))
         self.assertEqual(p1["title"], "[父#521 · 子2] 画布核心模块拆解")
@@ -4197,7 +4197,13 @@ class SplitOrchestrationAndAutoClearTests(unittest.TestCase):
         self.assertIn(long_items[-1], p1["description"])
         self.assertFalse(tmp1.exists())
 
-        m2, ep2, p2, tmp2 = captured[1]
+        # 自动补建父子 GitLab /links 关联
+        m_link, ep_link, p_link, tmp_link = captured[1]
+        self.assertEqual((m_link, ep_link), ("POST", "projects/10/issues/521/links"))
+        self.assertEqual(p_link, {"target_project_id": 10, "target_issue_iid": 554})
+        self.assertFalse(tmp_link.exists())
+
+        m2, ep2, p2, tmp2 = captured[2]
         self.assertEqual((m2, ep2), ("POST", "projects/10/issues/521/notes"))
         self.assertEqual(p2, {"body": long_comment})
         self.assertFalse(tmp2.exists())
@@ -6636,6 +6642,209 @@ class LinkedParentAndCancelledReapTests(unittest.TestCase):
             })
             self.assertEqual(cnt, 0)
             self.assertEqual(st2["watched_issues"], {})
+
+    def test_step_merged_ignores_unrelated_mr_description_mentioning_child_iid(self) -> None:
+        """回归 #733/#734：无关 MR 描述写「未混入 #734」绝不得误判 #734 已合入 main。"""
+        parent_url = "https://git.example/frontend/web-v1/-/issues/733"
+        child_url = "https://git.example/frontend/web-v1/-/issues/734"
+        merged_main = [
+            {
+                "iid": 2987, "state": "merged", "source_branch": "integ/mao-to-main-20261218", "target_branch": "main",
+                "title": "feat: 首页改版", "description": "未混入任何 develop 独有提交，如 #734 / #738",
+            },
+            {
+                "iid": 2988, "state": "merged", "source_branch": "feat/other", "target_branch": "main",
+                "title": "docs: 关联 #734 说明", "description": "",
+            },
+        ]
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["glab", "api"]:
+                ep = cmd[6]
+                if ep.startswith("projects/10/merge_requests?state=merged") and "target_branch=main" in ep:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(merged_main), "")
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        inbox = INBOX.Inbox(CONFIG, {"origins": {}}, run=fake_run, jev=None)
+        inbox.me = "pjhagent"
+        po = {"project": "frontend/web-v1", "project_id": 10, "iid": 733, "repo": str(self.repo)}
+        plan = {"issue": parent_url, "release_mode": "independent", "main_branch": "main"}
+        step = {"id": 1, "title": "App", "child": 734, "child_url": child_url, "state": "running"}
+
+        self.assertFalse(inbox._step_merged_in_gitlab(po, plan, step, {}))
+        merged_main.append({
+            "iid": 2969, "state": "merged", "source_branch": "release-734", "target_branch": "main",
+            "title": "feat: 活动主题", "description": "",
+        })
+        self.assertTrue(inbox._step_merged_in_gitlab(po, plan, step, {}))
+
+    def test_independent_subtasks_all_delivered_wakes_parent_for_unified_acceptance_and_rewakes_on_new_delivery(self) -> None:
+        """回归 #733：跨仓/同仓 independent 子单全部交卷待上线时，自动唤醒父单汇总验收；返工重交后再唤醒一次。"""
+        mono_repo = self.tmp / "mono"
+        mono_repo.mkdir(parents=True, exist_ok=True)
+        parent_url = "https://git.example/frontend/web-v1/-/issues/733"
+        c1_url = "https://git.example/frontend/web-v1/-/issues/734"
+        c2_url = "https://git.example/frontend/look-monorepo/-/issues/23"
+        task = "frontend-web-v1-733"
+        pp = self.repo / ".hwf/tmp" / task / "progress.json"
+        pp.parent.mkdir(parents=True, exist_ok=True)
+        pp.write_text(json.dumps({
+            "issue": parent_url, "repo": str(self.repo), "task": task,
+            "release_mode": "independent", "main_branch": "main", "max_concurrency": 2,
+            "approved_by": f"{parent_url}#note_1",
+            "steps": [
+                {"id": 1, "title": "App 活动", "state": "running", "blocked_by": [], "child": 734, "child_url": c1_url},
+                {"id": 2, "title": "官网活动", "project": "frontend/look-monorepo", "state": "running", "blocked_by": [], "child": 23, "child_url": c2_url},
+            ],
+        }, ensure_ascii=False), encoding="utf-8")
+        c1_notes = self.repo / ".hwf/tmp/frontend-web-v1-734/notes.jsonl"
+        c2_notes = mono_repo / ".hwf/tmp/frontend-look-monorepo-23/notes.jsonl"
+        c1_notes.parent.mkdir(parents=True, exist_ok=True)
+        c2_notes.parent.mkdir(parents=True, exist_ok=True)
+        c1_notes.write_text(json.dumps({
+            "at": "2026-12-18T10:08:44Z", "kind": "delivery-done", "link": f"{c1_url}#note_41457",
+            "delivery_meta": {"mr_urls": ["https://git.example/frontend/web-v1/-/merge_requests/2969"]},
+        }) + "\n", encoding="utf-8")
+
+        c1_labels = ["子任务", "状态:待上线"]
+        c2_labels = ["子任务", "状态:开发中"]
+        wakeups: list[str] = []
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["glab", "api"]:
+                ep = cmd[6]
+                if ep == "projects/10/issues/734":
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"iid": 734, "state": "opened", "labels": c1_labels}), "")
+                if ep in ("projects/155/issues/23", "projects/frontend%2Flook-monorepo/issues/23"):
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"iid": 23, "state": "opened", "labels": c2_labels}), "")
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        state: dict[str, Any] = {
+            "origins": {
+                parent_url: {"project": "frontend/web-v1", "project_id": 10, "iid": 733, "repo": str(self.repo), "initiator": "pengjh", "last_note_id": 1, "mode": INBOX.DELIVER, "notify": INBOX.QUIET},
+                c1_url: {"project": "frontend/web-v1", "project_id": 10, "iid": 734, "repo": str(self.repo), "is_subtask": True, "parent_url": parent_url, "parent_iid": 733, "release_mode": "independent"},
+                c2_url: {"project": "frontend/look-monorepo", "project_id": 155, "iid": 23, "repo": str(mono_repo), "is_subtask": True, "parent_url": parent_url, "parent_iid": 733, "release_mode": "independent"},
+            },
+            "subtasks": {
+                c1_url: {"parent_url": parent_url, "parent_iid": 733, "child_iid": 734, "step_index": 1, "release_mode": "independent", "status": "running"},
+                c2_url: {"parent_url": parent_url, "parent_iid": 733, "child_iid": 23, "step_index": 2, "release_mode": "independent", "project": "frontend/look-monorepo", "status": "running"},
+            },
+        }
+        cfg = {**CONFIG, "projects": {**CONFIG["projects"], "frontend/look-monorepo": str(mono_repo)}}
+        inbox = INBOX.Inbox(cfg, state, run=fake_run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.deliver = lambda repo, url, text, mode=INBOX.CHAT: (wakeups.append(text) or "sent")  # type: ignore[method-assign]
+
+        # 1. 仅子1交卷、子2仍在开发中 -> 不提前打扰父单
+        inbox.orchestrate_split_plans()
+        self.assertEqual(wakeups, [])
+
+        # 2. 子2也交卷进入待上线 -> 唤醒父单统一汇总两项子单交卷与 MR
+        c2_labels[:] = ["子任务", "状态:待上线"]
+        c2_notes.write_text(json.dumps({
+            "at": "2026-12-18T10:55:02Z", "kind": "delivery-done", "link": f"{c2_url}#note_41493",
+            "delivery_meta": {"mr_urls": ["https://git.example/frontend/look-monorepo/-/merge_requests/286"]},
+        }) + "\n", encoding="utf-8")
+        inbox.orchestrate_split_plans()
+        self.assertEqual(len(wakeups), 1)
+        self.assertIn("[子任务待父单统一验收]", wakeups[0])
+        self.assertIn("#note_41457", wakeups[0])
+        self.assertIn("#note_41493", wakeups[0])
+        self.assertIn("merge_requests/2969", wakeups[0])
+        self.assertIn("merge_requests/286", wakeups[0])
+
+        # 3. 同一波交卷不重复唤醒
+        inbox.orchestrate_split_plans()
+        self.assertEqual(len(wakeups), 1)
+
+        # 4. 返工后子2产生新 delivery-done -> 自动再次唤醒父单更新汇总
+        with c2_notes.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"at": "2026-12-18T11:30:00Z", "kind": "delivery-done", "link": f"{c2_url}#note_41552"}) + "\n")
+        inbox.orchestrate_split_plans()
+        self.assertEqual(len(wakeups), 2)
+        self.assertIn("#note_41552", wakeups[1])
+        self.assertIn("41552", json.loads(pp.read_text(encoding="utf-8")).get("parent_acceptance_notified_key", ""))
+
+    def test_recover_errored_schedulers_auto_resumes_transient_network_error_and_circuit_breaks(self) -> None:
+        """回归 #23（t1tt 15:40 断网死机 2 小时）：屏尾报网络错误自动发「继续」续跑，无效/超次熔断并通知父单，恢复后自动清零。"""
+        parent_url = "https://git.example/frontend/web-v1/-/issues/733"
+        child_url = "https://git.example/frontend/look-monorepo/-/issues/23"
+        sends: list[tuple[str, str]] = []
+        parent_alerts: list[str] = []
+        screen_text = (
+            "● Called 1 MCP tool (datagrip/execute_sql_query)\n"
+            "⚠ There was a network issue connecting to the server, please try again.\n"
+            "Error ID: 7a6e0d46-02c8-4945-88d4-efcfc0b9b82e-87\n"
+            "────────────────────────────────────────\n"
+            ">\n"
+            "? for shortcuts\n"
+        )
+        agent_status = "idle"
+        now_t = 1_000_000.0
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["hc", "ls"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"terminals": [{
+                    "pane_id": "t1tt", "name": "delivery-scheduler-05a290", "state": "live",
+                    "agent": "agy", "agent_status": agent_status, "cwd": str(self.repo),
+                }]}), "")
+            if cmd[:2] == ["hc", "read"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"text": screen_text}), "")
+            if cmd[:2] == ["hc", "send"]:
+                sends.append((cmd[-2], cmd[-1]))
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"sent": True}), "")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        state: dict[str, Any] = {
+            "origins": {
+                parent_url: {"project": "frontend/web-v1", "project_id": 10, "iid": 733, "repo": str(self.repo)},
+                child_url: {"project": "frontend/look-monorepo", "project_id": 155, "iid": 23, "repo": str(self.repo),
+                            "is_subtask": True, "parent_url": parent_url, "parent_iid": 733},
+            },
+            "scheduler_sessions": {
+                "t1tt": {"name": "delivery-scheduler-05a290", "repo": str(self.repo), "task": "frontend-look-monorepo-23", "url": child_url},
+            },
+        }
+        inbox = INBOX.Inbox(CONFIG, state, run=fake_run, jev=None)
+        inbox.now = lambda: now_t
+        inbox.me = "pjhagent"
+        inbox.deliver = lambda repo, url, text, mode=INBOX.CHAT: (parent_alerts.append(text) or "sent")  # type: ignore[method-assign]
+
+        # 1. 首次命中屏尾网络报错 -> 自动发「继续」续跑
+        resumed1 = inbox.recover_errored_schedulers()
+        self.assertEqual(resumed1, ["delivery-scheduler-05a290"])
+        self.assertEqual(sends, [("t1tt", "继续")])
+        self.assertEqual(parent_alerts, [])
+        self.assertNotIn("escalated_at", state["scheduler_recoveries"]["t1tt"])
+
+        # 2. 发完「继续」终端毫无变化（相同 digest）-> 立即熔断升级并通知父单，不再刷「继续」
+        now_t += 60
+        resumed2 = inbox.recover_errored_schedulers()
+        self.assertEqual(resumed2, [])
+        self.assertEqual(len(sends), 1)
+        self.assertIn("escalated_at", state["scheduler_recoveries"]["t1tt"])
+        self.assertEqual(len(parent_alerts), 1)
+        self.assertIn("子单调度者异常中断", parent_alerts[0])
+
+        # 3. 历史旧报错留在滚屏上方、下方已产出正常回复 -> 自动清零恢复状态，绝不误触发
+        screen_text = (
+            "⚠ There was a network issue connecting to the server, please try again.\n"
+            "Error ID: 7a6e0d46-02c8-4945-88d4-efcfc0b9b82e-87\n"
+            "已完成官网活动改造并在 #23 交卷。\n"
+        )
+        now_t += 60
+        self.assertEqual(inbox.recover_errored_schedulers(), [])
+        self.assertNotIn("t1tt", state["scheduler_recoveries"])
+
+        # 4. 硬认证错误（401 / token expired）-> 不发「继续」，直接熔断升级
+        screen_text = "Error: 401 Unauthorized - token has expired, please login again\n"
+        now_t += 60
+        self.assertEqual(inbox.recover_errored_schedulers(), [])
+        self.assertEqual(len(sends), 1)
+        self.assertIn("escalated_at", state["scheduler_recoveries"]["t1tt"])
+        self.assertIn("登录/代理/额度异常", state["scheduler_recoveries"]["t1tt"]["reason"])
 
 
 

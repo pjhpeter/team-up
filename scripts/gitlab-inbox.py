@@ -89,7 +89,7 @@ _C = {
         "standard": "",
     },
     "skeys": (
-        ("origins", {}), ("forwarded", []), ("launched_at", {}), ("closed_origins", {}),
+        ("origins", {}), ("forwarded", []), ("launched_at", {}), ("launch_targets", {}), ("closed_origins", {}),
         ("bad_params_notified", []), ("followed", {}), ("watched_issues", {}),
         ("user_todo_watermark", None), ("user_assigned_since", ""), ("subtasks", {}),
         ("split_step_failures", {}), ("scheduler_sessions", {}), ("scheduler_recoveries", {}),
@@ -1006,11 +1006,78 @@ class Inbox:
         dirty and save_state(st)
         return resumed
 
+    def _launch_target_for(self, key: str, url=None) -> dict[str, str]:
+        st = self.state
+        if _isd(rec := _d(st.get("launch_targets")).get(key)):
+            if out := {k: v for k in ("pane_id", "scheduler", "launch_target") if (v := _s(rec, k))}:
+                return out
+        if url:
+            cu = _canon(url)
+            if _isd(orig := _cget(_d(st.get("origins")), cu)):
+                out = {
+                    **({"pane_id": lp} if (lp := _s(orig, "launch_pane")) else {}),
+                    **({"launch_target": lt} if (lt := _s(orig, "launch_target")) else {}),
+                }
+                if out:
+                    return out
+            if _isd(sub := _cget(_d(st.get("subtasks")), cu)):
+                if out := {k: v for k in ("pane_id", "scheduler", "launch_target") if (v := _s(sub, k))}:
+                    return out
+        return {}
+
+    def _can_clear_recent_launch(self, key: str, repo: str, url=None) -> str:
+        """600 秒防重拉冷却期内，仅确认上次拉起窗格已退出且无其他在线调度者接手同单时才放行重拉（fail-closed）。"""
+        tgt = self._launch_target_for(key, url)
+        lp_id, lp_nm, lp_tg = _s(tgt, "pane_id"), _s(tgt, "scheduler"), _s(tgt, "launch_target")
+        if not (lp_id or lp_nm or lp_tg):
+            return ""
+        if (live := _hc_list(self, detailed=False, agents_only=False)) is None:
+            return ""
+        if any(
+            (lp_id and _s(t, "pane_id") == lp_id)
+            or (lp_nm and _s(t, "name") == lp_nm)
+            or (lp_tg and lp_tg in (_s(t, "pane_id"), _s(t, "name")))
+            for t in live
+        ):
+            return ""
+        iid = ""
+        if (m := ISSUE_URL_RE.search(url or "")) or (m := ISSUE_URL_RE.search(key or "")):
+            iid = m.group("iid")
+        elif m := re.search(r"-(\d+)$", key or ""):
+            iid = m.group(1)
+        if iid:
+            trp = _rp(repo) if repo else ""
+            for t in live:
+                if not _is_sc(t):
+                    continue
+                det = t
+                if not _d(t.get("labels")) and (pid := _s(t, "pane_id")):
+                    r = self._exec(["hc", "get", "--json", pid])
+                    if r.returncode != 0:
+                        kind, msg = HR.parse_hc_error(r.stdout or "", r.stderr or "")
+                        if kind == "not_found" or r.returncode == HR.HC_NOT_FOUND_EXIT or HR.is_not_found_error(msg):
+                            continue
+                        return ""
+                    if not (det := _try(lambda: HR.parse_hc_get_payload(r.stdout), None)):
+                        return ""
+                    if det.get("state") == "finished":
+                        continue
+                lbl = _d(det.get("labels"))
+                if _s(lbl, "hwf.issue") == iid:
+                    lrp = _s(lbl, "hwf.repo") or _s(det, "cwd")
+                    if not trp or not lrp or _rp(lrp) == trp:
+                        return ""
+        if lp_id and self.run is subprocess.run:
+            _try(lambda: find_scheduler_module().release_claim(lp_id), None)
+        return lp_nm or lp_tg or lp_id
+
     def launch(self, repo: str, task: str, key: str, url=None) -> bool:
         st, now = self.state, float(self.now())
         self._last_launch = {}
         if now - st["launched_at"].get(key, 0) < 600:
-            return _log_ret(f"{key}: recent", False)
+            if not (dead := self._can_clear_recent_launch(key, repo, url)):
+                return _log_ret(f"{key}: recent", False)
+            log(f"{key}: previous target {dead} exited, bypassing launch cooldown")
         self.rotate_oversized_idle_schedulers()
         o = st["origins"].get(url or "") or {}
         args = ("--launch", "--repo", repo, "--task", f"{task}{NOTIFY_REMINDER}",
@@ -1025,6 +1092,12 @@ class Inbox:
             if lp := self._last_launch.get("pane_id"):
                 orig["launch_pane"] = lp
         st["launched_at"][key] = now
+        lt_map = st.setdefault("launch_targets", {})
+        if self._last_launch:
+            lt_map[key] = dict(self._last_launch)
+            _trim(lt_map, 200)
+        else:
+            lt_map.pop(key, None)
         save_state(st)
         return True
 
@@ -2317,6 +2390,7 @@ class Inbox:
                     parent_iid=pi, parent_task=_s(pl, "task"), release_mode=rm, step_index=idx, step_title=_s(sp, "title")))
                 _, pt = _subtask_prompt(po, pl, pp, sp, idx, ci, cu, step_project=tgt["project"], main_branch=tgt["main_branch"])
                 st["launched_at"].pop(ctk, None)
+                st.setdefault("launch_targets", {}).pop(ctk, None)
                 self._last_launch = {}
                 try:
                     ok, lerr = self.launch(str(lrepo), pt, _def_tid(co) or cu, cu), ""

@@ -6930,6 +6930,173 @@ class LinkedParentAndCancelledReapTests(unittest.TestCase):
         self.assertIn("escalated_at", state["scheduler_recoveries"]["t1tt"])
         self.assertIn("登录/代理/额度异常", state["scheduler_recoveries"]["t1tt"]["reason"])
 
+    def test_launch_bypasses_cooldown_when_previous_target_exited_and_blocks_while_live(self) -> None:
+        """回归 #758：600 秒冷却期内原窗格仍存活时拦截防重拉，确认原窗格已退出/关闭后立即放行重拉并刷新目标。"""
+        u758 = "https://git.example/frontend/web-v1/-/issues/758"
+        now_t = 1_000_000.0
+        launched: list[str] = []
+        launch_seq = [
+            {"action": "created", "target": "delivery-scheduler-be97f1", "pane_id": "t215"},
+            {"action": "created", "target": "delivery-scheduler-48ec01", "pane_id": "t217"},
+            {"action": "reused", "target": "t1h7", "pane_id": "t1h7", "session": "/s.jsonl"},
+        ]
+        live_terms: list[dict[str, Any]] = []
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if len(cmd) >= 3 and cmd[1].endswith("start-scheduler.py") and "--launch" in cmd:
+                launched.append(cmd[cmd.index("--task") + 1])
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(launch_seq[len(launched) - 1]), "")
+            if cmd[:3] == ["hc", "ls", "--json"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"terminals": list(live_terms)}), "")
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+        state: dict[str, Any] = {}
+        inbox = INBOX.Inbox(CONFIG, state, run=fake_run, jev=None)
+        inbox.now = lambda: now_t
+
+        # 1. 对话模式首次拉起 t215（不在 origins 中），记录 launch_targets
+        self.assertTrue(inbox.launch(str(self.repo), "分析 #758", u758, u758))
+        self.assertEqual(len(launched), 1)
+        self.assertEqual(state["launch_targets"][u758]["pane_id"], "t215")
+        self.assertEqual(state["launch_targets"][u758]["scheduler"], "delivery-scheduler-be97f1")
+
+        # 2. 2 分钟后 t215 仍在线 -> 保持 600 秒冷却拦截防双调度
+        live_terms.append({"address": "t215", "name": "delivery-scheduler-be97f1", "state": "live"})
+        now_t += 120
+        self.assertFalse(inbox.launch(str(self.repo), "继续 #758", u758, u758))
+        self.assertEqual(len(launched), 1)
+
+        # 3. 用户关闭 t215（状态 finished）后再重新派发 -> 立即放行拉起 t217，不卡满 600 秒
+        live_terms[0]["state"] = "finished"
+        now_t += 60
+        self.assertTrue(inbox.launch(str(self.repo), "重新派发 #758", u758, u758))
+        self.assertEqual(len(launched), 2)
+        self.assertEqual(state["launch_targets"][u758]["pane_id"], "t217")
+        self.assertEqual(state["launch_targets"][u758]["scheduler"], "delivery-scheduler-48ec01")
+
+        # 4. 新拉起的 t217 在线时继续受冷却保护；退出后复用 t1h7 也遵守相同规则
+        live_terms[:] = [{"address": "t217", "name": "delivery-scheduler-48ec01", "state": "live"}]
+        now_t += 30
+        self.assertFalse(inbox.launch(str(self.repo), "重复 #758", u758, u758))
+        self.assertEqual(len(launched), 2)
+
+        live_terms.clear()
+        now_t += 30
+        self.assertTrue(inbox.launch(str(self.repo), "再派 #758", u758, u758))
+        self.assertEqual(len(launched), 3)
+        self.assertEqual(state["launch_targets"][u758]["pane_id"], "t1h7")
+
+        live_terms[:] = [{"address": "t1h7", "name": "delivery-scheduler-reuse", "state": "live"}]
+        now_t += 30
+        self.assertFalse(inbox.launch(str(self.repo), "复用保护 #758", u758, u758))
+        self.assertEqual(len(launched), 3)
+
+    def test_launch_cooldown_respects_other_live_scheduler_claiming_same_repo_issue(self) -> None:
+        """原窗格已退出但同仓已有另一调度者挂了 hwf.issue 标签时仍拦截；不同仓同编号或已消失窗格不误拦。"""
+        u758 = "https://git.example/frontend/web-v1/-/issues/758"
+        other_repo = self.tmp / "look-monorepo"
+        other_repo.mkdir(parents=True, exist_ok=True)
+        now_t = 1_000_000.0
+        launched: list[str] = []
+        ls_terms: list[dict[str, Any]] = []
+        get_map: dict[str, tuple[int, str, str]] = {}
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if len(cmd) >= 3 and cmd[1].endswith("start-scheduler.py") and "--launch" in cmd:
+                launched.append(cmd[cmd.index("--task") + 1])
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"action": "created", "target": "delivery-scheduler-new", "pane_id": "t220"}), ""
+                )
+            if cmd[:3] == ["hc", "ls", "--json"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"terminals": list(ls_terms)}), "")
+            if cmd[:3] == ["hc", "get", "--json"]:
+                rc, out, err = get_map[cmd[3]]
+                return subprocess.CompletedProcess(cmd, rc, out, err)
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+        state: dict[str, Any] = {
+            "launched_at": {u758: now_t - 60},
+            "launch_targets": {u758: {"pane_id": "t215", "scheduler": "delivery-scheduler-old"}},
+        }
+        inbox = INBOX.Inbox(CONFIG, state, run=fake_run, jev=None)
+        inbox.now = lambda: now_t
+
+        # 1. 同仓另一在线调度者（hc ls 无 labels，经 hc get 读到 hwf.issue=758）-> 仍保持冷却不重拉
+        ls_terms[:] = [{"address": "t218", "name": "delivery-scheduler-alt", "state": "live"}]
+        get_map["t218"] = (0, json.dumps({
+            "address": "t218", "name": "delivery-scheduler-alt", "state": "live", "cwd": str(self.repo),
+            "labels": {"hwf.role": "scheduler", "hwf.issue": "758", "hwf.repo": str(self.repo)},
+        }), "")
+        self.assertFalse(inbox.launch(str(self.repo), "重派 #758", u758, u758))
+        self.assertEqual(launched, [])
+
+        # 2. 不同仓同编号（look-monorepo#758）+ 刚退出的窗格（not_found）-> 不误拦，正常放行重拉
+        ls_terms[:] = [
+            {"address": "t218", "name": "delivery-scheduler-other-repo", "state": "live"},
+            {"address": "t219", "name": "delivery-scheduler-gone", "state": "live"},
+        ]
+        get_map["t218"] = (0, json.dumps({
+            "address": "t218", "name": "delivery-scheduler-other-repo", "state": "live", "cwd": str(other_repo),
+            "labels": {"hwf.role": "scheduler", "hwf.issue": "758", "hwf.repo": str(other_repo)},
+        }), "")
+        get_map["t219"] = (3, "", json.dumps({"error": {"kind": "not_found", "message": 'no terminal "t219"'}}))
+        self.assertTrue(inbox.launch(str(self.repo), "重派 #758", u758, u758))
+        self.assertEqual(len(launched), 1)
+        self.assertEqual(state["launch_targets"][u758]["pane_id"], "t220")
+
+    def test_launch_cooldown_fails_closed_on_hc_errors_or_missing_target_and_falls_back_to_origin_pane(self) -> None:
+        """hc 异常或无历史窗格记录时 fail-closed 保留冷却；旧态 origins.launch_pane 退出后可自动兜底放行。"""
+        u758 = "https://git.example/frontend/web-v1/-/issues/758"
+        now_t = 1_000_000.0
+        launched: list[str] = []
+        hc_ls_rc, hc_get_rc = 1, 1
+        ls_terms: list[dict[str, Any]] = []
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if len(cmd) >= 3 and cmd[1].endswith("start-scheduler.py") and "--launch" in cmd:
+                launched.append(cmd[cmd.index("--task") + 1])
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"action": "created", "target": "delivery-scheduler-ok", "pane_id": "t230"}), ""
+                )
+            if cmd[:3] == ["hc", "ls", "--json"]:
+                return subprocess.CompletedProcess(
+                    cmd, hc_ls_rc, json.dumps({"terminals": list(ls_terms)}) if hc_ls_rc == 0 else "", "daemon down"
+                )
+            if cmd[:3] == ["hc", "get", "--json"]:
+                return subprocess.CompletedProcess(cmd, hc_get_rc, "", "timeout")
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+        # 1. 无历史窗格记录（旧状态）-> fail-closed 保持冷却
+        state: dict[str, Any] = {"launched_at": {u758: now_t - 60}}
+        inbox = INBOX.Inbox(CONFIG, state, run=fake_run, jev=None)
+        inbox.now = lambda: now_t
+        hc_ls_rc = 0
+        self.assertFalse(inbox.launch(str(self.repo), "旧态 #758", u758, u758))
+
+        # 2. 有 launch_targets 但 hc ls 失败 -> fail-closed 保持冷却
+        state["launch_targets"] = {u758: {"pane_id": "t215", "scheduler": "delivery-scheduler-old"}}
+        hc_ls_rc = 1
+        self.assertFalse(inbox.launch(str(self.repo), "hc-ls失败 #758", u758, u758))
+
+        # 3. hc ls 成功但查其他在线调度者详情报非 not_found 错误 -> fail-closed 保持冷却
+        hc_ls_rc = 0
+        ls_terms[:] = [{"address": "t218", "name": "delivery-scheduler-alt", "state": "live"}]
+        hc_get_rc = 1
+        self.assertFalse(inbox.launch(str(self.repo), "hc-get失败 #758", u758, u758))
+        self.assertEqual(launched, [])
+
+        # 4. 升级前仅留在 origins[url].launch_pane 的旧记录，原窗格已退出 -> 兜底识别并放行
+        state.pop("launch_targets", None)
+        state["origins"] = {
+            u758: {"project": "frontend/web-v1", "project_id": 10, "iid": 758,
+                   "repo": str(self.repo), "initiator": "pengjh", "launch_pane": "t215"},
+        }
+        ls_terms.clear()
+        self.assertTrue(inbox.launch(str(self.repo), "旧origin兜底 #758", u758, u758))
+        self.assertEqual(len(launched), 1)
+        self.assertEqual(state["launch_targets"][u758]["pane_id"], "t230")
+
+
 
 
 

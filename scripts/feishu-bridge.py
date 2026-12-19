@@ -27,7 +27,7 @@ PENDING_INTENT_TTL_S, PENDING_INTENT_MAX_S = 1800, 86400
 RECALL_WATCH_S, RECALL_POLL_S = 180, 5
 _RECALL_NOTE_TAG = "_（来自飞书撤回同步）_"
 _RELAY_HEAD = re.compile(r"^[^\n]*?\((https?://[^\s()]+/-/(?:issues|work_items)/\d+#note_\d+)\)")
-_RCPT_HEAD, _FOLD = re.compile(r"^(?:已建|已关联|已转给)\s+\["), re.compile(r"<details>.*?</details>", re.S)
+_RCPT_HEAD, _FOLD = re.compile(r"^(?:已建|已关联|已在跟进|已转给)\s+\["), re.compile(r"<details>.*?</details>", re.S)
 _CRE_RE = re.compile(r"^\s*(?:/需求|/issue|需求\s*[:：])\s*", re.I)
 _IMG_RE = re.compile(r"\[Image: (img_[^\]\s]+)\]|!\[Image\]\((img_[^)\s]+)\)")
 _FILE_RE = re.compile(r'<(?P<t>file|video|audio)\b[^>]*?\bkey="([^"]+)"[^>]*?/?>')
@@ -879,14 +879,14 @@ class Bridge:
             self._log_direct_turn(msg, rep_txt, [self.issue_ref(self._pj(it), int(it["iid"])) for it in items])
         return ls
 
-    def _log_direct_turn(self, msg, reply_text, refs=()):
+    def _log_direct_turn(self, msg, reply_text, refs=(), actions=()):
         if not msg or not msg.get("chat_id"):
             return
         now, sc = float(self.now()), self.intent_scope(msg)
         ut = self.strip_images(self.clean_text(msg)) or "（附件）"
         _try(lambda: (
             secretary_agent_module().record_chat_turn(self.state, sc, "user", ut, now=now, msg_id=msg.get("message_id") or "", issue_refs=refs),
-            secretary_agent_module().record_chat_turn(self.state, sc, "assistant", reply_text, now=now, issue_refs=refs),
+            secretary_agent_module().record_chat_turn(self.state, sc, "assistant", reply_text, now=now, actions=actions, issue_refs=refs),
         ))
 
     def intent_candidates(self, msg, text, li, lp=None, *, extra_urls=None):
@@ -1166,6 +1166,8 @@ class Bridge:
         ns = self.api(_ip(tp, f"/{iid}/notes?sort=desc&per_page=1"))
         ctx = self.message_context(msg, tp, self.take_pending_images(ch), include_thread=True) if msg else ""
         rest, res, pid, url = self.strip_images(rest), False, None, self.issue_url(tp, iid)
+        # 在 _attach 写入前判断是否原本就已由秘书跟进，避免模型兜底或显式 #编号续聊误回「已关联」。
+        was_tracked = priv and s.is_tracking(url)
         self.ensure_not_recalled(mid)
         if rest or ctx:
             bd = self.execution_body("\n\n".join(x for x in (rest, ctx) if x), mode)
@@ -1176,22 +1178,38 @@ class Bridge:
             })
             res = s.auto_resume_patrol(url, rest or bd)
         ln, ref, rn = (ns[0]["id"] if ns else 0), self.issue_ref(tp, iid), ("\n已自动恢复巡检。" if res else "")
-        self._attach(mid, ch, priv, tp, iid, iss["title"], url,
-                     pid if (priv and pid is not None) else ln, msg=msg, iss=iss, bound=True)
+        kn = self._attach(mid, ch, priv, tp, iid, iss["title"], url,
+                          pid if (priv and pid is not None) else ln, msg=msg, iss=iss, bound=True)
+        if priv and pid is not None and isinstance(kn, dict) and not kn.get("closed"):
+            kn["relayed_from_feishu"] = True
+        log_verb = "bound"
         if priv:
             cl = "（该 issue 已关闭）" if iss.get("state") == "closed" else ""
-            rl = "\n你的话已转给调度者。" if not cl and pid is not None else ""
             ex = f"\n{status.strip()}" if not cl and status.strip() and pid is not None else ""
-            tx = f"已关联 [{ref}]({url})：{iss['title']}{cl}{rl}{rn}{ex}"
-            rid = self._r(mid, tx, "bound", in_th)
+            if was_tracked:
+                if not cl and pid is not None:
+                    tx = f"已转给 [{ref}]({url}) {iss['title']}。{rn}{ex}"
+                    rkey, log_verb = "relayed", "relayed"
+                elif not cl:
+                    tx = f"已在跟进 [{ref}]({url})：{iss['title']}，直接回复即可转给调度者。{rn}"
+                    rkey, log_verb = "bound", "already tracking"
+                else:
+                    tx = f"[{ref}]({url})：{iss['title']}{cl}{rn}"
+                    rkey, log_verb = "bound", "already tracking"
+            else:
+                rl = "\n你的话已转给调度者。" if not cl and pid is not None else ""
+                tx = f"已关联 [{ref}]({url})：{iss['title']}{cl}{rl}{rn}{ex}"
+                rkey = "bound"
+            rid = self._r(mid, tx, rkey, in_th)
             self.record_delivery_reply(mid, rid)
             s.remember_message(rid, url)
-            self._log_direct_turn(msg, tx, (ref,))
+            acts = (f"转交 {ref}({mode})",) if (not cl and pid is not None) else ()
+            self._log_direct_turn(msg, tx, (ref,), actions=acts)
         else:
             rid = self._r(mid, f"已关联 [{ref}]({url})：{iss['title']}，后续将同步评论。{rn}", "bound", True)
             self.record_delivery_reply(mid, rid)
             self.link_thread(mid, mid)
-        log(f"bound {mid} → {tp}#{iid} by {user}")
+        log(f"{log_verb} {mid} → {tp}#{iid} by {user}")
 
     def follow_up(self, root, msg, text, *, mode="analyze"):
         mid, t = msg["message_id"], self.state["threads"][root]

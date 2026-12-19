@@ -214,7 +214,7 @@ class Secretary:
         self.__dict__.update(
             bridge=bridge, home=home, state=st, _ipth=home / "state" / "gitlab-inbox.json",
             _lo_u=[], _lo_e=[], _ic=(None, set(), set(), set()), _kc=(None, {}, {}),
-            _ecfg=dict(bcfg.get("secretary") or {}), intent_error=None,
+            _ecfg=dict(bcfg.get("secretary") or {}), intent_error=None, intent_diag="",
             jev=getattr(bridge, "jev", None) or _mod("_JC").JevClient(
                 bcfg.get("typesafe") if "typesafe" in bcfg else None))
         self._merge_links()
@@ -1555,7 +1555,7 @@ class Secretary:
     _RETRYABLE_AGENT_ERRORS = frozenset({"timeout", "process_exit", "process_error", "empty_response", "interrupted_turn"})
 
     def run_agent_turn(self, material, *, system_prompt="", before_retry=None, retry=True):
-        self.intent_error, rc, cfg = None, _mod("_RC"), self._mcfg()
+        self.intent_error, self.intent_diag, rc, cfg = None, "", _mod("_RC"), self._mcfg()
         model = str(cfg.get("model") or "")
         delays = tuple(getattr(self, "agent_retry_delays", self.AGENT_RETRY_DELAYS)) if retry else ()
         sleep_fn = getattr(self.bridge, "sleep", time.sleep)
@@ -1574,18 +1574,18 @@ class Secretary:
                     timeout_s=int(cfg["timeout_s"]),
                     run=lambda *a, **kw: self.bridge.run(*a, stdin=subprocess.DEVNULL, **kw))
             except rc.RoleConfigError as e:
-                self.intent_error = "start_error"
+                self.intent_error, self.intent_diag = "start_error", str(e)[:300]
                 self._log(f"secretary run_agent_turn config error (model={model}): {str(e)[:300]}")
                 return None
             except subprocess.SubprocessError as e:
                 err, diag, rep = "process_error", str(e), None
             else:
                 if not err and rep:
-                    self.intent_error = None
+                    self.intent_error, self.intent_diag = None, ""
                     return rep
                 err = "start_error" if err == "exec_error" else (err or "empty_response")
             elapsed = time.monotonic() - t0
-            self.intent_error = err
+            self.intent_error, self.intent_diag = err, str(diag or "")
             detail = f": {str(diag)[:300]}" if diag else ""
             self._log(
                 f"secretary run_agent_turn failed (attempt {attempt + 1}/{total}, "

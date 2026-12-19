@@ -453,7 +453,7 @@ class SecretaryTest(unittest.TestCase):
         receipt = self.w.replies[-1]["text"]
         self.assertIn("已转给", receipt)
         self.assertIn("目前调度者在干活。", receipt)
-        # 模型不可用时不能卡住：照旧关联转交。
+        # 模型不可用时不能卡住：照旧转交，但对已跟踪任务不再误回「已关联」。
         orig_turn = self.sec.run_agent_turn
         self.sec.run_agent_turn = lambda *_a, **_k: None
         try:
@@ -461,6 +461,58 @@ class SecretaryTest(unittest.TestCase):
         finally:
             self.sec.run_agent_turn = orig_turn
         self.assertEqual(self.w.writes[-1][2]["body"], "@pjhagent 顺便看下日志\n\n_（来自飞书）_")
+        self.assertTrue(self.w.replies[-1]["text"].startswith("已转给 [#7]"), self.w.replies[-1]["text"])
+        self.assertNotIn("已关联", self.w.replies[-1]["text"])
+
+    def test_bind_distinguishes_first_bind_and_already_tracked_in_private_chat(self) -> None:
+        """回归 #758：私聊已跟踪任务兜底转交或重发 #编号 时不再误报「已关联」，也不重复记 bound 日志。"""
+        self.w.issues[9] = {"iid": 9, "title": "桌面无感更新", "state": "opened", "labels": ["状态:开发中"], "notes": []}
+        logs: list[str] = []
+        self.b.log = logs.append
+        # 1. 首次关联未跟踪任务：正常提示「已关联」并记录 bound 日志
+        orig_log = TFB.FB.log
+        TFB.FB.log = logs.append
+        try:
+            self.b.handle(msg("om_b1", "#9 首次补充"))
+            first_reply = self.w.replies[-1]["text"]
+            self.assertIn("已关联 [#9]", first_reply)
+            self.assertIn("你的话已转给调度者。", first_reply)
+            self.assertTrue(any("bound om_b1 → frontend/web-v1#9" in l for l in logs), logs)
+            u9 = "https://git.example.com/frontend/web-v1/-/issues/9"
+            self.assertTrue(self.sec.state["issues"][u9].get("relayed_from_feishu"))
+
+            # 2. 已跟踪任务在秘书模型失败兜底时：直接回复「已转给」，记录 relayed 日志与动作摘要
+            orig_turn = self.sec.run_agent_turn
+            self.sec.run_agent_turn = lambda *_a, **_k: None
+            try:
+                self.b.handle(msg("om_b2", "#9 另外问下重大版本更新逻辑"))
+            finally:
+                self.sec.run_agent_turn = orig_turn
+            second_reply = self.w.replies[-1]["text"]
+            self.assertTrue(second_reply.startswith("已转给 [#9]"), second_reply)
+            self.assertNotIn("已关联", second_reply)
+            self.assertTrue(any("relayed om_b2 → frontend/web-v1#9" in l for l in logs), logs)
+            self.assertFalse(any("bound om_b2 →" in l for l in logs), logs)
+            scope = self.b.intent_scope(msg("om_b2", "#9 另外问下重大版本更新逻辑"))
+            last_entry = self.state["secretary_chat"][scope][-1]
+            self.assertTrue(any("转交 #9" in a for a in (last_entry.get("actions") or ())), last_entry)
+
+            # 3. 对已跟踪任务只发裸 #编号：提示「已在跟进」且可被 _RCPT_HEAD 识别为机器人回执
+            self.b.handle(msg("om_b3", "#9"))
+            third_reply = self.w.replies[-1]["text"]
+            self.assertTrue(third_reply.startswith("已在跟进 [#9]"), third_reply)
+            self.assertNotIn("已关联", third_reply)
+            self.assertIsNotNone(TFB.FB._RCPT_HEAD.match(third_reply))
+            self.assertFalse(any("bound om_b3 →" in l for l in logs), logs)
+
+            # 4. 已跟踪任务若刚在 GitLab 关闭（尚未被轮询摘除），也不再误报「已关联」
+            self.w.issues[9]["state"] = "closed"
+            self.b.handle(msg("om_b4", "#9"))
+            fourth_reply = self.w.replies[-1]["text"]
+            self.assertIn("（该 issue 已关闭）", fourth_reply)
+            self.assertNotIn("已关联", fourth_reply)
+        finally:
+            TFB.FB.log = orig_log
 
     def idle_scheduler(self) -> Path:
         """让 #7 的调度者从现在起空闲、没有成员在干活，任务记录也停在此刻。"""

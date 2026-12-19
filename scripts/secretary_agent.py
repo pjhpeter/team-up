@@ -32,10 +32,17 @@ _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.I)
 _TIME_HM_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*$")
 _WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 _NEW_TASK_EXPLICIT_RE = re.compile(r"独立新需求|按新需求建单|另开新单|单独新建")
+_DIAG_TOOL_RE = re.compile(r"\btool=([^\s,]+)")
+# 仅在模型误触发只读内置 read 或把秘书 JSON 动作名当原生工具调用时才允许纠错重跑，避免重复触发外部/写操作 MCP 工具。
+_SAFE_RETRY_TOOLS = frozenset({"read"}) | ALL_TOOLS
+_TOOL_USED_RETRY_HINT = (
+    "\n\n【纠错重跑】你上一轮误发起了原生工具调用而被系统拦截。"
+    "本次严禁调用任何原生工具（包括 read 与所有 MCP 工具），只以纯文本输出一个合法 JSON 对象后立即结束。"
+)
 
 AGENT_SYSTEM_PROMPT = """你是用户的私人研发秘书，通过飞书帮他管理多张 GitLab 研发任务与巡检。
 
-【执行方式】严禁调用任何终端/文件/内置函数工具（不得调用 read、write、bash 等任何系统工具）。你只能直接以纯文本输出一个 JSON 对象；飞书桥会解析 JSON 中的 tool_calls 并代你执行以下秘书能力，再把真实结果写进下一轮的 tool_trace。
+【执行方式】严禁发起任何原生函数调用（function call / tool call），不得调用 read、write、bash 或任何 MCP/系统工具——即便底层环境暴露了工具列表也一律忽略。你只能直接以纯文本输出一个 JSON 对象并立即结束（不要重复输出第二个 JSON，不要在 JSON 外附加解释或英文思考）；飞书桥会解析文本中的 tool_calls 并代你执行以下秘书能力，再把真实结果写进下一轮的 tool_trace。
 
 每轮你会收到一个 JSON 上下文：
 - now：当前本地时间与星期（推算“明天早上9点”“两小时后”等相对时间以此为准）
@@ -128,24 +135,7 @@ def parse_until_time(raw: Any, now: float) -> tuple[float | None, str]:
     return ts, ""
 
 
-def parse_agent_response(raw: str) -> dict[str, Any] | None:
-    """容错解析模型输出的 JSON 对象（允许偶发 ```json 代码块包裹）。"""
-    s = (raw or "").strip()
-    if not s:
-        return None
-    if s.startswith("```"):
-        s = _CODE_FENCE_RE.sub("", s).strip()
-    obj = None
-    with suppress(ValueError):
-        obj = json.loads(s)
-    if not isinstance(obj, dict):
-        # 容错提取最外层 JSON 对象
-        start, end = s.find("{"), s.rfind("}")
-        if start != -1 and end > start:
-            with suppress(ValueError):
-                cand = json.loads(s[start:end + 1])
-                if isinstance(cand, dict):
-                    obj = cand
+def _validate_agent_obj(obj: Any) -> dict[str, Any] | None:
     if not isinstance(obj, dict):
         return None
     raw_calls = obj.get("tool_calls")
@@ -168,6 +158,51 @@ def parse_agent_response(raw: str) -> dict[str, Any] | None:
     if not calls and not reply_text:
         return None
     return {"tool_calls": calls, "reply": reply_text}
+
+
+def _is_safe_retryable_tool_used(secretary: Any) -> bool:
+    if getattr(secretary, "intent_error", None) != "tool_used":
+        return False
+    m = _DIAG_TOOL_RE.search(str(getattr(secretary, "intent_diag", "") or ""))
+    if not m:
+        return False
+    tools = [t.strip().lower() for t in m.group(1).split(",") if t.strip()]
+    return bool(tools) and all(t in _SAFE_RETRY_TOOLS for t in tools)
+
+
+def parse_agent_response(raw: str) -> dict[str, Any] | None:
+    """容错解析模型输出的 JSON 对象（兼容代码块围栏、尾随解释或截断重复输出）。"""
+    s = (raw or "").strip()
+    if not s:
+        return None
+    if s.startswith("```"):
+        s = _CODE_FENCE_RE.sub("", s).strip()
+    with suppress(ValueError):
+        return _validate_agent_obj(json.loads(s))
+    start = s.find("{")
+    if start == -1:
+        return None
+    dec = json.JSONDecoder()
+    try:
+        cand, end = dec.raw_decode(s, start)
+    except ValueError:
+        return None
+    first_parsed = _validate_agent_obj(cand)
+    if first_parsed is None:
+        return None
+    # 若尾随文本里混入了语义不同的第二个完整决策 JSON，拒绝猜测以免静默丢失动作。
+    pos = end
+    while (nxt := s.find("{", pos)) != -1:
+        try:
+            cand2, end2 = dec.raw_decode(s, nxt)
+        except ValueError:
+            pos = nxt + 1
+            continue
+        parsed2 = _validate_agent_obj(cand2)
+        if parsed2 is not None and parsed2 != first_parsed:
+            return None
+        pos = end2
+    return first_parsed
 
 
 # ---------------------------------------------------------------------------
@@ -1101,16 +1136,20 @@ class SecretaryAgent:
                 payload["tool_trace"] = tool_trace
 
             parsed = None
+            sys_prompt = AGENT_SYSTEM_PROMPT
             for parse_attempt in range(2):
                 if parse_attempt > 0:
                     b.ensure_not_recalled(mid)
                 raw_resp = s.run_agent_turn(
                     json.dumps(payload, ensure_ascii=False),
-                    system_prompt=AGENT_SYSTEM_PROMPT,
+                    system_prompt=sys_prompt,
                     before_retry=lambda: b.ensure_not_recalled(mid),
                 )
                 b.ensure_not_recalled(mid)
                 if raw_resp is None:
+                    if parse_attempt == 0 and _is_safe_retryable_tool_used(s):
+                        sys_prompt = AGENT_SYSTEM_PROMPT + _TOOL_USED_RETRY_HINT
+                        continue
                     break
                 parsed = parse_agent_response(raw_resp)
                 if parsed is not None:

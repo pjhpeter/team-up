@@ -421,6 +421,27 @@ def _parse_omp_output(stdout: str, *, forbid_tools: bool) -> tuple[str | None, i
     return (reply.strip(), usage, None) if reply.strip() else (None, usage, "empty_response")
 
 
+def _extract_used_tools(stdout: str) -> list[str]:
+    names: list[str] = []
+    for ev in _iter_jsonl(stdout, strict=False):
+        et = _s(ev.get("type"))
+        if et in ("tool_execution_start", "tool_execution_end", "tool_call", "tool_use"):
+            if (nm := _s(ev.get("toolName") or ev.get("name"))) and nm not in names:
+                names.append(nm)
+        if et in ("item.started", "item.completed") and isinstance(it := ev.get("item"), dict):
+            if it.get("type") in ("command_execution", "mcp_tool_call", "file_change", "web_search"):
+                if (nm := _s(it.get("tool") or it.get("name") or it.get("type"))) and nm not in names:
+                    names.append(nm)
+        msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+        content = ev.get("content") if isinstance(ev.get("content"), list) else msg.get("content")
+        if isinstance(content, list):
+            for blk in content:
+                if isinstance(blk, dict) and blk.get("type") in ("toolCall", "tool_use", "tool_call"):
+                    if (nm := _s(blk.get("name") or blk.get("toolName"))) and nm not in names:
+                        names.append(nm)
+    return names
+
+
 def describe_headless_failure(
     tool: str, stdout: str, stderr: str = "", returncode: int = 0, parse_error: Any = None,
 ) -> str:
@@ -433,9 +454,11 @@ def describe_headless_failure(
         em = msg.get("errorMessage") or ev.get("errorMessage") or ev.get("error")
         em = (em.get("message") or em.get("error")) if isinstance(em, dict) else em
         err = em.strip() if isinstance(em, str) and em.strip() else err
+    used_tools = _extract_used_tools(stdout) if parse_error == "tool_used" else []
     tail = " ".join((stderr or "").strip().splitlines()[-3:]).strip()
     parts = [
         f"rc={returncode}", *([f"err={parse_error}"] if parse_error else []),
+        *([f"tool={','.join(used_tools[:3])}"] if used_tools else []),
         *([f"stopReason={stop}" if stop else f"lastEvent={ev_t}"] if (stop or ev_t) else []),
         *([f"detail={err[:120]}"] if err else []), *([f"stderr={tail[:140]}"] if tail else []),
     ]

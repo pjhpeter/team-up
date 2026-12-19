@@ -320,6 +320,66 @@ class SecretaryAgentTest(unittest.TestCase):
         self.assertIn("两个子单都做好了", self.w.replies[-1]["text"])
         self.assertTrue(any("invalid response" in l for l in logs), logs)
 
+    def test_parse_agent_response_recovers_trailing_prose_and_truncated_duplicate_but_rejects_conflict(self) -> None:
+        """回归 12-19 日志：兼容首个合法 JSON 后的英文解释或截断重复输出，但拒绝冲突双对象。"""
+        base = '{"tool_calls":[{"name":"relay_to_task","args":{"iid":769,"project":"frontend/web-v1","message":"分析","mode":"analyze"}}]}'
+        expected = {
+            "tool_calls": [{"name": "relay_to_task", "args": {"iid": 769, "project": "frontend/web-v1", "message": "分析", "mode": "analyze"}}],
+            "reply": "",
+        }
+        # 1. 截断重复 JSON
+        self.assertEqual(SA.parse_agent_response(base + ' \n{"tool_calls":[{"name":"relay_to_task","args":{"iid":769'), expected)
+        # 2. 尾随英文分析文字（含额外大括号也安全）
+        self.assertEqual(SA.parse_agent_response(base + '\n\nThe user requests in Chinese: "分析" {note}'), expected)
+        # 3. 乱码 + 截断重复 JSON
+        self.assertEqual(SA.parse_agent_response(base + ' malembe\n?{"tool_calls":[{"name":"relay_to_task","args":{"iid":769'), expected)
+        # 4. 完全相同的双份 JSON
+        self.assertEqual(SA.parse_agent_response(base + "\n" + base), expected)
+        # 5. 语义不同的两个完整决策对象必须拒绝，不静默丢弃第二项
+        other = '{"tool_calls":[{"name":"relay_to_task","args":{"iid":758,"project":"frontend/web-v1","message":"另一个","mode":"analyze"}}]}'
+        self.assertIsNone(SA.parse_agent_response(base + "\n" + other))
+        # 6. 单条截断畸形 JSON 内嵌合法子对象（如 {"reply":"oops"}）必须拒绝
+        self.assertIsNone(SA.parse_agent_response('{"tool_calls":[{"name":"rm_rf","args":{"reply":"oops"}}'))
+
+    def test_safe_tool_used_retries_once_and_unsafe_mcp_tool_does_not_retry(self) -> None:
+        """回归 #758：误触发只读 read 或秘书动作名作为原生工具时纠错重跑 1 次；外部 MCP 工具绝不自动重试。"""
+        seen_prompts: list[str] = []
+
+        def read_tool_then_ok(_material, *, system_prompt="", **_kw):
+            seen_prompts.append(system_prompt)
+            if len(seen_prompts) == 1:
+                self.sec.intent_error = "tool_used"
+                self.sec.intent_diag = "rc=0, err=tool_used, tool=read, stopReason=stop"
+                return None
+            self.sec.intent_error = None
+            self.sec.intent_diag = ""
+            return json.dumps({
+                "tool_calls": [{"name": "relay_to_task", "args": {"iid": 733, "message": "重大版本更新是什么逻辑？", "mode": "analyze"}}],
+                "reply": "已转给 #733。",
+            }, ensure_ascii=False)
+
+        self.sec.run_agent_turn = read_tool_then_ok
+        self.b.handle(msg("om_tu_ok", "#733 重大版本更新是什么逻辑？"))
+        self.assertEqual(len(seen_prompts), 2)
+        self.assertIn("纠错重跑", seen_prompts[1])
+        self.assertIn("已转给", self.w.replies[-1]["text"])
+        self.assertNotIn("已关联", self.w.replies[-1]["text"])
+
+        # 若触发的是外部 MCP 工具（如 execute_sql_query），不得盲目重试，直接走失败/兜底处理
+        mcp_calls = 0
+
+        def mcp_tool_fail(_material, **_kw):
+            nonlocal mcp_calls
+            mcp_calls += 1
+            self.sec.intent_error = "tool_used"
+            self.sec.intent_diag = "rc=0, err=tool_used, tool=execute_sql_query, stopReason=stop"
+            return None
+
+        self.sec.run_agent_turn = mcp_tool_fail
+        self.b.handle(msg("om_tu_mcp", "帮我看下当前进度"))
+        self.assertEqual(mcp_calls, 1)
+        self.assertIn("处理失败", self.w.replies[-1]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

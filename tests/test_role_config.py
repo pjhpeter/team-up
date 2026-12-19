@@ -432,6 +432,15 @@ class HeadlessAdapterTests(unittest.TestCase):
         self.assertIn("stopReason=toolUse", diag)
         self.assertIn("rate limit", diag)
 
+        # tool_used 诊断应摘出真实触发的工具名（兼容 omp 的 toolName 与 content[].name）
+        omp_tool_used = "\n".join([
+            json.dumps({"type": "tool_execution_start", "toolName": "read", "args": {"path": "/etc/hosts"}}),
+            json.dumps({"type": "turn_end", "message": {"stopReason": "stop", "content": [{"type": "text", "text": "done"}]}}),
+        ])
+        diag_tool = RC.describe_headless_failure("omp", omp_tool_used, returncode=0, parse_error="tool_used")
+        self.assertIn("err=tool_used", diag_tool)
+        self.assertIn("tool=read", diag_tool)
+
 
 class HotReloadAndIntegrationTests(unittest.TestCase):
     def test_secretary_hot_reloads_tool_and_model_from_roles_yaml(self) -> None:

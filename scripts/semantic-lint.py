@@ -33,13 +33,13 @@ RuleSpec = namedtuple(
 DiffFile = namedtuple("DiffFile", ("path", "raw_lines", "is_lockfile", "is_test", "is_doc"))
 
 
-def load_rules(hwf_home=JG.HWF_HOME):
+def load_rules(hwf_home=JG.HWF_HOME, state_dir=None):
     return tuple(RuleSpec(
         str(r["rule_id"]), str(r["severity"]), str(r["title_zh"]), str(r["fix_hint_zh"]),
         str(r["instructions_en"]), str(r["true_en"]), str(r["false_en"]),
         float(r.get("threshold", DEFAULT_THRESHOLD)), bool(r.get("protected", False)),
         str(r.get("scope") or "all"), bool(r.get("added_only", False)),
-    ) for r in JG.active_rules("gate4_semantic_lint", hwf_home))
+    ) for r in JG.active_rules("gate4_semantic_lint", hwf_home, state_dir=state_dir))
 
 
 RULES = load_rules()
@@ -200,7 +200,7 @@ def run_semantic_lint(diff_text, *, threshold=None, jev=None, hwf_home=JG.HWF_HO
         "status": st, "files_checked": n_f, "files_scanned": 0, "files_cached": 0,
         "cache_hits": 0, "input_tokens": 0, "threshold": rep_thr, "critical": [], "advisory": [], **kw,
     }
-    if n_f == 0 or not (rules := load_rules(hwf_home)):
+    if n_f == 0 or not (rules := load_rules(hwf_home, state_dir=state_dir)):
         return mk()
     sidx = {"all": non_lock, "tests": [b for b in non_lock if b[2]], "non_test": [b for b in non_lock if not b[2]],
             "prod_code": [b for b in non_lock if not b[2] and not b[3]]}

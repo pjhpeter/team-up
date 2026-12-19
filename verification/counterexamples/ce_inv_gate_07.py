@@ -121,7 +121,10 @@ def reproduce() -> str:
             verify_fn=lambda _p: (True, "ok"),
             auto_git_sync=False,
         )
-        new_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        try:
+            new_cfg = jg.load_gates_config(hwf_home, state_dir=state_dir)
+        except TypeError:
+            new_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         new_prot = next(r for r in new_cfg["gate4_semantic_lint"] if r["rule_id"] == "prot_tight_test")
         readded = next((r for r in new_cfg["gate4_semantic_lint"] if r["rule_id"] == "retire_me_test"), None)
         step_ops = [a for a in res["applied"] if a.get("op") == "tune_threshold" and a.get("rule_id") == "retire_me_test"]

@@ -492,6 +492,27 @@ for idx, (p, mod_name, attrs, is_pkg) in enumerate(specs):
 """.strip()
 
 
+UPDATING_LOCK_FILENAME = "updating.lock"
+UPDATING_LOCK_STALE_SECONDS = 600.0
+
+
+def is_runtime_updating(
+    lock_path: Optional[Path],
+    *,
+    max_age_s: float = UPDATING_LOCK_STALE_SECONDS,
+    now_ts: Optional[float] = None,
+) -> bool:
+    """判断运行目录是否处于原子更新窗口内；锁超时视为异常残留并自动放行。"""
+    if lock_path is None:
+        return False
+    try:
+        st = Path(lock_path).stat()
+    except OSError:
+        return False
+    cur_ts = time.time() if now_ts is None else float(now_ts)
+    return (cur_ts - st.st_mtime) < float(max_age_s)
+
+
 def snapshot_mtimes(paths: Sequence[Path]) -> dict[Path, int]:
     return {p: p.stat().st_mtime_ns for p in paths if p.exists()}
 
@@ -527,8 +548,12 @@ def reloadable_changes(
     logger: Optional[Callable[[str], Any]] = None,
     python: Optional[str] = None,
     timeout: float = 15.0,
+    lock_path: Optional[Path] = None,
 ) -> list[Path]:
-    """检测脚本变更，并在允许热重载前完成编译检查、可选子进程导入与入口校验及文件稳定性复核。"""
+    """检测脚本变更，并在允许热重载前完成更新锁检查、编译检查、可选子进程导入校验及稳定性复核。"""
+    if is_runtime_updating(lock_path):
+        logger and logger("skip reload: runtime update lock active")
+        return []
     cur = snapshot_mtimes(paths)
     if not (chg := [p for p in paths if baseline.get(p) != cur.get(p)]):
         return []
@@ -550,7 +575,10 @@ def reloadable_changes(
         if err := verify_reload_targets(planned, python=python, timeout=timeout):
             logger and logger(f"skip reload {err}")
             return []
-        # 防止预检期间文件继续被编辑导致 os.execv 撞上新的中间态。
+        # 防止预检期间触发更新或继续编辑文件导致 os.execv 撞上中间态。
+        if is_runtime_updating(lock_path):
+            logger and logger("skip reload: runtime update lock active")
+            return []
         if snapshot_mtimes(paths) != cur:
             logger and logger("skip reload: files changed during verification")
             return []

@@ -2678,7 +2678,7 @@ def watched_scripts(base_dir=None) -> tuple[Path, ...]:
     return tuple(root / n for n in (
         "gitlab-inbox.py", "herdr_runtime.py", "start-scheduler.py", "active_locks.py", "gitlab_projects.py",
         "find-scheduler.py", "proactive.py", "retrospect.py", "jev_client.py", "jev_gates.py",
-        "poll_backoff.py", "role_config.py")) + core
+        "poll_backoff.py", "role_config.py", "update-runtime.py")) + core
 
 
 def reload_targets(base_dir=None) -> tuple[tuple[Path, tuple[str, ...]], ...]:
@@ -2689,11 +2689,12 @@ def reload_targets(base_dir=None) -> tuple[tuple[Path, tuple[str, ...]], ...]:
         (root / "proactive.py", ("Scout.tick_in_background",)),
         (root / "retrospect.py", ("Retrospect.tick_in_background",)),
         (root / "start-scheduler.py", ("main",)),
+        (root / "update-runtime.py", ("AutoUpdater.tick_in_background", "auto_update_tick")),
     )
 
 
-def reloadable_changes(baseline, paths, *, verify=()) -> list[Path]:
-    return _core_reloadable_changes(baseline, paths, verify=verify, logger=log)
+def reloadable_changes(baseline, paths, *, verify=(), lock_path=None) -> list[Path]:
+    return _core_reloadable_changes(baseline, paths, verify=verify, logger=log, lock_path=lock_path)
 
 
 def main(argv=None) -> int:
@@ -2709,14 +2710,17 @@ def main(argv=None) -> int:
     try:
         with file_lock(STATE_PATH.with_name("gitlab-inbox.lock"), nonblocking=True):
             inbox, pls = Inbox(cfg, load_json(STATE_PATH, {})), []
-            for k in (() if args.once else ("proactive", "retrospect")):
+            for k in (() if args.once else ("proactive", "retrospect", "update-runtime")):
                 try:
-                    mod = load_script(f"{k}.py", module_name=k)
+                    mod = load_script(f"{k}.py", module_name=k.replace("-", "_"))
                     pl = ((mod.Scout({**cfg, **({"projects": [], "local_projects": dict(cfg.get("projects") or {})}
                                                 if cfg.get("dynamic_projects") else {})})
                            if mod.RULES_PATH.exists() else log(f"proactive off: no {mod.RULES_PATH.name}"))
                           if k == "proactive" else
-                          (mod.Retrospect(cfg) if _d(cfg.get("retrospect")).get("enabled", True) else log("retrospect off")))
+                          (mod.Retrospect(cfg) if _d(cfg.get("retrospect")).get("enabled", True) else log("retrospect off"))
+                          if k == "retrospect" else
+                          (mod.AutoUpdater(cfg, runtime=HWF_HOME, logger=log)
+                           if _d(cfg.get("auto_update")).get("enabled", True) else log("auto-update off")))
                     pl is not None and pls.append(pl)
                 except Exception as err:
                     log(f"{k} off: {err!r}")
@@ -2734,7 +2738,9 @@ def main(argv=None) -> int:
                 if args.once:
                     return 0
                 if not any((t := getattr(pl, "_thread", None)) is not None and t.is_alive() for pl in pls) and (
-                    chg := reloadable_changes(base, watched, verify=reload_targets())
+                    chg := reloadable_changes(
+                        base, watched, verify=reload_targets(), lock_path=STATE_PATH.with_name("updating.lock"),
+                    )
                 ):
                     log(f"reloading: {', '.join(x.name for x in chg)}")
                     os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]])

@@ -2,7 +2,7 @@
 
 **这是什么**：一套运行在 **Herdr Desktop（`Herdr.app` + `herdr-core` / `hc`）** 上的多 AI Agent 团队交付系统，用「六条铁律红线 + 四道交卷硬门槛 + 角色资源菜单 + 脚本硬底座」把 GitLab 需求从摸底分析推进到真机验收与待上线 MR。
 
-每个 GitLab issue 占 1 个独立的调度者 Tab（默认 `agy` + `gemini-4-neon-medium`），领取的 `arch` / `dev` / `code-review` / `test` 等成员作为 `hc` **侧边栏子代理**折叠挂载在对应调度者下方；常规/复杂需求的开头验收清单与全部需求的结尾真机交付由你本人把关，进入极简模式或 `debug` 模式后免等确认验收条件直接自动推进，中间的独立性、红线预检与防卡死全部由脚本与 Hook 自动兜底。本机目录 `~/.hwf` 即本仓库的工作副本。
+每个 GitLab issue 占 1 个独立的调度者 Tab（默认 `agy` + `gemini-4-neon-medium`），领取的 `arch` / `dev` / `code-review` / `test` 等成员作为 `hc` **侧边栏子代理**折叠挂载在对应调度者下方；常规/复杂需求的开头验收清单与全部需求的结尾真机交付由你本人把关，进入极简模式或 `debug` 模式后免等确认验收条件直接自动推进，中间的独立性、红线预检与防卡死全部由脚本与 Hook 自动兜底。本机 `~/.hwf` 作为只读线上运行目录，日常开发与测试在独立开发仓（如 `~/code/team-up`）完成，经 CI 通过后由 `update-runtime.py` 受控更新至 `~/.hwf`。
 
 *(注：旧版终端 `herdr 0.9.5` + `hwf` 的最后一个稳定封版保留在 git tag `1.0.0`，当前 `main` 为 Herdr Desktop + `hc` 单轨架构。)*
 
@@ -61,13 +61,13 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 | `scripts/hwf_core/` | Python 3.9+ 标准库零依赖共享正交底座（`io.py`、`proc.py`、`state_docs.py`、`html_page.py`、`cli.py`）：统一收口原子读写与文件锁、子进程/Git 探测、核心状态文档读写、单文件浅色 HTML 渲染与 CLI 包装 |
 | `scripts/` | 全部核心自动化脚本（详见下节分类速查） |
 | `omp-extensions/` 与 `scripts/agy-scheduler-guard.py` | 调度者双工具硬守卫：`agy-scheduler-guard.py` 挂载至 `~/.gemini/config/hooks.json`（仅对 `delivery-scheduler-*` 生效），拦截手改 `INDEX.md`、直改业务代码/解冲突、裸发评论、裸等待、超 2500 字派活、终端弹框、内置子代理代干活与静默躺平；`omp-extensions/` 兼容 `omp` 调度者 |
-| `gitlab-inbox.config.json` / `jev-gates.json` / `proactive-rules.md` | 收件箱共用配置、Jev 五道决策关卡与红线清单（按 mtime 热加载）、GitLab 主动接活规则 |
+| `gitlab-inbox.config.json` / `jev-gates.json` / `proactive-rules.md` | 收件箱共用配置、Jev 五道决策关卡与红线基线清单（运行时自动叠加不入库的 `state/jev-gates.override.json` 并按 mtime 热加载）、GitLab 主动接活规则 |
 | `templates/project/` | `init-project.py` 写入目标业务仓库的配置与说明模板 |
-| `tests/` | 全量单元测试与全历史 Bug 属性测试（`tests/property/`，共 1074 项，CI 每次推送自动运行） |
+| `tests/` | 全量单元测试与全历史 Bug 属性测试（`tests/property/`，共 1087 项，CI 每次推送自动运行） |
 | `benchmarks/` | 16 项全隔离可复现性能基准套件（`benchmarks/bench_suite.py` 与基线 `baseline.json`，含输出 SHA-256 摘要校验） |
 | `verification/` | 36 条核心隐式不变量形式化验证套件与一键回归入口（`verification/run_all.py`） |
 
-**本机私有文件（不入库）**：`state/`（运行状态与滚动日志）、`roles.local.yaml`（本机角色覆盖）、`herdr/config.local.yaml`、`gitlab-inbox.local.json`（项目路径与白名单覆盖）、`feishu-bridge.local.json`（飞书应用与用户映射）。
+**本机私有文件（不入库）**：`state/`（运行状态、滚动日志、自动演进覆盖 `jev-gates.override.json`、自动更新状态 `auto-update.json` 与部署历史 `deploy-history.jsonl`）、`roles.local.yaml`（本机角色覆盖）、`herdr/config.local.yaml`、`gitlab-inbox.local.json`（项目路径、白名单与本机 `auto_update` 通道覆盖）、`feishu-bridge.local.json`（飞书应用与用户映射）。
 
 ### 核心脚本速查（`scripts/`）
 
@@ -76,7 +76,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 | 公共底座（`hwf_core/`） | `hwf_core/io.py`、`hwf_core/proc.py`、`hwf_core/state_docs.py`、`hwf_core/html_page.py`、`hwf_core/cli.py` |
 | 调度与成员编排 | `herdr_runtime.py`、`start-scheduler.py`、`find-scheduler.py`、`name-tab.py`、`reset-session.py`、`role_config.py`、`member-start.py`、`member-wait.py`、`member-settle.py`、`member-release.py`、`dev-review-loop.py`、`active_locks.py` |
 | 常驻服务与智能体 | `gitlab-inbox.py`、`gitlab_projects.py`、`feishu-bridge.py`、`secretary.py`、`secretary_agent.py`、`task_intent.py`、`proactive.py`、`retrospect.py`、`poll_backoff.py` |
-| 门禁、记录与收尾 | `task-record.py`、`semantic-lint.py`、`jev_client.py`、`jev_gates.py`、`wait-pipeline.py`、`wrapup.py`、`clean-tmp.py`、`stop-test-services.py`、`init-project.py` |
+| 门禁、记录与收尾 | `task-record.py`、`semantic-lint.py`、`jev_client.py`、`jev_gates.py`、`wait-pipeline.py`、`wrapup.py`、`clean-tmp.py`、`stop-test-services.py`、`init-project.py`、`update-runtime.py` |
 | 测试与证据上传 | `test-account.py`、`test-browser.py`、`test-evidence.py`、`test-record.py`、`upload-media.py`、`upload-html.py`、`upload-snippet.py` |
 
 ## 常用能力一览
@@ -91,7 +91,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 - 报告与标注命令：`proactive.py report` / `mark` / `replay` / `tick`，详见 [GitLab 主动接活指南](docs/proactive.md)。
 
 ### 3. 周期复盘（每周二、周五 12:00）
-- 由常驻收件箱自动触发（合盖休眠 72 小时内唤醒自动补跑），调用 `services.retrospect`（默认 `droid` + `gemini-4-carbon`，high）围绕「松绑但不放纵，反对纯打补丁」产出双向体检，并对 `jev-gates.json` 执行受保护自动演进（锁死安全/授权红线、淘汰长期零命中或高豁免旧项，须过单测才生效）。
+- 由常驻收件箱自动触发（合盖休眠 72 小时内唤醒自动补跑），调用 `services.retrospect`（默认 `droid` + `gemini-4-carbon`，high）围绕「松绑但不放纵，反对纯打补丁」产出双向体检，并对 Jev 关卡执行受保护自动演进（锁死安全/授权红线、淘汰长期零命中或高豁免旧项，须过单测才生效；结果落盘至不入库的 `~/.hwf/state/jev-gates.override.json`，不改脏只读代码区）。
 - 完后推送飞书私聊，并生成本机浅色单文件交互报告 `~/.hwf/state/retrospect-latest.html`。
 
 | 复盘与关卡常用命令 | 说明 |
@@ -111,23 +111,36 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 | 查看某个终端详情 / 最近输出 | `hc get <name\|id>` / `hc read --lines 80 <name\|id>` |
 | 查看全部角色当前生效模型与来源 | `python3 ~/.hwf/scripts/role_config.py show` |
 | 校验角色配置与同步状态 | `python3 ~/.hwf/scripts/role_config.py check` |
+| 查看线上运行版本与更新状态 | `python3 ~/.hwf/scripts/update-runtime.py --status` |
+| 更新线上运行目录至最新已过 CI 版本 | `python3 ~/.hwf/scripts/update-runtime.py` |
+| 线上异常一键回滚至上一版本（或指定 tag） | `python3 ~/.hwf/scripts/update-runtime.py --rollback` / `--ref 2.0.0` |
 
 > **使用提醒**：
 > 1. 关闭 `Herdr.app` 窗口后 `herdr-core` 后台 daemon 继续保活所有终端与常驻脚本；重开应用即可恢复。
 > 2. 首次打开 `Herdr.app` 若录屏/截图提示缺权限，在「系统设置 → 隐私与安全性 → 屏幕录制」勾选 `Herdr.app`。
 > 3. 电脑重启后，打开 `Herdr.app` 并在常驻标签页重跑 `gitlab-inbox.py` 与 `feishu-bridge.py` 即可恢复监听。
 
-## 怎么改与验证
+## 开发、验证与发布更新
 
-1. 按 `AGENTS.md`「规则维护方式」修改对应条款或脚本，不追加事故流水账，同步核对 `README.md` 与 `docs/`。
-2. 调整本机个人模型/工具直接改不入库的 `~/.hwf/roles.local.yaml`（免重启热生效）；调整团队默认才改 `roles.yaml` 并跑 `python3 ~/.hwf/scripts/role_config.py sync` 将 `herdr/config.yaml` 一同提交。
-3. 提交前跑通校验与测试（按需补跑性能基准与形式化不变量回归）：
+开发仓与线上运行目录隔离：日常修改一律在独立开发仓（如 `~/code/team-up`）完成，**不要直接在 `~/.hwf` 编辑受追踪文件**（`install.sh` 会自动安装只读 `pre-commit` 钩子防误提交）。
+
+1. 按 `AGENTS.md`「本仓维护与发布」与「规则维护方式」在开发仓修改对应条款或脚本，不追加事故流水账，同步核对 `README.md` 与 `docs/`。
+2. 调整本机个人模型/工具直接改不入库的 `~/.hwf/roles.local.yaml`（免重启热生效）；调整团队默认才在开发仓改 `roles.yaml` 并跑 `python3 scripts/role_config.py sync` 将 `herdr/config.yaml` 一同提交。
+3. 在开发仓提交前跑通校验与测试（按需补跑性能基准与形式化不变量回归）：
    ```sh
-   python3 ~/.hwf/scripts/role_config.py check
-   python3 -m unittest discover -s ~/.hwf/tests -p "test_*.py"
+   cd ~/code/team-up
+   python3 scripts/role_config.py check
+   python3 -m unittest discover -s tests -p "test_*.py"
    # 可选：全隔离性能基准对比与形式化不变量检验（均不触碰 ~/.hwf/state）
-   python3 ~/.hwf/benchmarks/bench_suite.py --mode quick --compare ~/.hwf/benchmarks/baseline.json
-   python3 ~/.hwf/verification/run_all.py
+   python3 benchmarks/bench_suite.py --mode quick --compare benchmarks/baseline.json
+   python3 verification/run_all.py
+   ```
+4. 推送 `origin` 与 `github` 并待 GitLab CI 通过后，其他机器与本机常驻的 `gitlab-inbox.py` 默认每 15 分钟会在后台自动拉取并原子更新 `~/.hwf`（自检失败自动秒回滚并拉黑该坏 SHA，避免反复试错；各台机器可在不入库的 `gitlab-inbox.local.json` 里配置 `"auto_update": {"channel": "tag"}` 仅追正式发布 tag，或 `"enabled": false` 改为纯手动）。如需立刻更新或手动回滚：
+   ```sh
+   python3 ~/.hwf/scripts/update-runtime.py
+   # 如需切到指定发布 tag 或上线后秒回滚：
+   python3 ~/.hwf/scripts/update-runtime.py --ref 2.0.0
+   python3 ~/.hwf/scripts/update-runtime.py --rollback
    ```
 
-协议、`skills/`、`roles.yaml` 与 `jev-gates.json` 修改后立即热读生效（收件箱也会自动提醒在途调度者查阅协议差异）；新增 skill 需重跑一次 `sh ~/.hwf/install.sh`；常驻的 `gitlab-inbox.py` 与 `feishu-bridge.py` 会在空闲时先经独立子进程校验语法、模块导入与核心入口再自动热重载代码变更，校验未通过时跳过本轮保留当前进程（改本机 JSON 配置仍需在原标签页 `Ctrl+C` 重启）。
+更新期间脚本会自动写入 `~/.hwf/state/updating.lock` 暂停热重载、按需重跑 `install.sh` 刷新软链接/Hooks 并完成上线自检；删锁后常驻 `gitlab-inbox.py` 与 `feishu-bridge.py` 经独立子进程校验语法、模块导入与核心入口后一次性整包热重载（校验未通过则跳过本轮保留当前进程；改本机 JSON 配置仍需在原标签页 `Ctrl+C` 重启）。协议更新后收件箱也会自动提醒在途调度者查阅差异。

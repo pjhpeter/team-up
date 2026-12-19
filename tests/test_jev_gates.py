@@ -245,6 +245,7 @@ class JevGatesTests(unittest.TestCase):
 
     def test_regression_test_failure_rolls_back_jev_gates_json_cleanly(self) -> None:
         cfg_path = self.home / "jev-gates.json"
+        ov_path = self.state_dir / "jev-gates.override.json"
         before_bytes = cfg_path.read_bytes()
         now_ts = ts_of(2026, 11, 24)
         summary = JG.summarize_gate_telemetry(self.state_dir, self.home, now_ts - 86400, now_ts)
@@ -266,7 +267,55 @@ class JevGatesTests(unittest.TestCase):
         self.assertFalse(res["verified"])
         self.assertEqual(res["applied"], [])
         self.assertEqual(cfg_path.read_bytes(), before_bytes)
+        self.assertFalse(ov_path.exists())
         self.assertAlmostEqual(JG.threshold_of("proactive_hit_min", 0.0, self.home), 0.20)
+
+    def test_override_keeps_base_readonly_and_preserves_new_base_rules(self) -> None:
+        cfg_path = self.home / "jev-gates.json"
+        ov_path = self.state_dir / "jev-gates.override.json"
+        before_bytes = cfg_path.read_bytes()
+        now_ts = ts_of(2026, 11, 24)
+        summary = JG.summarize_gate_telemetry(self.state_dir, self.home, now_ts - 86400, now_ts)
+
+        res = JG.apply_gate_updates(
+            [{
+                "op": "tune_threshold",
+                "target": "thresholds",
+                "rule_id": "proactive_hit_min",
+                "new_threshold": 0.25,
+                "reason": "运行态调优写入 state 覆盖文件",
+            }],
+            summary,
+            hwf_home=self.home,
+            state_dir=self.state_dir,
+            now_ts=now_ts,
+            verify_fn=lambda _: (True, "ok"),
+        )
+        self.assertEqual(len(res["applied"]), 1)
+        self.assertEqual(cfg_path.read_bytes(), before_bytes)
+        self.assertTrue(ov_path.is_file())
+        self.assertAlmostEqual(JG.threshold_of("proactive_hit_min", 0.0, self.home), 0.25)
+
+        # 模拟代码仓发版新增一条基线规则，旧 override 不得遮蔽基线新规则
+        base_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        base_data["gate4_semantic_lint"].append({
+            "rule_id": "new_base_release_rule",
+            "enabled": True,
+            "protected": False,
+            "severity": "advisory",
+            "threshold": 0.80,
+            "title_zh": "发版新增基线规则",
+            "fix_hint_zh": "按要求修正",
+            "instructions_en": "Check new base rule?",
+            "true_en": "yes",
+            "false_en": "no",
+        })
+        cfg_path.write_text(json.dumps(base_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        st = cfg_path.stat()
+        os.utime(cfg_path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+        active_ids = {r["rule_id"] for r in JG.active_rules("gate4_semantic_lint", self.home)}
+        self.assertIn("new_base_release_rule", active_ids)
+        self.assertAlmostEqual(JG.threshold_of("proactive_hit_min", 0.0, self.home), 0.25)
 
     def test_gate5_note_guard_reads_dynamic_rules_and_logs_telemetry(self) -> None:
         long_bad = "排查第一步看了路由配置，第二步查了日志，最后请确认是否合并分支。" * 14

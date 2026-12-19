@@ -312,12 +312,14 @@ class TestJevClientAndGatesProperties(unittest.TestCase):
             # Protected rule retirement is ALWAYS rejected!
             self.assertTrue(any(r.get("rule_id") == prot_id for r in res["rejected"]))
             if not verify_ok:
-                # Failed verification MUST roll back jev-gates.json byte-for-byte!
+                # Failed verification MUST keep base untouched and roll back override cleanly!
                 self.assertFalse(res["verified"])
                 self.assertEqual((home / "jev-gates.json").read_text(encoding="utf-8"), orig_bytes)
+                self.assertFalse((home / "state" / "jev-gates.override.json").exists())
             else:
                 self.assertTrue(res["verified"])
-                after = json.loads((home / "jev-gates.json").read_text(encoding="utf-8"))
+                self.assertEqual((home / "jev-gates.json").read_text(encoding="utf-8"), orig_bytes)
+                after = JG.load_gates_config(home, state_dir=home / "state")
                 added = [r for r in after["gate4_semantic_lint"] if r.get("rule_id") == "pbt_temp_rule"]
                 self.assertEqual(len(added), 1)
                 self.assertEqual(added[0]["severity"], "advisory")

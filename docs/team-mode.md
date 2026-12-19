@@ -191,7 +191,7 @@ flowchart TD
 
 - **飞书指挥与私聊秘书**：详见 [飞书接入与秘书指南](feishu-setup.md)。
 - **GitLab 主动接活**：详见 [GitLab 主动接活指南](proactive.md)。
-- **每周二、周五 12:00 周期复盘**：常驻收件箱自动汇总本周期交付流程、飞书桥、收件箱、Jev 五道决策关卡与流程健康度数据，由 `services.retrospect`（默认 `droid` + `gemini-4-carbon`，high）围绕「**松绑但不放纵，反对纯打补丁**」输出双向体检与分类建议，并对 `jev-gates.json` 做受保护自动演进（安全/授权红线锁死不动，跨仓重复 ≥2 次疏漏才沉淀提示项，满 30 天零命中或高豁免误伤旧规则自动淘汰，须跑过单测才生效）。完后推送飞书私聊，并生成本机交互报告 `~/.hwf/state/retrospect-latest.html`（合盖漏过 12:00 时 72 小时内唤醒自动补跑）。
+- **每周二、周五 12:00 周期复盘**：常驻收件箱自动汇总本周期交付流程、飞书桥、收件箱、Jev 五道决策关卡与流程健康度数据，由 `services.retrospect`（默认 `droid` + `gemini-4-carbon`，high）围绕「**松绑但不放纵，反对纯打补丁**」输出双向体检与分类建议，并对 Jev 关卡做受保护自动演进（安全/授权红线锁死不动，跨仓重复 ≥2 次疏漏才沉淀提示项，满 30 天零命中或高豁免误伤旧规则自动淘汰，须跑过单测才生效；演进结果落盘至不入库的 `~/.hwf/state/jev-gates.override.json` 运行态覆盖，与入库基线 `jev-gates.json` 自动合并，不改脏只读代码区）。完后推送飞书私聊，并生成本机交互报告 `~/.hwf/state/retrospect-latest.html`（合盖漏过 12:00 时 72 小时内唤醒自动补跑）。
 
 ## 怎么装与日常运行
 
@@ -238,7 +238,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 - **替换账号、白名单或忽略机器人**：在 `~/.hwf/gitlab-inbox.local.json`（不入库）覆盖 `allowed_users` 等字段；若团队内有非原生 `bot` 标记的自动化服务账号，可配置 `"ignored_actors": ["service-bot"]`，自动跳过其发给机器人的待办以及对本人的纯 `@` 提及待命提醒（仍保留其指派给本人的正式登记单；GitLab 原生 `bot=true` 账号默认适用同样规则）。
 - **调整本机角色模型**：编辑 `~/.hwf/roles.local.yaml`（不入库），仅写要覆盖的角色，全部角色与后台服务免重启热生效。
 - **任务记录与证据目录**：统一保存在各业务仓的 `.hwf/tmp/<任务标识>/`（不提交；大包拆检放 `/tmp/hwf-inspect-<编号>/` 用完即删），`STATE.md` 写长后自动把历史阶段无损归档至 `STATE-history.md`。
-- **修改流程或文档**：按 [`AGENTS.md`](../AGENTS.md)「规则维护方式」保持单一出处、不写事故流水账，改动代码与协议时同步核对 `README.md` 与 `docs/`；常驻的 `gitlab-inbox.py` 与 `feishu-bridge.py` 检测到自身及依赖模块更新时，会先在独立子进程校验语法、导入与核心入口，确认完整且文件稳定后再于空闲轮次自动热重载（未通过则跳过本轮，避免半成品写盘导致停机）。
+- **修改流程或文档（开发与线上隔离）**：按 [`AGENTS.md`](../AGENTS.md)「本仓维护与发布」在独立开发仓（如 `~/code/team-up`）修改代码、协议与文档并跑通测试，推远端待 GitLab CI 通过后，常驻 `gitlab-inbox.py` 默认每 15 分钟自动执行受控更新（自检不过自动回滚并拉黑坏 SHA；各机可在 `gitlab-inbox.local.json` 设 `"auto_update": {"channel": "tag"}` 只追正式 tag 或 `"enabled": false` 关闭），也可随时手动跑 `python3 ~/.hwf/scripts/update-runtime.py` 立刻切线上（异常用 `--rollback` 或 `--ref <tag|sha>` 一键回滚）。更新期间脚本自动写 `~/.hwf/state/updating.lock` 暂停热重载、按需重跑 `install.sh` 并做上线自检，删锁后常驻 `gitlab-inbox.py` 与 `feishu-bridge.py` 经独立子进程校验语法、导入与核心入口后一次性整包热重载（校验未通过则跳过本轮，避免半成品导致停机）。
 
 ## 已知限制
 

@@ -1438,8 +1438,8 @@ def reload_targets(bd=None) -> tuple[tuple[Path, tuple[str, ...]], ...]:
     )
 
 
-def reloadable_changes(base, paths, *, verify=()):
-    return _core_reloadable_changes(base, paths, verify=verify, logger=log)
+def reloadable_changes(base, paths, *, verify=(), lock_path=None):
+    return _core_reloadable_changes(base, paths, verify=verify, logger=log, lock_path=lock_path)
 
 
 def read_event_status(lines, hreq):
@@ -1536,7 +1536,9 @@ def main(argv=None):
             (rc := ptr.record_success()) and log(rc)
             npoll = time.time() + poll
         save_json(STATE_PATH, st)
-        if evs.empty() and (ch := reloadable_changes(base, ws, verify=reload_targets())):
+        if evs.empty() and (
+            ch := reloadable_changes(base, ws, verify=reload_targets(), lock_path=STATE_PATH.with_name("updating.lock"))
+        ):
             log(f"reloading: {', '.join(p.name for p in ch)}")
             _term_kids()
             lk is not None and lk.close()

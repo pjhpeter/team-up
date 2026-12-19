@@ -20,7 +20,8 @@ from hwf_core.proc import git as run_git
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
-DEFAULT_GATES_FILENAME, TELEMETRY_FILENAME = "jev-gates.json", "jev-gates.jsonl"
+DEFAULT_GATES_FILENAME, OVERRIDE_GATES_FILENAME = "jev-gates.json", "jev-gates.override.json"
+TELEMETRY_FILENAME = "jev-gates.jsonl"
 CHANGELOG_FILENAME, MAX_TELEMETRY_BYTES = "jev-gates-changelog.jsonl", 4 * 1024 * 1024
 RULE_TABLES = ("gate4_semantic_lint", "gate5_media_guard", "gate5_note_guard")
 MAX_ACTIVE_RULES = {"gate4_semantic_lint": 20, "gate5_media_guard": 8, "gate5_note_guard": 8}
@@ -56,6 +57,107 @@ def gates_config_path(hwf_home: Path = HWF_HOME) -> Path:
     return hwf_home / DEFAULT_GATES_FILENAME
 
 
+def gates_override_path(hwf_home: Path = HWF_HOME, state_dir: Any = None) -> Path:
+    base_state = Path(state_dir) if state_dir is not None else (Path(hwf_home) / "state")
+    return base_state / OVERRIDE_GATES_FILENAME
+
+
+def _empty_override() -> dict[str, Any]:
+    return {"version": 1, "thresholds": {}, "rules": {t: {"tuned": {}, "added": [], "retired": []} for t in RULE_TABLES}, "retired_rules": []}
+
+
+def _normalize_override(raw: Any) -> dict[str, Any]:
+    _req(isinstance(raw, Mapping), "override must be an object")
+    out = _empty_override()
+    if raw.get("updated_at"):
+        out["updated_at"] = str(raw["updated_at"])
+    th = raw.get("thresholds")
+    if th is not None:
+        _req(isinstance(th, Mapping), "override.thresholds must be an object")
+        out["thresholds"] = {str(k): v for k, v in th.items()}
+    rm = raw.get("rules")
+    if rm is not None:
+        _req(isinstance(rm, Mapping), "override.rules must be an object")
+        for t in RULE_TABLES:
+            tb = rm.get(t)
+            if tb is None:
+                continue
+            _req(isinstance(tb, Mapping), f"override.rules.{t} must be an object")
+            tuned = tb.get("tuned") or {}
+            added = tb.get("added") or []
+            retired = tb.get("retired") or []
+            _req(isinstance(tuned, Mapping) and isinstance(added, list) and isinstance(retired, list), f"invalid override.rules.{t}")
+            out["rules"][t] = {
+                "tuned": {str(k): v for k, v in tuned.items()},
+                "added": [clone_plain(r) for r in added if isinstance(r, Mapping)],
+                "retired": [str(x) for x in retired if str(x)],
+            }
+    rr = raw.get("retired_rules")
+    if rr is not None:
+        _req(isinstance(rr, list), "override.retired_rules must be a list")
+        out["retired_rules"] = [clone_plain(r) for r in rr if isinstance(r, Mapping)]
+    return out
+
+
+def _merge_gates_override(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
+    """将 state/jev-gates.override.json 叠加到只读基线 jev-gates.json，二次兜底红线不可放宽/淘汰。"""
+    merged = clone_plain(dict(base))
+    ov = _normalize_override(override)
+    if ov.get("updated_at"):
+        merged["updated_at"] = ov["updated_at"]
+    for key, val in ov["thresholds"].items():
+        spec = (merged.get("thresholds") or {}).get(key)
+        if not isinstance(spec, dict) or not isinstance(val, (int, float)) or isinstance(val, bool):
+            continue
+        fv, base_v = float(val), float(spec["value"])
+        if spec.get("protected") and fv < base_v:
+            continue
+        if float(spec["min"]) <= fv <= float(spec["max"]):
+            spec["value"] = round(fv, 4)
+    for table in RULE_TABLES:
+        ov_t = ov["rules"][table]
+        ret_set = set(ov_t["retired"])
+        tuned = ov_t["tuned"]
+        kept: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for r in merged.get(table) or ():
+            rid = str(r.get("rule_id") or "")
+            if rid in ret_set and not r.get("protected"):
+                continue
+            item = dict(r)
+            if rid in tuned and isinstance(tuned[rid], (int, float)) and not isinstance(tuned[rid], bool):
+                fv, base_t = float(tuned[rid]), float(item["threshold"])
+                if not (item.get("protected") and fv > base_t) and 0.50 <= fv <= 0.98:
+                    item["threshold"] = round(fv, 4)
+            kept.append(item)
+            seen_ids.add(rid)
+        for r in ov_t["added"]:
+            rid = str(r.get("rule_id") or "")
+            if not rid or rid in seen_ids or rid in ret_set:
+                continue
+            item = clone_plain(r)
+            item["protected"] = False
+            if table == "gate4_semantic_lint":
+                item["severity"] = "advisory"
+            if rid in tuned and isinstance(tuned[rid], (int, float)) and not isinstance(tuned[rid], bool):
+                fv = float(tuned[rid])
+                if 0.50 <= fv <= 0.98:
+                    item["threshold"] = round(fv, 4)
+            kept.append(item)
+            seen_ids.add(rid)
+        merged[table] = kept
+    merged_ret = list(merged.get("retired_rules") or ())
+    seen_ret = {(r.get("target"), r.get("rule_id"), r.get("retired_at")) for r in merged_ret if isinstance(r, Mapping)}
+    for r in ov["retired_rules"]:
+        sig_r = (r.get("target"), r.get("rule_id"), r.get("retired_at"))
+        if sig_r not in seen_ret:
+            merged_ret.append(r)
+            seen_ret.add(sig_r)
+    merged["retired_rules"] = merged_ret
+    validate_gates_schema(merged)
+    return merged
+
+
 def validate_gates_schema(data: Mapping[str, Any]) -> None:
     _req(isinstance(data, Mapping) and isinstance(data.get("thresholds"), Mapping), "missing 'thresholds'")
     for key, spec in data["thresholds"].items():
@@ -82,27 +184,44 @@ def validate_gates_schema(data: Mapping[str, Any]) -> None:
             _req(ok_ext, f"{table}.{rid} invalid table fields")
 
 
-def _load_gates_readonly(hwf_home: Path = HWF_HOME) -> dict[str, Any]:
+def _load_base_readonly(hwf_home: Path = HWF_HOME) -> tuple[Path, Any, dict[str, Any]]:
     path = hwf_home / DEFAULT_GATES_FILENAME
     if (sig := file_cache_key(path)) is None:
         path = REPO_ROOT / DEFAULT_GATES_FILENAME
         if (sig := file_cache_key(path)) is None:
             raise FileNotFoundError(path)
-    if (hit := _CONFIG_CACHE.get(path)) is not None and hit[0] == sig:
-        return hit[1]
     parsed = json.loads(path.read_text(encoding="utf-8"))
     validate_gates_schema(parsed)
-    _CONFIG_CACHE[path] = (sig, parsed)
+    return path, sig, parsed
+
+
+def _load_gates_readonly(hwf_home: Path = HWF_HOME, state_dir: Any = None) -> dict[str, Any]:
+    base_path = hwf_home / DEFAULT_GATES_FILENAME
+    if (base_sig := file_cache_key(base_path)) is None:
+        base_path = REPO_ROOT / DEFAULT_GATES_FILENAME
+        if (base_sig := file_cache_key(base_path)) is None:
+            raise FileNotFoundError(base_path)
+    ov_path = gates_override_path(hwf_home, state_dir)
+    ov_sig = file_cache_key(ov_path)
+    ckey: Any = (base_path, ov_path)
+    sig = (base_sig, ov_sig)
+    if (hit := _CONFIG_CACHE.get(ckey)) is not None and hit[0] == sig:
+        return hit[1]
+    parsed = json.loads(base_path.read_text(encoding="utf-8"))
+    validate_gates_schema(parsed)
+    if ov_sig is not None:
+        parsed = _merge_gates_override(parsed, json.loads(ov_path.read_text(encoding="utf-8")))
+    _CONFIG_CACHE[ckey] = (sig, parsed)
     return parsed
 
 
-def load_gates_config(hwf_home: Path = HWF_HOME) -> dict[str, Any]:
-    return clone_plain(_load_gates_readonly(hwf_home))
+def load_gates_config(hwf_home: Path = HWF_HOME, state_dir: Any = None) -> dict[str, Any]:
+    return clone_plain(_load_gates_readonly(hwf_home, state_dir=state_dir))
 
 
-def threshold_of(key: str, default: float, hwf_home: Path = HWF_HOME) -> float:
+def threshold_of(key: str, default: float, hwf_home: Path = HWF_HOME, state_dir: Any = None) -> float:
     try:
-        spec = (_load_gates_readonly(hwf_home).get("thresholds") or {}).get(key)
+        spec = (_load_gates_readonly(hwf_home, state_dir=state_dir).get("thresholds") or {}).get(key)
         if isinstance(spec, dict) and isinstance(spec.get("value"), (int, float)):
             return float(spec["value"])
     except (OSError, ValueError, JevGatesError):
@@ -110,8 +229,8 @@ def threshold_of(key: str, default: float, hwf_home: Path = HWF_HOME) -> float:
     return default
 
 
-def active_rules(table: str, hwf_home: Path = HWF_HOME) -> list[dict[str, Any]]:
-    rows = _load_gates_readonly(hwf_home).get(table) or ()
+def active_rules(table: str, hwf_home: Path = HWF_HOME, state_dir: Any = None) -> list[dict[str, Any]]:
+    rows = _load_gates_readonly(hwf_home, state_dir=state_dir).get(table) or ()
     return [dict(r) for r in rows if isinstance(r, dict) and r.get("enabled", True)]
 
 
@@ -121,7 +240,7 @@ def eval_jev_rules(
     timeout_s: Any = None, near_miss_margin: float = 0.12, meta: Any = None, record: bool = True,
 ) -> dict[str, Any]:
     import jev_client as JC
-    if not (eff := list(active_rules(table, hwf_home) if rules is None else rules)):
+    if not (eff := list(active_rules(table, hwf_home, state_dir=state_dir) if rules is None else rules)):
         return {"ok": True, "scores": {}, "triggered": {}, "near_misses": {}, "input_tokens": 0}
     qs = {str(r["rule_id"]): JC.Noul(r["instructions_en"], {"true": r["true_en"], "false": r["false_en"]}) for r in eff}
     res = jev.decide(state, qs, images=images, skip_invalid_images=skip_invalid_images, timeout_s=timeout_s)
@@ -192,7 +311,7 @@ def _load_telemetry(log_path: Path, min_ts: float) -> list[tuple[Any, ...]]:
 def summarize_gate_telemetry(
     state_dir: Path, hwf_home: Path, since_ts: float, now_ts: float, *, lifecycle_days: float = 30.0,
 ) -> dict[str, Any]:
-    cfg, lc_since, hi_ts = _load_gates_readonly(hwf_home), now_ts - lifecycle_days * 86400.0, now_ts + 60.0
+    cfg, lc_since, hi_ts = _load_gates_readonly(hwf_home, state_dir=state_dir), now_ts - lifecycle_days * 86400.0, now_ts + 60.0
     win: dict[str, Any] = {}
     rstats = {
         (t, str(r["rule_id"])): {
@@ -285,14 +404,21 @@ def apply_gate_updates(
     state_dir: Any = None, now_ts: Any = None, verify_fn: Any = None,
     auto_git_sync: bool = False, git_runner: Any = None,
 ) -> dict[str, Any]:
-    mk = lambda ap, rj, v=True, g=None: {"applied": ap, "rejected": rj, "verified": v, "git": g or {"committed": False}}
+    ov_path = gates_override_path(hwf_home, state_dir)
+    mk = lambda ap, rj, v=True, g=None: {
+        "applied": ap, "rejected": rj, "verified": v,
+        "git": g or {"committed": False}, "override_path": str(ov_path),
+    }
     if not raw_updates:
         return mk([], [])
     ts = time.time() if now_ts is None else now_ts
-    today, cfg_path = datetime.fromtimestamp(ts).strftime("%Y-%m-%d"), gates_config_path(hwf_home)
-    existed = cfg_path.is_file()
-    orig = (cfg_path if existed else gates_config_path(REPO_ROOT)).read_text(encoding="utf-8")
-    cfg = json.loads(orig)
+    today = datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+    _, _, base_cfg = _load_base_readonly(hwf_home)
+    ov_existed = ov_path.is_file()
+    orig_ov_text = ov_path.read_text(encoding="utf-8") if ov_existed else ""
+    ov = _normalize_override(json.loads(orig_ov_text)) if ov_existed else _empty_override()
+    cfg = _merge_gates_override(base_cfg, ov)
+    base_ids = {t: {str(r["rule_id"]) for r in (base_cfg.get(t) or ())} for t in RULE_TABLES}
     stats_idx = {
         (t, str(s.get("rule_id"))): s for t, rows in (telemetry_summary.get("rules_30d") or {}).items() for s in rows
     }
@@ -335,10 +461,14 @@ def apply_gate_updates(
                 else {"min_outer_chars": max(0, int(item.get("min_outer_chars") or 0)),
                       "kinds": [str(k) for k in (item.get("kinds") or ["todo", "risk", "answer", "delivery-done"])]}
             )
-            cfg[tgt].append({
+            new_rule = {
                 "rule_id": rid, "enabled": True, "protected": False, "threshold": thr,
                 "created_at": today, **req_v, "added_reason": reason[:240], ext_k: ext_v, **extra,
-            })
+            }
+            cfg[tgt].append(new_rule)
+            ov_t = ov["rules"][tgt]
+            ov_t["retired"] = [x for x in ov_t["retired"] if x != rid]
+            ov_t["added"] = [r for r in ov_t["added"] if r.get("rule_id") != rid] + [clone_plain(new_rule)]
             adds_done += 1
             ok(f"新增 {tgt}.{rid}", rule_id=rid, title_zh=req_v["title_zh"], threshold=thr)
         elif op == "retire_rule":
@@ -358,10 +488,17 @@ def apply_gate_updates(
                 continue
             rem = cfg[tgt].pop(idx)
             ret_ts[rid] = ts
-            cfg.setdefault("retired_rules", []).append({
+            ret_entry = {
                 "target": tgt, "rule_id": rid, "title_zh": rem.get("title_zh", ""), "retired_at": iso_local(ts),
                 "reason": reason or "auto-retired", "evals_30d": ev, "hits_30d": int(st.get("hits_30d") or 0),
-            })
+            }
+            cfg.setdefault("retired_rules", []).append(ret_entry)
+            ov_t = ov["rules"][tgt]
+            ov_t["added"] = [r for r in ov_t["added"] if r.get("rule_id") != rid]
+            ov_t["tuned"].pop(rid, None)
+            if rid in base_ids[tgt] and rid not in ov_t["retired"]:
+                ov_t["retired"].append(rid)
+            ov["retired_rules"].append(ret_entry)
             ok(f"淘汰 {tgt}.{rid}", rule_id=rid, title_zh=rem.get("title_zh", ""))
         elif op == "tune_threshold":
             id_f = "key" if tgt == "thresholds" else "rule_id"
@@ -394,31 +531,39 @@ def apply_gate_updates(
                 rej(err, id_f)
                 continue
             holder[val_k] = new_v
+            if tgt == "thresholds":
+                ov["thresholds"][rid] = new_v
+            else:
+                ov["rules"][tgt]["tuned"][rid] = new_v
+                for ar in ov["rules"][tgt]["added"]:
+                    if ar.get("rule_id") == rid:
+                        ar["threshold"] = new_v
             tuned.add((tgt, rid))
             ok(f"调优 {tgt}.{rid}: {old_v}->{new_v}", **{id_f: rid, "old": old_v, "new": new_v})
         else:
             rej(f"unsupported op {op!r}", "")
     if not applied:
         return mk([], rejected)
-    cfg["updated_at"] = iso_local(ts)
+    ov["updated_at"] = iso_local(ts)
     try:
-        validate_gates_schema(cfg)
-        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _merge_gates_override(base_cfg, ov)
+        atomic_write_text(ov_path, json.dumps(ov, ensure_ascii=False, indent=2) + "\n")
         clear_cache()
         ok_v, detail = (verify_fn or _default_verify_suite)(hwf_home)
         _req(ok_v, f"regression suite failed: {detail}")
     except Exception as exc:
-        cfg_path.write_text(orig, encoding="utf-8") if existed else cfg_path.unlink(missing_ok=True)
+        if ov_existed:
+            atomic_write_text(ov_path, orig_ov_text)
+        else:
+            ov_path.unlink(missing_ok=True)
         clear_cache()
         return mk([], [*rejected, {"op": "rollback", "reason": str(exc)}], False)
     append_jsonl(
         (state_dir or (hwf_home / "state")) / CHANGELOG_FILENAME,
-        {"at": iso_local(ts), "applied": applied, "rejected": rejected},
+        {"at": iso_local(ts), "applied": applied, "rejected": rejected, "override_path": str(ov_path)},
     )
-    git_info = (
-        _try_git_commit_and_push(hwf_home, [a["summary"] for a in applied], run=git_runner)
-        if auto_git_sync else None
-    )
+    # 自动演进落盘至不入库的 state/jev-gates.override.json，保持运行目录代码区只读，不再对其执行 git commit/push。
+    git_info = {"committed": False, "reason": "runtime override stored in state/"} if auto_git_sync else None
     return mk(applied, rejected, True, git_info)
 
 
@@ -432,7 +577,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "validate":
         cfg = load_gates_config(HWF_HOME)
-        print(json.dumps({"ok": True, "rule_counts": {t: len(cfg[t]) for t in RULE_TABLES}}))
+        ov_p = gates_override_path(HWF_HOME)
+        print(json.dumps({
+            "ok": True, "override_active": ov_p.is_file(),
+            "rule_counts": {t: len(cfg[t]) for t in RULE_TABLES},
+        }))
         return 0
     now = time.time()
     s = summarize_gate_telemetry(HWF_HOME / "state", HWF_HOME, now - float(args.days) * 86400.0, now)

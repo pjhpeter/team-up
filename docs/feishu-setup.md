@@ -171,7 +171,7 @@ GitLab git.bootingai.net，新 issue 建在 frontend/web-v1，指派给 <Agent �
 python3 ~/.hwf/scripts/feishu-bridge.py
 ```
 
-看到 `feishu-websocket: connected` 即已连通。关掉 Herdr Desktop 窗口时 `herdr-core` 后台守护进程仍会保持它运行；拉取最新代码（`git -C ~/.hwf pull`）后飞书桥会在队列空闲时自动热重载；修改 `~/.hwf/roles.yaml` 或 `roles.local.yaml` 免重启生效；只有修改 `feishu-bridge.local.json` 时才需要在该标签页按 `Ctrl+C` 重跑。
+看到 `feishu-websocket: connected` 即已连通。关掉 Herdr Desktop 窗口时 `herdr-core` 后台守护进程仍会保持它运行；在开发仓发布并通过 CI 后，常驻 `gitlab-inbox.py` 默认每 15 分钟自动受控更新 `~/.hwf`（也可手动运行 `python3 ~/.hwf/scripts/update-runtime.py` 立即更新；更新期间通过 `state/updating.lock` 暂停重载，切齐后飞书桥会在队列空闲时一次性整包热重载）；修改 `roles.local.yaml` 免重启生效；只有修改 `feishu-bridge.local.json` 时才需要在该标签页按 `Ctrl+C` 重跑。
 
 ### 7. 端到端试跑
 

@@ -349,12 +349,15 @@ class RetrospectTests(unittest.TestCase):
         self.assertEqual(len(evo["applied"]), 2)
         self.assertEqual(len(evo["rejected"]), 1)
         self.assertEqual(evo["rejected"][0]["rule_id"], "feature_flag")
-        self.assertTrue(evo["git"]["committed"])
-        self.assertEqual(evo["git"]["sha"], "a1b2c3d")
-        self.assertTrue(any("push" in c and "origin" in c for c in git_cmds))
-        self.assertTrue(any("push" in c and "github" in c for c in git_cmds))
+        self.assertFalse(evo["git"]["committed"])
+        self.assertFalse(any(op in c for c in git_cmds for op in ("add", "commit", "push")))
 
-        updated_cfg = json.loads((self.root / "jev-gates.json").read_text(encoding="utf-8"))
+        # 运行态演进落盘至 state/jev-gates.override.json，保持 jev-gates.json 基线只读未改脏
+        ov_path = self.files.dir / "jev-gates.override.json"
+        self.assertTrue(ov_path.is_file())
+        base_cfg = json.loads((self.root / "jev-gates.json").read_text(encoding="utf-8"))
+        self.assertNotIn("hardcoded_localhost_prod", {r["rule_id"] for r in base_cfg["gate4_semantic_lint"]})
+        updated_cfg = retro_mod.JG.load_gates_config(self.root, state_dir=self.files.dir)
         g4_ids = {r["rule_id"] for r in updated_cfg["gate4_semantic_lint"]}
         self.assertIn("hardcoded_localhost_prod", g4_ids)
         self.assertIn("feature_flag", g4_ids)

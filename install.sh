@@ -92,7 +92,12 @@ for d in "$HWF"/skills/*/; do
   echo "[已链接] skill ${name} → $HWF/skills/$name"
 done
 
-# 5. 依赖检查
+# 5. 安装线上运行目录只读保护钩子（防止直接在 ~/.hwf 开发提交）
+if [ -f "$HWF/scripts/update-runtime.py" ] && [ -d "$HWF/.git" ]; then
+  python3 "$HWF/scripts/update-runtime.py" --runtime "$HWF" --install-guard
+fi
+
+# 6. 依赖检查
 python3 -c 'import yaml' 2>/dev/null && echo "[已有]   python3 + PyYAML（只有测试用到）" || echo "[注意]   测试需要 PyYAML：python3 -m pip install pyyaml"
 for c in hc herdr-app glab swiftc omp claude codex droid agy; do
   command -v "$c" >/dev/null 2>&1 && echo "[已有]   $c" || echo "[注意]   没装 $c（角色配置里用到）"

@@ -28,7 +28,7 @@ DEFAULTS = dict(
     model="gemini-4-carbon", thinking="high", reasoning_effort="high",
     model_timeout_s=600, max_attempts_per_slot=3, retry_backoff_s=900,
     feishu_notify=True,
-    auto_evolve_gates=True, git_sync_gates=True,
+    auto_evolve_gates=True, git_sync_gates=False,
 )
 BOUNCE_HINT_RE = re.compile(r"需修改|阻断|不通过|打回|退回|失败|违规|漏|critical|advisory", re.I)
 _B_TS_FAST = re.compile(rb'"timestamp":"([^"]+)"')
@@ -480,7 +480,7 @@ ANALYSIS_PROMPT_TEMPLATE = """你是研发交付体系的周期复盘架构师�
    - `"守底线加固"`：修补四道核心硬底线或安全红线的漏检/绕过缺口；
    - `"新增规则"`：仅在通过反打补丁审查后确需新增跨仓通用规则时使用。
 4. 所有文字必须说通俗大白话（普通人一眼能懂，不堆砌黑话）：说清发生了什么、为什么卡/误伤或有风险、具体改哪个文件/哪条规则怎么改、改完有什么好处。
-5. Jev 关卡受保护自动演进规则（写入顶层 `gate_updates`，由外层引擎核验单测后自动落盘 `jev-gates.json`；数据不足时填 `[]`）：
+5. Jev 关卡受保护自动演进规则（写入顶层 `gate_updates`，由外层引擎核验单测后自动落盘至 `state/jev-gates.override.json` 运行态覆盖，不改脏只读代码区；数据不足时填 `[]`）：
    - **安全铁锁**：严禁淘汰任何 `protected: true` 的规则，严禁调松 `protected: true` 的授权/安全门槛！
    - **做减法与调松优先**：每次复盘必须先核查 `jev_gates.retirement_candidates` 与 `workflow_health.soft_rules.high_friction_rules`，能用 `retire_rule` 清理僵尸/高误伤软规则、或用 `tune_threshold` 调松误伤阈值时优先处理，不要只想着加规则。
    - `tune_threshold`：当 `jev_gates.window_by_gate` 擦边 `near_miss_counts`、`high_friction_rules` 高豁免误伤或 `proactive_marks_in_window`（`wrong` 误报 / `should` 漏报）有明确量化证据时微调（单步 0.02～0.08）：`{{"op": "tune_threshold", "target": "thresholds"|"gate4_semantic_lint"|"gate5_media_guard"|"gate5_note_guard", "rule_id": "<阈值名或rule_id>", "new_threshold": 0.84, "reason": "大白话数据理由"}}`。
@@ -745,7 +745,7 @@ class Retrospect:
         evo = (JG.apply_gate_updates(
             an["gate_updates"], dg["jev_gates"], hwf_home=self.hwf_home, state_dir=f.dir,
             now_ts=now_ts, verify_fn=verify_gates_fn,
-            auto_git_sync=bool(notify and c.get("git_sync_gates", True)), git_runner=self.run,
+            auto_git_sync=bool(notify and c.get("git_sync_gates", False)), git_runner=self.run,
         ) if do_e and an.get("gate_updates") else {
             "applied": [], "rejected": [], "verified": True, "git": {"committed": False}})
         if evo.get("applied"):

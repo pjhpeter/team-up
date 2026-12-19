@@ -46,6 +46,7 @@ def _run_cmd(cmd: str, cwd: Path, timeout_s: float) -> tuple[int, str, float, bo
             cmd,
             shell=True,
             cwd=str(cwd),
+            env=VB.build_command_env(cwd),
             capture_output=True,
             text=True,
             timeout=timeout_s,
@@ -354,7 +355,10 @@ def run_repo_gate(
     bootstrapped = False
 
     if auto_bootstrap:
-        cur_fp = VB.compute_stack_fingerprint(root)
+        # 共享基座统一以主仓为定标锚点，避免不同分支 worktree 交替刷新指纹或在缺依赖 worktree 上劣化基座。
+        main_p = Path(ident["main_root"])
+        probe_root = main_p if main_p.is_dir() else root
+        cur_fp = VB.compute_stack_fingerprint(probe_root)
         manifest_p = bdir / "manifest.yaml"
         existing = VB.load_yaml(manifest_p, default={}) if manifest_p.is_file() else {}
         if not existing or existing.get("stack_fingerprint") != cur_fp:
@@ -365,7 +369,7 @@ def run_repo_gate(
             }
             if bootstrap_run_fn is not None:
                 b_kw["run_fn"] = bootstrap_run_fn
-            bres = b_mod.bootstrap_repository(root, **b_kw)
+            bres = b_mod.bootstrap_repository(probe_root, **b_kw)
             bootstrapped = bool(bres.get("changed"))
 
     head_sha = _git_rev(root, head)

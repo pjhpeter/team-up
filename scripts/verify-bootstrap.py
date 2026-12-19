@@ -30,6 +30,7 @@ def _run_shell(cmd: str, cwd: Path, timeout_s: float) -> tuple[int, str, float, 
             cmd,
             shell=True,
             cwd=str(cwd),
+            env=VB.build_command_env(cwd),
             capture_output=True,
             text=True,
             timeout=timeout_s,
@@ -54,13 +55,13 @@ def _calibrate_candidate(
     is_always: bool,
     run_fn: Callable[[str, Path, float], tuple[int, str, float, bool]],
     skip_dry_run: bool = False,
-) -> tuple[str, dict[str, Any], Optional[dict[str, Any]]]:
+) -> tuple[str, dict[str, Any], Optional[dict[str, Any]], bool]:
     """
     在干净基线上试跑单条候选检查并分类：
       - 'always': 绿灯且 <= ALWAYS_BUDGET_S（或套用单向棘轮且耗时达标）
       - 'on_paths': 含路径占位符，或试跑耗时 > ALWAYS_BUDGET_S，或本就属于路径门禁
       - 'degraded': 缺环境依赖 / 超时无法在基线完成
-    返回 (bucket, gate_entry, ratchet_baseline_or_None)
+    返回 (bucket, gate_entry, ratchet_baseline_or_None, env_failed)
     """
     entry = dict(cand)
     cmd = str(entry.get("cmd") or "")
@@ -70,24 +71,24 @@ def _calibrate_candidate(
         if bucket == "on_paths" and not entry.get("paths"):
             entry["paths"] = ["**/*"]
         entry["calibrated"] = "placeholder-deferred" if has_placeholder else "skipped"
-        return bucket, entry, None
+        return bucket, entry, None, False
 
     budget = VB.ALWAYS_BUDGET_S if is_always else VB.ON_PATHS_BUDGET_S
     rc, out, dur_s, timed_out = run_fn(cmd, repo, min(float(entry.get("timeout_s") or budget), budget))
     entry["baseline_duration_s"] = dur_s
     if timed_out:
-        return "degraded", {**entry, "reason": f"基线试跑超时（>{budget:.0f}s）"}, None
+        return "degraded", {**entry, "reason": f"基线试跑超时（>{budget:.0f}s）"}, None, False
     if rc == 0:
         entry["calibrated"] = "clean"
         if is_always and dur_s <= VB.ALWAYS_BUDGET_S:
-            return "always", entry, None
+            return "always", entry, None, False
         if not entry.get("paths"):
             entry["paths"] = ["**/*"]
-        return "on_paths", entry, None
+        return "on_paths", entry, None, False
 
     if VB.is_environment_error(rc, out):
         snippet = next((ln.strip() for ln in out.splitlines() if ln.strip()), f"exit={rc}")[:200]
-        return "degraded", {**entry, "reason": f"环境/依赖缺失：{snippet}"}, None
+        return "degraded", {**entry, "reason": f"环境/依赖缺失：{snippet}"}, None, True
 
     # Baseline already has legacy issues -> engage single-direction ratchet (Decision 3A)!
     fps = VB.extract_issue_fingerprints(out)
@@ -102,10 +103,10 @@ def _calibrate_candidate(
     entry["ratchet"] = True
     entry["calibrated"] = "ratchet"
     if is_always and dur_s <= VB.ALWAYS_BUDGET_S:
-        return "always", entry, baseline_record
+        return "always", entry, baseline_record, False
     if not entry.get("paths"):
         entry["paths"] = ["**/*"]
-    return "on_paths", entry, baseline_record
+    return "on_paths", entry, baseline_record, False
 
 
 def bootstrap_repository(
@@ -151,31 +152,74 @@ def bootstrap_repository(
     degraded_final: list[dict[str, Any]] = []
     cmd_baselines: dict[str, Any] = dict(existing_baselines.get("commands") or {})
 
-    for cand in probe["always_candidates"]:
-        bucket, entry, b_rec = _calibrate_candidate(
-            root, cand, is_always=True, run_fn=run_fn, skip_dry_run=skip_calibration
-        )
-        if bucket == "always":
-            always_final.append(entry)
-        elif bucket == "on_paths":
-            on_paths_final.append(entry)
-        else:
-            degraded_final.append(entry)
-        if b_rec is not None:
-            cmd_baselines[entry["id"]] = b_rec
+    # 刷新时保留此前已验证有效（clean/ratchet）的门禁，避免子进程瞬时缺 PATH 把有效门禁误打进 degraded。
+    prev_verified: dict[str, tuple[str, dict[str, Any]]] = {}
+    for b_name in ("always", "on_paths"):
+        for prev_g in existing_manifest.get(b_name) or ():
+            if (
+                isinstance(prev_g, Mapping)
+                and (gid := str(prev_g.get("id") or ""))
+                and str(prev_g.get("calibrated") or "") in ("clean", "ratchet")
+            ):
+                prev_verified[gid] = (b_name, dict(prev_g))
 
-    for cand in probe["on_paths_candidates"]:
-        bucket, entry, b_rec = _calibrate_candidate(
-            root, cand, is_always=False, run_fn=run_fn, skip_dry_run=skip_calibration
+    env_degraded_count = 0
+    runnable_calibrated = 0
+    preserved_prev_count = 0
+
+    def _collect(cands: list[dict[str, Any]], *, is_always: bool) -> None:
+        nonlocal env_degraded_count, runnable_calibrated, preserved_prev_count
+        for cand in cands:
+            ran_live = not skip_calibration and not bool(_PLACEHOLDER_RE.search(str(cand.get("cmd") or "")))
+            if ran_live:
+                runnable_calibrated += 1
+            bucket, entry, b_rec, env_failed = _calibrate_candidate(
+                root, cand, is_always=is_always, run_fn=run_fn, skip_dry_run=skip_calibration
+            )
+            if env_failed:
+                env_degraded_count += 1
+                gid = str(cand.get("id") or "")
+                if existing_manifest and gid in prev_verified and prev_verified[gid][1].get("cmd") == cand.get("cmd"):
+                    prev_bucket, prev_entry = prev_verified[gid]
+                    (always_final if prev_bucket == "always" else on_paths_final).append(prev_entry)
+                    preserved_prev_count += 1
+                    continue
+            if bucket == "always":
+                always_final.append(entry)
+            elif bucket == "on_paths":
+                on_paths_final.append(entry)
+            else:
+                degraded_final.append(entry)
+            if b_rec is not None:
+                cmd_baselines[entry["id"]] = b_rec
+
+    _collect(probe["always_candidates"], is_always=True)
+    _collect(probe["on_paths_candidates"], is_always=False)
+
+    # 若自动刷新时全部实跑候选都因环境缺失失败，或因环境缺失导致有效门禁萎缩，拒绝覆盖原基座。
+    prev_active_count = len(existing_manifest.get("always") or ()) + len(existing_manifest.get("on_paths") or ())
+    new_active_count = len(always_final) + len(on_paths_final)
+    if (
+        not force
+        and existing_manifest
+        and env_degraded_count > 0
+        and (
+            (runnable_calibrated > 0 and env_degraded_count == runnable_calibrated)
+            or new_active_count < prev_active_count
         )
-        if bucket == "on_paths":
-            on_paths_final.append(entry)
-        elif bucket == "always":
-            always_final.append(entry)
-        else:
-            degraded_final.append(entry)
-        if b_rec is not None:
-            cmd_baselines[entry["id"]] = b_rec
+    ):
+        return {
+            "status": "refresh_skipped_env_error",
+            "changed": False,
+            "repo_id": probe["repo_id"],
+            "slug": probe["slug"],
+            "base_dir": str(bdir),
+            "detected_stacks": existing_manifest.get("detected_stacks") or probe["detected_stacks"],
+            "always_count": len(existing_manifest.get("always") or ()),
+            "on_paths_count": len(existing_manifest.get("on_paths") or ()),
+            "degraded_count": len(existing_manifest.get("degraded") or ()),
+            "env_errors": env_degraded_count,
+        }
 
     # Preserve previously auto-evolved on_paths / high_risk_domains across incremental refreshes!
     seen_ids = {g["id"] for g in (*always_final, *on_paths_final)}

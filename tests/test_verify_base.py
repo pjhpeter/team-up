@@ -444,6 +444,140 @@ class TestVerifyBaseBootstrapAndGate(unittest.TestCase):
         ev = EVOLVE.evolve_repository(repo, state_root=self.state, now_ts=time.time() + 40 * 86400)
         self.assertTrue(any(r["id"] == "stale_zero_hit_rule" for r in ev["retired_rules"]))
 
+    def test_build_command_env_resolves_nvm_default_and_main_repo_pnpm_cli(self) -> None:
+        """回归 web-v1：非交互子进程自动补齐 nvm 默认版本与主仓 .pnpm-cli，不覆盖调用方既有 PATH。"""
+        fake_home = self.root / "home"
+        for ver in ("v9.9.9", "v24.14.0", "v24.14.1"):
+            node_bin = fake_home / ".nvm/versions/node" / ver / "bin/node"
+            node_bin.parent.mkdir(parents=True, exist_ok=True)
+            node_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        alias_def = fake_home / ".nvm/alias/default"
+        alias_def.parent.mkdir(parents=True, exist_ok=True)
+        alias_def.write_text("24\n", encoding="utf-8")
+
+        repo = _init_git_repo(self.root / "pnpm-repo", remote="git@git.example.com:fe/pnpm-repo.git")
+        _commit_file(repo, "README.md", "# hi\n", "init")
+        pnpm_bin = repo / ".pnpm-cli/pnpm"
+        pnpm_bin.parent.mkdir(parents=True, exist_ok=True)
+        pnpm_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        wt = self.root / "pnpm-repo-wt"
+        _git(repo, "worktree", "add", "-b", "feat-env", str(wt))
+
+        env = VB.build_command_env(wt, base_env={"PATH": "/custom/bin:/usr/bin"}, home=fake_home)
+        parts = env["PATH"].split(os.pathsep)
+        # 主仓 .pnpm-cli 前置，既有 PATH 保持顺序，nvm v24.14.1（按 semver 选主版本 24 最新）作为后备追加
+        self.assertEqual(parts[0], str((repo / ".pnpm-cli").resolve()))
+        self.assertEqual(parts[1:3], ["/custom/bin", "/usr/bin"])
+        self.assertIn(str(fake_home / ".nvm/versions/node/v24.14.1/bin"), parts[3:])
+        self.assertNotIn(str(fake_home / ".nvm/versions/node/v24.14.0/bin"), parts)
+
+        # 也支持 lts/* 间接别名链
+        (fake_home / ".nvm/alias/lts/krypton").parent.mkdir(parents=True, exist_ok=True)
+        (fake_home / ".nvm/alias/lts/krypton").write_text("v24.14.0\n", encoding="utf-8")
+        alias_def.write_text("lts/krypton\n", encoding="utf-8")
+        env2 = VB.build_command_env(repo, base_env={"PATH": "/usr/bin"}, home=fake_home)
+        self.assertIn(str(fake_home / ".nvm/versions/node/v24.14.0/bin"), env2["PATH"].split(os.pathsep))
+
+    def test_refresh_protects_verified_gates_from_env_error_degradation(self) -> None:
+        """回归 17:36 web-v1 事故：刷新遇到缺 node 等环境错误时绝不把已验证绿灯门禁清空进 degraded。"""
+        repo = _init_git_repo(self.root / "node-protect", remote="git@git.example.com:fe/protect.git")
+        (repo / "pnpm-lock.yaml").write_text("lockfileVersion: 9\n", encoding="utf-8")
+        _commit_file(
+            repo,
+            "package.json",
+            json.dumps({"scripts": {"lint:oxlint": "oxlint", "type-check": "vue-tsc"}}),
+            "init",
+        )
+        ok_run = lambda cmd, cwd, timeout_s: (0, "ok", 0.5, False)
+        b1 = BOOT.bootstrap_repository(repo, state_root=self.state, run_fn=ok_run)
+        self.assertEqual(b1["always_count"], 2)
+        self.assertEqual(b1["degraded_count"], 0)
+
+        # 变更 scripts 触发指纹变化，但模拟子进程缺 node（全部 env_error）-> 自动刷新必须拒绝覆盖原基座！
+        _commit_file(
+            repo,
+            "package.json",
+            json.dumps({"scripts": {"lint:oxlint": "oxlint", "type-check": "vue-tsc", "check:guard": "node g.mjs"}}),
+            "add guard",
+        )
+        env_fail_run = lambda cmd, cwd, timeout_s: (127, "env: node: No such file or directory", 0.01, False)
+        b2 = BOOT.bootstrap_repository(repo, state_root=self.state, run_fn=env_fail_run)
+        self.assertEqual(b2["status"], "refresh_skipped_env_error")
+        self.assertFalse(b2["changed"])
+        manifest = VB.load_yaml(VB.base_dir_for(repo, state_root=self.state) / "manifest.yaml", default={})
+        self.assertEqual({g["id"] for g in manifest["always"]}, {"node-oxlint", "node-type-check"})
+        self.assertEqual(manifest["degraded"], [])
+
+        # 若 --force 刷新时仅部分命令偶发 env_error，此前已验证过的同命令门禁仍被保留在原桶中不被误降级
+        def partial_env_fail(cmd: str, cwd: Path, timeout_s: float):
+            if "lint:oxlint" in cmd:
+                return 127, "env: node: No such file or directory", 0.01, False
+            return 0, "ok", 0.3, False
+
+        b3 = BOOT.bootstrap_repository(repo, state_root=self.state, force=True, run_fn=partial_env_fail)
+        self.assertEqual(b3["status"], "refresh")
+        manifest3 = VB.load_yaml(VB.base_dir_for(repo, state_root=self.state) / "manifest.yaml", default={})
+        self.assertEqual({g["id"] for g in manifest3["always"]}, {"node-oxlint", "node-type-check", "node-repo-guard"})
+        self.assertEqual(manifest3["degraded"], [])
+
+    def test_semantic_fingerprint_and_worktree_bootstrap_anchor_prevent_pingpong(self) -> None:
+        """无关 CI 部署改动与版本号更新不触发重刷，且 worktree 跑门禁以主仓为定标锚点不互相改写指纹。"""
+        repo = _init_git_repo(self.root / "fp-repo", remote="git@git.example.com:fe/fp-repo.git")
+        (repo / "pnpm-lock.yaml").write_text("lockfileVersion: 9\n", encoding="utf-8")
+        _commit_file(
+            repo,
+            "package.json",
+            json.dumps({"version": "1.0.0", "scripts": {"lint:oxlint": "oxlint"}}),
+            "init pkg",
+        )
+        _commit_file(repo, ".gitlab-ci.yml", "deploy:\n  script:\n    - echo deploy-v1\n", "init ci")
+        fp1 = VB.compute_stack_fingerprint(repo)
+
+        # 修改无关部署脚本与版本号 -> 语义指纹必须保持不变
+        _commit_file(repo, ".gitlab-ci.yml", "deploy:\n  script:\n    - echo deploy-v2\n    - echo extra\n", "ci deploy")
+        _commit_file(
+            repo,
+            "package.json",
+            json.dumps({"version": "1.0.1", "scripts": {"lint:oxlint": "oxlint"}}),
+            "bump version",
+        )
+        self.assertEqual(VB.compute_stack_fingerprint(repo), fp1)
+
+        # 真正新增门禁脚本 -> 语义指纹必须变化
+        _commit_file(
+            repo,
+            "package.json",
+            json.dumps({"version": "1.0.1", "scripts": {"lint:oxlint": "oxlint", "check:guard": "node g.mjs"}}),
+            "add guard script",
+        )
+        fp2 = VB.compute_stack_fingerprint(repo)
+        self.assertNotEqual(fp2, fp1)
+
+        # 主仓先建立基座；在 worktree 上改分支内契约后跑 repo-gate，不得反复触发共享基座刷新
+        ok_run = lambda cmd, cwd, timeout_s: (0, "ok", 0.2, False)
+        BOOT.bootstrap_repository(repo, state_root=self.state, run_fn=ok_run)
+        wt = self.root / "fp-wt"
+        _git(repo, "worktree", "add", "-b", "feat-fp", str(wt))
+        _commit_file(wt, "docs/agents/herdr-project.yaml", "quality_gates:\n  high_risk_domains:\n    - custom/**\n", "wt contract")
+        boot_calls: list[Path] = []
+
+        def track_boot(cmd: str, cwd: Path, timeout_s: float):
+            boot_calls.append(cwd)
+            return 0, "ok", 0.2, False
+
+        rep = GATE.run_repo_gate(
+            wt,
+            "main",
+            state_root=self.state,
+            run_fn=lambda cmd, cwd, timeout_s: (0, "ok", 10.0, False),
+            bootstrap_run_fn=track_boot,
+        )
+        self.assertEqual(rep["exit_code"], VB.EXIT_OK)
+        self.assertFalse(rep["bootstrapped"])
+        self.assertEqual(boot_calls, [])
+        # worktree 自身新增的契约高危域仍照常生效
+        self.assertIn("custom/**", VB.load_effective_base(wt, state_root=self.state)["high_risk_domains"])
+
 
 if __name__ == "__main__":
     unittest.main()

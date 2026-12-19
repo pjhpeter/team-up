@@ -35,7 +35,7 @@ from hwf_core.io import (
     sha256_bytes,
     state_dir,
 )
-from hwf_core.proc import parse_git_remote
+from hwf_core.proc import git_main_repo, parse_git_remote
 
 SCHEMA_VERSION = 1
 EXIT_OK = 0
@@ -70,13 +70,7 @@ _HIGH_RISK_TOKENS = frozenset({
     "migration", "migrations", "schema", "sync", "canvas", "canvas-v2", "engine",
     "state", "lock", "security", "crypto", "verification", "protocol",
 })
-_FINGERPRINT_FILES = (
-    "package.json", "pnpm-workspace.yaml", "tsconfig.json", "go.mod",
-    "pyproject.toml", "setup.py", "setup.cfg", "requirements.txt",
-    "Cargo.toml", "pom.xml", "build.gradle", "build.gradle.kts", "Package.swift",
-    "Makefile", ".gitlab-ci.yml", ".golangci.yml", ".golangci.yaml",
-    "ruff.toml", "mypy.ini", ".team-up/verify.yaml", "docs/agents/herdr-project.yaml",
-)
+_CONTRACT_FILES = (".team-up/verify.yaml", "docs/agents/herdr-project.yaml")
 _SAFE_CI_CMD_RE = re.compile(
     r"^(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?(?:lint(?::\S+)?|type-?check|check:\S+|guard|test(?::\S+)?|audit:\S+|sync:\S+)"
     r"|^go\s+(?:vet|test|build)\b"
@@ -452,28 +446,144 @@ def match_any_glob(path: str, patterns: Sequence[str]) -> bool:
     return any(match_glob(path, p) for p in patterns if p)
 
 
-def compute_stack_fingerprint(repo: Path) -> str:
-    """对影响构建/门禁探测的关键配置文件求指纹，用于触发增量重探测。"""
+def _parse_semver_tuple(name: str) -> tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", name.lstrip("vV"))]
+    return tuple(nums) if nums else (0,)
+
+
+def _resolve_nvm_bin(home: Path, env: Mapping[str, str]) -> Optional[Path]:
+    """解析本机 nvm 默认（或最新）Node 版本的 bin 目录，避免非交互子进程找不到 node。"""
+    nvm_raw = str(env.get("NVM_DIR") or "").strip()
+    nvm_dir = Path(nvm_raw).expanduser() if nvm_raw else (home / ".nvm")
+    versions_dir = nvm_dir / "versions/node"
+    if not versions_dir.is_dir():
+        return None
+    installed: list[tuple[tuple[int, ...], Path]] = []
+    with suppress(OSError):
+        for entry in versions_dir.iterdir():
+            if entry.is_dir() and (entry / "bin/node").is_file():
+                installed.append((_parse_semver_tuple(entry.name), entry))
+    if not installed:
+        return None
+    installed.sort(key=lambda item: item[0], reverse=True)
+
+    target = ""
+    alias_p = nvm_dir / "alias/default"
+    for _ in range(6):
+        if not alias_p.is_file():
+            break
+        raw = alias_p.read_text(encoding="utf-8", errors="ignore").strip()
+        if not raw:
+            break
+        target = raw
+        if target.lower() in ("node", "stable"):
+            return installed[0][1] / "bin"
+        if target[0] in "vV0123456789":
+            break
+        nxt = nvm_dir / "alias" / target
+        if nxt.is_file():
+            alias_p = nxt
+            continue
+        if target.lower().startswith("lts/") and (lts_p := nvm_dir / "alias/lts" / target[4:]).is_file():
+            alias_p = lts_p
+            continue
+        break
+
+    if target and target[0] in "vV0123456789":
+        pref = target.lstrip("vV")
+        for _, entry in installed:
+            ver = entry.name.lstrip("vV")
+            if ver == pref or ver.startswith(f"{pref}."):
+                return entry / "bin"
+    return installed[0][1] / "bin"
+
+
+def build_command_env(
+    cwd: str | Path,
+    *,
+    base_env: Optional[Mapping[str, str]] = None,
+    home: Optional[str | Path] = None,
+) -> dict[str, str]:
+    """构造门禁/定标命令子进程环境：保留原 PATH 优先级，补齐仓内 .pnpm-cli 与常见本机工具链后备目录。"""
+    env = dict(os.environ if base_env is None else base_env)
+    cur_entries = [p for p in str(env.get("PATH") or "").split(os.pathsep) if p]
+    seen = set(cur_entries)
+    home_dir = Path(home).expanduser() if home is not None else Path.home()
+    cwd_p = Path(cwd).expanduser().resolve()
+
+    # 仅当仓库或主仓本地存在独立封装 CLI（如 .pnpm-cli/pnpm）时前置，确保 worktree 也命中仓内锁定版本且不遮蔽 node。
+    prefix_entries: list[str] = []
+    main_p = git_main_repo(cwd_p)
+    for cli_root in dict.fromkeys((cwd_p, main_p)):
+        local_pnpm_dir = cli_root / ".pnpm-cli"
+        if local_pnpm_dir.is_dir() and (local_pnpm_dir / "pnpm").is_file():
+            lp = str(local_pnpm_dir)
+            if lp not in seen:
+                prefix_entries.append(lp)
+                seen.add(lp)
+
+    candidates: list[Optional[Path]] = [
+        _resolve_nvm_bin(home_dir, env),
+        home_dir / ".volta/bin",
+        home_dir / ".local/share/mise/shims",
+        home_dir / ".mise/shims",
+        home_dir / ".asdf/shims",
+        home_dir / ".fnm/aliases/default/bin",
+        home_dir / "Library/Application Support/fnm/aliases/default/bin",
+        home_dir / ".bun/bin",
+        home_dir / ".cargo/bin",
+        home_dir / "go/bin",
+        Path("/usr/local/go/bin"),
+        home_dir / ".local/bin",
+        Path("/opt/homebrew/bin"),
+        Path("/usr/local/bin"),
+    ]
+    suffix_entries: list[str] = []
+    for cand in candidates:
+        if cand is None or not cand.is_dir():
+            continue
+        cs = str(cand)
+        if cs not in seen:
+            suffix_entries.append(cs)
+            seen.add(cs)
+
+    env["PATH"] = os.pathsep.join([*prefix_entries, *cur_entries, *suffix_entries])
+    return env
+
+
+def _compute_probe_fingerprint(
+    root: Path,
+    stacks: Sequence[str],
+    packs: Sequence[str],
+    always_cands: Sequence[Mapping[str, Any]],
+    on_paths_cands: Sequence[Mapping[str, Any]],
+) -> str:
+    """对实际探测出的技术栈、候选门禁命令与仓库契约文件求语义指纹，避免无关 CI/版本号改动反复触发重校准。"""
     h = hashlib.sha256()
-    found: list[Path] = []
-    for rel in _FINGERPRINT_FILES:
-        p = repo / rel
+    payload = {
+        "stacks": list(stacks),
+        "packs": list(packs),
+        "always": [[str(g.get("id") or ""), str(g.get("cmd") or "")] for g in always_cands],
+        "on_paths": [
+            [str(g.get("id") or ""), str(g.get("cmd") or ""), list(g.get("paths") or ())]
+            for g in on_paths_cands
+        ],
+    }
+    h.update(json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    for rel in _CONTRACT_FILES:
+        p = root / rel
         if p.is_file():
-            found.append(p)
-    gh_wf = repo / ".github/workflows"
-    if gh_wf.is_dir():
-        found.extend(sorted(p for p in gh_wf.iterdir() if p.is_file() and p.suffix in (".yml", ".yaml")))
-    guard_dir = repo / "scripts/guard"
-    if guard_dir.is_dir():
-        found.extend(sorted(p for p in guard_dir.iterdir() if p.is_file()))
-    for p in sorted(dict.fromkeys(found)):
-        rel = p.relative_to(repo).as_posix()
-        h.update(rel.encode("utf-8"))
-        h.update(b"\0")
-        with suppress(OSError):
-            h.update(p.read_bytes()[:65536])
-        h.update(b"\n")
+            h.update(b"\n")
+            h.update(rel.encode("utf-8"))
+            h.update(b"\0")
+            with suppress(OSError):
+                h.update(p.read_bytes()[:65536])
     return f"sha256:{h.hexdigest()[:16]}"
+
+
+def compute_stack_fingerprint(repo: Path) -> str:
+    """返回仓库验证基座的语义指纹（用于判断是否需要增量刷新）。"""
+    return probe_repository(repo)["stack_fingerprint"]
 
 
 def _detect_node_pm(repo: Path, pkg: Mapping[str, Any]) -> str:
@@ -854,13 +964,15 @@ def probe_repository(repo: str | Path) -> dict[str, Any]:
         else:
             _add_gate(always_cands, f"ci-check-{idx}", ci_cmd, source="ci-probe", timeout_s=90)
 
+    detected_stacks = list(dict.fromkeys(stacks)) or ["generic"]
+    dedup_packs = list(dict.fromkeys(packs))
     return {
         "repo_id": ident["repo_id"],
         "slug": ident["slug"],
         "main_root": ident["main_root"],
-        "stack_fingerprint": compute_stack_fingerprint(root),
-        "detected_stacks": list(dict.fromkeys(stacks)) or ["generic"],
-        "packs": list(dict.fromkeys(packs)),
+        "stack_fingerprint": _compute_probe_fingerprint(root, detected_stacks, dedup_packs, always_cands, on_paths_cands),
+        "detected_stacks": detected_stacks,
+        "packs": dedup_packs,
         "always_candidates": always_cands,
         "on_paths_candidates": on_paths_cands,
         "high_risk_domains": _detect_high_risk_domains(root),

@@ -42,7 +42,16 @@ def _git(repo: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProce
 def _run_cmd(cmd: str, cwd: Path, timeout_s: float = 60.0) -> tuple[int, str, float]:
     t0 = time.perf_counter()
     try:
-        r = subprocess.run(cmd, shell=True, cwd=str(cwd), capture_output=True, text=True, timeout=timeout_s, check=False)
+        r = subprocess.run(
+            cmd,
+            shell=True,
+            cwd=str(cwd),
+            env=VB.build_command_env(cwd),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
         out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
         return r.returncode, out, round(time.perf_counter() - t0, 2)
     except subprocess.TimeoutExpired:

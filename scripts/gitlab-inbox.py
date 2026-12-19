@@ -90,7 +90,7 @@ _C = {
     },
     "skeys": (
         ("origins", {}), ("forwarded", []), ("launched_at", {}), ("launch_targets", {}), ("closed_origins", {}),
-        ("bad_params_notified", []), ("followed", {}), ("watched_issues", {}),
+        ("bad_params_notified", []), ("followed", {}), ("proactive_followed", []), ("watched_issues", {}),
         ("user_todo_watermark", None), ("user_assigned_since", ""), ("subtasks", {}),
         ("split_step_failures", {}), ("scheduler_sessions", {}), ("scheduler_recoveries", {}),
     ),
@@ -631,6 +631,8 @@ class Inbox:
         self._user_token_spec, self._user_token_loaded, self._user_token_value = config.get("user_token"), False, ""
         self.jev = jev if jev is not None else JC.JevClient(config.get("typesafe") if "typesafe" in config else None)
         self._fwd_idx = BoundedListIndex(state["forwarded"], 1000)
+        self._pro_idx = BoundedListIndex(state["proactive_followed"], 500)
+        self._pro_obs_sig = None
 
     is_ignored_actor = lambda self, a: (
         _isd(a) and (bool(a.get("bot")) or _s(a, "username").strip().lower() in self.ignored_actors))
@@ -1350,11 +1352,81 @@ class Inbox:
             save_state(st)
         _done(self, todo)
 
-    def follow(self, url: str, project: str, iid: int) -> None:
+    def follow(self, url: str, project: str, iid: int, **extra) -> None:
         f = self.state["followed"]
         f.pop(url, None)
-        f[url] = {"project": project, "iid": iid}
+        f[url] = {"project": project, "iid": iid, **{k: v for k, v in extra.items() if v is not None}}
         _trim(f, 100)
+
+    def sync_proactive_followed(self) -> list[str]:
+        """将 proactive.py 已自动评论的 GitLab issue 纳入 followed，使直接回复裸 /go 无需 @机器人 即可接住。"""
+        obs_path = _sdir() / "proactive-observe.jsonl"
+        try:
+            st_stat = obs_path.stat()
+        except OSError:
+            return []
+        sig = (st_stat.st_mtime_ns, st_stat.st_size)
+        if sig == self._pro_obs_sig:
+            return []
+        st, now, added, dirty, complete = self.state, float(self.now()), [], False, True
+        seen_ids = st["proactive_followed"]
+        for rec in read_jsonl(obs_path):
+            rid = _s(rec, "id").strip()
+            if not rid or self._pro_idx.contains(seen_ids, rid):
+                continue
+            act = _d(rec.get("auto_action"))
+            if rec.get("kind") != "gitlab_issue" or rec.get("verdict") != "accepted" or act.get("status") != "commented":
+                continue
+            cu = _canon(_s(rec, "url") or _s(act, "comment_url"))
+            rec_ts = parse_iso_ts(rec.get("at"))
+            if not cu:
+                self._pro_idx.add(seen_ids, rid)
+                dirty = True
+                continue
+            try:
+                proj, iid = GP.parse_issue_url(self.host, cu)
+            except ValueError:
+                self._pro_idx.add(seen_ids, rid)
+                dirty = True
+                continue
+            if rec_ts is not None and now - rec_ts >= 7 * 86400:
+                self._pro_idx.add(seen_ids, rid)
+                dirty = True
+                continue
+            co = _cget(st["closed_origins"], cu)
+            closed_after = bool(
+                co is not None and (not _num(co.get("closed_at")) or rec_ts is None or float(co["closed_at"]) >= rec_ts)
+            )
+            if _cget(st["origins"], cu) is not None or closed_after or _cget(st["followed"], cu) is not None:
+                self._pro_idx.add(seen_ids, rid)
+                dirty = True
+                continue
+            try:
+                allowed = (
+                    self.project_cache.is_active(proj, self.poll_api, raise_transient=True)
+                    if self.dynamic_projects else proj in self.projects
+                )
+            except (InboxError, subprocess.TimeoutExpired) as exc:
+                log(f"sync proactive {cu} skipped: {exc}")
+                complete = False
+                continue
+            if not allowed:
+                self._pro_idx.add(seen_ids, rid)
+                dirty = True
+                continue
+            m_note = re.search(r"#note_(\d+)$", _s(act, "comment_url"))
+            anid = int(m_note[1]) if m_note else 0
+            ps = float(rec_ts) if rec_ts is not None else now
+            extra = {"proactive_since": ps, **({"after_note_id": anid} if anid > 0 else {})}
+            self.follow(cu, proj, iid, **extra)
+            self._pro_idx.add(seen_ids, rid)
+            added.append(cu)
+            dirty = True
+            log(f"proactive followed: {cu} ({rid})")
+        if complete:
+            self._pro_obs_sig = sig
+        dirty and save_state(st)
+        return added
 
     def _notify_closed_issue(
         self, url: str, repo: str, where: dict, issue: dict, *,
@@ -1428,24 +1500,44 @@ class Inbox:
             st["follow_since"] = now
             return save_state(st)
         floor, q, cands = since - 90, f"scope=all&updated_after={_iso_q(since - 90)}", []
+        origin_urls = {_canon(u) for u in st["origins"]}
+        # 主动巡检刚纳入 followed 的单首次走无 updated_after 限制的补扫，防止漏接先于 follow_since 发出的裸 /go。
+        catchup = {
+            cu: m for ru, m in st["followed"].items()
+            if _isd(m) and (_num(m.get("proactive_since")) or int(m.get("after_note_id") or 0) > 0)
+            and (cu := _canon(ru)) not in origin_urls
+        }
         sh_by_url = {
             u: iss for sr in (shared or {}).values() for iss in sr
             if _isd(iss) and (u := _canon(_s(iss, "web_url")))
         }
         if not self.dynamic_projects:
             for pj, rp in self.projects.items():
-                iids = [f["iid"] for f in st["followed"].values() if f["project"] == pj]
+                iids, cu_iids = [], []
+                for ru, f in st["followed"].items():
+                    if _isd(f) and f.get("project") == pj and _isi(f.get("iid")):
+                        (cu_iids if _canon(ru) in catchup else iids).append(f["iid"])
                 rows = list(self.poll_api(f"projects/{_q(pj)}/issues?{q}&per_page=100&author_username={self.me}"))
                 iids and rows.extend(_poll_iids(self, pj, iids, q))
+                cu_iids and rows.extend(_poll_iids(self, pj, sorted(set(cu_iids)), "scope=all"))
                 cands += [(iss["web_url"], rp, "", iss) for iss in rows]
         else:
             sh = shared or {}
             rows = list(self.poll_api(f"issues?{q}&author_username={self.me}&per_page=100") or []) + [
-                iss for sr in sh.values() for iss in sr if iss.get("updated_at") and parse_time(iss["updated_at"]) >= floor]
+                iss for sr in sh.values() for iss in sr
+                if (_canon(_s(iss, "web_url")) in catchup)
+                or (iss.get("updated_at") and parse_time(iss["updated_at"]) >= floor)
+            ]
             for pj, imap in _group_bucket(st["followed"]).items():
-                pj not in sh and self.is_project_allowed(pj) and rows.extend(_poll_iids(self, pj, sorted(imap), q))
+                if not self.is_project_allowed(pj):
+                    continue
+                cu_iids = sorted(iid for iid, rks in imap.items()
+                                 if any(_canon(rk) in catchup and _canon(rk) not in sh_by_url for rk in rks))
+                if pj not in sh:
+                    norm_iids = sorted(iid for iid in imap if iid not in set(cu_iids))
+                    norm_iids and rows.extend(_poll_iids(self, pj, norm_iids, q))
+                cu_iids and rows.extend(_poll_iids(self, pj, cu_iids, "scope=all"))
             cands = [(u, "", p, iss) for iss in rows if (u := _canon(_s(iss, "web_url"))) and self.is_project_allowed(p := _proj_of(u))]
-        origin_urls = {_canon(u) for u in st["origins"]}
         seen, seen_issues, closed_checked = set(), {}, set()
         for url, repo, pj, iss in cands:
             cu = _canon(url)
@@ -1453,8 +1545,15 @@ class Inbox:
                 continue
             seen.add(cu)
             seen_issues[cu] = iss
-            if not self.poll_followed_issue(url, repo, iss, floor, project=pj):
+            fe_cu = catchup.get(cu)
+            anid = int(fe_cu.get("after_note_id") or 0) if _isd(fe_cu) else 0
+            ps = float(fe_cu["proactive_since"]) if (_isd(fe_cu) and _num(fe_cu.get("proactive_since"))) else None
+            eff_floor = min(floor, ps - 5.0) if ps is not None else floor
+            if not self.poll_followed_issue(url, repo, iss, eff_floor, project=pj, after_note_id=anid, catchup=_isd(fe_cu)):
                 return
+            if _isd(fe_cu):
+                fe_cu.pop("proactive_since", None)
+                fe_cu.pop("after_note_id", None)
             if iss.get("state") == "closed":
                 _drop_urls(self, url, "watched_issues")
                 self._handle_closed_followed(cu, repo, pj, iss)
@@ -1462,6 +1561,10 @@ class Inbox:
             elif _isd(fe := _cget(st["followed"], cu)):
                 fe.pop("closed_notified", None)
             url in st["followed"] and _stale_fol(self, url, iss, now) and _drop_urls(self, url, "followed", "watched_issues")
+        for cu, fe_cu in catchup.items():
+            if cu not in seen and _isd(fe_cu):
+                fe_cu.pop("proactive_since", None)
+                fe_cu.pop("after_note_id", None)
         self.prune_closed_followed(now)
         fs = find_scheduler_module()
         for ru, m in list(st["followed"].items()):
@@ -1552,17 +1655,20 @@ class Inbox:
         (ev_l or ok) and save_state(st)
         return ev_l
 
-    def poll_followed_issue(self, url: str, repo: str, issue, floor: float, *, project="") -> bool:
+    def poll_followed_issue(
+        self, url: str, repo: str, issue, floor: float, *, project="", after_note_id: int = 0, catchup: bool = False,
+    ) -> bool:
         st, proc = self.state, self.state.setdefault("follow_processed", {})
         upd, ncnt = issue.get("updated_at"), issue.get("user_notes_count")
         stamp = f"{upd}|{ncnt}" if (upd and ncnt is not None) else upd
         stable = (uts := parse_iso_ts(upd) if upd else None) is not None and (float(self.now()) - uts) > 2.0
-        if stamp and stable and proc.get(url) == stamp:
+        if not catchup and stamp and stable and proc.get(url) == stamp:
             return True
         notes = self.poll_api(f"{_ep(issue)}/notes?sort=desc&per_page=100")
         fresh = sorted(
             (n for n in notes if not n.get("system") and n["author"]["username"] in self.allowed
-             and not self._fwd_idx.contains(st["forwarded"], n["id"]) and parse_time(n["created_at"]) >= floor),
+             and not self._fwd_idx.contains(st["forwarded"], n["id"])
+             and (int(n["id"]) > after_note_id if after_note_id > 0 else parse_time(n["created_at"]) >= floor)),
             key=lambda n: n["id"])
         for cond, pred in (
             (issue.get("state") == "closed" and url not in st["origins"],
@@ -2582,6 +2688,7 @@ class Inbox:
                 act = td["action_name"]
                 act == "assigned" and _start_origin(self, td, body_mention=False)
                 act in ("mentioned", "directly_addressed") and self.handle_mention(td)
+            self.sync_proactive_followed()
             self.poll_followed((self.poll_origins(), self.orchestrate_split_plans())[0])
         except (InboxError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
             err = exc

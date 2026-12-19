@@ -302,7 +302,7 @@ class ProjectActivityCache:
 
     seed = mark
 
-    def is_active(self, project: str, fetch_project: Callable[[str], Any]) -> bool:
+    def is_active(self, project: str, fetch_project: Callable[[str], Any], *, raise_transient: bool = False) -> bool:
         if not project:
             return False
         now = self.now()
@@ -313,6 +313,8 @@ class ProjectActivityCache:
             active = isinstance(info, Mapping) and not bool(info.get("archived"))
         except Exception as exc:
             if isinstance(exc, subprocess.TimeoutExpired) or PB.is_transient_network_error(exc):
+                if raise_transient:
+                    raise
                 return False
             active = False
         self._cache[project] = (active, now)

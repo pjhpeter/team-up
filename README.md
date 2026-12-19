@@ -88,7 +88,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 - 详细用法、接入步骤与排障见 [飞书接入与秘书指南](docs/feishu-setup.md)。
 
 ### 2. GitLab 主动接活（`auto` 只读分析）
-- 收件箱每 10 分钟扫描全部非归档项目，对指派/`@` 本人或机器人且满 2 小时未处理的 issue（自动忽略 `备忘` 轻单）以及本人/机器人触发或合并的 `main` / `release-*` 失败流水线，先经 Jev 初筛再由 `services.proactive` 研判；命中 `auto` 后自动按需克隆仓库、只读排查并写回中文评论（改代码仍严格等 `/go`）。
+- 收件箱每 10 分钟扫描全部非归档项目，对指派/`@` 本人或机器人且满 2 小时未处理的 issue（自动忽略 `备忘` 轻单）以及本人/机器人触发或合并的 `main` / `release-*` 失败流水线，先经 Jev 初筛再由 `services.proactive` 研判；命中 `auto` 后自动按需克隆仓库、只读排查并写回中文评论，同时由收件箱自动纳入评论跟踪（改代码仍严格等 `/go`，直接回复即可无需 `@机器人`）。
 - 报告与标注命令：`proactive.py report` / `mark` / `replay` / `tick`，详见 [GitLab 主动接活指南](docs/proactive.md)。
 
 ### 3. 周期复盘（每周二、周五 12:00）

@@ -7097,6 +7097,393 @@ class LinkedParentAndCancelledReapTests(unittest.TestCase):
         self.assertEqual(state["launch_targets"][u758]["pane_id"], "t230")
 
 
+class ProactiveFollowedTests(unittest.TestCase):
+    """验证 proactive.py 自动只读评论的 issue 会被收件箱纳入 followed，直接回复裸 /go 可被接住。"""
+
+    def setUp(self) -> None:
+        self.td = tempfile.TemporaryDirectory(prefix="hwf-proactive-follow-")
+        self.addCleanup(self.td.cleanup)
+        self.tmp = Path(self.td.name)
+        patcher = patch.object(INBOX, "STATE_PATH", self.tmp / "gitlab-inbox.json")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _write_observe(self, rows: list[dict[str, Any]]) -> Path:
+        p = self.tmp / "proactive-observe.jsonl"
+        p.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+        return p
+
+    def test_proactive_commented_issue_accepts_bare_go_without_mention(self) -> None:
+        """动态项目模式下，proactive 自动评论后无需 @机器人，后续回复裸 /go 能直接拉起交付。"""
+        proj = "frontend/web-v1"
+        u768 = f"https://git.example/{proj}/-/issues/768"
+        t_comment = INBOX.parse_time("2026-12-19T11:20:12Z")
+        now = t_comment + 60
+        self._write_observe([{
+            "id": "O-0180",
+            "at": "2026-12-19T11:20:12Z",
+            "key": f"issue:{proj}#768",
+            "kind": "gitlab_issue",
+            "url": u768,
+            "verdict": "accepted",
+            "auto_action": {
+                "status": "commented",
+                "target": "projects/frontend%2Fweb-v1/issues/768/notes",
+                "comment_url": f"{u768}#note_42220",
+                "rules": ["R2"],
+            },
+        }])
+
+        issue_row = {
+            "iid": 768,
+            "project_id": 10,
+            "web_url": u768,
+            "state": "opened",
+            "labels": [],
+            "updated_at": "2026-12-19T11:20:12Z",
+            "user_notes_count": 2,
+        }
+        world = FakeWorld(
+            [],
+            notes=[note(42220, author="pjhagent", body="只读分析；回复 `/go`。", created_at="2026-12-19T11:20:12Z")],
+            owners={},
+        )
+        world.issue_labels = []
+        get_paths: list[str] = []
+
+        def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if argv[:2] == ["glab", "api"] and argv[5] == "GET":
+                path = unquote(argv[6])
+                get_paths.append(path)
+                if path.startswith("issues?") or "/issues?state=opened" in path:
+                    return subprocess.CompletedProcess(argv, 0, "[]", "")
+                if path.startswith(f"projects/{proj}/issues?"):
+                    params = parse_qs(path.partition("?")[2])
+                    after = params.get("updated_after", [""])[0]
+                    rows = [issue_row] if ("768" in params.get("iids[]", []) and (not after or issue_row["updated_at"] >= after)) else []
+                    return subprocess.CompletedProcess(argv, 0, json.dumps(rows), "")
+            return world(argv, **kwargs)
+
+        state: dict[str, Any] = {
+            "follow_since": now - 60,
+            "last_reopen_poll": now,
+            "followed_pruned_at": now,
+            "watched_issues": {
+                u768: {"url": u768, "project": proj, "project_id": 10, "iid": 768, "status": "standby"},
+            },
+        }
+        inbox = INBOX.Inbox({**CONFIG, "dynamic_projects": True}, state, run=run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.now = lambda: now
+        inbox.project_cache.seed(proj, True)
+
+        with patch.object(INBOX.time, "time", side_effect=lambda: now):
+            # 第 1 轮：同步 O-0180 进入 followed，补扫一次无用户新回复后清掉一次性补扫标记
+            inbox.poll()
+            self.assertIn(u768, state["followed"])
+            self.assertIn("O-0180", state["proactive_followed"])
+            self.assertNotIn("proactive_since", state["followed"][u768])
+            self.assertNotIn("after_note_id", state["followed"][u768])
+            self.assertEqual(world.launched, [])
+
+            # 第 2 轮：2 小时后用户直接回裸 /go（不带 @pjhagent，无待办）
+            now = INBOX.parse_time("2026-12-19T13:40:30Z")
+            state["follow_since"] = now - 60
+            issue_row["updated_at"] = "2026-12-19T13:40:03Z"
+            issue_row["user_notes_count"] = 3
+            world.notes.append(note(42337, author="pengjh", body="/go", created_at="2026-12-19T13:40:03Z"))
+            inbox.poll()
+
+            self.assertIn(u768, state["origins"])
+            self.assertEqual(state["origins"][u768]["mode"], INBOX.DELIVER)
+            self.assertEqual(state["watched_issues"][u768]["status"], "active")
+            self.assertIn(42337, state["forwarded"])
+            self.assertEqual(len(world.launched), 1)
+            self.assertIn("发出 /go", world.launched[0])
+            self.assertTrue(any("开始跑交付流程" in c for c in world.comments))
+
+    def test_proactive_catchup_recovers_early_bare_go_without_replaying_pre_proactive_notes(self) -> None:
+        """即使裸 /go 发生在 follow_since 之前，首次同步补扫仍按 after_note_id 精确补接且不重放分析前的旧评论。"""
+        proj = "frontend/web-v1"
+        u768 = f"https://git.example/{proj}/-/issues/768"
+        now = INBOX.parse_time("2026-12-19T14:40:00Z")
+        self._write_observe([{
+            "id": "O-0180",
+            "at": "2026-12-19T11:20:12Z",
+            "key": f"issue:{proj}#768",
+            "kind": "gitlab_issue",
+            "url": u768,
+            "verdict": "accepted",
+            "auto_action": {
+                "status": "commented",
+                "comment_url": f"{u768}#note_42220",
+            },
+        }])
+
+        issue_row = {
+            "iid": 768,
+            "project_id": 10,
+            "web_url": u768,
+            "state": "opened",
+            "labels": [],
+            "updated_at": "2026-12-19T13:40:03Z",
+            "user_notes_count": 3,
+        }
+        world = FakeWorld(
+            [],
+            notes=[
+                note(42000, author="pengjh", body="分析前的历史评论", created_at="2026-12-19T11:19:50Z"),
+                note(42220, author="pjhagent", body="只读分析；回复 `/go`。", created_at="2026-12-19T11:20:12Z"),
+                note(42337, author="pengjh", body="/go", created_at="2026-12-19T13:40:03Z"),
+            ],
+            owners={},
+        )
+        world.issue_labels = []
+
+        def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if argv[:2] == ["glab", "api"] and argv[5] == "GET":
+                path = unquote(argv[6])
+                if "author_username=" in path:
+                    return subprocess.CompletedProcess(argv, 0, "[]", "")
+                if path.startswith(f"projects/{proj}/issues?"):
+                    params = parse_qs(path.partition("?")[2])
+                    after = params.get("updated_after", [""])[0]
+                    rows = [issue_row] if ("768" in params.get("iids[]", []) and (not after or issue_row["updated_at"] >= after)) else []
+                    return subprocess.CompletedProcess(argv, 0, json.dumps(rows), "")
+            return world(argv, **kwargs)
+
+        state: dict[str, Any] = {
+            "follow_since": now - 60,  # 14:39，远晚于 13:40 的 /go
+            "last_reopen_poll": now,
+            "followed_pruned_at": now,
+        }
+        inbox = INBOX.Inbox(CONFIG, state, run=run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.now = lambda: now
+
+        with patch.object(INBOX.time, "time", side_effect=lambda: now):
+            inbox.poll()
+
+        self.assertIn(u768, state["origins"])
+        self.assertEqual(state["origins"][u768]["mode"], INBOX.DELIVER)
+        self.assertIn(42337, state["forwarded"])
+        self.assertNotIn(42000, state["forwarded"])
+        self.assertEqual(len(world.launched), 1)
+        self.assertNotIn("proactive_since", state["followed"][u768])
+        self.assertNotIn("after_note_id", state["followed"][u768])
+
+    def test_proactive_sync_filters_and_retries_transient_project_check(self) -> None:
+        """忽略流水线/非accepted/超7天旧单/已结单，已同步记录不重复拉回，项目校验瞬时失败下轮重试。"""
+        proj = "frontend/web-v1"
+        now = INBOX.parse_time("2026-12-19T15:00:00Z")
+        u_old = f"https://git.example/{proj}/-/issues/550"
+        u_closed = f"https://git.example/{proj}/-/issues/744"
+        u_orig = f"https://git.example/{proj}/-/issues/758"
+        u_new = f"https://git.example/{proj}/-/issues/775"
+        self._write_observe([
+            {"id": "O-0100", "at": "2026-12-19T12:00:00Z", "kind": "gitlab_pipeline", "url": "https://git.example/frontend/web-v1/-/pipelines/9",
+             "verdict": "accepted", "auto_action": {"status": "commented"}},
+            {"id": "O-0101", "at": "2026-12-19T12:00:00Z", "kind": "gitlab_issue", "url": f"https://git.example/{proj}/-/issues/770",
+             "verdict": "would_accept"},
+            {"id": "O-0102", "at": "2026-12-01T12:00:00Z", "kind": "gitlab_issue", "url": u_old,
+             "verdict": "accepted", "auto_action": {"status": "commented", "comment_url": f"{u_old}#note_10"}},
+            {"id": "O-0103", "at": "2026-12-17T12:00:00Z", "kind": "gitlab_issue", "url": u_closed,
+             "verdict": "accepted", "auto_action": {"status": "commented", "comment_url": f"{u_closed}#note_20"}},
+            {"id": "O-0104", "at": "2026-12-19T12:00:00Z", "kind": "gitlab_issue", "url": u_orig,
+             "verdict": "accepted", "auto_action": {"status": "commented", "comment_url": f"{u_orig}#note_30"}},
+            {"id": "O-0105", "at": "2026-12-19T14:00:00Z", "kind": "gitlab_issue", "url": u_new,
+             "verdict": "accepted", "auto_action": {"status": "commented", "comment_url": f"{u_new}#note_40"}},
+        ])
+
+        state: dict[str, Any] = {
+            "origins": {u_orig: {"project": proj, "project_id": 10, "iid": 758, "repo": REPO}},
+            "closed_origins": {u_closed: {"project": proj, "project_id": 10, "iid": 744, "closed_at": INBOX.parse_time("2026-12-18T12:00:00Z")}},
+        }
+        fail_proj = [True]
+
+        def run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if argv[:2] == ["glab", "api"] and argv[5] == "GET" and unquote(argv[6]) == f"projects/{proj}":
+                if fail_proj[0]:
+                    return subprocess.CompletedProcess(argv, 1, "", "503 Service Unavailable")
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"archived": False}), "")
+            return subprocess.CompletedProcess(argv, 0, "[]", "")
+
+        inbox = INBOX.Inbox({**CONFIG, "dynamic_projects": True}, state, run=run, jev=None)
+        inbox.now = lambda: now
+        inbox.sleep = lambda _: None
+
+        # 第 1 次：项目校验持续失败 -> 不缓存文件签名，也不提前标 O-0105 为已同步
+        self.assertEqual(inbox.sync_proactive_followed(), [])
+        self.assertNotIn(u_new, state["followed"])
+        self.assertNotIn("O-0105", state["proactive_followed"])
+        self.assertNotIn(u_old, state["followed"])
+        self.assertNotIn(u_closed, state["followed"])
+        self.assertNotIn(u_orig, state["followed"])
+
+        # 第 2 次：重试成功 -> 仅加入 u_new
+        fail_proj[0] = False
+        self.assertEqual(inbox.sync_proactive_followed(), [u_new])
+        self.assertEqual(list(state["followed"]), [u_new])
+        self.assertEqual(state["followed"][u_new]["after_note_id"], 40)
+
+        # 模拟日后关单被清出 followed，再重写/触碰文件，已同步的 O-0105 绝不再拉回
+        state["followed"].pop(u_new)
+        inbox._pro_obs_sig = None
+        self.assertEqual(inbox.sync_proactive_followed(), [])
+        self.assertNotIn(u_new, state["followed"])
+
+    def test_proactive_scout_to_inbox_bare_go_end_to_end(self) -> None:
+        """真实 proactive.Scout 落盘 proactive-observe.jsonl 后，收件箱能端到端接住裸 /go。"""
+        pro_spec = importlib.util.spec_from_file_location(
+            "proactive_e2e", Path(__file__).resolve().parents[1] / "scripts/proactive.py"
+        )
+        assert pro_spec is not None and pro_spec.loader is not None
+        pro_mod = importlib.util.module_from_spec(pro_spec)
+        pro_spec.loader.exec_module(pro_mod)
+
+        proj = "frontend/web-v1"
+        u768 = f"https://git.example/{proj}/-/issues/768"
+        rules = self.tmp / "proactive-rules.md"
+        rules.write_text(
+            "## R2 有人报了 bug 但没人管\n- 档位：auto\n- 来源：GitLab issue\n"
+            "- 什么情况：具体缺陷\n- 做什么：只读分析\n- 额外要求：不改代码\n",
+            encoding="utf-8",
+        )
+        t0 = INBOX.parse_time("2026-12-19T09:00:00Z")
+        cur_t = [t0]
+        repo_dir = self.tmp / "repo-web-v1"
+        repo_dir.mkdir()
+        notes_store: list[dict[str, Any]] = []
+        issue_obj: dict[str, Any] = {
+            "iid": 768, "project_id": 10, "title": "切换会话跳动", "description": "点了没反应",
+            "labels": [], "assignees": [{"username": "pengjh"}], "author": {"username": "nmagent"},
+            "created_at": pro_mod.iso(t0 - 3 * 3600), "updated_at": pro_mod.iso(t0 - 3 * 3600),
+            "web_url": u768, "state": "opened", "user_notes_count": 0,
+        }
+
+        def pro_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[0] == "glab":
+                method, path = cmd[cmd.index("-X") + 1], unquote(cmd[cmd.index("-X") + 2])
+                if method == "POST":
+                    body = dict(cmd[i + 1].split("=", 1) for i, c in enumerate(cmd) if c == "-f").get("body", "")
+                    notes_store.append(note(42220, author="pjhagent", body=body, created_at=pro_mod.iso(cur_t[0])))
+                    issue_obj["updated_at"] = pro_mod.iso(cur_t[0])
+                    issue_obj["user_notes_count"] = len(notes_store)
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"id": 42220, "body": body}), "")
+                base = path.split("?")[0]
+                if base == "user":
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"username": "pjhagent"}), "")
+                if base == "todos":
+                    return subprocess.CompletedProcess(cmd, 0, "[]", "")
+                if base == "issues":
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps([issue_obj]), "")
+                if base == f"projects/{proj}/issues/768":
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(issue_obj), "")
+                if base == f"projects/{proj}/issues/768/notes":
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(notes_store), "")
+            if cmd[0] == "omp":
+                is_ro = "--tools" in cmd and cmd[cmd.index("--tools") + 1] == "read,grep,glob"
+                txt = (
+                    "只读分析完成；如需开始修改与交付，请在此回复 `/go`。"
+                    if is_ro else json.dumps({"summary": "bug", "plan": "只读分析", "flag": "",
+                                             "rules": [{"id": "R2", "hit": True, "why": "缺陷"}]})
+                )
+                payload = {"type": "turn_end", "message": {"content": [{"type": "text", "text": txt}],
+                                                           "usage": {"totalTokens": 100}, "stopReason": "stop"}}
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(payload, ensure_ascii=False), "")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        scout = pro_mod.Scout(
+            {"host": "git.example", "projects": [proj], "allowed_users": ["pengjh"],
+             "local_projects": {proj: str(repo_dir)}},
+            files=pro_mod.Files(self.tmp), run=pro_run, now=lambda: cur_t[0], rules_path=rules, jev=None,
+        )
+        scout._user_token_loaded, scout._user_token_value = True, ""
+        scout.tick()  # 首次建水位
+        cur_t[0] += pro_mod.DEFAULTS["gitlab_every_s"] + 1
+        scout.tick()  # 命中 R2，发 #note_42220 并写入 proactive-observe.jsonl
+        self.assertEqual(len(notes_store), 1)
+        self.assertIn("/go", notes_store[0]["body"])
+
+        # 用户随后在 GitLab 直接回复裸 /go（不带 @pjhagent）
+        cur_t[0] += 1800
+        notes_store.append(note(42337, author="pengjh", body="/go", created_at=pro_mod.iso(cur_t[0])))
+        issue_obj["updated_at"] = pro_mod.iso(cur_t[0])
+        issue_obj["user_notes_count"] = len(notes_store)
+
+        world = FakeWorld([], notes=notes_store, owners={})
+        world.issue_labels = []
+        world.by_iid = [issue_obj]
+        state: dict[str, Any] = {"follow_since": cur_t[0] + 600, "last_reopen_poll": cur_t[0] + 600,
+                                 "followed_pruned_at": cur_t[0] + 600}
+        inbox = INBOX.Inbox(CONFIG, state, run=world, jev=None)
+        inbox.me = "pjhagent"
+        inbox.now = lambda: cur_t[0] + 600
+        with patch.object(INBOX.time, "time", side_effect=lambda: cur_t[0] + 600):
+            inbox.poll()
+
+        self.assertIn(u768, state["origins"])
+        self.assertEqual(state["origins"][u768]["mode"], INBOX.DELIVER)
+        self.assertIn(42337, state["forwarded"])
+        self.assertEqual(len(world.launched), 1)
+
+    def test_proactive_catchup_preserves_retry_on_delivery_failure_and_skips_notes_to_others(self) -> None:
+        """补扫阶段派发失败时保留补扫标记供下轮重试；回复 @他人 仍正常跳过不误拉起。"""
+        proj = "frontend/web-v1"
+        u768 = f"https://git.example/{proj}/-/issues/768"
+        now = INBOX.parse_time("2026-12-19T14:40:00Z")
+        self._write_observe([{
+            "id": "O-0181",
+            "at": "2026-12-19T11:20:12Z",
+            "key": f"issue:{proj}#768",
+            "kind": "gitlab_issue",
+            "url": u768,
+            "verdict": "accepted",
+            "auto_action": {"status": "commented", "comment_url": f"{u768}#note_500"},
+        }])
+
+        issue_row = {
+            "iid": 768, "project_id": 10, "web_url": u768, "state": "opened",
+            "labels": [], "updated_at": "2026-12-19T13:40:03Z", "user_notes_count": 3,
+        }
+        world = FakeWorld(
+            [],
+            notes=[
+                note(500, author="pjhagent", body="只读分析", created_at="2026-12-19T11:20:12Z"),
+                note(501, author="pengjh", body="@colleague 帮我看下这个", created_at="2026-12-19T13:30:00Z"),
+                note(502, author="pengjh", body="/go", created_at="2026-12-19T13:40:03Z"),
+            ],
+            owners={u768: ("frontend-web-v1-768", "w1:p1")},
+            prompt_rc=1,  # 第 1 轮模拟投递失败
+        )
+        world.issue_labels = []
+        world.by_iid = [issue_row]
+
+        state: dict[str, Any] = {"follow_since": now - 60, "last_reopen_poll": now, "followed_pruned_at": now}
+        inbox = INBOX.Inbox(CONFIG, state, run=world, jev=None)
+        inbox.me = "pjhagent"
+        inbox.now = lambda: now
+
+        with patch.object(INBOX.time, "time", side_effect=lambda: now):
+            inbox.poll()
+            # @colleague 已被跳过记入 forwarded；/go 因 prompt_rc=1 失败，补扫标记保留等待重试
+            self.assertIn(501, state["forwarded"])
+            self.assertNotIn(502, state["forwarded"])
+            self.assertEqual(state["followed"][u768]["after_note_id"], 500)
+            self.assertNotIn(u768, state["origins"])
+
+            # 第 2 轮恢复投递 -> 重试成功，拉起交付并清理补扫标记
+            world.prompt_rc = 0
+            now += 60
+            inbox.poll()
+            self.assertIn(502, state["forwarded"])
+            self.assertIn(u768, state["origins"])
+            self.assertEqual(state["origins"][u768]["mode"], INBOX.DELIVER)
+            self.assertNotIn("proactive_since", state["followed"][u768])
+            self.assertNotIn("after_note_id", state["followed"][u768])
+
+
+
 
 
 

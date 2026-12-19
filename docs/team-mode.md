@@ -94,15 +94,15 @@ flowchart TD
 - **把关用在刀刃上**：常规/复杂需求开工前由你确认编号验收清单，极简模式与显式 `debug` 免开工前确认直接推进；全部需求结尾都在折叠区外贴出固定 3 列「验收标准对账表」（第 3 列 `<br>` 纵排实测说明、时间段、独立成行的视频播放器与上传直链，禁拆第 4 列）和待合 `main` MR，由你本人验收后再决定合 `main` 与关单。`main` 的 MR 永不自动合并，也不带自动关单语法。
 - **脚本硬守住独立性与红线**：
   - `member-start.py` 每次领人自动落账 `role-ledger.jsonl`，`task-record.py` 在 `release-check` 与 `delivery-done` 自动校验「代码作者 ≠ 代码评审者 ≠ 真机验收者」（极简短路径与 `debug` 豁免评审但硬校验作者 ≠ 验收者；父子拆单跨全部子单联查，子单不因极简免审）。
-  - 冻结 diff 放行前必跑 `scripts/semantic-lint.py` 扫描灰度开关、明文密钥、远端命令等红线，命中退出码 `2` 直接打回自修。
+  - **通用验证基座硬门禁与自进化（全路径必过，含极简/`debug`）**：任何仓库首次运行 `scripts/repo-gate.py`（或 `init-project.py --apply`）时，自动通过 `scripts/verify-bootstrap.py` 探测技术栈/CI/已有脚本、装配通用反垃圾规则并在基线实跑定标（老仓历史旧债套单向棘轮冻结只拦新增，默认落 `~/.hwf/state/verify-bases/<项目>/` 零污染业务 MR 并自动叠加仓内配置，跑稳后可 `--promote` 导出入仓）；`dev-review-loop.py` 进评审前必跑 `repo-gate.py` + `semantic-lint.py`（命中退出码 `2` 秒打回 `dev` 自修，不耗评审预算），`release-check` 与 `delivery-done` 硬核验终版 SHA 凭证；任务收尾（`wrapup.py`）与周期复盘（`retrospect.py`）通过 `scripts/verify-evolve.py` 采集打回/真机逃逸/`debug`/7 天热修教训，经四道沙盒校验（正样本必拦、负样本必放、近 30 次 `main` 提交零误伤、耗时达标）自动迭代新验证项并自动退场过期/误报规则（详见 [通用验证基座与自动迭代](verification-base.md)）。
   - **受控自动接力（`dev-review-loop.py`，可与单步评审自由切换）**：后台托管「开发 → `semantic-lint` 报红自修（≤2 次）→ 独立 `code-review` → 打回单趟返修与增量复审」；按「**连续打回 2 轮熔断**」记账（`approved` 立刻清零、`unclear` 自动复检并追问一次不扣次），连续满 2 轮或触发架构师升级时熔断退出 `3`，须由 `arch` 落盘裁定（`--arch-ruling`，核验 `role-ledger.jsonl`）或你拍板（`--user-ruling <评论链接>`）解锁并清零计数。
 
 ## 单元测试边界、极简模式与 `debug` 短路线
 
 - **常规需求**：不强制每个切片拍红跑源码快照，`dev` 直接交付可运行代码 + 真实有效单测，由 `code-review` 第一优先严查单测真实性；怀疑假单测时打回走 `test-evidence.py` 补基线红跑反证。
 - **`debug` 修 bug 与不可逆高危切片**（资金/数据迁移/鉴权/持久化状态机）：保留 `scripts/test-evidence.py` 先红后绿留证。
-- **极简模式 / 极简短路径**（摸底判为局部简单单，或发 `/go 极简`、`极简模式`、`minimal`）：免等待用户确认验收条件与整项代码评审，验收清单写入 `STATE.md` 后直接自动推进 `dev（实现+真实单测+semantic-lint）→ develop 部署 → 独立 test 真机录屏验收 → release-check + delivery-done 交卷`；动手发现超界或不可逆风险立刻自动升级常规评审。
-- **显式 `debug` 短路线**（发 `/go debug`、`/go 修bug`、`/go 改bug`）：免等待用户确认验收条件与整项代码评审，走 `dev（先红后绿单测+修复）→ develop 部署 → 独立 test 真机录屏验收 → release-check + delivery-done 交卷`。
+- **极简模式 / 极简短路径**（摸底判为局部简单单，或发 `/go 极简`、`极简模式`、`minimal`）：免等待用户确认验收条件与整项代码评审，验收清单写入 `STATE.md` 后直接自动推进 `dev（实现+真实单测+repo-gate+semantic-lint）→ develop 部署 → 独立 test 真机录屏验收 → release-check + delivery-done 交卷`；动手发现超界或不可逆风险立刻自动升级常规评审。
+- **显式 `debug` 短路线**（发 `/go debug`、`/go 修bug`、`/go 改bug`）：免等待用户确认验收条件与整项代码评审，走 `dev（先红后绿单测+修复+repo-gate+semantic-lint）→ develop 部署 → 独立 test 真机录屏验收 → release-check + delivery-done 交卷`。
 
 ## 开工前分流与验收卡
 

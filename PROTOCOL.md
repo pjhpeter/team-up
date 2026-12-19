@@ -38,25 +38,25 @@
 中间怎么编排由你决定，但以下 4 道门槛必须 100% 过关（均由脚本与守卫强制兜底）：
 
 ### 门槛 1：常规/复杂需求开工前确认验收清单（极简模式与 `debug` 免确认自动推进）
-- **常规/复杂需求**改生产代码前，必须向用户发人话验收卡并等本人同意；**极简模式/极简短路径（第 0 节判简单局部、用户显式要求极简或中途切入）与显式 `debug`/修 bug 均免等确认与整项代码评审，直接将验收清单与路径口径记入 `STATE.md` 自动推进**（保留有效单测、`semantic-lint` 与独立 `test` 真机录屏）。验收条目统一写法：`<用户可见结果> ｜ 证据：<怎么证明>`（默认只含 `smoke` 中 `default` 不为 `false` 的站点）。
+- **常规/复杂需求**改生产代码前，必须向用户发人话验收卡并等本人同意；**极简模式/极简短路径（第 0 节判简单局部、用户显式要求极简或中途切入）与显式 `debug`/修 bug 均免等确认与整项代码评审，将验收清单与路径口径记入 `STATE.md` 后直接推进**（保留单测、`repo-gate`、`semantic-lint` 与独立 `test` 真机录屏）。验收条目统一写法：`<用户可见结果> ｜ 证据：<怎么证明>`（默认仅含 `smoke` 中 `default` 非 `false` 站点）。
 - **按摸底结果分流（不重跑 `arch`）**：
   - **简单局部改动（极简短路径）**：把核对过的 `file:line`、无不可逆风险确认、1–3 条验收清单与路径口径记入 `STATE.md`，**不发 `todo` 等确认，立即派 `dev`**（用户中途补充时照常更新）。
   - **对话已分析完转 `/go`**：简单局部走极简短路径；常规/复杂单直接基于已有 `arch` 结果出卡，**严禁重派 `arch` 重写**（对话已列验收点且用户明确按此开工时直接记入 `STATE.md`），仅在追加范围或新冒出不可逆风险时补差异。
   - **沿用旧单且涉跨仓/共享模块**：先确认隔离边界与上下游测试分支最新口径（见对应仓库 `AGENTS.md`），必要时请 `arch` 5 分钟定死边界再派 `dev`。
   - **直接 `/go` 触发升级**：交 `arch` 起草常规或拆单验收卡，发 `--kind todo` 等确认后再开工。
-- **常规/复杂验收卡（`arch` 起草，只写 4 样）**：① 改哪块、有无不可逆风险与回滚做法（2–3 句大白话；涉界面/样式/令牌时先按仓库 `AGENTS.md` 核对在线设计规范再定口径）；② 编号验收清单；③ 外部前提（无则写无）；④ 前后端并行时补接口约定。需拆单时同卡附发布方式（`一起上线` / `分开上线`）与子单清单一次拍板；用户增删改后的版本记入 `STATE.md` 为唯一标准。
+- **常规/复杂验收卡（`arch` 起草，只写 4 样）**：① 改哪块、有无不可逆风险与回滚做法（2–3 句大白话；命中高危核心域补 1–3 条核心不变量）；② 编号验收清单；③ 外部前提（无则写无）；④ 前后端并行时补接口约定。需拆单时同卡附发布方式（`一起上线` / `分开上线`）与子单清单一次拍板；用户增删改后的版本记入 `STATE.md` 为唯一标准。
 
 ### 门槛 2：独立把关（防偷懒、防作弊；脚本自动核验）
 - **角色独立与终版过审（硬校验）**：常规需求严格执行 **写代码 ≠ 审代码 ≠ 真机验收**；极简与 `debug` 免审但**写代码 ≠ 真机验收**依然硬校验。`member-start.py` 自动落账角色流水，`task-record.py` 在 `release-check` / `delivery-done` 自动核验角色不重合（父子拆单跨子单联查，子单绝不因「极简」免审）、**待上线终版 HEAD 已独立过审**（认可 `dev-review-loop.py` 闭环 `approved` 或带对应 SHA 且有独立评审流水的手工稿），并拦截同版本重复 `delivery-done`。
-- **脚本红线预检**：所有路径冻结 diff 放行前必跑 `semantic-lint.py`；退出码 `2` 直接退回 `dev` 自修，禁绕过或私调阈值。
+- **通用验证基座与红线预检（全路径必过，含极简/`debug`）**：冻结 diff 放行前必跑 `repo-gate.py`（缺基座自动探测定标、老仓存量走单向棘轮，全跑 `always` + 命中 `on_paths` + 通用/演进反垃圾规则）与 `semantic-lint.py`；退出码 `2` 直接退回 `dev` 自修，终版 SHA 凭证由 `release-check` / `delivery-done` 硬核验，收尾经 `verify-evolve.py` 过四道沙盒自动迭代（详参 `docs/verification-base.md`）。
 - **极简中途升级防线**：`dev` 动手后若超简单局部范围或新冒出不可逆风险/方案取舍，立刻在 `STATE.md` 标明「已升级为常规交付」并补独立 `code-review`（必要时请 `arch` 裁决或发 `todo`），禁硬走免评审。
-- **非作者代码审查（常规/复杂）**：`dev` 交可运行代码 + 真实单测（含解冲突收口改动，涉界面时同步跑仓库本地设计预审），独立 `code-review` 审冻结 diff，重点查：① 逻辑、主流程回归与界面设计规范独立复跑核验；② **单测真实性（防 mock 核心逻辑或永真断言凑绿灯）**；③ 越界或不可逆风险。**无越界且无不可逆风险时通过即放行，不机械拉 `arch` 复签**；遇越界、契约争议、不可逆风险或连续打回不收敛升级 `arch`。
+- **非作者代码审查（常规/复杂）**：`dev` 交可运行代码 + 真实单测（含解冲突收口改动），独立 `code-review` 审冻结 diff，重点查：① 逻辑、主流程回归与高危域不变量；② **单测真实性（防 mock 核心逻辑或永真断言凑绿灯）**；③ 越界或不可逆风险，遇可机械化坏模式附 1 行 `验证沉淀`。**无越界且无不可逆风险时通过即放行，不机械拉 `arch` 复签**；遇越界、契约争议、不可逆风险或连续打回不收敛升级 `arch`。
 - **测试先行留证边界**：仅 **`debug` 修 bug**、**不可逆高危核心切片**（资金/迁移/鉴权/持久化状态机）及 `code-review` 怀疑假单测要求反证时走 `test-evidence.py` 先红后绿，其余不强制拍红跑快照。
 
 ### 门槛 3：真实环境真机验收铁证 + 交由用户本人最终验收（验靶子）
 - 代码合入 `develop` 后，统一用 `wait-pipeline.py` 等待部署流水线成功（内置网络短重试，禁手写裸 `glab api` 轮询），随后由独立 `test` 到项目默认 `smoke` 站点按已确认验收清单逐条实测（涉及桌面原生能力用连接 `develop` 的测试客户端；仅改动会不可逆污染共享测试库或桌面原生能力才先在本 worktree 起独立本地服务验收）。
 - **逐条对账与录屏**：前端/客户端交互验收项必须交付「操作前 → 操作 → 可观测结果」的完整 `.mp4` 过程录屏，经 `upload-media.py create` 上传并由你用 `upload-media.py check` 核验可访问。**界面布局/文案回改后，改前旧录屏自动作废必须重录**。纯后端无页面项交付接口实测与单测证据；外部沙盒固有上限自动降级为契约核对 + 定向单测 + 夹具录屏并如实注明边界。
-- 交卷用 `task-record.py note --kind delivery-done`，在折叠区外直接贴出**固定 3 列**「验收标准对账表」（`| 验收标准 | 结果 | 过程录屏与时间段 / 验证证据 |`，**严禁拆出附件直链/序号/摘要等第 4 列**；第 3 列先写简短实测说明或免录原因，再按 `<br>场景 时间段：<br>![说明](/uploads/...)<br>直链： https://<host>/-/project/<数字ID>/uploads/... ` 纵排，让播放器独占整行铺满列宽）和待合 `main` MR 裸链接，**由用户本人亲自对照清单验收，再决定合 `main` 与关单**。
+- 交卷用 `task-record.py note --kind delivery-done`，在折叠区外贴出**固定 3 列**「验收标准对账表」（`| 验收标准 | 结果 | 过程录屏与时间段 / 验证证据 |`，**禁拆第 4 列**；第 3 列先写简短实测或免录说明，再按 `<br>场景 时间段：<br>![说明](/uploads/...)<br>直链： https://<host>/-/project/<数字ID>/uploads/... ` 纵排铺满列宽）和待合 `main` MR 裸链接，**由用户本人验收后决定合 `main` 与关单**。
 
 ### 门槛 4：版本同源一致与干净收尾
 - 待上线分支 `release-<根编号>` 必须基于 `origin/main` 创建，开发分支从它切出；冒烟通过后将同一开发分支合入 `release-<根编号>`。
@@ -99,14 +99,14 @@
 
 底座脚本位于 `~/.hwf/scripts/`（完整参数看各脚本 `--help`），`agy` 与 `omp` 调度者均有硬守卫兜底：
 
-- **身份与目录**：登记名 `delivery-scheduler-<terminal_handle>`（已以此名启动时仅 `hc get --json $HC_TERMINAL_ID` 回读核对，不改名）→ `name-tab.py <编号|-> <短标题>` → `clean-tmp.py <主仓库>`；worktree 放 `~/.herdr/worktrees/<仓库>/<任务>-<用途>/`，任务记录与临时证据放 `<主仓库>/.hwf/tmp/<任务>/`（大包拆检放 `/tmp/hwf-inspect-<编号>/` 用完即删）。
+- **身份与目录**：登记名 `delivery-scheduler-<terminal_handle>`（已以此名启动时仅 `hc get --json $HC_TERMINAL_ID` 回读核对，不改名）→ `name-tab.py <编号|-> <短标题>` → `clean-tmp.py <主仓库>`；worktree 放 `~/.herdr/worktrees/<仓库>/<任务>-<用途>/`，任务记录与证据放 `<主仓库>/.hwf/tmp/<任务>/`（大包拆检放 `/tmp/hwf-inspect-<编号>/` 用完即删）。
 - **状态、标签与评论（禁手改 `INDEX.md`）**：
   - `task-record.py index-add / index-set / state-set / state-compact / split-plan / progress` 维护 `INDEX.md`、`STATE.md`（写清身份、验收清单、分支/SHA、活跃成员与待用户事项，确保压缩或 `/clear` 后可完整恢复）及拆单进度。
   - 根 issue 沿用仓库 10 标签体系（类型：`需求`/`子任务`/`备忘`；进度仅用 6 个标准标签 `状态:待开始`/`状态:方案中`/`状态:开发中`/`状态:测试中`/`状态:待上线`/`状态:等你处理`，单 `状态:` 且禁自造非标标签；开关：`herdr-auto`）；开工、`note`（`todo`/`delivery-done`）与交付期 `state-set` 自动同步。无关小问题按 `~/.agents/rules/topics/09-issue-writing.md` 建仅带 `备忘` 轻单。
   - `task-record.py note --kind <todo|risk|answer|delivery-done|step-done|record>` 发 GitLab 评论（Agent 代执行加 `--will ...`，用户自办加 `--will none`）；大改动交接可生成 `task-record.py brief-html`。
 - **派活、自动闭环与收稿（禁裸 `hc wait` / `hc send --wait`，单条 prompt ≤2500 字，禁终端弹 `ask_question` 或私开内置子代理）**：
-  - **常规开发+评审闭环**：`dev-review-loop.py`（后台挂起：`agy` 设 `WaitMsBeforeAsync: 500, IsDaemon: false`，`omp` 设 `bash async: true`），允许与单步评审自由切换。连续打回满 2 轮或触发升级即熔断退出 `3`，须凭 `--arch-ruling <裁定文件>`（核验 `role-ledger` 含 `arch` 记录）或 `--user-ruling <评论链接>` 解锁；成员阻塞/鉴权问题退出 `5` 交用户。
-  - **单步派活与回收**：`member-start.py <role> --task <任务> --cwd <目录>`（长上下文先写 `.hwf/tmp/<任务>/dispatch-<角色>.md` 再传路径，只给目标、范围、验收标准与交付路径，不教步骤）→ 同轮必挂 `member-wait.py <成员> --repo <主仓库> --task <任务>`（同上后台挂起；退出 `3` 续挂、`4` 卡住换会话重派、`5` 报阻塞）→ `member-settle.py <成员> <落盘路径>` 收稿（校验 `finished: yes` 且非 `screen`；终端回复收到独立 `*-terminal.md`，勿覆写成员落盘报告，撞名先从原会话恢复再派回改）→ `member-release.py --issue <编号> --all-idle` 释放空闲成员。
-- **测试、红线与收尾**：领/还测试号 `test-account.py claim/release`；等部署 `wait-pipeline.py`；红线预检 `semantic-lint.py`；传/验录屏 `upload-media.py create/check`；版本同源校验 `task-record.py release-check`；停测试服务 `stop-test-services.py <worktree>...` → `wrapup.py` 整项收尾（仅用户明确说关单才加 `--close-request <评论链接>`，子单处置见门槛 4）。
+  - **常规开发+评审闭环**：`dev-review-loop.py`（后台挂起：`agy` 用 `WaitMsBeforeAsync: 500, IsDaemon: false`，`omp` 用 `bash async: true`），可与单步评审自由切换。连打回 2 轮或触发升级即熔断退出 `3`，凭 `--arch-ruling <裁定文件>`（核验 `role-ledger` 含 `arch`）或 `--user-ruling <评论链接>` 解锁；阻塞/鉴权退出 `5` 交用户。
+  - **单步派活与回收**：`member-start.py <role> --task <任务> --cwd <目录>`（长上下文写 `.hwf/tmp/<任务>/dispatch-<角色>.md` 传路径，只写目标、范围、验收与交付路径）→ 同轮必挂 `member-wait.py <成员> --repo <主仓库> --task <任务>`（后台挂起；退出 `3` 续挂、`4` 换会话重派、`5` 报阻塞）→ `member-settle.py <成员> <落盘路径>` 收稿（校验 `finished: yes` 且非 `screen`；终端回复收至 `*-terminal.md`，撞名先恢复原会话）→ `member-release.py --issue <编号> --all-idle` 释放空闲成员。
+- **测试、验证基座与收尾**：领/还测试号 `test-account.py claim/release`；等部署 `wait-pipeline.py`；验证基座建标/硬门禁/自进化 `verify-bootstrap.py` / `repo-gate.py` / `verify-evolve.py`；红线预检 `semantic-lint.py`；传/验录屏 `upload-media.py create/check`；版本与凭证校验 `task-record.py release-check`；停服 `stop-test-services.py` → `wrapup.py` 整项收尾（仅用户明说关单加 `--close-request`，子单处置见门槛 4）。
 - **记忆沉淀**：收到用户纠正、通用偏好、关键拍板或有跨会话价值的避坑根因时，按 `~/.agents/rules/topics/11-memory.md` 写入 `~/.agents/memory/<项目>/`，并用 `python3 ~/.agents/memory/memory-sync.py -m "<说明>"` 体检推送。
 - **终态/阻塞止步**：需要用户介入或整项交卷时，先完成 GitLab 评论回读与 `STATE.md` 更新再停下。进行中且 `待用户事项：无` 时，严禁零活跃成员、零后台等待静默结束回合。

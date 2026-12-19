@@ -65,6 +65,9 @@ class FakeLoopRunner(LOOP.LoopRunner):
         self,
         *,
         on_prompt: Callable[[str, str, int], None],
+        gate_results: Sequence[tuple[int, dict[str, Any], str]] = (
+            (0, {"status": "passed", "commands": [], "declarative": {"violations": []}, "high_risk_touched": []}, ""),
+        ),
         lint_results: Sequence[tuple[int, dict[str, Any], str]] = ((0, {"status": "clean", "critical": [], "advisory": []}, ""),),
         wait_results: Sequence[tuple[int, str]] | None = None,
         settle_overrides: dict[int, tuple[int, str, str]] | None = None,
@@ -73,6 +76,7 @@ class FakeLoopRunner(LOOP.LoopRunner):
     ) -> None:
         super().__init__()
         self.on_prompt = on_prompt
+        self.gate_results = list(gate_results)
         self.lint_results = list(lint_results)
         self.wait_results = list(wait_results) if wait_results is not None else []
         self.settle_overrides = dict(settle_overrides or {})
@@ -86,6 +90,7 @@ class FakeLoopRunner(LOOP.LoopRunner):
         self.active_lock_seen = False
 
         self._turn_idx = 0
+        self._gate_idx = 0
         self._lint_idx = 0
         self._wait_idx = 0
         self._pane_seq = 0
@@ -148,6 +153,11 @@ class FakeLoopRunner(LOOP.LoopRunner):
         outfile.parent.mkdir(parents=True, exist_ok=True)
         outfile.write_text(content, encoding="utf-8")
         return 0, f"status: idle -> idle | screen stable: yes | finished: yes\nsaved: {outfile} (2 lines)\nformat: markdown\n"
+
+    def repo_gate(self, worktree: str, base: str, *, task: str = "") -> tuple[int, dict[str, Any], str]:
+        idx = min(self._gate_idx, len(self.gate_results) - 1)
+        self._gate_idx += 1
+        return self.gate_results[idx]
 
     def semantic_lint(self, worktree: str, base: str) -> tuple[int, dict[str, Any], str]:
         idx = min(self._lint_idx, len(self.lint_results) - 1)
@@ -1039,68 +1049,97 @@ class DevReviewLoopFlowTests(unittest.TestCase):
         self.assertEqual(res_escalate.exit_code, LOOP.EXIT_ESCALATE)
         self.assertEqual(res_escalate.reason, "review_requested_arch_escalation")
 
-    def test_review_prompt_injects_design_audit_hint_only_for_ui_diffs_with_script(self) -> None:
-        """含界面改动且仓库配置了 audit:design-ai 时，评审派活提示自动要求独立复跑设计门禁。"""
-        pkg = self.wt / "package.json"
-        pkg.write_text(
-            json.dumps({
-                "scripts": {
-                    "check:guard": "node scripts/guard/check-guard.mjs",
-                    "audit:design-ai": "node scripts/design-system-audit/ai-preview.mjs",
-                    "sync:design-tokens": "node scripts/design-system-audit/sync-tokens.mjs",
-                }
-            }),
-            encoding="utf-8",
+    def test_review_prompt_injects_repo_gate_and_high_risk_domains(self) -> None:
+        """确定性验证基座通过后，评审派活提示附带 repo-gate 报告与命中的高危核心域提醒。"""
+        gate_json = self.repo / ".hwf" / "tmp" / "repo-gate.json"
+        gate_json.parent.mkdir(parents=True, exist_ok=True)
+        gate_json.write_text("{}", encoding="utf-8")
+
+        hr_prompt = LOOP._build_review_prompt_file(
+            self.repo / ".hwf" / "tmp" / "prompt-hr.md",
+            round_no=1,
+            acceptance_file=self.dispatch,
+            worktree=str(self.wt),
+            base="release-654",
+            head_sha="abc123",
+            changed_files=["src/auth/token.ts", "src/utils/a.ts"],
+            dev_report_path=None,
+            gate_json_path=gate_json,
+            gate_report={"status": "passed", "high_risk_touched": ["src/auth/**"]},
+        ).read_text(encoding="utf-8")
+        self.assertIn("确定性验证基座（repo-gate）已通过", hr_prompt)
+        self.assertIn("高危核心域提醒", hr_prompt)
+        self.assertIn("src/auth/**", hr_prompt)
+        self.assertIn("验证沉淀", hr_prompt)
+
+        normal_prompt = LOOP._build_review_prompt_file(
+            self.repo / ".hwf" / "tmp" / "prompt-normal.md",
+            round_no=1,
+            acceptance_file=self.dispatch,
+            worktree=str(self.wt),
+            base="release-654",
+            head_sha="abc123",
+            changed_files=["src/utils/a.ts"],
+            dev_report_path=None,
+            gate_json_path=gate_json,
+            gate_report={"status": "passed", "high_risk_touched": []},
+        ).read_text(encoding="utf-8")
+        self.assertIn("确定性验证基座（repo-gate）已通过", normal_prompt)
+        self.assertNotIn("高危核心域提醒", normal_prompt)
+
+    def test_repo_gate_violation_bounces_to_dev_without_consuming_review_budget(self) -> None:
+        """repo-gate 返回 exit=2 时先打回 dev 自修且不消耗评审轮次，修通后 1 轮评审直接通过。"""
+        (self.wt / "app.py").write_text("def greet():\n    return 'hello world'\n", encoding="utf-8")
+        _git(self.wt, "add", "app.py")
+        _git(self.wt, "commit", "-m", "feat: initial")
+
+        def on_prompt(target: str, text: str, turn_idx: int) -> None:
+            if "确定性门禁" in text or "repo-gate" in text:
+                (self.wt / "app.py").write_text("def greet():\n    return 'hello clean world'\n", encoding="utf-8")
+                _git(self.wt, "add", "app.py")
+                _git(self.wt, "commit", "-m", "fix: gate violation")
+                runner.set_next_reply(target, "已按 repo-gate 修复。\n")
+            elif "评审" in text:
+                runner.set_next_reply(target, "单测真实有效。\n\n常规评审通过\n是否需要升级架构师：否\n")
+
+        runner = FakeLoopRunner(
+            on_prompt=on_prompt,
+            gate_results=[
+                (
+                    2,
+                    {
+                        "status": "violation",
+                        "commands": [],
+                        "declarative": {
+                            "violations": [{
+                                "rule_id": "py_no_bare_except",
+                                "file": "app.py",
+                                "line": 2,
+                                "message": "裸 except",
+                                "fix_hint": "指定异常类",
+                            }],
+                        },
+                    },
+                    "",
+                ),
+                (0, {"status": "passed", "commands": [], "declarative": {"violations": []}, "high_risk_touched": []}, ""),
+            ],
         )
-        lint_json = self.repo / ".hwf" / "tmp" / "lint.json"
-        lint_json.parent.mkdir(parents=True, exist_ok=True)
-        lint_json.write_text("{}", encoding="utf-8")
-
-        ui_prompt = LOOP._build_review_prompt_file(
-            self.repo / ".hwf" / "tmp" / "prompt-ui.md",
-            round_no=1,
-            acceptance_file=self.dispatch,
-            worktree=str(self.wt),
-            base="release-654",
-            head_sha="abc123",
-            changed_files=["src/components/Card.vue", "src/utils/a.ts"],
-            dev_report_path=None,
-            lint_json_path=lint_json,
-            lint_report={"status": "pass", "advisory": []},
-        ).read_text(encoding="utf-8")
-        self.assertIn("界面设计规范独立复核", ui_prompt)
-        self.assertIn("pnpm audit:design-ai --base release-654", ui_prompt)
-        self.assertIn("pnpm sync:design-tokens --check", ui_prompt)
-        self.assertIn("pnpm check:guard", ui_prompt)
-
-        non_ui_prompt = LOOP._build_review_prompt_file(
-            self.repo / ".hwf" / "tmp" / "prompt-non-ui.md",
-            round_no=1,
-            acceptance_file=self.dispatch,
-            worktree=str(self.wt),
-            base="release-654",
-            head_sha="abc123",
-            changed_files=["src/utils/a.ts", "tests/components/Card.test.tsx"],
-            dev_report_path=None,
-            lint_json_path=lint_json,
-            lint_report={"status": "pass", "advisory": []},
-        ).read_text(encoding="utf-8")
-        self.assertNotIn("界面设计规范独立复核", non_ui_prompt)
-
-        pkg.write_text(json.dumps({"scripts": {"lint": "oxlint"}}), encoding="utf-8")
-        no_script_prompt = LOOP._build_review_prompt_file(
-            self.repo / ".hwf" / "tmp" / "prompt-no-script.md",
-            round_no=1,
-            acceptance_file=self.dispatch,
-            worktree=str(self.wt),
-            base="release-654",
-            head_sha="abc123",
-            changed_files=["src/components/Card.vue"],
-            dev_report_path=None,
-            lint_json_path=lint_json,
-            lint_report={"status": "pass", "advisory": []},
-        ).read_text(encoding="utf-8")
-        self.assertNotIn("界面设计规范独立复核", no_script_prompt)
+        res = LOOP.run_loop(
+            LOOP.LoopConfig(
+                repo=str(self.repo),
+                task="demo-484",
+                worktree=str(self.wt),
+                base="release-484",
+                acceptance_file=str(self.dispatch),
+                skip_initial_dev=True,
+            ),
+            runner=runner,
+        )
+        self.assertEqual(res.exit_code, LOOP.EXIT_OK, res)
+        self.assertEqual(res.gate_attempts, 2)
+        self.assertEqual(res.review_rounds, 1)
+        self.assertEqual(res.outcome, "approved")
 
 
 if __name__ == "__main__":

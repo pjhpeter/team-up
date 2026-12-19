@@ -38,8 +38,6 @@ _STAND_ARCH_RE = re.compile(_P + r"需要?升级架构师(?:\s*\*\*)?(?:\s*[：:
 _DEV_ESC_RE = re.compile(_P + r"需要?升级(?:调度者|架构师)(?:\s*\*\*)?(?:\s*[：:—\-](.*))?$")
 _NEG_ESC_RE = re.compile(r"(?:无需|不需要|不用|不需|未触发|不需要再)升级(?:调度者|架构师)")
 _DOTSLASH_RE, _NON_TAG_RE = re.compile(r"^(?:\./)+"), re.compile(r"[^A-Za-z0-9_.-]+")
-_UI_FILE_SUFFIXES = (".vue", ".css", ".scss", ".less", ".tsx", ".jsx")
-_UI_TEST_PATH_RE = re.compile(r"(?:\.(?:spec|test|stories)\.[a-z]+$|(?:^|/)(?:__tests__|__mocks__|tests|e2e)/)", re.I)
 
 _rt = lambda p: p.read_text(encoding="utf-8")
 active_loops_dir = lambda: state_dir() / "active-loops"
@@ -65,6 +63,7 @@ LoopResult = _dc("LoopResult", "exit_code outcome reason next_action run_dir bas
     "lint_status": "", "review_rounds": 0, "artifacts": dict, "peer_chat_count": 0, "peer_chat_escalated": 0,
     "peer_chat_file": None, "worktree": "", "stage_tag": "", "arch_ruling_file": None, "user_ruling_url": None,
     "cumulative_review_rounds": 0, "consecutive_rejects": 0, "finished_at": 0.0,
+    "gate_attempts": 0, "gate_status": "",
 }, {"to_dict": asdict})
 
 
@@ -276,6 +275,15 @@ class LoopRunner:
                          *(["--min-reply-ts", f"{min_reply_ts:.3f}"] if min_reply_ts is not None else ()))
         return r.returncode, (r.stdout if r.returncode == 0 else (r.stderr.strip() or r.stdout.strip()))
 
+    def repo_gate(self, worktree, base, *, task=""):
+        args = ["repo-gate.py", "--repo", worktree, "--base", base, "--json"]
+        if task:
+            args += ["--task", task]
+        r = self._script(*args, timeout=300)
+        with suppress(ValueError):
+            return r.returncode, (json.loads(r.stdout.strip()) if r.stdout.strip() else {}), r.stderr.strip()
+        return r.returncode, {}, r.stderr.strip()
+
     def semantic_lint(self, worktree, base, *, cache_file=None):
         r = self._script("semantic-lint.py", "--repo", worktree, "--base", base, "--json",
                          *(["--cache-file", str(cache_file)] if cache_file else ()))
@@ -377,32 +385,17 @@ def _exec_turn(runner, role, info, pf, d, out, cfg, excl, lbl, req_md=False):
                 return (EXIT_NEED_USER if wc == 5 else EXIT_ERROR), (wm or f"等待异常({wc})"), cur, ""
 
 
-def _detect_ui_design_audit_hint(worktree, base, changed_files):
-    ui = [f for f in changed_files if f and not _UI_TEST_PATH_RE.search(f.replace("\\", "/"))
-          and f.lower().endswith(_UI_FILE_SUFFIXES)]
-    if not ui:
-        return ""
-    pkg = read_json_dict(Path(worktree) / "package.json")
-    sc = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
-    if "audit:design-ai" not in sc:
-        return ""
-    cmds = ([*(["`pnpm check:guard`"] if "check:guard" in sc else ()),
-             f"`pnpm audit:design-ai --base {base}`",
-             *(["`pnpm sync:design-tokens --check`"] if "sync:design-tokens" in sc else ())])
-    return (f"- **界面设计规范独立复核（必做）**：本轮冻结 diff 含 {len(ui)} 个界面文件，"
-            f"请对照仓库设计规范 skill 复核并独立执行 {'、'.join(cmds)}，不得仅凭开发自报结果放行。\n")
-
-
 def _build_review_prompt_file(
     path, *, round_no, acceptance_file, worktree, base, head_sha, changed_files, dev_report_path=None,
-    lint_json_path=None, lint_report=None, prev_sha=None, prev_review=None,
+    lint_json_path=None, lint_report=None, gate_json_path=None, gate_report=None, prev_sha=None, prev_review=None,
     require_test_evidence=False, arch_ruling_path=None, user_ruling_url="",
 ):
-    hint = _detect_ui_design_audit_hint(worktree, base, changed_files)
+    hr = (gate_report or {}).get("high_risk_touched") or ()
     ex = [ln for c, ln in (
         (round_no > 1 and prev_sha and prev_review, f"- 增量：`{prev_sha}..{head_sha}`；上次：`{prev_review}`"),
         (bool(dev_report_path and Path(dev_report_path).is_file()), f"- 开发：`{dev_report_path}`"),
-        (bool(hint), hint.rstrip("\n")),
+        (bool(gate_json_path), f"- 确定性验证基座（repo-gate）已通过：`{gate_json_path}`（聚焦业务逻辑、单测真实性与边界风险，遇可机械化坏模式附 1 行 `验证沉淀：`）"),
+        (bool(hr), f"- **高危核心域提醒**：本次改动命中 `{'、'.join(hr)}`，重点核对核心不变量与回归测试覆盖。"),
         (require_test_evidence, "- 核对 `test-evidence.py` 留证。"),
         (bool(arch_ruling_path), f"- 裁定：`{arch_ruling_path}`（封闭核验硬约束：仅核对裁定项）"),
         (not arch_ruling_path and bool(user_ruling_url), f"- 拍板：{user_ruling_url}"),
@@ -433,9 +426,9 @@ def _run_body(cfg, act, stag):
     ns = [int(m.group(1)) for c in lroot.iterdir() if c.is_dir() and (m := re.fullmatch(r"run-(\d+)", c.name))]
     rd, lc_p = lroot / f"run-{max(ns, default=0) + 1:03d}", tmp / "semantic-lint-cache.json"
     rd.mkdir(parents=True, exist_ok=False)
-    arts = {"dev_reports": [], "lint_reports": [], "review_reports": []}
+    arts = {"dev_reports": [], "gate_reports": [], "lint_reports": [], "review_reports": []}
     st = {"d": {"name": cfg.dev_member, "pane_id": ""} if cfg.dev_member else None, "r": None, "ld": None,
-          "h": "", "ls": "", "ch": [], "ln": 0, "rr": 0, "cm": 0, "rj": 0, "ap": None, "as": "", "uu": ""}
+          "h": "", "gs": "", "ls": "", "ch": [], "gn": 0, "ln": 0, "rr": 0, "cm": 0, "rj": 0, "ap": None, "as": "", "uu": ""}
     set_st = lambda v: act.state_set(cfg.repo, cfg.task, "当前阶段", v)
 
     def fin(code, reason, nxt, outcome=None):
@@ -448,6 +441,7 @@ def _run_body(cfg, act, stag):
             str((st["r"] or {}).get("name") or ""), st["ch"], st["ln"], st["ls"], st["rr"], arts,
             len(rows), sum(1 for r in rows if r.get("escalate")), pf, wt_r, stag,
             str(st["ap"]) if st["ap"] else None, st["uu"] or None, st["cm"], st["rj"], time.time(),
+            st["gn"], st["gs"],
         )
         pay = res.to_dict()
         for out_p in (rd / "summary.json", lroot / "latest.json"):
@@ -495,6 +489,37 @@ def _run_body(cfg, act, stag):
                 return fin(EXIT_ESCALATE, "empty_diff", f"{cfg.base}...HEAD 无改动")
             if cfg.require_test_evidence and not _has_green_evidence(cfg.repo, cfg.task, cfg.worktree, st["h"]):
                 return fin(EXIT_ESCALATE, "missing_test_evidence", f"无 {st['h'][:8]} green run.json")
+            if hasattr(act, "repo_gate"):
+                st["gn"] += 1
+                set_st(f"repo-gate #{st['gn']}")
+                gc, grep, gerr = _call_opt(act.repo_gate, "task", cfg.task, cfg.worktree, cfg.base)
+                gp = rd / f"repo-gate-r{rno}-a{retries + 1}.json"
+                atomic_write_json(gp, grep or {"stderr": gerr, "exit_code": gc})
+                arts["gate_reports"].append(str(gp))
+                st["gs"] = str(grep.get("status") or ("passed" if gc == 0 else ("violation" if gc == 2 else "env_error")))
+                if gc == 0:
+                    arts["latest_gate_json"], arts["latest_gate_report"] = str(gp), grep
+                elif gc != 2 or retries >= cfg.max_lint_retries:
+                    et = gc != 2
+                    return fin(EXIT_ERROR if et else EXIT_ESCALATE,
+                               "repo_gate_error" if et else "repo_gate_failed", f"repo-gate({gc})：{gerr or gp}")
+                else:
+                    retries += 1
+                    gitems = []
+                    for c in (grep.get("commands") or ()):
+                        if not c.get("passed"):
+                            detail = "; ".join((c.get("new_issues") or ())[:3]) or c.get("fix_hint", "")
+                            gitems.append(f"- [CMD {c.get('id')}] {c.get('cmd')}：{detail}")
+                    for v in ((grep.get("declarative") or {}).get("violations") or ())[:15]:
+                        gitems.append(
+                            f"- [RULE {v.get('rule_id')}] {v.get('file')}:{v.get('line')} "
+                            f"{v.get('message')}（{v.get('fix_hint', '')}）"
+                        )
+                    pf = _wp(rd / f"prompt-dev-gate-r{rno}-a{retries}.md", f"# 确定性门禁返修\n报告：`{gp}`\n" + "\n".join(gitems))
+                    if stp := dev_turn(pf, "确定性门禁 repo-gate 未过，修齐提交。", rd / f"dev-gate-fix-r{rno}-a{retries}.md",
+                                       st["d"] is not None, "dev_gate_fix_failed", f"门禁返修#{retries}({{name}})"):
+                        return stp
+                    continue
             st["ln"] += 1
             set_st(f"lint #{st['ln']}")
             lc, lrep, lerr = _call_opt(act.semantic_lint, "cache_file", lc_p, cfg.worktree, cfg.base)
@@ -559,6 +584,7 @@ def _run_body(cfg, act, stag):
             rpf = _build_review_prompt_file(
                 rd / f"prompt-review-r{rno}.md", round_no=rno, acceptance_file=ap, worktree=cfg.worktree,
                 base=cfg.base, head_sha=sha, changed_files=st["ch"], dev_report_path=st["ld"],
+                gate_json_path=arts.get("latest_gate_json"), gate_report=arts.get("latest_gate_report"),
                 prev_sha=prev_sha, prev_review=prev_rev, require_test_evidence=cfg.require_test_evidence,
                 arch_ruling_path=arch_p, user_ruling_url=user_url,
             )
@@ -630,7 +656,7 @@ def format_stdout_summary(res):
         f"dev-review-loop: {res.outcome} (exit={res.exit_code}, reason={res.reason})", f"next: {res.next_action}",
         f"members: dev={res.dev_member or '-'} | review={res.review_member or '-'}",
         f"version: {res.base}..{res.final_sha[:12] if res.final_sha else '-'} ({len(res.changed_files)} files)",
-        f"checks: lint={res.lint_status or '-'} ({res.lint_attempts} runs) | review_rounds={res.review_rounds}",
+        f"checks: gate={res.gate_status or '-'} ({res.gate_attempts} runs) | lint={res.lint_status or '-'} ({res.lint_attempts} runs) | review_rounds={res.review_rounds}",
         f"summary: {res.run_dir}/summary.md",
         *([f"last_review: {res.artifacts['review_reports'][-1]}"] if res.artifacts.get("review_reports") else ()),
         *([f"peer_chat: {res.peer_chat_count} ({res.peer_chat_escalated} escalated) -> {res.peer_chat_file}"]

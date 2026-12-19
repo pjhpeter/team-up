@@ -6,8 +6,8 @@ from pathlib import Path
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import gitlab_projects as GP
-from hwf_core.io import hwf_home, read_json_dict
+import gitlab_projects as GP, verify_base as VB
+from hwf_core.io import hwf_home, load_script, read_json_dict
 
 HWF_HOME = hwf_home()
 TEMPLATES, INBOX_CONFIG, BOARD_NAME = HWF_HOME / "templates/project", HWF_HOME / "gitlab-inbox.config.json", "需求看板"
@@ -152,6 +152,18 @@ class Init:
         (self.do("CLAUDE.md", lambda: cl.write_text("@AGENTS.md\n", encoding="utf-8")) if not cl.exists()
          else self.add("[已有]   CLAUDE.md" if "AGENTS.md" in rt(cl) else "[注意]   CLAUDE.md 缺 @AGENTS.md"))
 
+    def verify_base(self):
+        if not (self.repo / ".git").exists():
+            return
+        bdir = VB.base_dir_for(self.repo)
+        if (bdir / "manifest.yaml").is_file():
+            self.add(f"[已有]   项目验证基座（{bdir}）")
+            return
+        def _build():
+            mod = load_script("verify-bootstrap.py", module_name="hwf_verify_bootstrap")
+            return mod.bootstrap_repository(self.repo)
+        self.do("项目验证基座（自动探测与定标）", _build)
+
     def main(self):
         self.add(f"项目 {self.host}/{self.project}" + ("" if self.apply else "（预览）"))
         board, main_b = self.board(self.labels()), self.api(f"projects/{self.pid}")["default_branch"]
@@ -161,6 +173,7 @@ class Init:
             test_b = None
         self.inbox()
         self.repo_files(board, test_b, main_b)
+        self.verify_base()
         if board:
             self.add(f"看板：https://{self.host}/{self.project}/-/boards/{board}?label_name[]=需求")
         self.add(f"备忘轻单：https://{self.host}/{self.project}/-/issues?state=opened&label_name[]=备忘")

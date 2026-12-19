@@ -1,0 +1,1038 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>team-up 通用验证基座与自动迭代方案</title>
+<style>
+  :root {
+    --bg: #f8fafc;
+    --surface: #ffffff;
+    --surface-soft: #f1f5f9;
+    --text: #0f172a;
+    --muted: #475569;
+    --border: #e2e8f0;
+    --border-strong: #cbd5e1;
+    --accent: #2563eb;
+    --accent-soft: #eff6ff;
+    --ok: #059669;
+    --ok-soft: #ecfdf5;
+    --warn: #d97706;
+    --warn-soft: #fffbeb;
+    --danger: #dc2626;
+    --danger-soft: #fef2f2;
+    --purple: #7c3aed;
+    --purple-soft: #f5f3ff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.65;
+    padding-bottom: 112px;
+  }
+  .wrap {
+    max-width: 1060px;
+    margin: 0 auto;
+    padding: 28px 20px 40px;
+  }
+  .hero {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 28px 30px;
+    margin-bottom: 20px;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+  }
+  .eyebrow {
+    display: inline-block;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--accent);
+    background: var(--accent-soft);
+    padding: 3px 10px;
+    border-radius: 999px;
+    margin-bottom: 10px;
+  }
+  h1 {
+    margin: 0 0 10px;
+    font-size: 26px;
+    line-height: 1.3;
+  }
+  .lead {
+    margin: 0;
+    font-size: 15px;
+    color: var(--muted);
+  }
+  .tldr-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    margin-top: 18px;
+  }
+  .tldr-card {
+    background: var(--surface-soft);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 13px 15px;
+  }
+  .tldr-card b {
+    display: block;
+    font-size: 13.5px;
+    color: var(--text);
+    margin-bottom: 4px;
+  }
+  .tldr-card span {
+    font-size: 13px;
+    color: var(--muted);
+  }
+  section {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 22px 26px;
+    margin-bottom: 18px;
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+  }
+  h2 {
+    margin: 0 0 6px;
+    font-size: 19px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .sec-sub {
+    margin: 0 0 16px;
+    font-size: 14px;
+    color: var(--muted);
+  }
+  h3 {
+    margin: 16px 0 8px;
+    font-size: 15px;
+  }
+  .badge {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    vertical-align: middle;
+  }
+  .b-blue { background: var(--accent-soft); color: var(--accent); }
+  .b-green { background: var(--ok-soft); color: var(--ok); }
+  .b-amber { background: var(--warn-soft); color: var(--warn); }
+  .b-red { background: var(--danger-soft); color: var(--danger); }
+  .b-purple { background: var(--purple-soft); color: var(--purple); }
+  .svg-box {
+    background: #fcfdff;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px;
+    overflow-x: auto;
+    margin: 12px 0;
+  }
+  .svg-box svg {
+    display: block;
+    margin: 0 auto;
+    max-width: 100%;
+    height: auto;
+  }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
+  }
+  .grid-4 {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+    margin-top: 12px;
+  }
+  .pillar {
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 18px;
+    background: #ffffff;
+  }
+  .pillar-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .pillar-title {
+    font-weight: 700;
+    font-size: 15px;
+  }
+  .pillar ul {
+    margin: 8px 0 0;
+    padding-left: 18px;
+    font-size: 13.5px;
+    color: var(--muted);
+  }
+  .pillar li { margin-bottom: 5px; }
+  .pillar li strong { color: var(--text); }
+  .mini-card {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 13px;
+    background: #fafcff;
+  }
+  .mini-card .step-no {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--purple);
+    margin-bottom: 3px;
+  }
+  .mini-card b {
+    display: block;
+    font-size: 13.5px;
+    margin-bottom: 4px;
+  }
+  .mini-card p {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13.5px;
+    margin-top: 8px;
+  }
+  th, td {
+    text-align: left;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  th {
+    background: var(--surface-soft);
+    font-weight: 600;
+    color: var(--text);
+  }
+  pre {
+    background: #f1f5f9;
+    color: #0f172a;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px 14px;
+    overflow-x: auto;
+    font-size: 12.5px;
+    line-height: 1.55;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    margin: 10px 0 0;
+  }
+  code {
+    background: #f1f5f9;
+    color: #0f172a;
+    padding: 1px 5px;
+    border-radius: 5px;
+    font-size: 12.5px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  details {
+    margin-top: 12px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 14px;
+    background: #fafcff;
+  }
+  summary {
+    cursor: pointer;
+    font-weight: 600;
+    font-size: 13.5px;
+    color: var(--accent);
+  }
+  .roadmap {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+  }
+  .phase {
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 15px 16px;
+    background: #ffffff;
+  }
+  .phase-tag {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--accent);
+    margin-bottom: 4px;
+  }
+  .phase h3 { margin: 2px 0 8px; font-size: 15px; }
+  .phase ul {
+    margin: 0;
+    padding-left: 18px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .phase li { margin-bottom: 5px; }
+  .decision {
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 18px;
+    margin-bottom: 12px;
+    background: #ffffff;
+  }
+  .decision-title {
+    font-weight: 700;
+    font-size: 15px;
+    margin-bottom: 4px;
+  }
+  .decision-why {
+    font-size: 13px;
+    color: var(--muted);
+    margin-bottom: 10px;
+  }
+  .opts {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .opt-btn {
+    text-align: left;
+    border: 1.5px solid var(--border-strong);
+    background: #ffffff;
+    border-radius: 10px;
+    padding: 11px 13px;
+    cursor: pointer;
+    transition: all 0.12s ease;
+    color: var(--text);
+    font: inherit;
+  }
+  .opt-btn:hover { border-color: var(--accent); background: #fafcff; }
+  .opt-btn.selected {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.12);
+  }
+  .opt-head {
+    font-weight: 700;
+    font-size: 13.5px;
+    margin-bottom: 4px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .opt-desc { font-size: 12.5px; color: var(--muted); }
+  .note-input {
+    width: 100%;
+    margin-top: 10px;
+    padding: 8px 10px;
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    font: inherit;
+    font-size: 13px;
+    background: #ffffff;
+    color: var(--text);
+  }
+  .floating-bar {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    background: rgba(255, 255, 255, 0.96);
+    border-top: 1px solid var(--border-strong);
+    box-shadow: 0 -4px 16px rgba(15, 23, 42, 0.08);
+    padding: 12px 20px;
+    z-index: 20;
+  }
+  .floating-inner {
+    max-width: 1060px;
+    margin: 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .bar-summary { font-size: 13px; color: var(--muted); }
+  .bar-summary strong { color: var(--text); }
+  .btn-group { display: flex; gap: 8px; flex-wrap: wrap; }
+  .btn {
+    border: 1px solid var(--border-strong);
+    background: #ffffff;
+    color: var(--text);
+    border-radius: 8px;
+    padding: 8px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .btn-primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #ffffff;
+  }
+  .preview-box {
+    margin-top: 12px;
+    display: none;
+  }
+  .preview-box.open { display: block; }
+  .preview-box textarea {
+    width: 100%;
+    min-height: 120px;
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    padding: 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12.5px;
+    background: #f8fafc;
+    color: var(--text);
+  }
+  .toast {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--ok);
+    margin-left: 6px;
+  }
+  @media (max-width: 820px) {
+    .tldr-grid, .grid-2, .grid-4, .roadmap, .opts { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hero">
+    <span class="eyebrow">team-up 通用质量底座方案 · 2026-12-19</span>
+    <h1>任何项目进 team-up：自动建验证基座，干活自动迭代变强</h1>
+    <p class="lead">
+      不给某一个仓库写死特殊照顾，而是把<strong>「自动创建确定性验证基座 + 从后续工作持续沉淀新验证项」</strong>做成 <code>team-up</code> 的原生底层能力：
+      任何语言、任何新老仓库第一次执行任务，先在 1 分钟内自动搭好并校准好防垃圾硬门禁；之后每做完一单，把评审打回、真机漏网 Bug 和线上热修的教训自动变成新的确定性检查项，跑过防误伤沙盒校验直接生效。
+    </p>
+    <div class="tldr-grid">
+      <div class="tldr-card">
+        <b>一进门：自动建验证基座</b>
+        <span>任何仓库首次进入交付，自动扫描技术栈、CI/构建/lint/测试脚本与核心目录，叠加内置反垃圾规则并在基线实跑定标，零手工配置立刻生效。</span>
+      </div>
+      <div class="tldr-card">
+        <b>越用越强：工作反哺自动迭代</b>
+        <span>评审打回、真机逃逸 Bug、debug 修复与线上回滚自动进入项目学习账本；新验证项经 4 道沙盒防误伤校验后自动上线，同类规律跨仓升格惠及全部项目。</span>
+      </div>
+      <div class="tldr-card">
+        <b>零污染与防失控边界</b>
+        <span>默认落本机托管层（绝不把基座文件混进业务 MR），复用仓库既有工具不重复造轮子；历史旧债用单向棘轮冻结只拦新增，误报或长期零命中自动退场。</span>
+      </div>
+    </div>
+  </div>
+
+  <section>
+    <h2>一、全景闭环：自动建基座 × 硬门禁拦截 × 越干活越严密</h2>
+    <p class="sec-sub">上半圈是「单次交付硬闭环」（任何项目一上来就有确定性护栏），下半圈是「自进化飞轮」（后续每次踩坑自动长出新验证项）。</p>
+    <div class="svg-box">
+      <svg viewBox="0 0 960 285" width="960" height="285" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="通用验证基座与自动迭代闭环">
+        <defs>
+          <marker id="arr-b" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+            <path d="M 0 1 L 9 5 L 0 9 z" fill="#2563eb"/>
+          </marker>
+          <marker id="arr-r" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+            <path d="M 0 1 L 9 5 L 0 9 z" fill="#dc2626"/>
+          </marker>
+          <marker id="arr-p" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+            <path d="M 0 1 L 9 5 L 0 9 z" fill="#7c3aed"/>
+          </marker>
+        </defs>
+
+        <!-- Step 0: Auto Bootstrap -->
+        <rect x="12" y="34" width="160" height="84" rx="10" fill="#ecfdf5" stroke="#059669" stroke-width="2"/>
+        <text x="92" y="57" text-anchor="middle" font-size="12.5" font-weight="700" fill="#065f46">0. 自动建基座</text>
+        <text x="92" y="75" text-anchor="middle" font-size="11" fill="#047857">verify-bootstrap.py</text>
+        <text x="92" y="93" text-anchor="middle" font-size="10.5" fill="#475569">探测栈/CI + 通用规则</text>
+        <text x="92" y="108" text-anchor="middle" font-size="10.5" fill="#475569">实跑定标 + 存量快照</text>
+
+        <line x1="172" y1="76" x2="200" y2="76" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr-b)"/>
+
+        <!-- Step 1: Dev -->
+        <rect x="204" y="42" width="114" height="68" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.6"/>
+        <text x="261" y="69" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0f172a">1. dev 开发</text>
+        <text x="261" y="89" text-anchor="middle" font-size="11" fill="#475569">实现 + 真实单测</text>
+
+        <line x1="318" y1="76" x2="346" y2="76" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr-b)"/>
+
+        <!-- Step 2: repo-gate -->
+        <rect x="350" y="34" width="166" height="84" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="2"/>
+        <text x="433" y="57" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1e40af">2. 确定性硬门禁</text>
+        <text x="433" y="75" text-anchor="middle" font-size="11" fill="#1d4ed8">repo-gate.py（无基座自建）</text>
+        <text x="433" y="93" text-anchor="middle" font-size="10.5" fill="#475569">仓内工具 + 通用/演进规则</text>
+        <text x="433" y="108" text-anchor="middle" font-size="10.5" fill="#475569">按 HEAD SHA 落盘凭证</text>
+
+        <!-- Fail loop back to dev -->
+        <path d="M 433 34 L 433 14 L 261 14 L 261 38" fill="none" stroke="#dc2626" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-r)"/>
+        <text x="347" y="10" text-anchor="middle" font-size="11" font-weight="600" fill="#dc2626">exit=2 秒打回 dev 自修（不耗评审预算）</text>
+
+        <line x1="516" y1="76" x2="544" y2="76" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr-b)"/>
+
+        <!-- Step 3: semantic-lint + review -->
+        <rect x="548" y="34" width="178" height="84" rx="10" fill="#ffffff" stroke="#059669" stroke-width="1.6"/>
+        <text x="637" y="57" text-anchor="middle" font-size="12.5" font-weight="700" fill="#065f46">3. 红线 + 独立评审</text>
+        <text x="637" y="75" text-anchor="middle" font-size="11" fill="#047857">semantic-lint + code-review</text>
+        <text x="637" y="93" text-anchor="middle" font-size="10.5" fill="#475569">只审逻辑/真测/边界</text>
+        <text x="637" y="108" text-anchor="middle" font-size="10.5" fill="#7c3aed">+ 1 行「验证沉淀」线索</text>
+
+        <line x1="726" y1="76" x2="754" y2="76" stroke="#2563eb" stroke-width="1.8" marker-end="url(#arr-b)"/>
+
+        <!-- Step 4: test + release-check -->
+        <rect x="758" y="34" width="188" height="84" rx="10" fill="#ffffff" stroke="#059669" stroke-width="1.6"/>
+        <text x="852" y="57" text-anchor="middle" font-size="12.5" font-weight="700" fill="#065f46">4. 真机验收 + 交卷</text>
+        <text x="852" y="75" text-anchor="middle" font-size="11" fill="#047857">独立 test + release-check</text>
+        <text x="852" y="93" text-anchor="middle" font-size="10.5" fill="#475569">核验终版门禁凭证（全路径）</text>
+        <text x="852" y="108" text-anchor="middle" font-size="10.5" fill="#7c3aed">收尾采集逃逸 Bug / 修复</text>
+
+        <!-- Bottom Evolution Flywheel -->
+        <rect x="640" y="168" width="286" height="92" rx="10" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.8"/>
+        <text x="783" y="191" text-anchor="middle" font-size="12.5" font-weight="700" fill="#5b21b6">自动采集项目学习账本（learnings.jsonl）</text>
+        <text x="783" y="211" text-anchor="middle" font-size="11" fill="#6d28d9">① 评审打回与「验证沉淀」 ② 真机漏网 Bug</text>
+        <text x="783" y="229" text-anchor="middle" font-size="11" fill="#6d28d9">③ debug 修复回归 diff ④ 上线 7 天热修/回滚</text>
+        <text x="783" y="248" text-anchor="middle" font-size="10.5" fill="#475569">按项目严格隔离；跨 ≥2 仓规律上浮进全局规则包</text>
+
+        <rect x="330" y="168" width="268" height="92" rx="10" fill="#f5f3ff" stroke="#7c3aed" stroke-width="2"/>
+        <text x="464" y="191" text-anchor="middle" font-size="12.5" font-weight="700" fill="#5b21b6">verify-evolve.py 提炼 + 4 道沙盒验规则</text>
+        <text x="464" y="211" text-anchor="middle" font-size="11" fill="#6d28d9">任务收尾快迭代 + retrospect 周二/五深聚合</text>
+        <text x="464" y="229" text-anchor="middle" font-size="11" fill="#047857">正样本必拦 · 负样本必放 · 近 30 提交 0 误伤</text>
+        <text x="464" y="248" text-anchor="middle" font-size="10.5" fill="#475569">过沙盒直接生效；误报/30 天零命中自动退场</text>
+
+        <rect x="38" y="168" width="248" height="92" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="1.6"/>
+        <text x="162" y="191" text-anchor="middle" font-size="12.5" font-weight="700" fill="#92400e">项目专属验证基座（实时进化）</text>
+        <text x="162" y="211" text-anchor="middle" font-size="11" fill="#b45309">~/.hwf/state/verify-bases/&lt;repo-id&gt;/</text>
+        <text x="162" y="229" text-anchor="middle" font-size="11" fill="#475569">manifest + 规则 + 基线快照 + 回滚账本</text>
+        <text x="162" y="248" text-anchor="middle" font-size="10.5" fill="#059669">跑稳后可一键 --promote 提独立 MR 入仓</text>
+
+        <!-- Arrows for flywheel -->
+        <path d="M 637 118 L 637 146 L 730 146 L 730 164" fill="none" stroke="#7c3aed" stroke-width="1.6" marker-end="url(#arr-p)"/>
+        <path d="M 852 118 L 852 164" fill="none" stroke="#7c3aed" stroke-width="1.6" marker-end="url(#arr-p)"/>
+        <line x1="640" y1="214" x2="602" y2="214" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#arr-p)"/>
+        <line x1="330" y1="214" x2="290" y2="214" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#arr-p)"/>
+        <path d="M 162 168 L 162 142 L 415 142 L 415 122" fill="none" stroke="#7c3aed" stroke-width="1.8" marker-end="url(#arr-p)"/>
+        <text x="292" y="137" text-anchor="middle" font-size="11" font-weight="600" fill="#6d28d9">新验证项立即注入下次拦截</text>
+      </svg>
+    </div>
+  </section>
+
+  <section>
+    <h2>二、自动创建验证基座：任何项目都能“零配置、不翻车”起步</h2>
+    <p class="sec-sub">触发时机：<code>init-project.py</code> 接入时、任务正式开工前，或 <code>repo-gate.py</code> 首次运行时若发现该项目无基座（或构建配置指纹有大变动），自动在 1 分钟内建好并校准完毕。</p>
+    <div class="grid-2">
+      <div class="pillar">
+        <div class="pillar-head">
+          <span class="pillar-title">1. 确定性指纹探测（纯脚本，≤ 5 秒）</span>
+          <span class="badge b-blue">不靠猜</span>
+        </div>
+        <ul>
+          <li><strong>多语言 + Monorepo 自动识别</strong>：扫描 <code>package.json</code>、<code>go.mod</code>、<code>pyproject.toml</code>、<code>Cargo.toml</code>、<code>pom.xml</code>/<code>build.gradle</code>、<code>Package.swift</code>、<code>Makefile</code> 及子包。</li>
+          <li><strong>直接复刻仓库 CI 权威命令</strong>：解析 <code>.gitlab-ci.yml</code> 与 <code>.github/workflows/*</code>，把仓库本来就在 CI 跑的 lint、类型检查、编译、单测、已有 guard（如 <code>check:guard</code>、<code>audit:*</code>、<code>verification/run_all.py</code>）直接纳入，绝不重复造轮子。</li>
+          <li><strong>初筛高危核心域</strong>：按目录与文件特征识别鉴权、支付/账本、数据迁移、同步引擎、核心状态机、桌面主进程、对外契约等高风险路径。</li>
+        </ul>
+      </div>
+
+      <div class="pillar">
+        <div class="pillar-head">
+          <span class="pillar-title">2. 内置通用反垃圾规则包（零依赖也能拦）</span>
+          <span class="badge b-green">三无仓也能用</span>
+        </div>
+        <ul>
+          <li><strong>跨语言底层硬守卫（仅扫本次 diff 新增/修改行）</strong>：拦假单测（永真断言、大面积 <code>.skip</code>/静音用例、空测试体）、空 <code>catch</code>/吞错、裸 <code>setTimeout</code>/<code>sleep</code> 时序补丁、无理由豁免注释（<code>@ts-ignore</code>/<code>eslint-disable</code>/<code>nolint</code>）、调试打印残留与函数/文件异常膨胀。</li>
+          <li><strong>按技术栈自动叠加生态规则</strong>：TS/JS/Vue（禁新增显式 <code>any</code>、危险 DOM 注入等）、Go（<code>go vet</code>/<code>go build</code>、发现 <code>wire.go</code> 自动挂漂移检查、禁非启动期滥用 <code>panic</code>）、Python（语法编译、裸 <code>except:</code>、可变默认参数）、Rust/Java/Swift 对应原生检查。</li>
+        </ul>
+      </div>
+
+      <div class="pillar">
+        <div class="pillar-head">
+          <span class="pillar-title">3. 实跑定标 + 单向棘轮（防一上来卡死）</span>
+          <span class="badge b-amber">验基座本身</span>
+        </div>
+        <ul>
+          <li><strong>每条探测命令先在干净基准分支试跑并计时</strong>：</li>
+          <li><strong>绿灯且 ≤ 90 秒</strong> → 自动纳入 <code>always</code> 必跑快检。</li>
+          <li><strong>绿灯但 &gt; 90 秒</strong> → 自动降级为 <code>on_paths</code> 按变更路径/受影响包触发（如 <code>vitest related</code> / <code>go test ./changed/...</code> / 受影响目录单测），绝不拖慢小改动。</li>
+          <li><strong>基准分支原本就红（存量旧债）</strong> → 自动拍 <code>baselines.json</code> 快照套<strong>单向棘轮（Ratchet）</strong>：旧债放行并进除草单，<strong>本次新增同类问题零容忍秒拦</strong>；缺本机依赖则标 <code>degraded</code> 提醒不误杀。</li>
+          <li><strong>轻量规则翻译（≤ 60 秒）</strong>：若仓内 <code>AGENTS.md</code> 写了可机械化的项目约定，自动转译为声明式规则并做基准 0 误报校验。</li>
+        </ul>
+      </div>
+
+      <div class="pillar">
+        <div class="pillar-head">
+          <span class="pillar-title">4. 双层存储与热合并（零污染业务分支）</span>
+          <span class="badge b-purple">与全流程无缝衔接</span>
+        </div>
+        <ul>
+          <li><strong>托管基座层</strong>：<code>~/.hwf/state/verify-bases/&lt;repo-id&gt;/</code> 存放自动生成的 <code>manifest.yaml</code>、声明式 <code>rules.yaml</code>、存量 <code>baselines.json</code>、学习账本 <code>learnings.jsonl</code> 与版本回滚日志 <code>changelog.jsonl</code>——<strong>绝不把基座文件混进业务需求 MR</strong>，多个 worktree 与子单即刻共享。</li>
+          <li><strong>仓库契约层（并集叠加）</strong>：若仓库内已有 <code>docs/agents/herdr-project.yaml</code> 的 <code>quality_gates</code> 或 <code>.team-up/verify.yaml</code>，运行时自动合并执行。</li>
+          <li><strong>一键升格入仓</strong>：托管基座跑稳后，可运行 <code>verify-bootstrap.py --promote</code> 生成一份干净独立的「同步验证基座」MR 给团队和 CI 共享。</li>
+        </ul>
+      </div>
+    </div>
+
+    <details>
+      <summary>展开查看：任意项目通用的验证基座清单结构（manifest.yaml + rules.yaml 示例）</summary>
+      <pre># ~/.hwf/state/verify-bases/&lt;repo-id&gt;/manifest.yaml（由 verify-bootstrap.py 自动探测并实跑定标生成）
+schema_version: 1
+repo_id: "git.example.com/team/any-service"
+stack_fingerprint: "go+sqlc+wire@sha256:9a3f..."   # 构建文件变更时自动触发增量重探测
+detected_stacks: ["go"]
+
+always:                                            # 实跑绿灯且耗时 ≤ 90s，每次提交必跑
+  - id: native-vet-build
+    cmd: "go vet ./... &amp;&amp; go build ./..."
+    timeout_s: 90
+    source: "auto-probe"
+  - id: builtin-anti-slop
+    runner: "declarative-diff-rules"               # 内置跨语言 + Go 生态 + 本仓自动演进规则
+    packs: ["universal", "go", "evolved"]
+    ratchet_baseline: "baselines.json"             # 存量冻结，本次 diff 新增零容忍
+
+on_paths:                                          # 按改动路径精准触发的重检与专项测试
+  - id: wire-clean
+    paths: ["cmd/**", "internal/**/wire.go"]
+    cmd: "wire check ./cmd"
+    source: "auto-probe"
+  - id: evolved-order-idempotency                  # ← 后续某次 debug 修完 bug 后自动挂接的新验证项
+    paths: ["internal/order/**", "internal/billing/**"]
+    cmd: "go test -count=1 ./internal/order/... ./internal/billing/..."
+    source: "auto-evolved:issue#128"
+
+high_risk_domains:                                 # 命中时验收卡必写不变量 + 属性/序列测试
+  - "internal/auth/**"
+  - "internal/billing/**"
+  - "migrations/**"
+
+# ~/.hwf/state/verify-bases/&lt;repo-id&gt;/rules.yaml（自动演进的声明式确定性规则）
+rules:
+  - id: no_swallowed_tx_rollback_err
+    origin: "issue#128 / commit 8f21a9c"
+    globs: ["internal/**/*.go"]
+    added_only: true
+    pattern: "\\btx\\.Commit\\(\\)\\s*$"
+    message: "禁止忽略 tx.Commit() 返回错误，必须检查并回滚或上抛"
+    sandbox_verified:
+      positive_hit: true                           # 重放原坏 diff 必拦
+      negative_pass: true                          # 重放修复 diff 必放
+      backtest_commits: 30
+      backtest_false_positives: 0
+    stats: { hits: 3, false_positives: 0, last_hit_at: "2026-12-19" }</pre>
+    </details>
+  </section>
+
+  <section>
+    <h2>三、后续工作自动迭代：把每次踩坑自动长成新验证项</h2>
+    <p class="sec-sub">验证基座不是一次性的死配置——日常每一单交付都是它的“训练集”，靠「结构化采集 → 双节奏提炼 → 4 道沙盒防误伤 → 自动退场」持续复利。</p>
+
+    <h3>1. 四类日常工作信号，自动沉淀成什么？</h3>
+    <table>
+      <thead>
+        <tr>
+          <th style="width:22%">工作信号来源</th>
+          <th style="width:32%">怎么零打扰自动采集</th>
+          <th style="width:46%">自动迭代出什么新验证项</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>独立 <code>code-review</code> 打回</strong></td>
+          <td><code>scoped-code-review</code> 遇到漏网坏模式时顺手写 1 行 <code>验证沉淀：模式 ｜ 机械化方式 ｜ 路径</code>（禁止建议“加一条文字纸条”）</td>
+          <td>以“打回前的坏 diff”作正样本、“返修后的好 diff”作负样本，自动合成声明式反模式规则，或补挂已有专项检查命令</td>
+        </tr>
+        <tr>
+          <td><strong><code>test</code> 真机逃逸 Bug</strong></td>
+          <td>过了单测和评审、却在真实浏览器/客户端抓到的 Bug，由 <code>wrapup.py</code> 关联修复 commit 自动记入 <code>learnings.jsonl</code></td>
+          <td>自动把本次补写的回归/不变量测试挂入对应目录的 <code>on_paths</code>；多次逃逸的目录自动晋升为 <code>high_risk_domains</code></td>
+        </tr>
+        <tr>
+          <td><strong><code>debug</code> 修真实缺陷</strong></td>
+          <td><code>test-first-evidence</code> 先红后绿留证天然带有“复现失败测试 + 修复前后 diff”</td>
+          <td>自动把复现单测绑定进受影响路径的必跑项；若根因属于可静态捕捉的反模式，同步生成候选声明式规则</td>
+        </tr>
+        <tr>
+          <td><strong>上线 7 天回滚 / 热修</strong></td>
+          <td><code>retrospect.py</code> 扫描各仓 <code>main</code> 近 7 天 revert 与紧跟热修提交，自动标记为最高优验证缺口</td>
+          <td>强制汇总进周复盘优先补洞清单，并将同类缺陷在 ≥ 2 个项目出现时升格进 <code>team-up</code> 全局内置规则包，惠及所有新项目</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h3>2. 规则上线前的 4 道自动沙盒校验（宁缺毋滥，绝不误伤）</h3>
+    <div class="grid-4">
+      <div class="mini-card">
+        <div class="step-no">沙盒校验 1</div>
+        <b>正样本必拦</b>
+        <p>拿触发它诞生的那次“坏 diff / 缺陷提交”重放，新验证项必须精准命中，拦不住直接作废。</p>
+      </div>
+      <div class="mini-card">
+        <div class="step-no">沙盒校验 2</div>
+        <b>负样本必放</b>
+        <p>拿修复后的“好 diff / 修复提交”重放，新验证项必须放行，误伤正确改法直接作废。</p>
+      </div>
+      <div class="mini-card">
+        <div class="step-no">沙盒校验 3</div>
+        <b>历史 30 提交 0 误伤</b>
+        <p>只读回放该仓库最近 30 次正常 <code>main</code> 提交；若误伤正常代码则拒绝自动上线，退回周复盘由你裁决。</p>
+      </div>
+      <div class="mini-card">
+        <div class="step-no">沙盒校验 4</div>
+        <b>耗时与自动退场</b>
+        <p>声明式规则须 &lt; 2 秒；生效后连续误报/合法豁免 ≥ 2 次自动下线回退，满 30 天零命中非红线项自动清理并提示撕掉对应纸条。</p>
+      </div>
+    </div>
+
+    <h3>3. 双节奏运转：不等周五才长记性</h3>
+    <div class="grid-2" style="margin-top:8px;">
+      <div class="pillar">
+        <div class="pillar-head">
+          <span class="pillar-title">快节奏：单任务收尾即刻沉淀</span>
+          <span class="badge b-blue">wrapup.py 自动触发</span>
+        </div>
+        <ul>
+          <li>每单交付收尾时轻量运行 <code>verify-evolve.py --task &lt;id&gt;</code>（异常绝不阻断正常收尾）。</li>
+          <li>刚补齐的回归/不变量测试立即绑定到对应路径 <code>on_paths</code>；有明确正负样本的声明式规则过 4 道沙盒当场生效，下一单立即可拦。</li>
+        </ul>
+      </div>
+      <div class="pillar">
+        <div class="pillar-head">
+          <span class="pillar-title">深节奏：周二/五全盘跨仓进化</span>
+          <span class="badge b-purple">retrospect.py 深度聚合</span>
+        </div>
+        <ul>
+          <li>按项目聚合重复打回、逃逸 Bug 与 7 天热修，把热点故障目录升级为 <code>high_risk_domains</code>。</li>
+          <li><strong>跨项目复利</strong>：同一坏模式在 ≥ 2 个不同仓库复现，自动提议升格进 <code>team-up</code> 全局内置规则包。</li>
+          <li>同步输出各仓 <code>baselines.json</code> 存量旧债 Top 3 除草清单，并提醒删除已被硬门禁覆盖的 <code>AGENTS.md</code> 文字纸条。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>四、改造范围与防返祖度量看板</h2>
+    <p class="sec-sub">全部建立在 <code>team-up</code> 现有底座上，同时顺手清理旧代码里针对单一前端仓的硬编码；协议 <code>PROTOCOL.md</code> 严守 ≤ 20 KB 红线。</p>
+
+    <details open>
+      <summary>模块落地清单（新增 4 个通用核心脚本 + 6 处轻量接线）</summary>
+      <table>
+        <thead>
+          <tr>
+            <th style="width:28%">文件 / 模块</th>
+            <th style="width:72%">职责与改动要点</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>scripts/verify_base.py</code>（新增）</td>
+            <td>通用基座共享库：多语言/CI 指纹探测、跨语言+生态声明式反垃圾规则引擎、托管层与仓内配置并集加载、单向棘轮 <code>baselines.json</code> 引擎、4 道沙盒校验器与回滚账本。</td>
+          </tr>
+          <tr>
+            <td><code>scripts/verify-bootstrap.py</code>（新增）</td>
+            <td>自动建基座与实跑定标 CLI；支持 <code>--dry-run</code> 预览、增量重探测，以及 <code>--promote</code> 一键生成同步入业务仓的独立基座配置/MR。</td>
+          </tr>
+          <tr>
+            <td><code>scripts/repo-gate.py</code>（新增）</td>
+            <td>统一确定性硬门禁执行器：缺基座先自动建基座再执行；按冻结 diff 跑 <code>always</code> + <code>on_paths</code> + 声明式规则；按 <code>HEAD</code> SHA 落盘凭证；严格区分 <code>exit=2</code>（违规打回修）与 <code>exit=1</code>（环境故障不误杀）。</td>
+          </tr>
+          <tr>
+            <td><code>scripts/verify-evolve.py</code>（新增）</td>
+            <td>采集 <code>learnings.jsonl</code>、任务收尾快沉淀、周复盘深聚合、4 道沙盒校验上线、误报自动回退、30 天零命中清理与跨仓规则升格。</td>
+          </tr>
+          <tr>
+            <td>现有脚本接线（6 处）</td>
+            <td>① <code>dev-review-loop.py</code> 进评审前必跑 <code>repo-gate.py</code>，<strong>删除</strong>写死前端命令的 <code>_detect_ui_design_audit_hint</code>；② <code>task-record.py release-check</code> 核验终版 SHA 门禁凭证（覆盖全路径）；③ <code>wrapup.py</code> 收尾触发快沉淀；④ <code>init-project.py</code> 接入时同步建基座；⑤ <code>retrospect.py</code> 新增分仓信任度看板与深进化；⑥ <code>PROTOCOL.md</code> 精简更新（≤ 20 KB）并新增 <code>docs/verification-base.md</code>。</td>
+          </tr>
+          <tr>
+            <td>成员技能（3 个）</td>
+            <td><code>scoped-code-review</code> / <code>real-browser-acceptance</code> / <code>test-first-evidence</code>：增加 1 行结构化 <code>验证沉淀</code> 线索输出；高危域验收卡补 1–3 条不变量要求；核心交互页补轻量探索巡检。</td>
+          </tr>
+        </tbody>
+      </table>
+    </details>
+
+    <h3>全自动信任度看板（嵌入周复盘报告，按项目与全局双视角）</h3>
+    <table>
+      <thead>
+        <tr>
+          <th style="width:24%">度量指标</th>
+          <th style="width:36%">自动采集来源</th>
+          <th style="width:40%">健康达标信号</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>项目基座覆盖率</strong></td>
+          <td>活跃交付仓库 vs <code>verify-bases/</code> 有效基座数</td>
+          <td>100% 自动覆盖，无长期 <code>degraded</code> 失修项。</td>
+        </tr>
+        <tr>
+          <td><strong>门禁首轮通过率</strong></td>
+          <td><code>repo-gate</code> 首次执行即 <code>exit=0</code> 比例</td>
+          <td>稳定 ≥ 85%：说明开发在交卷前已习惯自查清错。</td>
+        </tr>
+        <tr>
+          <td><strong>评审一审通过率</strong></td>
+          <td><code>review-budget.json</code> 第 1 轮直接 <code>pass</code> 比例</td>
+          <td>稳定 ≥ 75%：默认产出质量持续走高、返工减少。</td>
+        </tr>
+        <tr>
+          <td><strong>自进化有效率 vs 误报率</strong></td>
+          <td>演进项真实拦截次数 / 误报退场比例 / <code>baselines</code> 存量</td>
+          <td>误报率 &lt; 5%、同类模式 30 天重复打回趋近 0%、存量旧债与文字纸条同步减少。</td>
+        </tr>
+        <tr>
+          <td><strong>上线 7 天回滚 / 热修率</strong></td>
+          <td>各仓 <code>main</code> 合并后 7 天内 revert 或紧跟修回归占比</td>
+          <td>向 &lt; 0.5% 靠拢：证明质量提升是真实的，不是放水。</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>五、三阶段落地路线（全通用设计，多技术栈真仓实测）</h2>
+    <p class="sec-sub">每阶段独立可交付、自带单测与多栈真仓验证，直接拿本机不同类型的仓库（Python、前端 TS/Vue、Go 等）实跑验收“零手工配置自动建基座”。</p>
+    <div class="roadmap">
+      <div class="phase">
+        <div class="phase-tag">阶段 1 · 自动建基座 + 硬门禁闭环</div>
+        <h3>让任何项目一进来就不再裸奔</h3>
+        <ul>
+          <li>开发 <code>verify_base.py</code>、<code>verify-bootstrap.py</code>、<code>repo-gate.py</code> 及跨语言+主流生态内置规则包与单向棘轮。</li>
+          <li>接入 <code>dev-review-loop.py</code>（删掉前端硬编码）、<code>task-record.py release-check</code>、<code>init-project.py</code> 与 <code>PROTOCOL.md</code>。</li>
+          <li>用 Python（<code>team-up</code> 自身）、TS/Vue、Go 等多种技术栈真实仓库及新建空白仓端到端实跑定标，验证零配置开箱即用。</li>
+        </ul>
+      </div>
+      <div class="phase">
+        <div class="phase-tag">阶段 2 · 工作反哺自动迭代飞轮</div>
+        <h3>让每次踩坑自动沉淀成新验证项</h3>
+        <ul>
+          <li>开发 <code>verify-evolve.py</code>：项目学习账本、4 道沙盒防误伤校验器、自动生效/退场与一键回滚。</li>
+          <li>更新 3 个成员 <code>SKILL.md</code> 加入 1 行结构化 <code>验证沉淀</code> 线索。</li>
+          <li>接入 <code>wrapup.py</code> 任务收尾快沉淀与 <code>retrospect.py</code> 分仓信任度看板、跨仓规则升格和存量除草单。</li>
+        </ul>
+      </div>
+      <div class="phase">
+        <div class="phase-tag">阶段 3 · 高危域强验证 + 一键升格入仓</div>
+        <h3>重仓不变量与团队 CI 共享</h3>
+        <ul>
+          <li>自动识别与进化出的 <code>high_risk_domains</code> 落地「验收卡必写 1–3 条不变量 + 属性/序列测试」。</li>
+          <li><code>real-browser-acceptance</code> 对核心交互页补 2 分钟自动探索不变量巡检（零报错、零白屏、零非法残留）。</li>
+          <li>打通 <code>verify-bootstrap.py --promote</code>，把跑稳的项目验证基座一键生成独立 MR 同步进业务仓与 CI。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>六、请你拍板的 4 个关键架构取舍</h2>
+    <p class="sec-sub">已默认选中推荐方案；直接点选调整并按需补充备注，点底部一键复制发给我，拍板后立刻在 <code>~/code/team-up</code> 开工。</p>
+
+    <div class="decision" data-id="d1">
+      <div class="decision-title">1. 自动创建的项目验证基座，默认存放在哪里？</div>
+      <div class="decision-why">决定了新项目第一单能不能 1 分钟内直接生效，以及会不会把验证配置文件混进业务需求 MR。</div>
+      <div class="opts">
+        <button type="button" class="opt-btn" data-val="A">
+          <div class="opt-head">A. 双层架构：先落本机托管层，跑稳后按需一键提独立 MR 入仓 <span class="badge b-green">推荐</span></div>
+          <div class="opt-desc">落 <code>~/.hwf/state/verify-bases/&lt;repo-id&gt;/</code>，零污染业务分支、立即可用、多子单共享、方便自动迭代与回滚，且自动合并仓内已有脚本/配置。</div>
+        </button>
+        <button type="button" class="opt-btn" data-val="B">
+          <div class="opt-head">B. 首次接入直接往业务仓提独立基座 MR，迭代也以独立 MR 入仓</div>
+          <div class="opt-desc">所有规则第一时间入 Git 与团队 CI 同步；但新项目第一单需先合基座 MR，后续自动迭代会产生较多维护 MR。</div>
+        </button>
+      </div>
+      <input class="note-input" type="text" placeholder="可选补充备注（例如特定仓库的存放偏好）" />
+    </div>
+
+    <div class="decision" data-id="d2">
+      <div class="decision-title">2. 后续工作自动总结出的新验证项，怎么启用？</div>
+      <div class="decision-why">平衡“越快拦住下一次同类错误”与“绝对不能误伤正常开发”。</div>
+      <div class="opts">
+        <button type="button" class="opt-btn" data-val="A">
+          <div class="opt-head">A. 过 4 道沙盒防误伤校验即自动生效，未通过的退回周复盘拍板 <span class="badge b-green">推荐</span></div>
+          <div class="opt-desc">正样本必拦 + 负样本必放 + 近 30 次 <code>main</code> 提交零误伤 + 耗时达标即自动上线，连续误报自动退场且可一键回滚，真正实现自动迭代。</div>
+        </button>
+        <button type="button" class="opt-btn" data-val="B">
+          <div class="opt-head">B. 全部先汇入复盘清单，由我勾选确认后再启用</div>
+          <div class="opt-desc">100% 人工可控；但两次复盘之间同项目可能仍会重复踩坑，自动迭代节奏变慢。</div>
+        </button>
+      </div>
+      <input class="note-input" type="text" placeholder="可选补充备注（例如自动生效的回放提交数要求）" />
+    </div>
+
+    <div class="decision" data-id="d3">
+      <div class="decision-title">3. 自动建基座时，遇到老仓库“基线本来就有报错”的检查怎么处理？</div>
+      <div class="decision-why">很多老项目自带历史 lint 或类型报错，这里决定自动建基座会不会一上来卡死业务排期。</div>
+      <div class="opts">
+        <button type="button" class="opt-btn" data-val="A">
+          <div class="opt-head">A. 单向棘轮（Ratchet）：冻结存量旧债，本次新增零容忍秒拦 <span class="badge b-green">推荐</span></div>
+          <div class="opt-desc">自动拍下 <code>baselines.json</code> 快照，历史旧债不阻塞当前需求并进除草清单，任何新写出的同类问题立刻拦下。</div>
+        </button>
+        <button type="button" class="opt-btn" data-val="B">
+          <div class="opt-head">B. 严格暂停：基准跑不过的项先停用，建清债单清完再开启</div>
+          <div class="opt-desc">开启后规则最清爽；但老仓库在清完历史旧债前，这段窗口期会缺少该项硬拦截。</div>
+        </button>
+      </div>
+      <input class="note-input" type="text" placeholder="可选补充备注" />
+    </div>
+
+    <div class="decision" data-id="d4">
+      <div class="decision-title">4. 极简 / <code>debug</code> 免评审通道跑哪些门禁？</div>
+      <div class="decision-why">极简和 debug 跳过了独立代码评审，决定免评审通道是否彻底封堵垃圾代码后门。</div>
+      <div class="opts">
+        <button type="button" class="opt-btn" data-val="A">
+          <div class="opt-head">A. 与常规路径一致：全跑 <code>always</code> + 命中路径的 <code>on_paths</code> + 通用规则 <span class="badge b-green">推荐</span></div>
+          <div class="opt-desc">通常仅耗时 15–60 秒，改到高危域同样会触发专项不变量与回归测试，彻底杜绝免审通道裸奔。</div>
+        </button>
+        <button type="button" class="opt-btn" data-val="B">
+          <div class="opt-head">B. 仅跑 <code>always</code> 快检 + 通用反垃圾规则</div>
+          <div class="opt-desc">最快（约 10–20 秒），但紧急修 bug 若触及核心目录可能跳过重型专项测试。</div>
+        </button>
+      </div>
+      <input class="note-input" type="text" placeholder="可选补充备注（例如是否一次做完阶段 1+2）" />
+    </div>
+
+    <div class="preview-box" id="previewBox">
+      <textarea id="previewText" readonly></textarea>
+    </div>
+  </section>
+</div>
+
+<div class="floating-bar">
+  <div class="floating-inner">
+    <div class="bar-summary">
+      当前拍板：<strong id="summaryLine">1A · 2A · 3A · 4A（全选推荐）</strong>
+      <span class="toast" id="toast"></span>
+    </div>
+    <div class="btn-group">
+      <button type="button" class="btn" id="btnToggle">预览 / 手动复制</button>
+      <button type="button" class="btn" id="btnReset">恢复推荐</button>
+      <button type="button" class="btn btn-primary" id="btnCopy">一键复制拍板指令</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  const DEFAULTS = { d1: "A", d2: "A", d3: "A", d4: "A" };
+  const META = {
+    d1: {
+      title: "1. 验证基座存放方式",
+      A: "双层架构：先落本机托管层零污染立即可用，跑稳后按需一键提独立 MR 入仓",
+      B: "首次接入直接往业务仓提独立基座 MR，后续迭代也以独立 MR 入仓"
+    },
+    d2: {
+      title: "2. 自动迭代新验证项生效方式",
+      A: "过 4 道沙盒防误伤校验即自动生效，未通过的退回周复盘拍板",
+      B: "全部先汇入复盘清单，由我勾选确认后再启用"
+    },
+    d3: {
+      title: "3. 老仓库存量报错处理",
+      A: "单向棘轮：冻结存量旧债，本次新增零容忍秒拦，旧债进除草单",
+      B: "严格暂停：基准跑不过的项先停用，建清债单清完再开启"
+    },
+    d4: {
+      title: "4. 极简/debug 通道门禁范围",
+      A: "与常规路径一致：全跑 always + 命中路径的 on_paths + 通用规则",
+      B: "仅跑 always 快检 + 通用反垃圾规则"
+    }
+  };
+  const STORAGE_KEY = "teamup-universal-verify-base-plan-v2-2026-12-19";
+  let state = { picks: { ...DEFAULTS }, notes: {} };
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
+    if (saved && saved.picks) state = { picks: { ...DEFAULTS, ...saved.picks }, notes: saved.notes || {} };
+  } catch (_) {}
+
+  function save() {
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch (_) {}
+  }
+
+  function buildText() {
+    const lines = ["按《team-up 通用验证基座与自动迭代方案》执行，拍板如下："];
+    for (const id of ["d1", "d2", "d3", "d4"]) {
+      const v = state.picks[id] || DEFAULTS[id];
+      const note = (state.notes[id] || "").trim();
+      lines.push(`- ${META[id].title}：选 ${v}（${META[id][v]}）${note ? "；备注：" + note : ""}`);
+    }
+    return lines.join("\n");
+  }
+
+  function render() {
+    document.querySelectorAll(".decision").forEach(box => {
+      const id = box.dataset.id;
+      const cur = state.picks[id] || DEFAULTS[id];
+      box.querySelectorAll(".opt-btn").forEach(btn => {
+        btn.classList.toggle("selected", btn.dataset.val === cur);
+      });
+      const input = box.querySelector(".note-input");
+      if (input.value !== (state.notes[id] || "")) input.value = state.notes[id] || "";
+    });
+    const tags = ["d1", "d2", "d3", "d4"].map((id, i) => `${i + 1}${state.picks[id] || DEFAULTS[id]}`);
+    const isAllDefault = ["d1", "d2", "d3", "d4"].every(id => (state.picks[id] || DEFAULTS[id]) === DEFAULTS[id]);
+    document.getElementById("summaryLine").textContent = tags.join(" · ") + (isAllDefault ? "（全选推荐）" : "");
+    document.getElementById("previewText").value = buildText();
+  }
+
+  document.querySelectorAll(".decision").forEach(box => {
+    const id = box.dataset.id;
+    box.querySelectorAll(".opt-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        state.picks[id] = btn.dataset.val;
+        save();
+        render();
+      });
+    });
+    box.querySelector(".note-input").addEventListener("input", e => {
+      state.notes[id] = e.target.value;
+      save();
+      render();
+    });
+  });
+
+  document.getElementById("btnReset").addEventListener("click", () => {
+    state = { picks: { ...DEFAULTS }, notes: {} };
+    save();
+    render();
+    showToast("已恢复全部推荐项");
+  });
+
+  document.getElementById("btnToggle").addEventListener("click", () => {
+    const box = document.getElementById("previewBox");
+    box.classList.toggle("open");
+    if (box.classList.contains("open")) {
+      const ta = document.getElementById("previewText");
+      ta.focus();
+      ta.select();
+    }
+  });
+
+  function showToast(msg) {
+    const el = document.getElementById("toast");
+    el.textContent = msg;
+    setTimeout(() => { if (el.textContent === msg) el.textContent = ""; }, 2200);
+  }
+
+  document.getElementById("btnCopy").addEventListener("click", async () => {
+    const text = buildText();
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast("已复制到剪贴板");
+    } catch (_) {
+      const box = document.getElementById("previewBox");
+      box.classList.add("open");
+      const ta = document.getElementById("previewText");
+      ta.value = text;
+      ta.focus();
+      ta.select();
+      try {
+        document.execCommand("copy");
+        showToast("已复制（兼容模式）");
+      } catch (__) {
+        showToast("请在上方框内按 Cmd+C 手动复制");
+      }
+    }
+  });
+
+  render();
+  window.__PLAN_SELF_CHECK__ = { ok: true, version: 2, picks: Object.keys(DEFAULTS).length };
+})();
+</script>
+</body>
+</html>

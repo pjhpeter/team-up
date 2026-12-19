@@ -15,6 +15,7 @@
 | [Herdr 团队模式详解](docs/team-mode.md) | 完整架构与运行指南：角色与模型、四道交卷硬门槛、大任务拆单、10 标签体系、自动清脑与收尾清理 |
 | [飞书接入与秘书指南](docs/feishu-setup.md) | 飞书自然语言提需求、工具化智能秘书（半小时巡检 / 空转快检 / 暂停巡检 / 临时静音）、接入步骤与排障 |
 | [GitLab 主动接活指南](docs/proactive.md) | 无人触发时跨全量非归档项目的只读排查（`auto` 档）、交互报告、标注与规则回归验证 |
+| [通用验证基座与自动迭代](docs/verification-base.md) | 面向任意项目的自动建验证基座、单向棘轮、确定性硬门禁（`repo-gate.py`）、四道沙盒自进化与 `--promote` 入仓指南 |
 | [多桌面客户端演进思路](docs/desktop-ideas.md) | 不依赖 Herdr，在 Claude Code 桌面版 / Codex App 中复用同套交付规矩的架构思路（未实现） |
 
 ## 快速安装与启动
@@ -63,11 +64,11 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 | `omp-extensions/` 与 `scripts/agy-scheduler-guard.py` | 调度者双工具硬守卫：`agy-scheduler-guard.py` 挂载至 `~/.gemini/config/hooks.json`（仅对 `delivery-scheduler-*` 生效），拦截手改 `INDEX.md`、直改业务代码/解冲突、裸发评论、裸等待、超 2500 字派活、终端弹框、内置子代理代干活与静默躺平；`omp-extensions/` 兼容 `omp` 调度者 |
 | `gitlab-inbox.config.json` / `jev-gates.json` / `proactive-rules.md` | 收件箱共用配置、Jev 五道决策关卡与红线基线清单（运行时自动叠加不入库的 `state/jev-gates.override.json` 并按 mtime 热加载）、GitLab 主动接活规则 |
 | `templates/project/` | `init-project.py` 写入目标业务仓库的配置与说明模板 |
-| `tests/` | 全量单元测试与全历史 Bug 属性测试（`tests/property/`，共 1087 项，CI 每次推送自动运行） |
+| `tests/` | 全量单元测试与全历史 Bug 属性测试（`tests/property/`，共 1095 项，CI 每次推送自动运行） |
 | `benchmarks/` | 16 项全隔离可复现性能基准套件（`benchmarks/bench_suite.py` 与基线 `baseline.json`，含输出 SHA-256 摘要校验） |
 | `verification/` | 36 条核心隐式不变量形式化验证套件与一键回归入口（`verification/run_all.py`） |
 
-**本机私有文件（不入库）**：`state/`（运行状态、滚动日志、自动演进覆盖 `jev-gates.override.json`、自动更新状态 `auto-update.json` 与部署历史 `deploy-history.jsonl`）、`roles.local.yaml`（本机角色覆盖）、`herdr/config.local.yaml`、`gitlab-inbox.local.json`（项目路径、白名单与本机 `auto_update` 通道覆盖）、`feishu-bridge.local.json`（飞书应用与用户映射）。
+**本机私有文件（不入库）**：`state/`（运行状态、滚动日志、项目验证基座 `verify-bases/`、自动演进覆盖 `jev-gates.override.json`、自动更新状态 `auto-update.json` 与部署历史 `deploy-history.jsonl`）、`roles.local.yaml`（本机角色覆盖）、`herdr/config.local.yaml`、`gitlab-inbox.local.json`（项目路径、白名单与本机 `auto_update` 通道覆盖）、`feishu-bridge.local.json`（飞书应用与用户映射）。
 
 ### 核心脚本速查（`scripts/`）
 
@@ -76,7 +77,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 | 公共底座（`hwf_core/`） | `hwf_core/io.py`、`hwf_core/proc.py`、`hwf_core/state_docs.py`、`hwf_core/html_page.py`、`hwf_core/cli.py` |
 | 调度与成员编排 | `herdr_runtime.py`、`start-scheduler.py`、`find-scheduler.py`、`name-tab.py`、`reset-session.py`、`role_config.py`、`member-start.py`、`member-wait.py`、`member-settle.py`、`member-release.py`、`dev-review-loop.py`、`active_locks.py` |
 | 常驻服务与智能体 | `gitlab-inbox.py`、`gitlab_projects.py`、`feishu-bridge.py`、`secretary.py`、`secretary_agent.py`、`task_intent.py`、`proactive.py`、`retrospect.py`、`poll_backoff.py` |
-| 门禁、记录与收尾 | `task-record.py`、`semantic-lint.py`、`jev_client.py`、`jev_gates.py`、`wait-pipeline.py`、`wrapup.py`、`clean-tmp.py`、`stop-test-services.py`、`init-project.py`、`update-runtime.py` |
+| 门禁、记录与收尾 | `task-record.py`、`verify_base.py`、`verify-bootstrap.py`、`repo-gate.py`、`verify-evolve.py`、`semantic-lint.py`、`jev_client.py`、`jev_gates.py`、`wait-pipeline.py`、`wrapup.py`、`clean-tmp.py`、`stop-test-services.py`、`init-project.py`、`update-runtime.py` |
 | 测试与证据上传 | `test-account.py`、`test-browser.py`、`test-evidence.py`、`test-record.py`、`upload-media.py`、`upload-html.py`、`upload-snippet.py` |
 
 ## 常用能力一览

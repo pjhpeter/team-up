@@ -1,0 +1,449 @@
+"""通用验证基座、自动定标、单向棘轮、确定性硬门禁与四道沙盒自动迭代测试。"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+import yaml
+
+SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from hwf_core.io import load_script
+
+VB = load_script("verify_base.py", module_name="test_verify_base_mod")
+BOOT = load_script("verify-bootstrap.py", module_name="test_verify_bootstrap_mod")
+GATE = load_script("repo-gate.py", module_name="test_repo_gate_mod")
+EVOLVE = load_script("verify-evolve.py", module_name="test_verify_evolve_mod")
+TR = load_script("task-record.py", module_name="test_task_record_vb")
+
+
+def _git(repo: Path, *args: str) -> str:
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True)
+    return r.stdout.strip()
+
+
+def _init_git_repo(root: Path, *, remote: str = "git@git.example.com:team/demo.git") -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    _git(root, "init", "-b", "main")
+    _git(root, "config", "user.email", "ci@example.com")
+    _git(root, "config", "user.name", "CI")
+    if remote:
+        _git(root, "remote", "add", "origin", remote)
+    return root
+
+
+def _commit_file(repo: Path, rel: str, content: str, msg: str) -> str:
+    p = repo / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content, encoding="utf-8")
+    _git(repo, "add", rel)
+    _git(repo, "commit", "-m", msg)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+class TestVerifyBaseBootstrapAndGate(unittest.TestCase):
+    def setUp(self) -> None:
+        self.td = tempfile.TemporaryDirectory(prefix="hwf-vb-")
+        self.root = Path(self.td.name)
+        self.state = self.root / "state"
+        self.state.mkdir()
+
+    def tearDown(self) -> None:
+        self.td.cleanup()
+
+    def test_multi_stack_probe_and_worktree_shared_identity(self) -> None:
+        """探测覆盖 Node/TS/Vue、Go、Python 与空白仓，且主仓与 worktree 共享同一验证基座 slug。"""
+        # 1. Node/Vue repo with existing guard + design audit scripts
+        node_repo = _init_git_repo(self.root / "web", remote="git@git.example.com:fe/app.git")
+        (node_repo / "pnpm-lock.yaml").write_text("lockfileVersion: 9\n", encoding="utf-8")
+        (node_repo / "package.json").write_text(json.dumps({
+            "devDependencies": {"typescript": "5.0.0", "vue": "3.5.0"},
+            "scripts": {
+                "lint:oxlint": "oxlint",
+                "check:guard": "node scripts/guard/check-guard.mjs",
+                "type-check": "vue-tsc --noEmit",
+                "audit:design-ai": "node scripts/audit.mjs",
+                "test:invariants": "vitest run invariants",
+            },
+        }), encoding="utf-8")
+        _commit_file(node_repo, "src/auth/login.ts", "export const ok = 1;\n", "init")
+        probe = VB.probe_repository(node_repo)
+        self.assertIn("node", probe["detected_stacks"])
+        self.assertIn("typescript", probe["detected_stacks"])
+        self.assertIn("vue", probe["detected_stacks"])
+        self.assertIn("js_ts", probe["packs"])
+        self.assertIn("src/auth/**", probe["high_risk_domains"])
+        always_ids = {g["id"] for g in probe["always_candidates"]}
+        path_ids = {g["id"] for g in probe["on_paths_candidates"]}
+        self.assertTrue({"node-oxlint", "node-repo-guard", "node-type-check"} <= always_ids)
+        self.assertTrue({"node-design-audit", "node-invariants"} <= path_ids)
+
+        # Worktree maps to exact same repo_id & slug as main repo
+        wt = self.root / "web-wt"
+        _git(node_repo, "worktree", "add", "-b", "feat-wt", str(wt))
+        self.assertEqual(VB.repo_identity(node_repo)["slug"], VB.repo_identity(wt)["slug"])
+
+        # 2. Go repo with wire.go and CI commands
+        go_repo = _init_git_repo(self.root / "svc", remote="git@git.example.com:be/user.git")
+        _commit_file(go_repo, "go.mod", "module example.com/svc\ngo 1.22\n", "init")
+        _commit_file(go_repo, "internal/billing/wire.go", "package billing\n", "add wire")
+        go_probe = VB.probe_repository(go_repo)
+        self.assertEqual(go_probe["detected_stacks"], ["go"])
+        self.assertIn("go", go_probe["packs"])
+        self.assertIn("internal/billing/**", go_probe["high_risk_domains"])
+        self.assertIn("go-vet", {g["id"] for g in go_probe["always_candidates"]})
+        self.assertIn("go-test-changed", {g["id"] for g in go_probe["on_paths_candidates"]})
+
+        # 3. Blank / generic repo still gets universal anti-slop pack
+        blank_repo = _init_git_repo(self.root / "blank", remote="")
+        _commit_file(blank_repo, "README.md", "# empty\n", "init")
+        b_probe = VB.probe_repository(blank_repo)
+        self.assertEqual(b_probe["detected_stacks"], ["generic"])
+        self.assertEqual(b_probe["packs"], ["universal"])
+
+    def test_bootstrap_calibration_ratchet_and_auto_tighten(self) -> None:
+        """实跑定标：历史报错自动进入单向棘轮（存量放行、新增秒拦、消债自动收紧），缺工具标 degraded。"""
+        repo = _init_git_repo(self.root / "py-ratchet", remote="git@git.example.com:team/py-ratchet.git")
+        _commit_file(repo, "app.py", "def ok(x):\n    return x + 1\n", "init")
+        _commit_file(repo, "scripts/guard/check-style.py", "import sys\nsys.exit(0)\n", "add guard")
+
+        # Fake runner during bootstrap: guard fails with 2 legacy issues; missing tool fails with env error
+        def fake_boot_run(cmd: str, cwd: Path, timeout_s: float):
+            if "check-style.py" in cmd:
+                return 1, "legacy.py:10: error: legacy_rule_a\nlegacy.py:22: error: legacy_rule_b\n", 0.3, False
+            return 0, "ok", 0.1, False
+
+        res = BOOT.bootstrap_repository(repo, state_root=self.state, run_fn=fake_boot_run)
+        self.assertEqual(res["status"], "bootstrap")
+        self.assertEqual(res["ratchet_count"], 1)
+
+        # Idempotent rerun when stack fingerprint unchanged
+        res2 = BOOT.bootstrap_repository(repo, state_root=self.state, run_fn=fake_boot_run)
+        self.assertEqual(res2["status"], "up_to_date")
+        self.assertFalse(res2["changed"])
+
+        # Feature branch adds clean code -> ratchet sees same 2 legacy issues (line shifted!) -> PASS
+        _git(repo, "checkout", "-b", "feat-1")
+        _commit_file(repo, "app.py", "def ok(x):\n    return x + 2\n", "feat: safe change")
+
+        def run_same_debt(cmd: str, cwd: Path, timeout_s: float):
+            if "check-style.py" in cmd:
+                return 1, "legacy.py:15: error: legacy_rule_a\nlegacy.py:30: error: legacy_rule_b\n", 12.0, False
+            return 0, "ok", 5.0, False
+
+        g_ok = GATE.run_repo_gate(repo, "main", task="team-py-1", state_root=self.state, run_fn=run_same_debt)
+        self.assertEqual(g_ok["exit_code"], VB.EXIT_OK, g_ok)
+        self.assertIn("已冻结", g_ok["commands"][0]["ratchet_note"])
+
+        # Feature branch introduces 1 NEW issue -> ratchet blocks with exit=2!
+        def run_new_debt(cmd: str, cwd: Path, timeout_s: float):
+            if "check-style.py" in cmd:
+                return 1, (
+                    "legacy.py:15: error: legacy_rule_a\n"
+                    "legacy.py:30: error: legacy_rule_b\n"
+                    "app.py:2: error: brand_new_violation\n"
+                ), 12.0, False
+            return 0, "ok", 5.0, False
+
+        g_fail = GATE.run_repo_gate(repo, "main", task="team-py-1", state_root=self.state, run_fn=run_new_debt)
+        self.assertEqual(g_fail["exit_code"], VB.EXIT_VIOLATION)
+        self.assertTrue(any("brand_new_violation" in x for x in g_fail["commands"][0]["new_issues"]))
+
+        # Fixing 1 legacy issue auto-tightens baseline from 2 -> 1
+        def run_less_debt(cmd: str, cwd: Path, timeout_s: float):
+            if "check-style.py" in cmd:
+                return 1, "legacy.py:15: error: legacy_rule_a\n", 10.0, False
+            return 0, "ok", 5.0, False
+
+        g_tight = GATE.run_repo_gate(repo, "main", task="team-py-1", state_root=self.state, run_fn=run_less_debt)
+        self.assertEqual(g_tight["exit_code"], VB.EXIT_OK)
+        self.assertIn("已自动收紧", g_tight["commands"][0]["ratchet_note"])
+        bjson = json.loads((VB.base_dir_for(repo, state_root=self.state) / "baselines.json").read_text())
+        self.assertEqual(bjson["commands"]["guard-check-style"]["issue_count"], 1)
+
+        # Environment error returns exit=1 (never exit=2)
+        def run_env_err(cmd: str, cwd: Path, timeout_s: float):
+            return 127, "bash: missing_bin: command not found", 1.0, False
+
+        g_env = GATE.run_repo_gate(repo, "main", task="team-py-1", state_root=self.state, run_fn=run_env_err)
+        self.assertEqual(g_env["exit_code"], VB.EXIT_ENV_ERROR)
+
+    def test_repo_gate_auto_bootstraps_and_catches_builtin_anti_slop(self) -> None:
+        """首次无基座直接跑 repo-gate.py 会自动建基座，精准拦截假单测、裸 except 与明文密钥。"""
+        repo = _init_git_repo(self.root / "py-slop", remote="git@git.example.com:team/py-slop.git")
+        _commit_file(repo, "service.py", "def run():\n    return 1\n", "init")
+        _commit_file(repo, "tests/test_service.py", "def test_ok():\n    assert 1 + 1 == 2\n", "init test")
+
+        _git(repo, "checkout", "-b", "feat-slop")
+        _commit_file(
+            repo,
+            "service.py",
+            "def run():\n    try:\n        return 1\n    except:\n        return 0\n",
+            "bad: bare except",
+        )
+        _commit_file(
+            repo,
+            "tests/test_service.py",
+            "def test_fake():\n    assert True\n",
+            "bad: tautology test",
+        )
+
+        rep = GATE.run_repo_gate(repo, "main", task="team-slop-1", state_root=self.state)
+        self.assertTrue(rep["bootstrapped"])
+        self.assertEqual(rep["exit_code"], VB.EXIT_VIOLATION)
+        hit_ids = {v["rule_id"] for v in rep["declarative"]["violations"]}
+        self.assertIn("py_no_bare_except", hit_ids)
+        self.assertIn("no_tautology_test_assert", hit_ids)
+
+        # Fix both violations -> gate passes & writes SHA receipt
+        _commit_file(
+            repo,
+            "service.py",
+            "def run():\n    try:\n        return 1\n    except ValueError:\n        return 0\n",
+            "fix: specific except",
+        )
+        good_sha = _commit_file(
+            repo,
+            "tests/test_service.py",
+            "import service\ndef test_real():\n    assert service.run() == 1\n",
+            "fix: real assertion",
+        )
+        rep_ok = GATE.run_repo_gate(repo, "main", task="team-slop-1", state_root=self.state)
+        self.assertEqual(rep_ok["exit_code"], VB.EXIT_OK, rep_ok)
+        ok, missing = VB.has_valid_gate_receipt(repo, [good_sha], state_root=self.state)
+        self.assertTrue(ok, missing)
+
+    def test_four_gate_sandbox_auto_evolve_retire_rollback_and_promote(self) -> None:
+        """验证四道沙盒校验：全过自动生效并拦下次提交；历史误报退回待拍板；支持误报退场、30天零命中退场、回滚与升格入仓。"""
+        repo = _init_git_repo(self.root / "evo", remote="git@git.example.com:team/evo.git")
+        # Build clean main history
+        for i in range(5):
+            _commit_file(repo, f"src/auth/mod_{i}.py", f"def fn_{i}(x):\n    return x + {i}\n", f"feat: mod {i}")
+        _commit_file(repo, "tests/test_auth.py", "import unittest\nclass T(unittest.TestCase):\n    def test_a(self): self.assertEqual(2 + 2, 4)\n", "add test")
+        BOOT.bootstrap_repository(repo, state_root=self.state, skip_calibration=True)
+
+        # Create a bad commit and fix commit on a feature branch
+        _git(repo, "checkout", "-b", "feat-101")
+        bad_sha = _commit_file(
+            repo,
+            "src/auth/token.py",
+            "def verify(tok):\n    return UNSAFE_BYPASS_TOKEN(tok)\n",
+            "bad: unsafe bypass",
+        )
+        good_sha = _commit_file(
+            repo,
+            "src/auth/token.py",
+            "def verify(tok):\n    return bool(tok)\n",
+            "fix: remove unsafe bypass",
+        )
+
+        # 1. Clean rule passes all 4 sandbox gates -> auto-enforced immediately!
+        EVOLVE.capture_learnings(
+            repo,
+            task="team-evo-101",
+            source="review",
+            bad_sha=bad_sha,
+            good_sha=good_sha,
+            rule_id="no_unsafe_bypass_token",
+            pattern=r"\bUNSAFE_BYPASS_TOKEN\s*\(",
+            globs=["src/auth/**/*.py"],
+            message="禁止在鉴权模块调用 UNSAFE_BYPASS_TOKEN",
+            fix_hint="改为标准签名校验",
+            state_root=self.state,
+        )
+        ev1 = EVOLVE.evolve_repository(repo, state_root=self.state)
+        self.assertEqual([r["id"] for r in ev1["activated_rules"]], ["no_unsafe_bypass_token"])
+
+        # Immediately blocks any future commit repeating UNSAFE_BYPASS_TOKEN!
+        _git(repo, "checkout", "main")
+        _git(repo, "checkout", "-b", "feat-102")
+        _commit_file(
+            repo,
+            "src/auth/new_check.py",
+            "def check(t):\n    return UNSAFE_BYPASS_TOKEN(t)\n",
+            "repeat bad pattern",
+        )
+        g_blocked = GATE.run_repo_gate(repo, "main", task="team-evo-102", state_root=self.state)
+        self.assertEqual(g_blocked["exit_code"], VB.EXIT_VIOLATION)
+        self.assertIn("no_unsafe_bypass_token", {v["rule_id"] for v in g_blocked["declarative"]["violations"]})
+
+        # 2. Broad rule that false-positives on historical main commits -> rejected & queued to pending_candidates!
+        EVOLVE.capture_learnings(
+            repo,
+            task="team-evo-103",
+            source="review",
+            bad_diff="diff --git a/src/auth/a.py b/src/auth/a.py\n@@ -0,0 +1,1 @@\n+return x + 1\n",
+            good_diff="diff --git a/src/auth/a.py b/src/auth/a.py\n@@ -0,0 +1,1 @@\n+return x\n",
+            rule_id="too_broad_return_plus",
+            pattern=r"\breturn\s+x\s*\+",
+            globs=["src/auth/**/*.py"],
+            message="过宽规则测试",
+            state_root=self.state,
+        )
+        ev2 = EVOLVE.evolve_repository(repo, state_root=self.state)
+        self.assertEqual(ev2["activated_rules"], [])
+        self.assertTrue(any(p.get("rule_id") == "too_broad_return_plus" for p in ev2["pending_for_review"]))
+
+        # 3. Promote stable rule (hits >= 1, false_positives == 0) into .team-up/verify.yaml
+        prom = BOOT.promote_base_to_repo(repo, state_root=self.state, apply=True)
+        self.assertEqual(prom["status"], "promoted")
+        self.assertEqual(prom["rules_count"], 1)
+        self.assertTrue((repo / ".team-up/verify.yaml").is_file())
+        (repo / ".team-up/verify.yaml").unlink()
+
+        # 4. Recording >= 2 false positives auto-retires the evolved rule
+        o1 = GATE.record_rule_override(repo, "no_unsafe_bypass_token", "fp1", state_root=self.state)
+        self.assertFalse(o1["auto_retired"])
+        o2 = GATE.record_rule_override(repo, "no_unsafe_bypass_token", "fp2", state_root=self.state)
+        self.assertTrue(o2["auto_retired"])
+
+        # After auto-retirement, the rule no longer blocks
+        g_after = GATE.run_repo_gate(repo, "main", task="team-evo-102", state_root=self.state)
+        self.assertNotIn("no_unsafe_bypass_token", {v["rule_id"] for v in g_after["declarative"]["violations"]})
+
+        # 5. Rollback restores the evolved rule cleanly
+        rb = VB.rollback_base(repo, steps=1, state_root=self.state)
+        self.assertTrue(rb["ok"])
+        g_restored = GATE.run_repo_gate(repo, "main", task="team-evo-102", state_root=self.state)
+        self.assertIn("no_unsafe_bypass_token", {v["rule_id"] for v in g_restored["declarative"]["violations"]})
+
+    def test_hot_dir_promotion_test_binding_and_cross_repo_summary(self) -> None:
+        """测试：回归测试自动绑 on_paths、2 单同目录打回自动晋升高危域、跨 2 仓同模式触发全局升格候选。"""
+        repo1 = _init_git_repo(self.root / "r1", remote="git@git.example.com:team/r1.git")
+        _commit_file(repo1, "pkg/exporter/core.py", "def run_export(): return 1\n", "init")
+        _commit_file(repo1, "tests/test_exporter.py", "import unittest\nclass T(unittest.TestCase):\n    def test_s(self): self.assertEqual(2, 2)\n", "init test")
+        BOOT.bootstrap_repository(repo1, state_root=self.state, skip_calibration=True)
+
+        # Simulate 2 distinct tasks with review bounce in pkg/exporter + a debug fix test command
+        t1 = repo1 / ".hwf/tmp/team-r1-1/reviews"
+        t1.mkdir(parents=True)
+        (t1 / "r1.md").write_text("验证沉淀：禁止裸导出写入 ｜ 确定性规则 ｜ pkg/exporter/**/*.py\n", encoding="utf-8")
+        EVOLVE.capture_learnings(repo1, task="team-r1-1", source="review", state_root=self.state)
+        EVOLVE.capture_learnings(
+            repo1,
+            task="team-r1-2",
+            source="debug_fix",
+            test_cmd="python3 -c 'assert 2 + 2 == 4'",
+            globs=["pkg/exporter/**"],
+            message="exporter 回归验证",
+            state_root=self.state,
+        )
+        # Also manually add prod_dirs via a second bounce learning in pkg/exporter
+        bdir1 = VB.base_dir_for(repo1, state_root=self.state)
+        with (bdir1 / "learnings.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"learning_id": "lrn-hot2", "task": "team-r1-2", "source": "test_escape", "prod_dirs": ["pkg/exporter"], "status": "pending"}) + "\n")
+
+        ev = EVOLVE.evolve_repository(repo1, state_root=self.state)
+        self.assertEqual(len(ev["bound_tests"]), 1)
+        self.assertIn("pkg/exporter/**", ev["promoted_domains"])
+
+        # Cross-repo candidate detection: same enforced pattern in repo1 & repo2
+        repo2 = _init_git_repo(self.root / "r2", remote="git@git.example.com:team/r2.git")
+        _commit_file(repo2, "app.py", "x = 1\n", "init")
+        BOOT.bootstrap_repository(repo2, state_root=self.state, skip_calibration=True)
+        for r in (repo1, repo2):
+            bd = VB.base_dir_for(r, state_root=self.state)
+            VB.dump_yaml(bd / "rules.yaml", {
+                "schema_version": 1,
+                "rules": [{
+                    "id": "no_eval_call",
+                    "status": "enforced",
+                    "pattern": r"\beval\s*\(",
+                    "message": "禁 eval",
+                    "scope": "prod_code",
+                    "stats": {"evals": 5, "hits": 1, "false_positives": 0},
+                }],
+                "pending_candidates": [],
+            })
+        summary = EVOLVE.summarize_all_bases(state_root=self.state)
+        self.assertEqual(summary["bases_count"], 2)
+        self.assertEqual(len(summary["cross_repo_promotion_candidates"]), 1)
+        self.assertEqual(summary["cross_repo_promotion_candidates"][0]["id"], "no_eval_call")
+
+    def test_release_check_enforces_repo_gate_receipt_even_for_minimal_and_debug(self) -> None:
+        """决策 4A：即使在极简或 debug 免评审通道，release-check 也强制核验终版 SHA 已过 repo-gate.py。"""
+        origin = self.root / "origin.git"
+        repo = self.root / "rel-repo"
+        subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", str(origin), str(repo)], check=True, capture_output=True)
+        _git(repo, "config", "user.email", "t@example.com")
+        _git(repo, "config", "user.name", "T")
+        _git(repo, "checkout", "-b", "main")
+        _commit_file(repo, "app.py", "x = 1\n", "init")
+        _git(repo, "push", "-u", "origin", "main")
+        _git(repo, "push", "origin", "main:release-99")
+
+        _git(repo, "checkout", "-b", "debug-99", "origin/release-99")
+        fix_sha = _commit_file(repo, "app.py", "x = 2\n", "fix: quick bug")
+        _git(repo, "branch", "-f", "release-99", fix_sha)
+
+        # Mark task as debug mode (exempt from code-review, NOT exempt from repo-gate!)
+        tdir = repo / ".hwf/tmp/repo-99"
+        tdir.mkdir(parents=True)
+        (tdir / "STATE.md").write_text("- 流程模式：debug 模式\n- 当前阶段：待上线\n", encoding="utf-8")
+
+        with patch.dict(os.environ, {"HWF_STATE_DIR": str(self.state)}):
+            BOOT.bootstrap_repository(repo, state_root=self.state, skip_calibration=True)
+            # Without repo-gate receipt -> HELD!
+            rel_bad = TR.release_check(str(repo), "release-99", "origin/main", [fix_sha], fetch=False, task="repo-99")
+            self.assertTrue(any("repo-gate.py" in p for p in rel_bad["problems"]), rel_bad["problems"])
+
+            # After running repo-gate.py -> OK!
+            rep = GATE.run_repo_gate(repo, "origin/main", task="repo-99", state_root=self.state)
+            self.assertEqual(rep["exit_code"], VB.EXIT_OK, rep)
+            rel_ok = TR.release_check(str(repo), "release-99", "origin/main", [fix_sha], fetch=False, task="repo-99")
+            self.assertEqual(rel_ok["problems"], [])
+
+    def test_zero_hit_30d_auto_retire_and_dual_layer_overlay_merge(self) -> None:
+        """测试满 30 天且评估 >= 10 次零命中的演进规则自动退场，以及仓库契约层与托管层并集叠加。"""
+        repo = _init_git_repo(self.root / "dual", remote="git@git.example.com:team/dual.git")
+        _commit_file(repo, "app.py", "def f(): return 1\n", "init")
+        _commit_file(
+            repo,
+            "docs/agents/herdr-project.yaml",
+            yaml.safe_dump({
+                "quality_gates": {
+                    "always": [{"name": "repo-custom-ok", "cmd": "python3 -c 'assert 1 == 1'"}],
+                    "high_risk_domains": ["critical/**"],
+                }
+            }),
+            "add repo contract",
+        )
+        BOOT.bootstrap_repository(repo, state_root=self.state, skip_calibration=True)
+        eff = VB.load_effective_base(repo, state_root=self.state)
+        self.assertTrue(eff["has_repo_contract"])
+        self.assertIn("repo-custom-ok", {g["id"] for g in eff["always"]})
+        self.assertIn("critical/**", eff["high_risk_domains"])
+
+        # Seed a 35-day-old zero-hit evolved rule with 12 evaluations -> auto-retired on evolve
+        bdir = VB.base_dir_for(repo, state_root=self.state)
+        VB.dump_yaml(bdir / "rules.yaml", {
+            "schema_version": 1,
+            "rules": [{
+                "id": "stale_zero_hit_rule",
+                "status": "enforced",
+                "protected": False,
+                "pattern": r"\bNEVER_SEEN_TOKEN\b",
+                "message": "stale rule",
+                "scope": "prod_code",
+                "created_at": "2026-10-01T00:00:00+08:00",
+                "stats": {"evals": 12, "hits": 0, "false_positives": 0, "last_hit_at": ""},
+            }],
+            "pending_candidates": [],
+        })
+        ev = EVOLVE.evolve_repository(repo, state_root=self.state, now_ts=time.time() + 40 * 86400)
+        self.assertTrue(any(r["id"] == "stale_zero_hit_rule" for r in ev["retired_rules"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

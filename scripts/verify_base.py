@@ -1,0 +1,1414 @@
+#!/usr/bin/env python3
+"""通用验证基座核心库：多技术栈探测、内置反垃圾规则包、单向棘轮、双层合并与四道沙盒校验。"""
+
+from __future__ import annotations
+
+from collections import Counter
+from contextlib import suppress
+import fnmatch
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
+
+import yaml
+
+if (_SD := str(Path(__file__).resolve().parent)) not in sys.path:
+    sys.path.insert(0, _SD)
+
+from hwf_core.io import (
+    append_jsonl,
+    atomic_write_json,
+    atomic_write_text,
+    clone_plain,
+    file_lock,
+    iso_local,
+    read_json_dict,
+    read_jsonl,
+    sha256_bytes,
+    state_dir,
+)
+from hwf_core.proc import parse_git_remote
+
+SCHEMA_VERSION = 1
+EXIT_OK = 0
+EXIT_ENV_ERROR = 1
+EXIT_VIOLATION = 2
+
+ALWAYS_BUDGET_S = 90.0
+ON_PATHS_BUDGET_S = 180.0
+DECLARATIVE_BUDGET_MS = 2000.0
+BACKTEST_COMMITS = 30
+RETIRE_DAYS = 30
+RETIRE_MIN_EVALS = 10
+MAX_FALSE_POSITIVES = 2
+MAX_DIFF_BYTES = 1_500_000
+
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_IGNORE_DIRS = frozenset({
+    ".git", "node_modules", "dist", "build", "out", "coverage", "vendor",
+    ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    ".next", ".nuxt", ".turbo", "target", ".hwf", ".tmp", "tmp",
+    "graphify-out", "graphify-runs", "docs", "benchmarks", "fixtures", "examples",
+})
+_LOCKFILES = frozenset({
+    "pnpm-lock.yaml", "package-lock.json", "yarn.lock", "bun.lockb", "bun.lock",
+    "Cargo.lock", "poetry.lock", "uv.lock", "go.sum", "Gemfile.lock",
+})
+_TEST_DIRS = frozenset({"tests", "test", "__tests__", "__mocks__", "spec", "specs", "e2e"})
+_DOC_EXTS = frozenset({".md", ".mdx", ".txt", ".rst", ".adoc"})
+_DOC_NAMES = frozenset({"README", "LICENSE", "CHANGELOG", "NOTICE"})
+_HIGH_RISK_TOKENS = frozenset({
+    "auth", "billing", "payment", "pay", "order", "ledger", "wallet", "subscribe",
+    "migration", "migrations", "schema", "sync", "canvas", "canvas-v2", "engine",
+    "state", "lock", "security", "crypto", "verification", "protocol",
+})
+_FINGERPRINT_FILES = (
+    "package.json", "pnpm-workspace.yaml", "tsconfig.json", "go.mod",
+    "pyproject.toml", "setup.py", "setup.cfg", "requirements.txt",
+    "Cargo.toml", "pom.xml", "build.gradle", "build.gradle.kts", "Package.swift",
+    "Makefile", ".gitlab-ci.yml", ".golangci.yml", ".golangci.yaml",
+    "ruff.toml", "mypy.ini", ".team-up/verify.yaml", "docs/agents/herdr-project.yaml",
+)
+_SAFE_CI_CMD_RE = re.compile(
+    r"^(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?(?:lint(?::\S+)?|type-?check|check:\S+|guard|test(?::\S+)?|audit:\S+|sync:\S+)"
+    r"|^go\s+(?:vet|test|build)\b"
+    r"|^golangci-lint\s+run\b"
+    r"|^(?:python3?|uv\s+run\s+python3?)\s+-m\s+(?:unittest|pytest|mypy|ruff|py_compile)\b"
+    r"|^(?:pytest|ruff\s+check|mypy|flake8)\b"
+    r"|^cargo\s+(?:check|clippy|test)\b"
+    r"|^(?:\./gradlew|mvn)\s+(?:-q\s+)?(?:check|test|testClasses|test-compile)\b"
+    r"|^swift\s+(?:build|test)\b",
+    re.I,
+)
+_DANGEROUS_SHELL_RE = re.compile(
+    r"(?:&&|\|\||;|\||`|\$\(|>\s*/|\b(?:rm|curl|wget|ssh|scp|docker|kubectl|deploy|publish|push|apt-get|brew|pip\s+install)\b)"
+)
+_ENV_ERROR_RE = re.compile(
+    r"(?:command not found|not recognized as an internal|No such file or directory|ENOENT|"
+    r"Cannot find module|ModuleNotFoundError|Permission denied|executable file not found|"
+    r"is not installed|unable to resolve|ECONNREFUSED|Could not resolve host)",
+    re.I,
+)
+_DIFF_FILE_RE = re.compile(r'^diff --git (?:"a/(?:[^"\\]|\\.)*"|a/\S+)\s+("b/(?:[^"\\]|\\.)*"|b/.+)$')
+_HUNK_LINE_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@")
+_ISSUE_LINE_RE = re.compile(
+    r"^(?P<file>[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})(?:[:(](?P<line>\d+)(?:[:,](?P<col>\d+))?\)?)?[:\s-]+(?P<msg>.+)$"
+)
+_VERIFY_IGNORE_RE = re.compile(r"verify-ignore\s*:\s*([A-Za-z0-9_, -]+)")
+_RULE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{2,64}$")
+
+
+# Built-in deterministic anti-slop rule packs (diff added-lines scoped, tuned for zero false positives).
+BUILTIN_RULE_PACKS: dict[str, list[dict[str, Any]]] = {
+    "universal": [
+        {
+            "id": "no_tautology_test_assert",
+            "scope": "tests",
+            "added_only": True,
+            "pattern": (
+                r"(?:\bexpect\s*\(\s*(?:true|false|1|0)\s*\)\s*\.\s*toBe\s*\(\s*(?:true|false|1|0)\s*\)"
+                r"|\bassertEqual\s*\(\s*(?:True|False|1|0)\s*,\s*(?:True|False|1|0)\s*\)"
+                r"|^\s*assert\s+(?:True|1\s*==\s*1)\s*(?:#.*)?$)"
+            ),
+            "message": "检测到永真/自证测试断言，无法验证真实业务逻辑",
+            "fix_hint": "改为断言目标函数/接口/界面的真实输出或状态变化",
+            "severity": "error",
+            "protected": True,
+        },
+        {
+            "id": "no_untracked_test_skip",
+            "scope": "tests",
+            "added_only": True,
+            "pattern": (
+                r"(?:\b(?:it|test|describe)\s*\.\s*skip\s*\("
+                r"|\b(?:xit|xtest|xdescribe)\s*\("
+                r"|@\s*(?:pytest\.mark\.skip|unittest\.skip)\b"
+                r"|\bt\.Skip(?:f)?\s*\()"
+            ),
+            "ignore_pattern": r"(?:#\d+|TODO\s*\(|FIXME\s*\(|reason\s*=|skipif)",
+            "message": "新增跳过测试未注明关联 issue 或原因，可能掩盖回归失败",
+            "fix_hint": "修复测试或补充明确原因/关联 issue 编号（如 #123）",
+            "severity": "error",
+            "protected": True,
+        },
+        {
+            "id": "no_debugger_statement",
+            "scope": "prod_code",
+            "added_only": True,
+            "pattern": r"(?:^\s*debugger\s*;?\s*$|\b(?:breakpoint|pdb\.set_trace)\s*\(\s*\))",
+            "message": "生产代码残留调试断点语句（debugger / breakpoint / pdb）",
+            "fix_hint": "删除调试断点语句后再提交",
+            "severity": "error",
+            "protected": True,
+        },
+        {
+            "id": "no_unexplained_suppress",
+            "scope": "prod_code",
+            "added_only": True,
+            "pattern": (
+                r"(?://\s*@ts-(?:ignore|nocheck)\s*$"
+                r"|//\s*(?:eslint|oxlint)-disable(?:-next-line)?\s*$"
+                r"|#\s*noqa\s*$"
+                r"|//\s*nolint\s*$)"
+            ),
+            "message": "新增无理由/无规则编号的静态检查屏蔽注释",
+            "fix_hint": "修复底层问题，或注明具体规则 ID 与不可替代原因",
+            "severity": "error",
+            "protected": False,
+        },
+        {
+            "id": "no_empty_catch_swallow",
+            "scope": "prod_code",
+            "added_only": True,
+            "pattern": r"\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}",
+            "ignore_pattern": r"(?://|/\*)",
+            "message": "新增空 catch 块静默吞掉异常",
+            "fix_hint": "按业务要求上报/记录/降级处理异常，或写明忽略原因注释",
+            "severity": "error",
+            "protected": False,
+        },
+        {
+            "id": "no_hardcoded_secret_token",
+            "scope": "non_test",
+            "added_only": True,
+            "pattern": (
+                r"(?:glpat-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{24,}"
+                r"|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16}"
+                r"|xox[baprs]-[A-Za-z0-9-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
+            ),
+            "message": "疑似硬编码明文密钥、Token 或私钥",
+            "fix_hint": "立即移除明文凭据并改为环境变量或密钥托管读取",
+            "severity": "error",
+            "protected": True,
+        },
+    ],
+    "js_ts": [
+        {
+            "id": "ts_no_explicit_any_added",
+            "globs": ["**/*.ts", "**/*.tsx", "**/*.vue"],
+            "scope": "prod_code",
+            "added_only": True,
+            "pattern": r"(?::\s*any\b|\bas\s+any\b|<\s*any\s*>)",
+            "ignore_pattern": r"(?:allow-any|eslint-disable|@ts-expect-error)",
+            "message": "新增显式 any 类型绕过类型检查",
+            "fix_hint": "补齐明确接口/联合类型或使用 unknown + 类型收窄",
+            "severity": "error",
+            "protected": False,
+        },
+        {
+            "id": "vue_no_unsafe_v_html",
+            "globs": ["**/*.vue"],
+            "scope": "prod_code",
+            "added_only": True,
+            "pattern": r"\bv-html\s*=",
+            "ignore_pattern": r"(?:sanitize|DOMPurify|purify|escape)",
+            "message": "新增未见清洗处理的 v-html 绑定，存在 XSS 风险",
+            "fix_hint": "改为纯文本插值，或显式经过 DOMPurify/sanitize 清洗后再绑定",
+            "severity": "error",
+            "protected": True,
+        },
+    ],
+    "go": [
+        {
+            "id": "go_no_bare_fmt_print",
+            "globs": ["**/*.go"],
+            "exclude_globs": ["cmd/**", "**/main.go", "**/*_test.go"],
+            "scope": "prod_code",
+            "added_only": True,
+            "pattern": r"\bfmt\.Print(?:ln|f)?\s*\(",
+            "message": "非入口包中新增裸 fmt.Print* 标准输出调用",
+            "fix_hint": "改用项目统一结构化日志组件",
+            "severity": "error",
+            "protected": False,
+        },
+        {
+            "id": "go_no_panic_in_pkg",
+            "globs": ["**/*.go"],
+            "exclude_globs": ["cmd/**", "**/main.go", "**/*_test.go"],
+            "scope": "prod_code",
+            "added_only": True,
+            "pattern": r"\bpanic\s*\(",
+            "ignore_pattern": r"(?:func\s+Must|//\s*unreachable)",
+            "message": "业务包中新增 panic 调用，可能导致服务进程异常崩溃",
+            "fix_hint": "改为返回明确 error 由调用方处理",
+            "severity": "error",
+            "protected": False,
+        },
+    ],
+    "python": [
+        {
+            "id": "py_no_bare_except",
+            "globs": ["**/*.py"],
+            "scope": "prod_code",
+            "added_only": True,
+            "pattern": r"^\s*except\s*:\s*(?:#.*)?$",
+            "message": "新增裸 except: 会吞掉 KeyboardInterrupt/SystemExit 等系统异常",
+            "fix_hint": "明确指定异常类型（如 except Exception: 或更具体异常类）",
+            "severity": "error",
+            "protected": False,
+        },
+        {
+            "id": "py_no_mutable_default_arg",
+            "globs": ["**/*.py"],
+            "scope": "prod_code",
+            "added_only": True,
+            "pattern": r"^\s*(?:async\s+)?def\s+\w+\([^)]*=\s*(?:\[\s*\]|\{\s*\})\s*[,)]",
+            "message": "函数签名使用可变默认参数（[] 或 {}），易引发跨调用状态污染",
+            "fix_hint": "改为默认 None 并在函数体内初始化新列表/字典",
+            "severity": "error",
+            "protected": False,
+        },
+    ],
+    "rust": [
+        {
+            "id": "rs_no_todo_unimplemented",
+            "globs": ["**/*.rs"],
+            "scope": "prod_code",
+            "added_only": True,
+            "pattern": r"\b(?:todo!|unimplemented!)\s*\(",
+            "message": "生产代码残留 todo!()/unimplemented!() 占位宏",
+            "fix_hint": "补全真实实现或返回显式 Result::Err",
+            "severity": "error",
+            "protected": False,
+        },
+    ],
+}
+
+
+def bases_root(state_root: Optional[str | Path] = None) -> Path:
+    return state_dir(state_root) / "verify-bases"
+
+
+def _git(repo: str | Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def canonical_repo_root(repo: str | Path) -> Path:
+    """解析任意仓库或 worktree 对应的主仓库根目录，保证全部 worktree 共享同一验证基座。"""
+    rp = Path(repo).expanduser().resolve()
+    r = _git(rp, "rev-parse", "--git-common-dir", "--show-toplevel")
+    if r.returncode != 0:
+        return rp
+    lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+    if len(lines) >= 1:
+        common = Path(lines[0])
+        if not common.is_absolute():
+            common = (rp / common).resolve()
+        else:
+            common = common.resolve()
+        if common.name == ".git":
+            return common.parent
+    if len(lines) >= 2:
+        return Path(lines[1]).resolve()
+    return rp
+
+
+def repo_identity(repo: str | Path) -> dict[str, str]:
+    """生成稳定的项目标识与目录 slug（优先使用 origin 规范仓名，无远端时使用主仓路径哈希）。"""
+    work_root = Path(repo).expanduser().resolve()
+    top = _git(work_root, "rev-parse", "--show-toplevel")
+    if top.returncode == 0 and top.stdout.strip():
+        work_root = Path(top.stdout.strip()).resolve()
+    main_root = canonical_repo_root(work_root)
+    rem = _git(main_root, "remote", "get-url", "origin")
+    repo_id = ""
+    if rem.returncode == 0 and rem.stdout.strip():
+        with suppress(ValueError):
+            parsed = parse_git_remote(rem.stdout.strip())
+            if parsed:
+                host, project = parsed
+                repo_id = f"{host.lower()}/{project.strip('/')}"
+    if not repo_id:
+        h = hashlib.sha256(str(main_root).encode("utf-8")).hexdigest()[:8]
+        repo_id = f"local/{main_root.name}-{h}"
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "__", repo_id).strip("_.") or "repo"
+    return {
+        "repo_id": repo_id,
+        "slug": slug,
+        "main_root": str(main_root),
+        "work_root": str(work_root),
+    }
+
+
+def base_dir_for(repo: str | Path, *, state_root: Optional[str | Path] = None) -> Path:
+    return bases_root(state_root) / repo_identity(repo)["slug"]
+
+
+def load_yaml(path: Path, default: Any = None) -> Any:
+    if not path.is_file():
+        return clone_plain(default) if default is not None else {}
+    try:
+        data = yaml.load(path.read_text(encoding="utf-8"), Loader=_YAML_LOADER)
+        return data if data is not None else (clone_plain(default) if default is not None else {})
+    except (OSError, yaml.YAMLError):
+        return clone_plain(default) if default is not None else {}
+
+
+def dump_yaml(path: Path, data: Any) -> None:
+    text = yaml.safe_dump(data, allow_unicode=True, sort_keys=False, width=120)
+    atomic_write_text(path, text)
+
+
+def _norm_path(p: str) -> str:
+    return p.replace("\\", "/").lstrip("./")
+
+
+def classify_file(path: str) -> tuple[bool, bool, bool]:
+    """返回 (is_lockfile, is_test, is_doc)。"""
+    norm = _norm_path(path)
+    if not norm:
+        return False, False, False
+    parts = norm.lower().split("/")
+    name = parts[-1]
+    base = norm.rsplit("/", 1)[-1]
+    dot = name.rfind(".")
+    stem = name[:dot] if dot > 0 else name
+    ext = name[dot:] if dot > 0 else ""
+    is_lock = base in _LOCKFILES
+    is_test = (
+        any(seg in _TEST_DIRS for seg in parts[:-1] if seg)
+        or name.startswith("test_")
+        or any(tok in name for tok in (".test.", ".spec.", ".vitest.", "_test."))
+        or stem.endswith("_test")
+    )
+    is_doc = base.upper() in _DOC_NAMES or ext in _DOC_EXTS
+    return is_lock, is_test, is_doc
+
+
+def _glob_to_regex(pattern: str) -> re.Pattern[str]:
+    pat = _norm_path(pattern)
+    if not pat:
+        return re.compile(r"^$")
+    out: list[str] = ["^"]
+    i, n = 0, len(pat)
+    while i < n:
+        c = pat[i]
+        if c == "*":
+            if i + 1 < n and pat[i + 1] == "*":
+                if i + 2 < n and pat[i + 2] == "/":
+                    out.append("(?:.+/)?")
+                    i += 3
+                else:
+                    out.append(".*")
+                    i += 2
+            else:
+                out.append("[^/]*")
+                i += 1
+        elif c == "?":
+            out.append("[^/]")
+            i += 1
+        elif c == "{":
+            end = pat.find("}", i + 1)
+            if end != -1:
+                alts = [re.escape(a) for a in pat[i + 1 : end].split(",")]
+                out.append("(?:" + "|".join(alts) + ")")
+                i = end + 1
+            else:
+                out.append(re.escape(c))
+                i += 1
+        else:
+            out.append(re.escape(c))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+_GLOB_CACHE: dict[str, re.Pattern[str]] = {}
+
+
+def match_glob(path: str, pattern: str) -> bool:
+    norm = _norm_path(path)
+    pat = _norm_path(pattern)
+    if not pat:
+        return False
+    rx = _GLOB_CACHE.get(pat)
+    if rx is None:
+        rx = _glob_to_regex(pat)
+        if len(_GLOB_CACHE) > 1024:
+            _GLOB_CACHE.clear()
+        _GLOB_CACHE[pat] = rx
+    if rx.match(norm):
+        return True
+    if pat.endswith("/") and norm.startswith(pat):
+        return True
+    return fnmatch.fnmatch(norm, pat)
+
+
+def match_any_glob(path: str, patterns: Sequence[str]) -> bool:
+    return any(match_glob(path, p) for p in patterns if p)
+
+
+def compute_stack_fingerprint(repo: Path) -> str:
+    """对影响构建/门禁探测的关键配置文件求指纹，用于触发增量重探测。"""
+    h = hashlib.sha256()
+    found: list[Path] = []
+    for rel in _FINGERPRINT_FILES:
+        p = repo / rel
+        if p.is_file():
+            found.append(p)
+    gh_wf = repo / ".github/workflows"
+    if gh_wf.is_dir():
+        found.extend(sorted(p for p in gh_wf.iterdir() if p.is_file() and p.suffix in (".yml", ".yaml")))
+    guard_dir = repo / "scripts/guard"
+    if guard_dir.is_dir():
+        found.extend(sorted(p for p in guard_dir.iterdir() if p.is_file()))
+    for p in sorted(dict.fromkeys(found)):
+        rel = p.relative_to(repo).as_posix()
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        with suppress(OSError):
+            h.update(p.read_bytes()[:65536])
+        h.update(b"\n")
+    return f"sha256:{h.hexdigest()[:16]}"
+
+
+def _detect_node_pm(repo: Path, pkg: Mapping[str, Any]) -> str:
+    pm_field = str(pkg.get("packageManager") or "").lower()
+    for pm in ("pnpm", "yarn", "bun", "npm"):
+        if pm_field.startswith(f"{pm}@"):
+            return pm
+    if (repo / "pnpm-lock.yaml").is_file() or (repo / "pnpm-workspace.yaml").is_file():
+        return "pnpm"
+    if (repo / "yarn.lock").is_file():
+        return "yarn"
+    if (repo / "bun.lockb").is_file() or (repo / "bun.lock").is_file():
+        return "bun"
+    return "npm"
+
+
+def _extract_ci_commands(repo: Path) -> list[str]:
+    """安全提取 .gitlab-ci.yml / .github/workflows 中的只读静态检查或单测命令。"""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _consider(raw: Any) -> None:
+        if not isinstance(raw, str):
+            return
+        for line in raw.splitlines():
+            cmd = line.strip()
+            if not cmd or cmd.startswith("#"):
+                continue
+            if _DANGEROUS_SHELL_RE.search(cmd):
+                continue
+            if _SAFE_CI_CMD_RE.match(cmd) and cmd not in seen:
+                seen.add(cmd)
+                out.append(cmd)
+
+    gl = repo / ".gitlab-ci.yml"
+    if gl.is_file():
+        data = load_yaml(gl, default={})
+        if isinstance(data, Mapping):
+            for job in data.values():
+                if isinstance(job, Mapping):
+                    sc = job.get("script")
+                    if isinstance(sc, list):
+                        for item in sc:
+                            _consider(item)
+                    else:
+                        _consider(sc)
+    wf_dir = repo / ".github/workflows"
+    if wf_dir.is_dir():
+        for wf in sorted(wf_dir.glob("*.y*ml")):
+            data = load_yaml(wf, default={})
+            jobs = data.get("jobs") if isinstance(data, Mapping) else None
+            if isinstance(jobs, Mapping):
+                for job in jobs.values():
+                    steps = job.get("steps") if isinstance(job, Mapping) else None
+                    if isinstance(steps, list):
+                        for st in steps:
+                            if isinstance(st, Mapping):
+                                _consider(st.get("run"))
+    return out
+
+
+def _detect_high_risk_domains(repo: Path) -> list[str]:
+    """按目录拓扑自动初筛高危核心域（鉴权/账本/迁移/引擎/状态机等）。"""
+    hits: list[str] = []
+    seen: set[str] = set()
+
+    def _walk(cur: Path, depth: int) -> None:
+        if depth > 3:
+            return
+        entries: list[Path] = []
+        with suppress(OSError):
+            entries = sorted(cur.iterdir(), key=lambda p: p.name)
+        for entry in entries:
+            if not entry.is_dir() or entry.name.startswith(".") or entry.name in _IGNORE_DIRS:
+                continue
+            rel = entry.relative_to(repo).as_posix()
+            low = entry.name.lower()
+            parts_low = [p.lower() for p in entry.relative_to(repo).parts]
+            is_hit = (
+                low in _HIGH_RISK_TOKENS
+                or rel.lower() in ("electron/main", "src/composables/agent-core")
+                or any(tok in low for tok in ("auth", "billing", "payment", "migration", "canvas-v2", "ledger"))
+            )
+            if is_hit and not any(p in _TEST_DIRS for p in parts_low):
+                glob = f"{rel}/**"
+                if glob not in seen:
+                    seen.add(glob)
+                    hits.append(glob)
+                continue
+            _walk(entry, depth + 1)
+
+    _walk(repo, 1)
+    return hits[:12]
+
+
+def _has_any_files(repo: Path, suffix: str, *, max_depth: int = 3, name_prefix: str = "") -> bool:
+    for root, dirs, files in os.walk(repo):
+        rel = Path(root).relative_to(repo)
+        depth = 0 if rel == Path(".") else len(rel.parts)
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in _IGNORE_DIRS] if depth < max_depth else []
+        if any(f.endswith(suffix) and (not name_prefix or f.startswith(name_prefix)) for f in files):
+            return True
+    return False
+
+
+def probe_repository(repo: str | Path) -> dict[str, Any]:
+    """纯确定性扫描目标仓库：返回技术栈画像、候选门禁命令、内置规则包与高危核心域。"""
+    root = Path(repo).expanduser().resolve()
+    ident = repo_identity(root)
+    stacks: list[str] = []
+    packs: list[str] = ["universal"]
+    always_cands: list[dict[str, Any]] = []
+    on_paths_cands: list[dict[str, Any]] = []
+    seen_cmds: set[str] = set()
+
+    def _add_gate(bucket: list[dict[str, Any]], gid: str, cmd: str, *, paths: Optional[list[str]] = None,
+                  fix_hint: str = "", source: str = "auto-probe", timeout_s: int = 90) -> None:
+        norm = " ".join(cmd.split())
+        if not norm or norm in seen_cmds:
+            return
+        seen_cmds.add(norm)
+        item: dict[str, Any] = {
+            "id": gid,
+            "cmd": norm,
+            "timeout_s": timeout_s,
+            "source": source,
+        }
+        if paths:
+            item["paths"] = paths
+        if fix_hint:
+            item["fix_hint"] = fix_hint
+        bucket.append(item)
+
+    # 1. Node / TypeScript / Vue / React
+    pkg_script_bodies = ""
+    pkg_path = root / "package.json"
+    if pkg_path.is_file():
+        pkg = read_json_dict(pkg_path, strict=False)
+        scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), Mapping) else {}
+        pkg_script_bodies = "\n".join(str(v) for v in scripts.values())
+        deps = {
+            **(pkg.get("dependencies") if isinstance(pkg.get("dependencies"), Mapping) else {}),
+            **(pkg.get("devDependencies") if isinstance(pkg.get("devDependencies"), Mapping) else {}),
+        }
+        pm = _detect_node_pm(root, pkg)
+        stacks.append("node")
+        if (root / "tsconfig.json").is_file() or "typescript" in deps:
+            stacks.append("typescript")
+        if "vue" in deps or "nuxt" in deps:
+            stacks.append("vue")
+        if "react" in deps:
+            stacks.append("react")
+        if "js_ts" not in packs:
+            packs.append("js_ts")
+
+        run_pfx = f"{pm} run"
+        # Pick the primary non-mutating lint command without duplicating lint + lint:check + lint:oxlint
+        for name, gid, hint in (
+            ("lint:oxlint", "node-oxlint", "按 oxlint 报错修正代码问题"),
+            ("biome:check", "node-biome", "按 biome 检查结果修正"),
+            ("lint:check", "node-lint-check", "按 lint 报错逐行修正"),
+            ("lint", "node-lint", "按 lint 报错修正代码问题"),
+        ):
+            if name in scripts:
+                _add_gate(always_cands, gid, f"{run_pfx} {name}", fix_hint=hint)
+                break
+        for name, gid, hint in (
+            ("check:guard", "node-repo-guard", "按仓内守卫说明修正，禁止放宽基线"),
+            ("guard", "node-guard", "按仓内守卫说明修正"),
+        ):
+            if name in scripts:
+                _add_gate(always_cands, gid, f"{run_pfx} {name}", fix_hint=hint)
+                break
+        for name, gid, hint in (
+            ("type-check", "node-type-check", "补齐明确类型定义，消除类型错误"),
+            ("typecheck", "node-typecheck", "补齐明确类型定义，消除类型错误"),
+            ("check:types", "node-check-types", "补齐明确类型定义，消除类型错误"),
+        ):
+            if name in scripts:
+                _add_gate(always_cands, gid, f"{run_pfx} {name}", fix_hint=hint)
+                break
+
+        if "audit:design-ai" in scripts:
+            _add_gate(
+                on_paths_cands,
+                "node-design-audit",
+                f"{run_pfx} audit:design-ai --base {{base}}",
+                paths=["**/*.vue", "**/*.css", "**/*.scss", "**/*.less", "**/*.tsx", "**/*.jsx"],
+                fix_hint="按项目设计规范修正样式/组件用法",
+                timeout_s=120,
+            )
+        if "sync:design-tokens" in scripts:
+            _add_gate(
+                on_paths_cands,
+                "node-design-tokens",
+                f"{run_pfx} sync:design-tokens --check",
+                paths=["**/*.vue", "**/*.css", "**/*.scss", "**/*.tsx", "**/tokens/**"],
+                fix_hint=f"运行 {run_pfx} sync:design-tokens 同步设计令牌",
+                timeout_s=90,
+            )
+        if "check:mutation-contract" in scripts:
+            _add_gate(
+                on_paths_cands,
+                "node-mutation-contract",
+                f"{run_pfx} check:mutation-contract",
+                paths=["src/canvas*/**", "src/core/**", "src/store*/**"],
+                fix_hint="检查状态变更契约违规项并修复内核逻辑",
+                timeout_s=120,
+            )
+        for name, gid in (("test:invariants", "node-invariants"), ("test:pbt", "node-pbt"), ("test:property", "node-property")):
+            if name in scripts:
+                _add_gate(
+                    on_paths_cands,
+                    gid,
+                    f"{run_pfx} {name}",
+                    paths=["src/**", "tests/**", "electron/**"],
+                    fix_hint="违反核心不变量/属性测试，请定位失败反例并修复",
+                    timeout_s=180,
+                )
+        for name, gid in (("test:unit", "node-test-unit"), ("test:vitest", "node-test-vitest"), ("test", "node-test")):
+            if name in scripts:
+                sc_val = str(scripts.get(name) or "")
+                if "no test specified" not in sc_val.lower() and "--watch" not in sc_val.lower():
+                    _add_gate(
+                        on_paths_cands,
+                        gid,
+                        f"{run_pfx} {name}",
+                        paths=["src/**", "lib/**", "packages/**", "scripts/**", "tests/**"],
+                        fix_hint="修复失败的单元测试",
+                        timeout_s=180,
+                    )
+                break
+
+    # 2. Go
+    if (root / "go.mod").is_file():
+        stacks.append("go")
+        packs.append("go")
+        _add_gate(always_cands, "go-vet", "go vet ./...", fix_hint="修复 go vet 静态告警")
+        _add_gate(always_cands, "go-build", "go build ./...", fix_hint="修复 Go 编译错误")
+        if ((root / ".golangci.yml").is_file() or (root / ".golangci.yaml").is_file()) and shutil.which("golangci-lint"):
+            _add_gate(always_cands, "go-golangci-lint", "golangci-lint run", fix_hint="修复 golangci-lint 检查项", timeout_s=120)
+        _add_gate(
+            on_paths_cands,
+            "go-test-changed",
+            "go test -count=1 {changed_go_pkgs}",
+            paths=["**/*.go"],
+            fix_hint="修复受影响 Go 包的失败单测",
+            timeout_s=180,
+        )
+        if _has_any_files(root, "wire.go", max_depth=4):
+            wire_guard = next(
+                (p for p in (root / "scripts/guard/check-wire-clean.sh", root / "scripts/check-wire.sh") if p.is_file()),
+                None,
+            )
+            if wire_guard:
+                rel = wire_guard.relative_to(root).as_posix()
+                _add_gate(
+                    on_paths_cands,
+                    "go-wire-guard",
+                    f"bash {rel}",
+                    paths=["cmd/**", "**/wire.go"],
+                    fix_hint="重新生成 wire_gen.go 并提交",
+                )
+
+    # 3. Python
+    is_python = (
+        (root / "pyproject.toml").is_file()
+        or (root / "setup.py").is_file()
+        or (root / "requirements.txt").is_file()
+        or _has_any_files(root, ".py", max_depth=2)
+    )
+    if is_python:
+        stacks.append("python")
+        packs.append("python")
+        _add_gate(
+            on_paths_cands,
+            "py-syntax-compile",
+            "python3 -m py_compile {changed_py_files}",
+            paths=["**/*.py"],
+            fix_hint="修复 Python 语法错误",
+            timeout_s=60,
+        )
+        pyproject_text = (root / "pyproject.toml").read_text(encoding="utf-8", errors="ignore") if (root / "pyproject.toml").is_file() else ""
+        if shutil.which("ruff") and ((root / "ruff.toml").is_file() or "[tool.ruff]" in pyproject_text):
+            _add_gate(always_cands, "py-ruff", "ruff check .", fix_hint="按 ruff 报错修正代码")
+        if shutil.which("mypy") and ((root / "mypy.ini").is_file() or "[tool.mypy]" in pyproject_text):
+            _add_gate(always_cands, "py-mypy", "mypy .", fix_hint="补齐类型注解并修复 mypy 报错", timeout_s=120)
+        if (root / "scripts/role_config.py").is_file() and (root / "roles.yaml").is_file():
+            _add_gate(
+                on_paths_cands,
+                "py-role-config-check",
+                "python3 scripts/role_config.py check",
+                paths=["roles.yaml", "herdr/**", "scripts/role_config.py"],
+                fix_hint="运行 python3 scripts/role_config.py sync 同步配置",
+            )
+        if (root / "verification/run_all.py").is_file():
+            _add_gate(
+                on_paths_cands,
+                "py-formal-verification",
+                "python3 verification/run_all.py",
+                paths=["scripts/**", "verification/**"],
+                fix_hint="修复违反形式化不变量模型的逻辑",
+                timeout_s=180,
+            )
+        if (root / "tests").is_dir() and _has_any_files(root / "tests", ".py", max_depth=3, name_prefix="test_"):
+            if shutil.which("pytest") and ("[tool.pytest" in pyproject_text or (root / "pytest.ini").is_file()):
+                _add_gate(
+                    on_paths_cands,
+                    "py-pytest",
+                    "pytest -q",
+                    paths=["**/*.py"],
+                    fix_hint="修复失败的 pytest 单元测试",
+                    timeout_s=180,
+                )
+            else:
+                _add_gate(
+                    on_paths_cands,
+                    "py-unittest",
+                    "python3 -m unittest discover -s tests -p 'test_*.py'",
+                    paths=["**/*.py"],
+                    fix_hint="修复失败的 unittest 单元测试",
+                    timeout_s=180,
+                )
+
+    # 4. Rust / Java / Swift
+    if (root / "Cargo.toml").is_file():
+        stacks.append("rust")
+        packs.append("rust")
+        _add_gate(always_cands, "rust-check", "cargo check --all-targets", fix_hint="修复 Rust 编译错误", timeout_s=120)
+        _add_gate(on_paths_cands, "rust-test", "cargo test", paths=["**/*.rs", "Cargo.toml"], fix_hint="修复失败 Rust 测试", timeout_s=180)
+    if (root / "gradlew").is_file():
+        stacks.append("java")
+        _add_gate(always_cands, "gradle-compile", "./gradlew testClasses", fix_hint="修复 Gradle 编译错误", timeout_s=180)
+    elif (root / "pom.xml").is_file():
+        stacks.append("java")
+        _add_gate(always_cands, "maven-compile", "mvn -q test-compile", fix_hint="修复 Maven 编译错误", timeout_s=180)
+    if (root / "Package.swift").is_file():
+        stacks.append("swift")
+        _add_gate(always_cands, "swift-build", "swift build", fix_hint="修复 Swift 编译错误", timeout_s=180)
+        _add_gate(on_paths_cands, "swift-test", "swift test", paths=["**/*.swift", "Package.swift"], fix_hint="修复 Swift 测试", timeout_s=180)
+
+    # 5. Custom guard scripts under scripts/guard/ (skip if already wrapped by package.json)
+    guard_dir = root / "scripts/guard"
+    if guard_dir.is_dir():
+        for sc in sorted(guard_dir.iterdir()):
+            if not sc.is_file() or not sc.name.startswith("check"):
+                continue
+            rel = sc.relative_to(root).as_posix()
+            if rel in pkg_script_bodies:
+                continue
+            cmd = ""
+            if sc.suffix == ".sh":
+                cmd = f"bash {rel}"
+            elif sc.suffix == ".py":
+                cmd = f"python3 {rel}"
+            elif sc.suffix in (".mjs", ".js"):
+                cmd = f"node {rel}"
+            if cmd:
+                gid = "guard-" + re.sub(r"[^a-z0-9]+", "-", sc.stem.lower()).strip("-")
+                _add_gate(always_cands, gid, cmd, fix_hint=f"修复仓内守卫 {rel} 报出的问题")
+
+    # 5b. Universal JSON syntax check for repos with JSON configs/tokens (zero external deps)
+    if _has_any_files(root, ".json", max_depth=2):
+        _add_gate(
+            on_paths_cands,
+            "json-syntax-check",
+            "python3 -c \"import json,sys; [json.load(open(f, encoding='utf-8')) for f in sys.argv[1:]]\" {changed_json_files}",
+            paths=["**/*.json"],
+            fix_hint="修复改动的 JSON 文件语法错误",
+            timeout_s=30,
+        )
+
+    # 6. Safe CI command harvesting (fills gaps not yet covered)
+    for idx, ci_cmd in enumerate(_extract_ci_commands(root), 1):
+        low = ci_cmd.lower()
+        if any(k in low for k in ("test", "pytest", "unittest")):
+            _add_gate(on_paths_cands, f"ci-test-{idx}", ci_cmd, paths=["**/*"], source="ci-probe", timeout_s=180)
+        else:
+            _add_gate(always_cands, f"ci-check-{idx}", ci_cmd, source="ci-probe", timeout_s=90)
+
+    return {
+        "repo_id": ident["repo_id"],
+        "slug": ident["slug"],
+        "main_root": ident["main_root"],
+        "stack_fingerprint": compute_stack_fingerprint(root),
+        "detected_stacks": list(dict.fromkeys(stacks)) or ["generic"],
+        "packs": list(dict.fromkeys(packs)),
+        "always_candidates": always_cands,
+        "on_paths_candidates": on_paths_cands,
+        "high_risk_domains": _detect_high_risk_domains(root),
+    }
+
+
+def extract_issue_fingerprints(output: str) -> Counter[str]:
+    """从 linter/编译器输出中提取稳定问题指纹（忽略行号漂移，用于单向棘轮对比）。"""
+    counts: Counter[str] = Counter()
+    for raw in (output or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        m = _ISSUE_LINE_RE.match(line)
+        if m:
+            fp = _norm_path(m.group("file"))
+            msg = re.sub(r"\bline\s+\d+\b", "line <N>", m.group("msg").strip(), flags=re.I)
+            msg = re.sub(r"\s+", " ", msg)[:180]
+            counts[f"{fp} | {msg}"] += 1
+        elif any(tok in line.lower() for tok in ("error:", "error[", "✖", "fail:", "failed:", "violation")):
+            norm = re.sub(r"\b\d+:\d+\b", "<L:C>", line)
+            norm = re.sub(r"\s+", " ", norm)[:180]
+            counts[norm] += 1
+    return counts
+
+
+def is_environment_error(returncode: int, output: str) -> bool:
+    """严格区分工具/环境故障与真实代码违规。"""
+    if returncode in (126, 127):
+        return True
+    if returncode != 0 and _ENV_ERROR_RE.search(output or ""):
+        # 若输出同时包含明确源码路径错误（如 TS/Go 编译错），仍按代码违规处理
+        if _ISSUE_LINE_RE.search(output or ""):
+            return False
+        return True
+    return False
+
+
+def parse_unified_added_lines(diff_text: str) -> list[dict[str, Any]]:
+    """解析 git unified diff 中全部新增代码行（含精准目标文件路径与新行号）。"""
+    rows: list[dict[str, Any]] = []
+    cur_file = ""
+    cur_line = 0
+    for raw in (diff_text or "").replace("\r\n", "\n").splitlines():
+        if raw.startswith("diff --git "):
+            m = _DIFF_FILE_RE.match(raw)
+            if m:
+                t = m.group(1).strip().strip('"')
+                cur_file = _norm_path(t[2:] if t.startswith("b/") else t)
+            elif (pos := raw.find(" b/")) >= 0:
+                cur_file = _norm_path(raw[pos + 3 :].strip())
+            else:
+                cur_file = ""
+            cur_line = 0
+            continue
+        if raw.startswith("@@ "):
+            hm = _HUNK_LINE_RE.match(raw)
+            cur_line = int(hm.group(1)) if hm else 0
+            continue
+        if not cur_file or raw.startswith(("+++ ", "--- ", "index ", "new file ", "deleted file ", "old mode ", "new mode ")):
+            continue
+        if raw.startswith("+"):
+            rows.append({"file": cur_file, "line": cur_line, "text": raw[1:]})
+            if cur_line > 0:
+                cur_line += 1
+        elif raw.startswith(" "):
+            if cur_line > 0:
+                cur_line += 1
+    return rows
+
+
+def collect_diff_text(repo: str | Path, base: str, head: str = "HEAD") -> str:
+    r = _git(repo, "-c", "core.quotePath=false", "diff", "--unified=0", f"{base}...{head}", timeout=60)
+    if r.returncode != 0:
+        r2 = _git(repo, "-c", "core.quotePath=false", "diff", "--unified=0", f"{base}..{head}", timeout=60)
+        if r2.returncode != 0:
+            raise RuntimeError((r.stderr or r2.stderr or "git diff failed").strip())
+        out = r2.stdout
+    else:
+        out = r.stdout
+    return out[:MAX_DIFF_BYTES]
+
+
+def collect_changed_files(repo: str | Path, base: str, head: str = "HEAD") -> list[str]:
+    r = _git(repo, "-c", "core.quotePath=false", "diff", "--name-only", f"{base}...{head}", timeout=30)
+    if r.returncode != 0:
+        r = _git(repo, "-c", "core.quotePath=false", "diff", "--name-only", f"{base}..{head}", timeout=30)
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or "git diff --name-only failed").strip())
+    return [_norm_path(ln.strip()) for ln in r.stdout.splitlines() if ln.strip()]
+
+
+def _scope_matches(path: str, scope: str) -> bool:
+    is_lock, is_test, is_doc = classify_file(path)
+    if is_lock:
+        return False
+    if scope == "tests":
+        return is_test
+    if scope == "non_test":
+        return not is_test
+    if scope == "prod_code":
+        return not is_test and not is_doc
+    return True
+
+
+def evaluate_declarative_rules(
+    diff_text: str,
+    rules: Sequence[Mapping[str, Any]],
+    *,
+    overrides: Optional[set[str]] = None,
+) -> dict[str, Any]:
+    """在冻结 diff 上执行声明式反垃圾规则，返回全部违规明细与耗时。"""
+    t0 = time.perf_counter()
+    added = parse_unified_added_lines(diff_text)
+    violations: list[dict[str, Any]] = []
+    hits_by_rule: Counter[str] = Counter()
+    ov = overrides or set()
+
+    compiled: list[tuple[Mapping[str, Any], re.Pattern[str], Optional[re.Pattern[str]]]] = []
+    for rule in rules:
+        if not isinstance(rule, Mapping):
+            continue
+        if str(rule.get("status") or "enforced") not in ("enforced", "active"):
+            continue
+        rid = str(rule.get("id") or "").strip()
+        pat = str(rule.get("pattern") or "")
+        if not rid or not pat or rid in ov:
+            continue
+        try:
+            rx = re.compile(pat)
+            ig = re.compile(str(rule["ignore_pattern"])) if rule.get("ignore_pattern") else None
+        except re.error:
+            continue
+        compiled.append((rule, rx, ig))
+
+    for row in added:
+        fp, lno, text = row["file"], row["line"], row["text"]
+        if not text.strip():
+            continue
+        ign_match = _VERIFY_IGNORE_RE.search(text)
+        ignored_ids = {t.strip() for t in ign_match.group(1).split(",")} if ign_match else set()
+        for rule, rx, ig in compiled:
+            rid = str(rule["id"])
+            if rid in ignored_ids or "all" in ignored_ids:
+                continue
+            scope = str(rule.get("scope") or "all")
+            if not _scope_matches(fp, scope):
+                continue
+            globs = rule.get("globs") or ()
+            if globs and not match_any_glob(fp, globs):
+                continue
+            ex_globs = rule.get("exclude_globs") or ()
+            if ex_globs and match_any_glob(fp, ex_globs):
+                continue
+            if ig and ig.search(text):
+                continue
+            if rx.search(text):
+                hits_by_rule[rid] += 1
+                violations.append({
+                    "rule_id": rid,
+                    "file": fp,
+                    "line": lno,
+                    "snippet": text.strip()[:160],
+                    "message": str(rule.get("message") or rid),
+                    "fix_hint": str(rule.get("fix_hint") or ""),
+                    "severity": str(rule.get("severity") or "error"),
+                    "source": str(rule.get("source") or rule.get("origin") or "builtin"),
+                })
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return {
+        "violations": violations,
+        "hits_by_rule": dict(hits_by_rule),
+        "lines_scanned": len(added),
+        "rules_evaluated": len(compiled),
+        "duration_ms": elapsed_ms,
+    }
+
+
+def _normalize_gate_list(raw: Any, *, default_source: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if not isinstance(raw, list):
+        return out
+    for idx, item in enumerate(raw, 1):
+        if not isinstance(item, Mapping):
+            continue
+        cmd = str(item.get("cmd") or "").strip()
+        runner = str(item.get("runner") or "").strip()
+        if not cmd and not runner:
+            continue
+        gid = str(item.get("id") or item.get("name") or f"gate-{idx}").strip()
+        entry = {
+            "id": gid,
+            "cmd": cmd,
+            "runner": runner,
+            "timeout_s": int(item.get("timeout_s") or (180 if item.get("paths") else 90)),
+            "source": str(item.get("source") or default_source),
+            "fix_hint": str(item.get("fix_hint") or ""),
+        }
+        if item.get("paths"):
+            entry["paths"] = [str(p) for p in item["paths"] if str(p).strip()]
+        if item.get("packs"):
+            entry["packs"] = [str(p) for p in item["packs"] if str(p).strip()]
+        if item.get("ratchet"):
+            entry["ratchet"] = bool(item["ratchet"])
+        out.append(entry)
+    return out
+
+
+def load_repo_contract(repo: Path) -> dict[str, Any]:
+    """读取仓库内显式验证配置（.team-up/verify.yaml 与 docs/agents/herdr-project.yaml）。"""
+    always: list[dict[str, Any]] = []
+    on_paths: list[dict[str, Any]] = []
+    high_risk: list[str] = []
+    rules: list[dict[str, Any]] = []
+    packs: list[str] = []
+
+    verify_yaml = repo / ".team-up/verify.yaml"
+    if verify_yaml.is_file():
+        data = load_yaml(verify_yaml, default={})
+        if isinstance(data, Mapping):
+            always.extend(_normalize_gate_list(data.get("always"), default_source="repo-contract"))
+            on_paths.extend(_normalize_gate_list(data.get("on_paths"), default_source="repo-contract"))
+            high_risk.extend(str(p) for p in (data.get("high_risk_domains") or ()) if str(p).strip())
+            packs.extend(str(p) for p in (data.get("packs") or ()) if str(p).strip())
+            if isinstance(data.get("rules"), list):
+                rules.extend(dict(r, source="repo-contract") for r in data["rules"] if isinstance(r, Mapping))
+
+    proj_yaml = repo / "docs/agents/herdr-project.yaml"
+    if proj_yaml.is_file():
+        pdata = load_yaml(proj_yaml, default={})
+        if isinstance(pdata, Mapping):
+            qg = pdata.get("quality_gates")
+            if isinstance(qg, Mapping):
+                always.extend(_normalize_gate_list(qg.get("always"), default_source="herdr-project"))
+                on_paths.extend(_normalize_gate_list(qg.get("on_paths"), default_source="herdr-project"))
+                high_risk.extend(str(p) for p in (qg.get("high_risk_domains") or ()) if str(p).strip())
+            high_risk.extend(str(p) for p in (pdata.get("high_risk_domains") or ()) if str(p).strip())
+
+    return {
+        "has_repo_contract": bool(always or on_paths or rules or verify_yaml.is_file()),
+        "always": always,
+        "on_paths": on_paths,
+        "high_risk_domains": list(dict.fromkeys(high_risk)),
+        "packs": list(dict.fromkeys(packs)),
+        "rules": rules,
+    }
+
+
+def load_effective_base(repo: str | Path, *, state_root: Optional[str | Path] = None) -> dict[str, Any]:
+    """合并托管层 verify-bases/<slug>/ 与仓库内契约层配置，求并集供 repo-gate.py 执行。"""
+    root = Path(repo).expanduser().resolve()
+    bdir = base_dir_for(root, state_root=state_root)
+    manifest = load_yaml(bdir / "manifest.yaml", default={})
+    rules_doc = load_yaml(bdir / "rules.yaml", default={})
+    baselines = read_json_dict(bdir / "baselines.json", strict=False)
+    repo_c = load_repo_contract(root)
+
+    def _merge_by_id(primary: Sequence[Mapping[str, Any]], secondary: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        merged: dict[str, dict[str, Any]] = {}
+        seen_cmds: set[str] = set()
+        for item in (*primary, *secondary):
+            if not isinstance(item, Mapping):
+                continue
+            gid = str(item.get("id") or "").strip()
+            cmd = " ".join(str(item.get("cmd") or "").split())
+            if not gid:
+                continue
+            if gid in merged or (cmd and cmd in seen_cmds):
+                continue
+            merged[gid] = dict(item)
+            if cmd:
+                seen_cmds.add(cmd)
+        return list(merged.values())
+
+    ov_always = _normalize_gate_list(manifest.get("always"), default_source="overlay")
+    ov_paths = _normalize_gate_list(manifest.get("on_paths"), default_source="overlay")
+    # Repo contract takes priority on matching IDs; overlay fills all remaining auto-bootstrapped/evolved checks.
+    always = _merge_by_id(repo_c["always"], ov_always)
+    on_paths = _merge_by_id(repo_c["on_paths"], ov_paths)
+
+    packs = list(dict.fromkeys([
+        "universal",
+        *(manifest.get("packs") or ()),
+        *(repo_c.get("packs") or ()),
+    ]))
+    builtin_rules: list[dict[str, Any]] = []
+    for pk in packs:
+        for r in BUILTIN_RULE_PACKS.get(pk, ()):
+            builtin_rules.append({**r, "source": f"builtin:{pk}", "status": "enforced"})
+
+    evolved_rules = [
+        dict(r) for r in (rules_doc.get("rules") or ())
+        if isinstance(r, Mapping) and str(r.get("status") or "enforced") in ("enforced", "active")
+    ]
+    all_rules_by_id: dict[str, dict[str, Any]] = {}
+    for r in (*builtin_rules, *repo_c["rules"], *evolved_rules):
+        rid = str(r.get("id") or "").strip()
+        if rid:
+            all_rules_by_id[rid] = dict(r)
+
+    high_risk = list(dict.fromkeys([
+        *(manifest.get("high_risk_domains") or ()),
+        *(repo_c.get("high_risk_domains") or ()),
+    ]))
+    return {
+        "base_dir": str(bdir),
+        "exists": (bdir / "manifest.yaml").is_file(),
+        "has_repo_contract": repo_c["has_repo_contract"],
+        "manifest": manifest,
+        "always": always,
+        "on_paths": on_paths,
+        "packs": packs,
+        "rules": list(all_rules_by_id.values()),
+        "high_risk_domains": high_risk,
+        "baselines": baselines,
+        "degraded": list(manifest.get("degraded") or ()),
+    }
+
+
+def record_changelog(
+    bdir: Path,
+    *,
+    action: str,
+    summary: str,
+    before_manifest: Optional[Mapping[str, Any]] = None,
+    before_rules: Optional[Mapping[str, Any]] = None,
+    meta: Optional[Mapping[str, Any]] = None,
+) -> str:
+    cid = f"chg-{int(time.time())}-{hashlib.sha256(f'{time.time_ns()}{summary}'.encode()).hexdigest()[:6]}"
+    append_jsonl(
+        bdir / "changelog.jsonl",
+        {
+            "id": cid,
+            "at": iso_local(),
+            "action": action,
+            "summary": summary,
+            "before_manifest": clone_plain(before_manifest) if before_manifest is not None else None,
+            "before_rules": clone_plain(before_rules) if before_rules is not None else None,
+            "meta": dict(meta or {}),
+        },
+    )
+    return cid
+
+
+def rollback_base(repo: str | Path, *, steps: int = 1, state_root: Optional[str | Path] = None) -> dict[str, Any]:
+    """按 changelog.jsonl 快照将验证基座一键回滚到历史版本。"""
+    bdir = base_dir_for(repo, state_root=state_root)
+    rows = read_jsonl(bdir / "changelog.jsonl")
+    restorable = [r for r in rows if r.get("before_manifest") is not None or r.get("before_rules") is not None]
+    if not restorable:
+        raise RuntimeError("没有可回滚的历史基座快照")
+    idx = max(0, len(restorable) - max(1, int(steps)))
+    target = restorable[idx]
+    with file_lock(bdir / "base.lock"):
+        cur_m = load_yaml(bdir / "manifest.yaml", default={})
+        cur_r = load_yaml(bdir / "rules.yaml", default={"schema_version": SCHEMA_VERSION, "rules": []})
+        if target.get("before_manifest") is not None:
+            dump_yaml(bdir / "manifest.yaml", target["before_manifest"])
+        if target.get("before_rules") is not None:
+            dump_yaml(bdir / "rules.yaml", target["before_rules"])
+        cid = record_changelog(
+            bdir,
+            action="rollback",
+            summary=f"回滚至 {target.get('id')} 之前状态",
+            before_manifest=cur_m,
+            before_rules=cur_r,
+            meta={"rolled_back_to": target.get("id")},
+        )
+    return {"ok": True, "change_id": cid, "reverted_entry": target.get("id"), "base_dir": str(bdir)}
+
+
+def sandbox_verify_rule(
+    repo: str | Path,
+    rule: Mapping[str, Any],
+    *,
+    bad_diff: str,
+    good_diff: str,
+    exclude_shas: Sequence[str] = (),
+    backtest_limit: int = BACKTEST_COMMITS,
+) -> dict[str, Any]:
+    """
+    四道自动沙盒防误伤校验（决定新验证规则能否自动生效）：
+      1. 正样本必拦（bad_diff 命中 >= 1）
+      2. 负样本必放（good_diff 命中 == 0）
+      3. 历史回放 0 误伤（目标仓近 N 次非合并提交 0 命中）
+      4. 耗时达标（<= DECLARATIVE_BUDGET_MS）
+    """
+    reasons: list[str] = []
+    rid = str(rule.get("id") or "").strip()
+    pat = str(rule.get("pattern") or "")
+    if not rid or not _RULE_ID_RE.match(rid):
+        reasons.append(f"规则 ID 不合法：{rid!r}")
+    try:
+        re.compile(pat)
+        if rule.get("ignore_pattern"):
+            re.compile(str(rule["ignore_pattern"]))
+    except re.error as exc:
+        reasons.append(f"正则表达式无效：{exc}")
+    if reasons:
+        return {
+            "passed": False,
+            "positive_hit": False,
+            "negative_pass": False,
+            "backtest_commits": 0,
+            "backtest_false_positives": 0,
+            "backtest_samples": [],
+            "latency_ms": 0.0,
+            "reject_reasons": reasons,
+        }
+
+    candidate = {**dict(rule), "status": "enforced"}
+    t0 = time.perf_counter()
+
+    # Gate 1: Positive sample must hit
+    pos = evaluate_declarative_rules(bad_diff, [candidate]) if bad_diff.strip() else {"violations": []}
+    positive_hit = len(pos["violations"]) >= 1
+    if not positive_hit:
+        reasons.append("正样本（缺陷 diff）未命中")
+
+    # Gate 2: Negative sample must pass
+    neg = evaluate_declarative_rules(good_diff, [candidate]) if good_diff.strip() else {"violations": []}
+    negative_pass = len(neg["violations"]) == 0
+    if not negative_pass:
+        reasons.append(f"负样本（修复后 diff）误报 {len(neg['violations'])} 处")
+
+    # Gate 3: Historical backtest on recent commits (0 false positives required)
+    excl = {s.lower()[:12] for s in exclude_shas if s}
+    branch_ref = "HEAD"
+    for ref in ("origin/main", "main", "origin/master", "master", "HEAD"):
+        if _git(repo, "rev-parse", "--verify", ref).returncode == 0:
+            branch_ref = ref
+            break
+    log_r = _git(repo, "log", f"-n{int(backtest_limit)}", "--no-merges", "--format=%H", branch_ref)
+    shas = [ln.strip() for ln in log_r.stdout.splitlines() if ln.strip()] if log_r.returncode == 0 else []
+    checked = 0
+    fp_count = 0
+    fp_samples: list[dict[str, Any]] = []
+    for sha in shas:
+        if sha.lower()[:12] in excl:
+            continue
+        show_r = _git(repo, "-c", "core.quotePath=false", "show", "--format=", "--unified=0", sha, timeout=20)
+        if show_r.returncode != 0:
+            continue
+        checked += 1
+        res = evaluate_declarative_rules(show_r.stdout[:MAX_DIFF_BYTES], [candidate])
+        if res["violations"]:
+            fp_count += len(res["violations"])
+            for v in res["violations"][:2]:
+                if len(fp_samples) < 5:
+                    fp_samples.append({"sha": sha[:12], "file": v["file"], "line": v["line"], "snippet": v["snippet"]})
+
+    if fp_count > 0:
+        reasons.append(f"近 {checked} 次历史提交回放误报 {fp_count} 处")
+
+    # Gate 4: Latency budget
+    single_ms = float(pos.get("duration_ms", 0.0)) + float(neg.get("duration_ms", 0.0))
+    total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    if single_ms > DECLARATIVE_BUDGET_MS:
+        reasons.append(f"单次规则扫描耗时 {single_ms:.1f}ms 超出预算 {DECLARATIVE_BUDGET_MS:.0f}ms")
+
+    return {
+        "passed": len(reasons) == 0,
+        "positive_hit": positive_hit,
+        "negative_pass": negative_pass,
+        "backtest_commits": checked,
+        "backtest_false_positives": fp_count,
+        "backtest_samples": fp_samples,
+        "latency_ms": round(single_ms, 2),
+        "total_sandbox_ms": total_ms,
+        "reject_reasons": reasons,
+    }
+
+
+def receipt_path_for(repo: str | Path, head_sha: str, *, state_root: Optional[str | Path] = None) -> Path:
+    return base_dir_for(repo, state_root=state_root) / "receipts" / f"{head_sha.lower()}.json"
+
+
+def has_valid_gate_receipt(
+    repo: str | Path,
+    commits: Sequence[str],
+    *,
+    task_dir: Optional[Path] = None,
+    state_root: Optional[str | Path] = None,
+) -> tuple[bool, list[str]]:
+    """核验给定提交集合（或同 tree 提交）是否均具备 repo-gate.py exit=0 通过凭证。"""
+    bdir = base_dir_for(repo, state_root=state_root)
+    rdir = bdir / "receipts"
+    valid_shas: set[str] = set()
+    valid_trees: set[str] = set()
+
+    def _ingest(rec: Mapping[str, Any]) -> None:
+        if rec.get("exit_code") == 0 and rec.get("status") == "passed":
+            if sha := str(rec.get("head_sha") or "").strip().lower():
+                valid_shas.add(sha)
+            if tree := str(rec.get("tree_sha") or "").strip().lower():
+                valid_trees.add(tree)
+
+    if rdir.is_dir():
+        for rf in rdir.glob("*.json"):
+            _ingest(read_json_dict(rf, strict=False))
+    if task_dir and task_dir.is_dir():
+        for name in ("repo-gate-latest.json",):
+            if (p := task_dir / name).is_file():
+                _ingest(read_json_dict(p, strict=False))
+        for sf in task_dir.glob("loop-*/**/repo-gate-*.json"):
+            _ingest(read_json_dict(sf, strict=False))
+
+    missing: list[str] = []
+    for c in commits:
+        full = c.strip().lower()
+        if not full:
+            continue
+        if full in valid_shas:
+            continue
+        tr = _git(repo, "rev-parse", f"{full}^{{tree}}")
+        if tr.returncode == 0 and tr.stdout.strip().lower() in valid_trees:
+            continue
+        # Also accept ancestor of a later passed commit in the same repo
+        if any(_git(repo, "merge-base", "--is-ancestor", full, vs).returncode == 0 for vs in valid_shas):
+            continue
+        missing.append(full[:12])
+    return len(missing) == 0, missing
+
+
+def format_repo_gate_summary(rep: Mapping[str, Any]) -> str:
+    status = str(rep.get("status") or "unknown")
+    rc = int(rep.get("exit_code", 1))
+    repo_id = str(rep.get("repo_id") or "")
+    head = str(rep.get("head_sha") or "")[:12]
+    lines = [
+        f"repo-gate: {status} (exit={rc}) | repo={repo_id} | head={head or '-'} | "
+        f"checks={len(rep.get('commands') or ())} | rules={rep.get('declarative', {}).get('rules_evaluated', 0)} | "
+        f"duration={rep.get('duration_ms', 0):.0f}ms"
+    ]
+    if rep.get("bootstrapped"):
+        lines.append(f"  [auto-bootstrap] 已自动创建/刷新验证基座：{rep.get('base_dir')}")
+    if rep.get("high_risk_touched"):
+        lines.append(f"  [high-risk] 命中高危核心域：{', '.join(rep['high_risk_touched'])}")
+    for c in rep.get("commands") or ():
+        tag = "OK" if c.get("passed") else ("ENV_ERR" if c.get("env_error") else "FAIL")
+        extra = ""
+        if c.get("ratchet_note"):
+            extra = f" ({c['ratchet_note']})"
+        lines.append(f"  [{tag} {c.get('duration_ms', 0):.0f}ms] {c.get('id')}: {c.get('cmd')}{extra}")
+        for issue in (c.get("new_issues") or ())[:6]:
+            lines.append(f"      - {issue}")
+    for v in (rep.get("declarative") or {}).get("violations") or ():
+        hint = f" — {v['fix_hint']}" if v.get("fix_hint") else ""
+        lines.append(f"  [RULE {v['rule_id']}] {v['file']}:{v['line']} {v['message']}{hint}")
+    return "\n".join(lines)

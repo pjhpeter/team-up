@@ -14,7 +14,7 @@ if (_SD := str(Path(__file__).resolve().parent)) not in sys.path:
 import gitlab_projects as GP, jev_gates as JG, role_config as RC
 from hwf_core.html_page import esc, render_page, table as html_table, tag
 from hwf_core.io import (
-    append_jsonl, atomic_write_json, fmt_local, iso_local, parse_iso_ts,
+    append_jsonl, atomic_write_json, fmt_local, iso_local, load_script, parse_iso_ts,
     read_json, read_jsonl,
 )
 from hwf_core.proc import find_executable as _find_exec
@@ -422,10 +422,16 @@ def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
     gr = _run(run, ["git", "-C", str(hwf_home), "log", f"--since={iso_local(since_ts)}", "--oneline", "-n", "30"])
     cmts = [l.strip() for l in gr.stdout.splitlines() if l.strip()] if gr and gr.returncode == 0 else []
     jsum = JG.summarize_gate_telemetry(files.dir, hwf_home, since_ts, now_ts)
+    vbsum = _try(
+        lambda: load_script("verify-evolve.py", module_name="hwf_verify_evolve").summarize_all_bases(
+            state_root=files.dir, known_repos=projs, since_ts=since_ts,
+        ),
+        {},
+    ) or {}
     return dict(
         window=dict(since=iso_local(since_ts), until=iso_local(now_ts), since_label=fmt_local(since_ts),
                     until_label=fmt_local(now_ts), hours=round((now_ts - since_ts) / 3600.0, 1)),
-        hwf_home=str(hwf_home), jev_gates=jsum,
+        hwf_home=str(hwf_home), jev_gates=jsum, verify_bases=vbsum,
         workflow_health=_collect_workflow_health(hwf_home, projs, inb, since_ts, jsum), delivery=dict(
             active_tasks_count=len(tasks), active_tasks=tasks, watch_guard_events_count=len(wg),
             watch_guard_samples=wg[-10:], scheduler_omp_sessions=_collect_omp_sessions(omp, since_ts),
@@ -458,7 +464,7 @@ def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
     )
 
 
-ANALYSIS_PROMPT_TEMPLATE = """你是研发交付体系的周期复盘架构师。请阅读当前目录下的 `digest-input.json`（周期：{since_label} 至 {until_label}），对「交付流程」「飞书桥（含秘书）」「收件箱（含主动接活）」「Jev关卡（`jev_gates`）」与「流程健康度（`workflow_health`）」做深度体检，输出结构化复盘报告，并在数据达标时给出可自动生效的 `gate_updates` 关卡演进指令。
+ANALYSIS_PROMPT_TEMPLATE = """你是研发交付体系的周期复盘架构师。请阅读当前目录下的 `digest-input.json`（周期：{since_label} 至 {until_label}），对「交付流程」「飞书桥（含秘书）」「收件箱（含主动接活）」「Jev关卡（`jev_gates`）」「通用验证基座（`verify_bases`）」与「流程健康度（`workflow_health`）」做深度体检，输出结构化复盘报告，并在数据达标时给出可自动生效的 `gate_updates` 关卡演进指令。
 
 核心治理原则：**松绑但不放纵，反对只针对问题叠补丁**（本周期每一条结论都必须对照这三条标尺）：
 1. **主动做减法（松绑去摩擦）**：不能只盯着报错找补丁。必须同时检查本周期是否存在**过紧/误伤的硬锁或软规则**（例如 `workflow_health.soft_rules.high_friction_rules`、零命中待淘汰规则）、**长期 0 使用的脚本或条款**（如 `workflow_health.low_usage_scripts`）、**超 20 KB 的协议膨胀/重复长文**、**被塞进全局流程的单个业务仓规则**，以及**高频误触发的自动化机制**。凡是制造无谓摩擦或已过时的约束，优先提出「松绑 / 降级 / 删减 / 迁回业务仓」建议。
@@ -600,6 +606,21 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
                              for a, l in (("do", "做"), ("adjust", "调"), ("skip", "跳")))
     fbl, inbl, hyg = fb["log_summary"], inb["log_summary"], dlv["hygiene"]
     hfn = len(wfs.get("high_friction_rules") or ())
+    vb = digest.get("verify_bases") if _isd(digest.get("verify_bases")) else {}
+    vbrepos = list(vb.get("repos") or ())
+    vb_fp = f"{vb['overall_first_pass_rate'] * 100:.0f}%" if vb.get("overall_first_pass_rate") is not None else "—"
+    vb_rows = [
+        [
+            e(r.get("repo_id")),
+            e(",".join(r.get("detected_stacks") or ())),
+            f"always {r.get('always_count', 0)} / path {r.get('on_paths_count', 0)} / 演进规则 {r.get('enforced_evolved_rules', 0)}",
+            (f"{r['first_pass_rate'] * 100:.0f}% ({r.get('first_try_runs', 0)}次)"
+             if r.get("first_pass_rate") is not None else "—"),
+            f"旧债 {r.get('baseline_debt_total', 0)} · 待拍板 {len(r.get('pending_candidates') or ())} · "
+            f"7日热修 {(r.get('hotfix_7d') or {}).get('hotfix_count', 0)}",
+        ]
+        for r in vbrepos
+    ] or [["—", "—", "尚无活跃验证基座", "—", "—"]]
     tbls = (
         (f"优化点（{len(items)}｜{e(csum)}）", ban, ["P", "环节", "问题", "建议", "拍板"], [
             [f"#{i}{tag(it['priority'])}", f"{tag(it['area'])} {e(it.get('category') or '修缺陷提效')}",
@@ -610,10 +631,15 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
             *([tag("护栏拦截", "warn"), e(r.get("op")), e(r.get("rule_id") or r.get("key")),
                e(r.get("reason"))] for r in rej),
         ] or [["—", "—", "稳", "—"]]),
+        (f"通用验证基座与自进化看板（覆盖 {vb.get('bases_count', 0)} 仓 · 首轮通过率 {vb_fp}）", "",
+         ["项目", "技术栈", "基座规模", "门禁首轮通过率", "存量旧债 / 待拍板 / 热修"], vb_rows),
         ("过程指标", "", ["环节", "指标"], [
             ["飞书桥", f"建{fbl['created_issues']}/关{fbl['bound_issues']} 错{fbl['api_or_catchup_errors']}"],
             ["收件箱", f"启{inbl['launched_team_up']}/在途{inb['open_origins_count']} 败{inbl['poll_failed']}"],
             ["调度", f"任务{dlv['active_tasks_count']} 窗{hyg['live_member_panes']}/wt{hyg['worktree_count']}"],
+            ["验证基座", f"覆盖{vb.get('bases_count', 0)}仓 · 演进规则{vb.get('total_enforced_evolved_rules', 0)} · "
+             f"跨仓升格候选{len(vb.get('cross_repo_promotion_candidates') or ())} · "
+             f"存量旧债{vb.get('total_baseline_debt', 0)}"],
             ["流程健康度体检", f"协议{wfp.get('kb',0)}KB·低用脚本：无 审{wfr.get('pass_rounds',0)}/"
              f"{wfr.get('needs_fix_rounds',0)} 软规则{wfs.get('non_protected_total',0)}"
              f"(高豁免误伤 {hfn}){wfw}"]]),
@@ -648,6 +674,12 @@ def format_feishu_markdown(digest, analysis, report_path, *, gate_evolution=None
     app, rej = list(evo.get("applied") or ()), list(evo.get("rejected") or ())
     bc = analysis.get("balance_check") if _isd(analysis.get("balance_check")) else {}
     git, wfw = evo.get("git") or {}, list((digest.get("workflow_health") or {}).get("warnings") or ())
+    vb = digest.get("verify_bases") if _isd(digest.get("verify_bases")) else {}
+    vb_line = (
+        f"\n**通用验证基座：** 已覆盖 {vb.get('bases_count', 0)} 仓 · 演进规则 {vb.get('total_enforced_evolved_rules', 0)} 条 · "
+        f"待拍板候选 {vb.get('total_pending_candidates', 0)} · 存量旧债 {vb.get('total_baseline_debt', 0)}"
+        if vb.get("bases_count") else ""
+    )
     sha = f"（`{git.get('sha')}`）" if git.get("committed") else ""
     return "\n".join([
         f"**周期复盘（{win['since_label']} ~ {win['until_label']}）**", analysis["headline"], "",
@@ -663,6 +695,7 @@ def format_feishu_markdown(digest, analysis, report_path, *, gate_evolution=None
         *([f"\n**Jev 关卡本轮已自动更新并过单测{sha}：**",
            *(f"- {a.get('summary')}：{a.get('reason')}" for a in app)] if app else []),
         *([f"- 护栏拦截 {len(rej)} 项。"] if rej else []),
+        *([vb_line] if vb_line else []),
         *([f"\n**流程健康度提醒：** {'；'.join(wfw)}"] if wfw else []),
         *([f"\n报告：{report_url}", f"\n备份：{report_path}"] if report_url else [f"\n报告：{report_path}"]),
     ])
@@ -750,6 +783,16 @@ class Retrospect:
             "applied": [], "rejected": [], "verified": True, "git": {"committed": False}})
         if evo.get("applied"):
             dg["jev_gates"] = JG.summarize_gate_telemetry(f.dir, self.hwf_home, since_ts, now_ts)
+        if do_e:
+            def _sweep_verify_bases():
+                ve = load_script("verify-evolve.py", module_name="hwf_verify_evolve")
+                projs = self.raw_config.get("projects") if _isd(self.raw_config.get("projects")) else {}
+                for rstr in projs.values():
+                    if rstr and Path(str(rstr)).is_dir():
+                        _try(lambda rp=str(rstr): ve.evolve_repository(rp, state_root=f.dir))
+                return ve.summarize_all_bases(state_root=f.dir, known_repos=projs, since_ts=since_ts)
+            if refreshed := _try(_sweep_verify_bases):
+                dg["verify_bases"] = refreshed
         f.reports_dir.mkdir(parents=True, exist_ok=True)
         st = datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d-%H%M")
         rp = f.reports_dir / f"retrospect-{st}.html"

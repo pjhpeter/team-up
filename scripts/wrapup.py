@@ -729,6 +729,20 @@ def wrapup(o) -> int:
     write_index_status(repo, o.task, sched, o.status)
     synced = update_state_top_closed(repo, o.task, o.status)
     [_try(lambda s=sp: _FS.release_claim(s, only_before=t0), None, OSError) for sp in (skip if not sibs else ())]
+    if not silent and not o.status.strip().lower().startswith("cancelled"):
+        def _evolve_after_wrapup():
+            ve = load_script("verify-evolve.py", module_name="hwf_verify_evolve")
+            ve.capture_learnings(repo, task=o.task)
+            ev = ve.evolve_repository(repo)
+            parts = [
+                *([f"生效规则 +{len(ev['activated_rules'])}"] if ev.get("activated_rules") else []),
+                *([f"绑定回归测试 +{len(ev['bound_tests'])}"] if ev.get("bound_tests") else []),
+                *([f"晋升高危域 +{len(ev['promoted_domains'])}"] if ev.get("promoted_domains") else []),
+                *([f"退场规则 -{len(ev['retired_rules'])}"] if ev.get("retired_rules") else []),
+            ]
+            if parts:
+                print("8. 验证基座自动迭代：" + "，".join(parts))
+        _try(_evolve_after_wrapup, None, Exception)
     return print(f"7. INDEX 已改为：{o.status}{'（已同步 STATE 顶部）' if synced else ''}") or 0
 
 

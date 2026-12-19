@@ -28,6 +28,7 @@ _LAZY = {
     "_WR": ("wrapup.py", "hwf_wrapup"), "_FS": ("find-scheduler.py", "hwf_find_scheduler"),
     "_JC": ("jev_client.py", "hwf_jev_client"), "_JG": ("jev_gates.py", "hwf_jev_gates"),
     "_GP": ("gitlab_projects.py", "hwf_gitlab_projects"),
+    "_VB": ("verify_base.py", "hwf_verify_base"),
 }
 EXIT_OK, EXIT_ERROR, EXIT_HELD = 0, 1, 3
 TITLE_LIMIT, NOW_LIMIT, DEFAULT_MAX_SUBTASKS = 40, 80, 2
@@ -735,6 +736,42 @@ def release_review_approval_problems(repo: str, release_ref: str, commits, *,
                           release_ref=release_ref, prefix="", req_empty=task_dir is not None or sp.is_file())
 
 
+def release_repo_gate_problems(repo: str, release_ref: str, commits, *,
+                               task=None, task_dir=None, prefix: str = "") -> list[str]:
+    """核验终版提交是否已过确定性验证基座门禁（含常规/极简/debug 全路径，无豁免）。"""
+    vb = _m("_VB")
+    tdir = Path(task_dir) if task_dir is not None else (
+        state_path(repo, normalize_task_id(repo, task)).parent if task else None)
+    if tdir is None and (tr := Path(repo) / ".hwf/tmp").is_dir() and (
+        m := re.search(r"release-(\d+)$", release_ref or "")
+    ):
+        tdir = next((d for d in sorted(tr.iterdir())
+                     if d.is_dir() and (d.name == m[1] or d.name.endswith(f"-{m[1]}"))), None)
+    bdir = vb.base_dir_for(repo, state_root=_sdir())
+    has_base = (bdir / "manifest.yaml").is_file() or vb.load_repo_contract(Path(repo)).get("has_repo_contract")
+    has_task_gate = bool(tdir and (tdir / "repo-gate-latest.json").is_file())
+    if not (has_base or has_task_gate):
+        return []
+    resolved = [f for c in commits if (f := _commit(repo, c))]
+    if not resolved:
+        return []
+    ok, missing = vb.has_valid_gate_receipt(repo, resolved, task_dir=tdir, state_root=_sdir())
+    if ok:
+        return []
+    return [f"{prefix}未通过确定性验证基座门禁 repo-gate.py（含极简/debug 全路径必过）：{', '.join(missing)}"]
+
+
+def delivery_repo_gate_problems(body: str, *, repo="", task="", issue_url="") -> list[str]:
+    if not (repo and task):
+        return []
+    if not (ref := _find_rel(repo, task, issue_url)) or not (tips := _release_tip_commits(repo, ref)):
+        return []
+    return release_repo_gate_problems(
+        repo, ref, tips, task=task, task_dir=state_path(repo, task).parent,
+        prefix="终版 HEAD 确定性门禁拦截：",
+    )
+
+
 def delivery_review_approval_problems(body: str, *, repo="", task="", issue_url="", outer=None) -> list[str]:
     if not (repo and task):
         return []
@@ -858,6 +895,8 @@ def note(repo: str, task: str, issue_url: str, kind: str, body: str, wills, *, j
         note_content_guard_problems(body, kind=kind, jev=jev, outer=out),
         independence_problems(body, kind=kind, repo=repo, task=task, issue_url=issue_url, outer=out),
         delivery_review_approval_problems(body, repo=repo, task=task, issue_url=issue_url, outer=out)
+        if kind == "delivery-done" else [],
+        delivery_repo_gate_problems(body, repo=repo, task=task, issue_url=issue_url)
         if kind == "delivery-done" else [])
     if bad := next((p for p in gates if p), None):
         return EXIT_HELD, "\n".join(bad)
@@ -960,6 +999,8 @@ def release_check(repo: str, release_ref: str, base_ref: str, approved_commits, 
                 (do if _file_patch_preserved_in_develop(repo, bs, rs, ds, fp) else dd).append(fp)
         dd and probs.append(f"与 {develop} 有差异：{', '.join(dd)}")
     probs += release_review_approval_problems(
+        repo, rr, ap, task=task, task_dir=Path(task_dir) if task_dir else None)
+    probs += release_repo_gate_problems(
         repo, rr, ap, task=task, task_dir=Path(task_dir) if task_dir else None)
     same = len(ap) == 1 and _git(repo, "rev-parse", f"{ap[0]}^{{tree}}") == _git(repo, "rev-parse", f"{rs}^{{tree}}")
     return {

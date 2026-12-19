@@ -189,7 +189,7 @@ def _evaluate_command_gate(
         }, False
 
     # Check single-direction ratchet (Decision 3A)
-    cur_fps = VB.extract_issue_fingerprints(out)
+    cur_fps = VB.extract_issue_fingerprints(out, returncode=rc)
     if baseline and baseline.get("mode") == "ratchet":
         base_fps = Counter({str(k): int(v) for k, v in (baseline.get("fingerprints") or {}).items()})
         base_total = int(baseline.get("issue_count") or sum(base_fps.values()))
@@ -360,12 +360,18 @@ def run_repo_gate(
         probe_root = main_p if main_p.is_dir() else root
         cur_fp = VB.compute_stack_fingerprint(probe_root)
         manifest_p = bdir / "manifest.yaml"
+        baselines_p = bdir / "baselines.json"
         existing = VB.load_yaml(manifest_p, default={}) if manifest_p.is_file() else {}
-        if not existing or existing.get("stack_fingerprint") != cur_fp:
+        existing_baselines = read_json_dict(baselines_p) if baselines_p.is_file() else {}
+        broken_ratchet = (
+            bool(existing) and not skip_calibration and VB.has_broken_ratchet_baseline(existing_baselines)
+        )
+        if not existing or existing.get("stack_fingerprint") != cur_fp or broken_ratchet:
             b_mod = _bootstrap_mod()
             b_kw: dict[str, Any] = {
                 "state_root": state_root,
                 "skip_calibration": skip_calibration,
+                "force": broken_ratchet,
             }
             if bootstrap_run_fn is not None:
                 b_kw["run_fn"] = bootstrap_run_fn

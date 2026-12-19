@@ -91,7 +91,7 @@ def _calibrate_candidate(
         return "degraded", {**entry, "reason": f"环境/依赖缺失：{snippet}"}, None, True
 
     # Baseline already has legacy issues -> engage single-direction ratchet (Decision 3A)!
-    fps = VB.extract_issue_fingerprints(out)
+    fps = VB.extract_issue_fingerprints(out, returncode=rc)
     baseline_record = {
         "baseline_sha": _current_head(repo),
         "baseline_exit_code": rc,
@@ -152,15 +152,21 @@ def bootstrap_repository(
     degraded_final: list[dict[str, Any]] = []
     cmd_baselines: dict[str, Any] = dict(existing_baselines.get("commands") or {})
 
-    # 刷新时保留此前已验证有效（clean/ratchet）的门禁，避免子进程瞬时缺 PATH 把有效门禁误打进 degraded。
+    # 刷新时保留此前已验证有效（clean 或带有效指纹的 ratchet）的门禁，避免子进程瞬时缺 PATH 把有效门禁误打进 degraded。
     prev_verified: dict[str, tuple[str, dict[str, Any]]] = {}
+    prev_cmd_baselines = existing_baselines.get("commands") if isinstance(existing_baselines.get("commands"), Mapping) else {}
     for b_name in ("always", "on_paths"):
         for prev_g in existing_manifest.get(b_name) or ():
-            if (
-                isinstance(prev_g, Mapping)
-                and (gid := str(prev_g.get("id") or ""))
-                and str(prev_g.get("calibrated") or "") in ("clean", "ratchet")
-            ):
+            if not (isinstance(prev_g, Mapping) and (gid := str(prev_g.get("id") or ""))):
+                continue
+            cal = str(prev_g.get("calibrated") or "")
+            pb = prev_cmd_baselines.get(gid) if isinstance(prev_cmd_baselines.get(gid), Mapping) else {}
+            valid_ratchet = cal == "ratchet" and (
+                int(pb.get("issue_count") or 0) > 0
+                or bool(isinstance(pb.get("fingerprints"), Mapping) and pb.get("fingerprints"))
+                or bool(pb.get("tightened_at"))
+            )
+            if cal == "clean" or valid_ratchet:
                 prev_verified[gid] = (b_name, dict(prev_g))
 
     env_degraded_count = 0
@@ -192,6 +198,8 @@ def bootstrap_repository(
                 degraded_final.append(entry)
             if b_rec is not None:
                 cmd_baselines[entry["id"]] = b_rec
+            else:
+                cmd_baselines.pop(entry["id"], None)
 
     _collect(probe["always_candidates"], is_always=True)
     _collect(probe["on_paths_candidates"], is_always=False)

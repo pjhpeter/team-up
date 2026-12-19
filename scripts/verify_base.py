@@ -88,9 +88,20 @@ _DANGEROUS_SHELL_RE = re.compile(
 _ENV_ERROR_RE = re.compile(
     r"(?:command not found|not recognized as an internal|No such file or directory|ENOENT|"
     r"Cannot find module|ModuleNotFoundError|Permission denied|executable file not found|"
-    r"is not installed|unable to resolve|ECONNREFUSED|Could not resolve host)",
+    r"is not installed|unable to resolve|ECONNREFUSED|Could not resolve host|ETIMEDOUT|EAI_AGAIN|"
+    r"JOB_TOKEN_REQUIRED|(?:CI_JOB_TOKEN|GITLAB_TOKEN|GITHUB_TOKEN)[^\n]{0,40}(?:required|missing|not set))",
     re.I,
 )
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\r")
+_FP_NOISE_RE = re.compile(
+    r"^(?:\$\s+|>\s+\S+|\[?ELIFECYCLE\]?\b|npm\s+(?:ERR!|warn|notice)\b|"
+    r"Command failed with exit code\b|exited with (?:code|status)\b|"
+    r"(?:Duration|Time|Elapsed)\s*[:：]|Ran \d+ tests? in\b|[-─━═=*_]{3,}$)",
+    re.I,
+)
+_FP_ABS_REPO_RE = re.compile(r"/(?:Users|home|private/var|tmp)/\S+/(?:worktrees|code)/[^/\s]+/")
+_FP_ISO_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
+_FP_DURATION_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|s)\b")
 _DIFF_FILE_RE = re.compile(r'^diff --git (?:"a/(?:[^"\\]|\\.)*"|a/\S+)\s+("b/(?:[^"\\]|\\.)*"|b/.+)$')
 _HUNK_LINE_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@")
 _ISSUE_LINE_RE = re.compile(
@@ -979,13 +990,15 @@ def probe_repository(repo: str | Path) -> dict[str, Any]:
     }
 
 
-def extract_issue_fingerprints(output: str) -> Counter[str]:
-    """从 linter/编译器输出中提取稳定问题指纹（忽略行号漂移，用于单向棘轮对比）。"""
+def extract_issue_fingerprints(output: str, *, returncode: int = 0) -> Counter[str]:
+    """从 linter/编译器/自定义守卫输出中提取稳定问题指纹（忽略行号漂移，用于单向棘轮对比）。"""
     counts: Counter[str] = Counter()
-    for raw in (output or "").splitlines():
+    cleaned_lines: list[str] = []
+    for raw in _ANSI_RE.sub("", output or "").splitlines():
         line = raw.strip()
         if not line:
             continue
+        cleaned_lines.append(line)
         m = _ISSUE_LINE_RE.match(line)
         if m:
             fp = _norm_path(m.group("file"))
@@ -996,7 +1009,41 @@ def extract_issue_fingerprints(output: str) -> Counter[str]:
             norm = re.sub(r"\b\d+:\d+\b", "<L:C>", line)
             norm = re.sub(r"\s+", " ", norm)[:180]
             counts[norm] += 1
+    if counts or returncode == 0:
+        return counts
+    # 非标准格式/中文报错脚本未命中结构化正则时，退化为对去噪后的稳定输出行建指纹，避免棘轮空基线死循环。
+    for line in cleaned_lines:
+        if _FP_NOISE_RE.match(line):
+            continue
+        norm = _FP_ABS_REPO_RE.sub("<REPO>/", line)
+        norm = _FP_ISO_TS_RE.sub("<TS>", norm)
+        norm = _FP_DURATION_RE.sub("<T>", norm)
+        norm = re.sub(r"\b\d+:\d+\b", "<L:C>", norm)
+        norm = re.sub(r"\bline\s+\d+\b", "line <N>", norm, flags=re.I)
+        norm = re.sub(r"\s+", " ", norm).strip()[:180]
+        if norm:
+            counts[f"line | {norm}"] += 1
+            if len(counts) >= 50:
+                break
+    if not counts:
+        counts[f"exit | code={returncode}"] = 1
     return counts
+
+
+def has_broken_ratchet_baseline(baselines: Mapping[str, Any]) -> bool:
+    """识别历史空指纹棘轮基线（baseline_exit_code!=0、非正常清零且无指纹），供 repo-gate 自动自愈刷新。"""
+    cmds = baselines.get("commands") if isinstance(baselines, Mapping) else None
+    if not isinstance(cmds, Mapping):
+        return False
+    for rec in cmds.values():
+        if not isinstance(rec, Mapping) or rec.get("mode") != "ratchet":
+            continue
+        if int(rec.get("baseline_exit_code") or 0) == 0 or rec.get("tightened_at"):
+            continue
+        fps = rec.get("fingerprints")
+        if int(rec.get("issue_count") or 0) <= 0 and not (isinstance(fps, Mapping) and fps):
+            return True
+    return False
 
 
 def is_environment_error(returncode: int, output: str) -> bool:

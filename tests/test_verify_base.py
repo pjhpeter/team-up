@@ -578,6 +578,164 @@ class TestVerifyBaseBootstrapAndGate(unittest.TestCase):
         # worktree 自身新增的契约高危域仍照常生效
         self.assertIn("custom/**", VB.load_effective_base(wt, state_root=self.state)["high_risk_domains"])
 
+    def test_ratchet_freezes_chinese_nonstandard_output_and_self_heals_empty_baseline(self) -> None:
+        """回归 web-v1 sync:design-tokens 事故：中文/非标准报错须提取稳定行指纹入棘轮，且旧空指纹基线能自动自愈。"""
+        repo = _init_git_repo(self.root / "cn-ratchet", remote="git@git.example.com:fe/cn-ratchet.git")
+        (repo / "pnpm-lock.yaml").write_text("lockfileVersion: 9\n", encoding="utf-8")
+        _commit_file(
+            repo,
+            "package.json",
+            json.dumps({"scripts": {"sync:design-tokens": "node scripts/sync-tokens.mjs"}}),
+            "init pkg",
+        )
+        _commit_file(repo, "src/App.vue", "<template><div /></template>\n", "init vue")
+
+        cn_legacy_out = (
+            "运营设计规范令牌已是最新（来源：https://example.test/marketing/tokens.css），无需更新。\n\n"
+            "$ node scripts/design-system-audit/sync-tokens.mjs --check\n"
+            "本地产品 UI 设计规范令牌与最新规范存在差异（来源：https://example.test/tokens.css）：\n"
+            "  新增 (18)：dark:--plan-blue-bg, light:--plan-blue-bg\n"
+            "请在 look-monorepo 同步产品令牌并发布 @look/ui，再更新本仓锁定版本。\n"
+            "[ELIFECYCLE] Command failed with exit code 1.\n"
+        )
+        cn_new_drift_out = cn_legacy_out.replace("新增 (18)", "新增 (19)")
+
+        # 1. 基线定标：中文输出提取出稳定行指纹（不含 $ 与 [ELIFECYCLE] 噪声），issue_count > 0
+        res = BOOT.bootstrap_repository(
+            repo,
+            state_root=self.state,
+            run_fn=lambda cmd, cwd, timeout_s: (1, cn_legacy_out, 1.2, False),
+        )
+        self.assertEqual(res["ratchet_count"], 1)
+        bdir = VB.base_dir_for(repo, state_root=self.state)
+        bjson = json.loads((bdir / "baselines.json").read_text(encoding="utf-8"))
+        tok_b = bjson["commands"]["node-design-tokens"]
+        self.assertGreaterEqual(tok_b["issue_count"], 4)
+        self.assertFalse(any("ELIFECYCLE" in k or "$ node" in k for k in tok_b["fingerprints"]))
+
+        # 2. 功能分支改 .vue 未引入新令牌差异 -> 棘轮完美冻结放行并签出 receipt
+        _git(repo, "checkout", "-b", "feat-vue")
+        head_ok = _commit_file(repo, "src/App.vue", "<template><div>ok</div></template>\n", "feat: update view")
+        g_ok = GATE.run_repo_gate(
+            repo,
+            "main",
+            task="fe-cn-1",
+            state_root=self.state,
+            run_fn=lambda cmd, cwd, timeout_s: (1, cn_legacy_out, 500.0, False),
+        )
+        self.assertEqual(g_ok["exit_code"], VB.EXIT_OK, g_ok)
+        self.assertIn("已冻结", g_ok["commands"][0]["ratchet_note"])
+        ok_r, missing = VB.has_valid_gate_receipt(repo, [head_ok], state_root=self.state)
+        self.assertTrue(ok_r, missing)
+
+        # 3. 引入新的令牌漂移（新增 18 -> 19）-> 棘轮立刻拦截 exit=2
+        g_bad = GATE.run_repo_gate(
+            repo,
+            "main",
+            task="fe-cn-1",
+            state_root=self.state,
+            run_fn=lambda cmd, cwd, timeout_s: (1, cn_new_drift_out, 500.0, False),
+        )
+        self.assertEqual(g_bad["exit_code"], VB.EXIT_VIOLATION)
+        self.assertIn("突破存量基线", g_bad["commands"][0]["ratchet_note"])
+
+        # 4. 模拟升级前遗留的坏空指纹基线（baseline_exit_code=1, issue_count=0, fingerprints={} 且无 tightened_at）
+        #    repo-gate 应自动触发一次自愈重校准并放行，且下一轮不再重复重刷
+        bjson["commands"]["node-design-tokens"] = {
+            "baseline_sha": "deadbeef",
+            "baseline_exit_code": 1,
+            "issue_count": 0,
+            "fingerprints": {},
+            "captured_at": "2026-12-19T21:21:13+08:00",
+            "mode": "ratchet",
+        }
+        (bdir / "baselines.json").write_text(json.dumps(bjson, ensure_ascii=False, indent=2), encoding="utf-8")
+        heal_calls: list[str] = []
+
+        def heal_boot(cmd: str, cwd: Path, timeout_s: float):
+            heal_calls.append(cmd)
+            return 1, cn_legacy_out, 1.0, False
+
+        g_healed = GATE.run_repo_gate(
+            repo,
+            "main",
+            task="fe-cn-1",
+            state_root=self.state,
+            run_fn=lambda cmd, cwd, timeout_s: (1, cn_legacy_out, 500.0, False),
+            bootstrap_run_fn=heal_boot,
+        )
+        self.assertEqual(g_healed["exit_code"], VB.EXIT_OK, g_healed)
+        self.assertTrue(g_healed["bootstrapped"])
+        self.assertEqual(len(heal_calls), 1)
+        # 下一轮基线已健全，不再重复自愈重刷
+        g_next = GATE.run_repo_gate(
+            repo,
+            "main",
+            task="fe-cn-1",
+            state_root=self.state,
+            run_fn=lambda cmd, cwd, timeout_s: (1, cn_legacy_out, 500.0, False),
+            bootstrap_run_fn=heal_boot,
+        )
+        self.assertEqual(g_next["exit_code"], VB.EXIT_OK)
+        self.assertFalse(g_next["bootstrapped"])
+        self.assertEqual(len(heal_calls), 1)
+
+        # 5. 无输出非零退出命令也能产出 exit|code 兜底指纹，避免 issue_count=0 死循环
+        empty_fps = VB.extract_issue_fingerprints("[ELIFECYCLE] Command failed with exit code 2.\n", returncode=2)
+        self.assertEqual(dict(empty_fps), {"exit | code=2": 1})
+
+    def test_ci_job_token_required_is_classified_as_env_error_and_drops_broken_ratchet(self) -> None:
+        """回归 web-v1 check:mutation-contract：本地缺 CI_JOB_TOKEN（JOB_TOKEN_REQUIRED）归类环境缺失进 degraded，不被旧空棘轮绑死。"""
+        self.assertTrue(VB.is_environment_error(1, "$ node scripts/ci/check.mjs\nJOB_TOKEN_REQUIRED\n[ELIFECYCLE] Command failed with exit code 1.\n"))
+        self.assertFalse(VB.is_environment_error(1, "tests/auth.test.ts:12:5: AssertionError: expected JOB_TOKEN_REQUIRED\n"))
+
+        repo = _init_git_repo(self.root / "ci-tok", remote="git@git.example.com:fe/ci-tok.git")
+        (repo / "pnpm-lock.yaml").write_text("lockfileVersion: 9\n", encoding="utf-8")
+        _commit_file(
+            repo,
+            "package.json",
+            json.dumps({"scripts": {"lint:oxlint": "oxlint", "check:mutation-contract": "node ci.mjs"}}),
+            "init pkg",
+        )
+        # 先塞入旧版本留下的坏 manifest + 空棘轮基线
+        bdir = VB.base_dir_for(repo, state_root=self.state)
+        bdir.mkdir(parents=True, exist_ok=True)
+        VB.dump_yaml(bdir / "manifest.yaml", {
+            "schema_version": 1,
+            "repo_id": "git.example.com/fe/ci-tok",
+            "slug": bdir.name,
+            "main_root": str(repo),
+            "stack_fingerprint": "old",
+            "detected_stacks": ["node"],
+            "packs": ["universal", "js_ts"],
+            "always": [{"id": "node-oxlint", "cmd": "pnpm run lint:oxlint", "calibrated": "clean"}],
+            "on_paths": [{"id": "node-mutation-contract", "cmd": "pnpm run check:mutation-contract", "paths": ["src/**"], "ratchet": True, "calibrated": "ratchet"}],
+            "high_risk_domains": [],
+            "degraded": [],
+        })
+        (bdir / "baselines.json").write_text(json.dumps({
+            "schema_version": 1,
+            "commands": {
+                "node-mutation-contract": {
+                    "baseline_sha": "abc", "baseline_exit_code": 1, "issue_count": 0, "fingerprints": {}, "mode": "ratchet",
+                },
+            },
+        }), encoding="utf-8")
+
+        def run_ci_tok(cmd: str, cwd: Path, timeout_s: float):
+            if "check:mutation-contract" in cmd:
+                return 1, "JOB_TOKEN_REQUIRED\n[ELIFECYCLE] Command failed with exit code 1.\n", 0.08, False
+            return 0, "ok", 0.2, False
+
+        res = BOOT.bootstrap_repository(repo, state_root=self.state, force=True, run_fn=run_ci_tok)
+        self.assertEqual(res["status"], "refresh")
+        manifest = VB.load_yaml(bdir / "manifest.yaml", default={})
+        self.assertEqual([g["id"] for g in manifest["always"]], ["node-oxlint"])
+        self.assertNotIn("node-mutation-contract", [g["id"] for g in manifest["on_paths"]])
+        self.assertEqual([g["id"] for g in manifest["degraded"]], ["node-mutation-contract"])
+        bjson = json.loads((bdir / "baselines.json").read_text(encoding="utf-8"))
+        self.assertNotIn("node-mutation-contract", bjson["commands"])
+
 
 if __name__ == "__main__":
     unittest.main()

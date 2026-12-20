@@ -188,6 +188,18 @@ class ReadyTest(Case):
                 )
         self.assertEqual(caught.exception.stage, "clear-origin")
 
+    def test_lookup_password_supports_bullet_and_kv_markdown(self) -> None:
+        secrets_md = self.root / "list-accounts.md"
+        secrets_md.write_text(
+            "- 国内版账号：\n"
+            "    `bootingai-180c870`密码：CnPass#1\n"
+            "- 国际版邮箱：intl@example.com\n"
+            "- 国际版密码：IntlPass#2\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(TB.lookup_password_in_markdown(secrets_md, "bootingai-180c870"), "CnPass#1")
+        self.assertEqual(TB.lookup_password_in_markdown(secrets_md, "intl@example.com"), "IntlPass#2")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -223,6 +223,37 @@ class AccountTest(unittest.TestCase):
             TA.main(["release"])
         self.assertEqual(exc.exception.code, 2)
 
+    def test_bullet_list_accounts_and_filters_non_login_fingerprints(self) -> None:
+        pool_md = self.repo / "list-accounts.md"
+        pool_md.write_text(
+            "# 测试账号\n"
+            "- 国内版账号：\n"
+            "    `bootingai-180c870`密码：PassCn1\n"
+            "    `test-101` 密码：PassCn2\n"
+            "- 国际版使用 Email 登录。\n"
+            "- 国际版邮箱：intl1@example.com\n"
+            "- 国际版密码：PassIntl1\n"
+            "- 国际版邮箱：intl2@example.com\n"
+            "- 国际版密码：PassIntl2\n",
+            encoding="utf-8",
+        )
+        TA.META_PATH.parent.mkdir(parents=True, exist_ok=True)
+        TA.META_PATH.write_text(json.dumps({
+            "temp-mail-sha256:58177c805613c2f73e4357802a0c0ea470ecb1bea061af13b4502c82c5d0a5fb": {
+                "tags": ["region:intl"],
+                "note": "仅邮箱指纹登记，不可作登录名",
+            },
+            "intl1@example.com": {"tags": ["paid"]},
+        }), encoding="utf-8")
+        pool = TA.parse_accounts_pool(pool_md)
+        accounts = [row["account"] for row in pool]
+        self.assertEqual(accounts, ["bootingai-180c870", "test-101", "intl1@example.com", "intl2@example.com"])
+        by_acc = {row["account"]: set(row["tags"]) for row in pool}
+        self.assertIn("region:cn", by_acc["bootingai-180c870"])
+        self.assertIn("region:cn", by_acc["test-101"])
+        self.assertTrue({"region:intl", "paid"} <= by_acc["intl1@example.com"])
+        self.assertIn("region:intl", by_acc["intl2@example.com"])
+
 
 if __name__ == "__main__":
     unittest.main()

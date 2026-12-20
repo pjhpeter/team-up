@@ -71,6 +71,63 @@ def _jmap(raw: str) -> Mapping[str, Any] | None:
         return None
 
 
+def _nvm_node_bin(home: Path) -> str | None:
+    versions_dir = home / ".nvm/versions/node"
+    if not versions_dir.is_dir():
+        return None
+    alias = home / ".nvm/alias/default"
+    if alias.is_file():
+        want = alias.read_text(encoding="utf-8", errors="ignore").strip().lstrip("v")
+        if want:
+            for cand in (versions_dir / f"v{want}/bin", versions_dir / want / "bin"):
+                if (cand / "node").is_file() and os.access(cand / "node", os.X_OK):
+                    return str(cand)
+    bins = [
+        d / "bin" for d in versions_dir.iterdir()
+        if d.is_dir() and (d / "bin/node").is_file() and os.access(d / "bin/node", os.X_OK)
+    ]
+    if not bins:
+        return None
+    def _ver_key(p: Path) -> tuple[int, ...]:
+        nums = [int(x) for x in re.findall(r"\d+", p.parent.name)]
+        return tuple(nums) if nums else (0,)
+    return str(max(bins, key=_ver_key))
+
+
+def build_terminal_path(env: Any = None, *, home: Path | None = None) -> str:
+    """补齐 Herdr 后台守护进程丢失的用户工具链路径（nvm/volta/homebrew/.local/bin），避免子成员找不到 node/pnpm。"""
+    home_dir = Path.home() if home is None else Path(home)
+    raw = str(_env(env).get("PATH") or "")
+    parts = [p for p in raw.split(os.pathsep) if p]
+    seen = set(parts)
+    extra: list[str] = []
+    if not shutil.which("node", path=raw):
+        for cand in (
+            _nvm_node_bin(home_dir),
+            str(home_dir / ".volta/bin"),
+            str(home_dir / ".fnm/current/bin"),
+            str(home_dir / ".asdf/shims"),
+            str(home_dir / ".mise/shims"),
+        ):
+            if cand and Path(cand).is_dir():
+                extra.append(cand)
+    for cand in (str(home_dir / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"):
+        if Path(cand).is_dir():
+            extra.append(cand)
+    for item in extra:
+        if item not in seen:
+            parts.append(item)
+            seen.add(item)
+    return os.pathsep.join(parts)
+
+
+def team_terminal_env(env: Any = None, *, home: Path | None = None) -> dict[str, str]:
+    out = dict(TEAM_TERMINAL_ENV)
+    if path := build_terminal_path(env, home=home):
+        out["PATH"] = path
+    return out
+
+
 def resolve_executable(cmd: str, *, env: Any = None) -> str:
     raw = str(cmd or "").strip()
     if not raw or os.path.isabs(raw) or os.path.sep in raw:

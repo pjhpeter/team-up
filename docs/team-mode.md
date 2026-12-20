@@ -123,7 +123,7 @@ flowchart TD
 
 - **预检与止损**：开测前先做 ≤10 分钟预检；同一验收点造条件连续失败 2 次即标阻塞跳过；阻塞原因未变不原样重派；每次测试（含复测）开新会话。
 - **统一录屏与上传核验**：按验收编号成段用 `scripts/test-record.py` 录成紧凑 `.mp4`（界面或文案回改后旧录屏作废必须重录），经 `scripts/upload-media.py create` 上传（自动拦截白屏/崩溃废片与暴露明文密码画面）并用 `check` 核验可访问与 SHA-256；交卷评论必须在 `<details>` 折叠区外贴出固定 3 列「验收标准对账表」（`| 验收标准 | 结果 | 过程录屏与时间段 / 验证证据 |`，严禁将附件直链拆成独立列以免挤扁播放器，第 3 列内用 `<br>` 纵排实测说明、时间段、独立成行的播放器与 `/-/project/<项目ID>/uploads/...` 裸直链）。需要在线直开的长图文 HTML 报告走 `scripts/upload-html.py` 上传并校验 SHA-256。
-- **浏览器、桌面端与测试账号**：网页测试只用已运行的默认 Ego Lite（严禁手动多开/重启 `ego lite.app`，遵守 `Fetch.enable` 防自锁约定）；桌面原生能力走 Electron 窗口验收；测试账号通过 `scripts/test-account.py` 按标签（`free`/`paid`/`plus-trial`/`region:cn`/`region:intl`）领取并由 `scripts/test-browser.py --mode ego` 脱敏自动登录；遇到真人验证码或人工登录门槛即刻交接，在就绪窗口等你完成登录。
+- **浏览器、桌面端与测试账号**：网页测试只用已运行的默认 Ego Lite（严禁手动多开/重启 `ego lite.app`，遵守 `Fetch.enable` 防自锁约定）；桌面端测试优先通过 `scripts/test-electron.py` 启动独立资料目录与 CDP 端口，用 Playwright `connectOverCDP` 驱动界面、配合 `scripts/test-record.py --mode cdp` 无遮挡录屏，外部 OAuth 登录走 `test-electron.py oauth-handoff` 在隔离 Ego Lite 空间完成回调（仅系统原生菜单/弹窗按需配合 Computer Use 与 `--mode window` 录屏）；测试账号通过 `scripts/test-account.py` 按标签（`free`/`paid`/`plus-trial`/`region:cn`/`region:intl`）领取并由 `scripts/test-browser.py --mode ego` 脱敏自动登录（同时兼容 Markdown 表格与列表/键值格式，自动过滤历史占位指纹）；遇到真人验证码或人工登录门槛即刻交接，在就绪窗口等你完成登录。
 - **部署等待**：代码合入 `develop` 后统一用 `scripts/wait-pipeline.py --repo <主仓库> --ref <分支>` 等待流水线（内置瞬时网络抖动短重试）。
 
 ## 不可逆风险与前后端并行

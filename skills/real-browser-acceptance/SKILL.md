@@ -24,7 +24,7 @@ description: 在真实浏览器或 Electron 窗口按验收点做端到端自动
 - 以本 issue 的 worktree 为 cwd 新启动服务，不复用本 worktree 先前 issue、其他成员、用户或任何已在运行的服务。
 - 先查端口归属，被别人占用就按仓库规则另选空闲端口（若仓库开发版 Electron 或本地网关要求固定端口如 `3001`，核实该端口空闲后直接启动，被他人占用时才报阻塞，不复用、不停止对方服务）。记录端口、origin、进程标识、启动时间。无法保证 origin 隔离就报阻塞。
 - 确需在别处启动，记录 PID，收尾按 PID 关闭。
-- 只有涉及主进程、preload、安装更新、其他原生能力或需求明确要求时才启动 Electron；需要本地 Electron 验收时直接在本 issue worktree 运行仓库开发版 Electron 启动命令并用 `Computer Use` 操作该独立窗口，除非需求本身验收安装包/自动更新，否则不索要签名安装包，也不为启动本地服务请示用户。网页和 Electron 都涉及时分别覆盖、分别列结果。
+- 只有涉及主进程、preload、安装更新、其他原生能力或需求明确要求时才启动 Electron；需要本地 Electron 验收时直接在本 issue worktree 用 `~/.hwf/scripts/test-electron.py launch` 启动独立客户端（自动分配空闲 CDP 端口、独立 `--user-data-dir` 与 OAuth 链接隔离文件，开发版按 worktree 端口隔离不抢 3001），优先通过 Playwright `connectOverCDP` / `_electron` 驱动界面并读取控制台与网络，仅在原生菜单栏、系统弹窗等无法通过 DOM/CDP 触达的系统交互时配合 `Computer Use`；除非需求本身验收安装包/自动更新，否则不索要签名安装包，也不为启动本地服务请示用户。网页和 Electron 都涉及时分别覆盖、分别列结果。
 
 部署后验收改为：核对测试环境实际部署的版本包含本次代码（MR、源 SHA、部署 SHA、成功的部署作业）；前后端都改时分别核对。只凭「已合并」不能开测。
 
@@ -39,8 +39,7 @@ description: 在真实浏览器或 Electron 窗口按验收点做端到端自动
 
 **自己解决的问题**：浏览器空间、登录、遮罩和弹窗、端口占用、找页面入口、造测试数据。先查 howto 里的已知做法，再换办法；同一问题最多换 2 种办法，仍失败才标阻塞，并报告每种办法和现场。
 
-- **本机测试账号自动登录与脱敏入口**：按派活分配的测试账号，可直接通过 `HWF_TEST_ACCOUNT=<账号> python3 ~/.hwf/scripts/test-browser.py <worktree> --url <被测地址> --mode ego --space-name <空间名> [--clear-origin] --out <本轮证据目录>` 自动从环境变量、本机凭据文件（`~/.agents/secrets/look-ai-test-accounts.md`）或 macOS 钥匙串（`hwf-test-account`）读取密码完成脱敏登录（输出仅含掩码账号，命令行参数不暴露明文账号密码；Electron 独立客户端窗口用 `Computer Use`）。涉及套餐或计费状态（如免费号、试用期、已付费）时，通过 `test-account.py pool` / `claim --require-tag` / `tag` 核对并记录套餐标签。录屏在登录进入目标界面后再开启（验收登录页本身时只录登录窗口，绝不打开或录制凭据文件，报告和日志不打印明文密码）。测试专用账号在自动化验收中输入密码属于正常自理操作：**严禁**未经自动登录尝试就直接停在登录页叫用户手动登录，也**严禁**在测试后以“自动化输入过密码”为由要求用户轮换测试账号密码；仅当无可用测试账号、触发无法自助收码的真人专属验证/硬件鉴权，或自动登录排障后仍失败时，才报「登录窗口已就绪」交用户接手。
-- 账号池为空时先在本机核实已分配账号的记录格式。遇非表格行可用 claim --candidates 显式领取；登录只传该账号所需凭据，临时凭据文件权限设为 0600，用毕即删。两处解析器兼容后移除此说明。
+- **本机测试账号自动登录与脱敏入口**：按派活分配的测试账号，网页验收通过 `HWF_TEST_ACCOUNT=<账号> python3 ~/.hwf/scripts/test-browser.py <worktree> --url <被测地址> --mode ego --space-name <空间名> [--clear-origin] --out <本轮证据目录>` 自动读取环境变量、本机凭据文件（`~/.agents/secrets/look-ai-test-accounts.md`，同时兼容 Markdown 表格与列表/键值格式）或 macOS 钥匙串（`hwf-test-account`）完成脱敏登录；Electron 桌面端涉及外部浏览器 OAuth 登录时，配合 `test-electron.py launch` 的 `--oauth-url-file` 与 `HWF_TEST_ACCOUNT=<账号> python3 ~/.hwf/scripts/test-electron.py oauth-handoff --out <本轮证据目录> --space-name <空间名> --clear-origin` 在隔离 Ego Lite 空间完成脱敏登录回调（全程不碰用户 Chrome）。涉及套餐或计费状态（如免费号、试用期、已付费）时，通过 `test-account.py pool` / `claim --require-tag` / `tag` 核对并记录套餐标签。录屏在登录进入目标界面后再开启（验收登录页本身时只录登录窗口，绝不打开或录制凭据文件，报告和日志不打印明文密码）。测试专用账号在自动化验收中输入密码属于正常自理操作：**严禁**未经自动登录尝试就直接停在登录页叫用户手动登录，也**严禁**在测试后以“自动化输入过密码”为由要求用户轮换测试账号密码；仅当无可用测试账号、触发无法自助收码的真人专属验证/硬件鉴权，或自动登录排障后仍失败时，才报「登录窗口已就绪」交用户接手。
 - **人工登录即刻交接**：确需用户代登录时，只要浏览器已就绪可接管，立刻告知窗口信息并暂停自动操作等用户「已登录」，不为了其他收尾动作拖延交接。
 - **Ego `Fetch.enable` 防自锁**：基线就绪前只开被动 `Network.enable`，开启 `Fetch.enable` 期间改用短 `page.evaluate` + 短等待轮询，禁止调长阻塞 `page.waitForFunction` 堵死 `page.events()` 导致普通请求挂起超时。
 - **Ego Lite 复用默认实例与测试站点单站清理（换号 / 未登录通用）**：一律通过默认 `ego-browser` CLI 复用当前运行的默认 ego lite，并在其中新建本轮 `TaskSpace`；按全局规则 `~/.agents/rules/topics/04-tool-usage.md`，**严禁**手动启动、多开、重启或关闭 `ego lite.app` 进程（禁止 `open -n`/`open -a`、`Contents/MacOS/ego lite`、`--user-data-dir`、`--ego-server-name`、`--startup-ego-browser-service`，以及打开 `chrome://profile-picker/` 新建个人资料），也不向用户索要空白浏览器资料或 `profileId`。打开非生产测试站点（本地专属端口或 `smoke` 测试域名，如 `develop.bootingai.net`、`app.develop.lookai.app`）时，若自动带入已有登录态，而本轮需要切换分配账号或验收未登录/匿名状态，按两步自行清理：
@@ -65,11 +64,16 @@ description: 在真实浏览器或 Electron 窗口按验收点做端到端自动
     # 照常执行 ego-browser nodejs 页面操作与断言（走官方截图采样，不使 @ref 引用失效；handOff 人工接管期间自动暂停抓帧）
     python3 ~/.hwf/scripts/test-record.py stop --out <证据目录>/ac1-<场景>.mp4
     ```
-  - **Electron 桌面窗口**：在完成登录进入被测界面后开录（除非验收点本身测未登录界面）：
+  - **Electron 桌面窗口（优先 CDP 无遮挡录屏，系统原生弹窗/菜单时改用 `--mode window`）**：
     ```bash
-    python3 ~/.hwf/scripts/test-record.py windows --pid <客户端或启动进程PID>
-    python3 ~/.hwf/scripts/test-record.py start --mode window --pid <PID> [--window-id <WID>] --out <证据目录>/ac1-<场景>.mp4
-    # 照常用 Computer Use 操作该独立客户端窗口完成验收
+    # 1. 启动隔离客户端（自动分配 CDP 端口、独立 profile 与 OAuth 链接隔离文件）
+    python3 ~/.hwf/scripts/test-electron.py launch --cwd <worktree>/apps/studio --out <证据目录> -- pnpm run start:develop
+    # 或启动打包测试包：python3 ~/.hwf/scripts/test-electron.py launch --app /path/to/LOOK.app --out <证据目录>
+    # 2. 开启 CDP 无遮挡录屏（无 macOS 窗口共享绿条遮挡红叉，切后台也能录全流程）
+    python3 ~/.hwf/scripts/test-record.py start --mode cdp --cdp-port <cdp_port> --out <证据目录>/ac1-<场景>.mp4
+    # 3. 用 Playwright chromium.connectOverCDP('http://127.0.0.1:<cdp_port>') 驱动页面与断言；
+    #    需验收外部 OAuth 登录时配合 test-electron.py oauth-handoff 在独立 Ego Lite 空间完成回调；
+    #    仅原生菜单/系统弹窗按需使用 Computer Use + --mode window 录屏
     python3 ~/.hwf/scripts/test-record.py stop --out <证据目录>/ac1-<场景>.mp4
     ```
   `stop` 自动校验视频可解码回放、时长与尺寸；逐条记录每个验收标准在对应录屏中的起止时间段（如 `00:04–00:18`）和「通过 / 失败 / 阻塞」结论。
@@ -107,7 +111,7 @@ python3 ~/.hwf/scripts/upload-media.py create --repo <主仓库路径> --file <�
    ```
 
    脚本按「cwd 在 worktree 内且在监听端口」认领整棵服务进程树（含 `pnpm exec` 包装进程），不碰 Agent 和其他 worktree。只关 pane 或按 Ctrl-C 不够；omp 命名服务另用 `write proc://<名称>/kill` 清掉记录。部署后验收不启动本地服务，只清理本机浏览器、测试客户端和辅助进程，不关闭远端服务。
-2. 确认本轮所有 `test-record.py start` 都已执行 `stop` 收尾，结束自己创建的 `TaskSpace`（`task.finish`）或本轮启动的 Electron 客户端窗口，记录清理结果；**不关用户窗口，不重启或关闭 `ego lite.app` 主进程，不清共用资料**。
+2. 确认本轮所有 `test-record.py start` 都已执行 `stop` 收尾，结束自己创建的 `TaskSpace`（`task.finish`），通过 `python3 ~/.hwf/scripts/test-electron.py stop --out <证据目录>` 关闭本轮启动的 Electron 客户端与临时资料目录并记录清理结果；**不关用户窗口，不重启或关闭 `ego lite.app` 主进程，不清共用资料**。
 3. 若本轮创建了拆包检验临时目录 `/tmp/hwf-inspect-<编号>/`，删除它并在报告里确认；不上传含登录凭据的文件，也不在 `.hwf/tmp/` 残留解包目录。
 4. 只关本 issue 的进程，不关别人的服务。
 

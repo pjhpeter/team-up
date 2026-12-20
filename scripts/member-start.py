@@ -171,7 +171,7 @@ def _start_member(name, sched, prof_name, prof, cwd, label, issue, repo):
               **({"hwf.repo": str(repo)} if repo else {})}
     created = HR.start_terminal(
         argv=[prof["kind"], *prof["args"]], cwd=cwd, name=name, parent=str(sched["pane_id"]), keep=False,
-        no_notify=True, outlive_parent=True, labels=labels, terminal_env=HR.TEAM_TERMINAL_ENV,
+        no_notify=True, outlive_parent=True, labels=labels, terminal_env=HR.team_terminal_env(),
     )
     _req(tid := str(created.get("address") or ""), f"启动 {name} 失败")
     try:

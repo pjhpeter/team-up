@@ -6,8 +6,11 @@ from contextlib import contextmanager
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from hwf_core.accounts import (
+    is_non_login_fingerprint, normalize_tag as _ntag, normalize_tags as _ntags, parse_account_entries,
+)
 from hwf_core.io import atomic_write_json, file_lock, hwf_home, locked_json, mask_secret, read_json_dict
-from hwf_core.state_docs import INDEX_STORE, split_pipe_row
+from hwf_core.state_docs import INDEX_STORE
 
 HWF_HOME = hwf_home()
 CLAIMS_PATH, META_PATH = HWF_HOME / "state/test-accounts.json", HWF_HOME / "state/test-account-meta.json"
@@ -17,20 +20,6 @@ DEFAULT_POOL_PATH = Path(
 EXIT_OK, EXIT_ERROR, EXIT_ALL_BUSY = 0, 1, 3
 _PLAN_PAID = frozenset({"paid", "plus", "pro"})
 _ISSUE_RE = re.compile(r"(?:^#?|/(?:issues|work_items)/)(\d+)/?(?:[#?].*)?$")
-_ACC_COLS = frozenset(
-    {"账号", "测试账号", "邮箱", "手机号", "手机", "用户名", "account", "email", "phone", "username", "user"}
-)
-_PWD_HINTS = ("密码", "password", "口令", "pwd", "secret", "token")
-_KNOWN_TAGS = frozenset({"free", "paid", "plus", "pro", "plus-trial", "trial", "cn", "intl"})
-_TAG_RULES = (
-    (("plus试用", "plus-trial", "plus trial", "试用", "trial"), None, ("plus-trial",)),
-    (("免费",), re.compile(r"\bfree\b"), ("free",)),
-    (("已付费", "付费", "年费", "月费"), re.compile(r"\b(?:paid|pro|enterprise)\b"), ("paid",)),
-    (("国内", "中国", "region:cn", "bootingai", "look-ai.cn"), None, ("region:cn",)),
-    (("国际", "海外", "region:intl", "lookai.app", "lookfashion"), None, ("region:intl",)),
-)
-_ntag = lambda s: str(s).strip().lower().replace("_", "-")
-_ntags = lambda seq: {t for x in (seq or ()) if (t := _ntag(x))}
 holder_of = lambda task, issue: f"{task}#{ni}" if (ni := normalize_issue(issue)) else task
 mask_account = lambda a: "***" if not (c := a.strip()) else (
     f"{c[:1]}***" if ("@" not in c and len(c) <= 4) else (mask_secret(c, keep=2) or "***")
@@ -48,16 +37,6 @@ def _req(cond, msg):
         raise RuntimeError(msg)
 
 
-def _infer_tags(text):
-    low, tags = text.lower(), set()
-    for b in re.findall(r"\[([^\[\]]+)\]", text):
-        tags.update(n for p in re.split(r"[,，/\s]+", b) if (n := _ntag(p)) and re.fullmatch(r"[a-z0-9:+-]+", n))
-    for kws, pat, out in _TAG_RULES:
-        if any(k in low for k in kws) or (pat and pat.search(low)):
-            tags.update(out)
-    return tags | ({"paid", "plus"} if re.search(r"\bplus\b", low) and "plus-trial" not in tags else set())
-
-
 def _reconcile_plan_tags(base, over, rem=frozenset()):
     if "free" in over and (over & _PLAN_PAID):
         raise ValueError("互斥套餐标签：free 与 paid/plus/pro")
@@ -73,12 +52,17 @@ def normalize_account(raw):
 
 
 def load_account_meta_full(meta_path=None):
-    return {
-        acc: (_ntags(v.get("tags", []) if isinstance(v, dict) else (v if isinstance(v, list) else [])),
-              _ntags(v.get("removed_tags", []) if isinstance(v, dict) else ()))
-        for k, v in read_json_dict(META_PATH if meta_path is None else meta_path).items()
-        if (acc := str(k).strip().strip("`'\"“”‘’").strip())
-    }
+    out = {}
+    for k, v in read_json_dict(META_PATH if meta_path is None else meta_path).items():
+        if not (acc := str(k).strip().strip("`'\"“”‘’").strip()):
+            continue
+        note = str(v.get("note") or "") if isinstance(v, dict) else ""
+        if is_non_login_fingerprint(acc, note):
+            continue
+        tags = _ntags(v.get("tags", []) if isinstance(v, dict) else (v if isinstance(v, list) else []))
+        rem = _ntags(v.get("removed_tags", []) if isinstance(v, dict) else ())
+        out[acc] = (tags, rem)
+    return out
 
 
 def update_account_tags(account, *, add_tags=(), remove_tags=(), note="", meta_path=None):
@@ -97,44 +81,8 @@ def update_account_tags(account, *, add_tags=(), remove_tags=(), note="", meta_p
 
 
 def parse_accounts_pool(pool_path=None, meta_path=None):
-    path, ordered = (DEFAULT_POOL_PATH if pool_path is None else pool_path), {}
-    if path.is_file() and path.suffix.lower() == ".json":
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        for it in (raw.get("accounts", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])):
-            if isinstance(it, dict) and it.get("account"):
-                t = _ntags(it.get("tags")) | ({_ntag(it["plan"])} if it.get("plan") else set())
-                ordered.setdefault(normalize_account(str(it["account"])), set()).update(t)
-    elif path.is_file():
-        sec, acol, tcols = set(), None, set()
-        for raw_ln in path.read_text(encoding="utf-8").splitlines():
-            if (s := raw_ln.strip()).startswith("#"):
-                sec, acol = _infer_tags(s), None
-                continue
-            cells = [c.strip() for c in split_pipe_row(s)]
-            if not cells or all(not c or set(c) <= {"-", ":", " "} for c in cells):
-                continue
-            low = [c.strip("`'\"").lower() for c in cells]
-            if acol is None and not any("@" in h for h in low) and any(h in _ACC_COLS for h in low):
-                acol = next((i for i, h in enumerate(low) if h in _ACC_COLS), 0)
-                tcols = {i for i, h in enumerate(low) if i != acol and not any(k in h for k in _PWD_HINTS)}
-                continue
-            if acol is None:
-                f0 = cells[0].strip("`'\"")
-                if "@" not in f0 and not re.fullmatch(r"\+?\d{6,15}", f0):
-                    continue
-                acol, tcols = 0, set(range(2, len(cells)))
-            if acol >= len(cells) or cells[acol] in ("", "-", "—", "无"):
-                continue
-            if not (acc := cells[acol].strip("`'\"“”‘’").strip()):
-                continue
-            rt = set(sec)
-            for idx in tcols:
-                if idx < len(cells):
-                    rt.update(_infer_tags(cells[idx]))
-                    rt.update({"cn": "region:cn", "intl": "region:intl"}.get(nt, nt)
-                              for tok in re.split(r"[,，/\s]+", cells[idx])
-                              if (nt := _ntag(tok.strip("`'\""))) in _KNOWN_TAGS)
-            ordered.setdefault(acc, set()).update(rt)
+    path = DEFAULT_POOL_PATH if pool_path is None else pool_path
+    ordered = {e["account"]: set(e["tags"]) for e in parse_account_entries(path)}
     for acc, (ex, rem) in load_account_meta_full(meta_path).items():
         ordered[acc] = _reconcile_plan_tags(ordered.get(acc, set()), ex, rem)
     return [{"account": a, "masked": mask_account(a), "tags": sorted(t)} for a, t in ordered.items()]

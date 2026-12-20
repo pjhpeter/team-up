@@ -245,7 +245,8 @@ class ClaimTest(Case):
         self.assertEqual(start["keep"], False)
         self.assertEqual(start["no_notify"], True)
         self.assertEqual(start["outlive_parent"], True)
-        self.assertEqual(start["terminal_env"], {"AGENTS_MEMORY_QUIET": "1"})
+        self.assertEqual(start["terminal_env"]["AGENTS_MEMORY_QUIET"], "1")
+        self.assertIn("PATH", start["terminal_env"])
         self.assertEqual(start["argv"], ["claude", "--model", "claude-opus-5-5", "--effort", "medium"])
 
     def test_creates_sidebar_subagent_with_profile_args_and_labels(self) -> None:

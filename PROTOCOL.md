@@ -82,7 +82,7 @@
 | `arch-lite` | `claude-opus-5-5-medium` | 编写详细技术方案、逐文件改造蓝图与回滚表 | 仅当做法不唯一、或跨模块/数据结构大改时自主启用，普通需求不用叫 |
 | `dev` / `dev-fe` / `dev-be` | `gpt-6.2-sol (medium)` | 实现代码、修 bug、编写并跑通单测/lint/type-check | 按端领取，前后端可并行开发（后端先部署再测前端） |
 | `code-review` | `gpt-6.2-astra (medium)` | 独立审冻结 diff、严查单测是否造假、核对回归与边界 | 常规/复杂需求一棒终审放行；极简/`debug` 免审；越界或不可逆风险升级 `arch` |
-| `test` / `test-desktop` | `gpt-6.2-sol (medium)`（`test-desktop` 按本机覆盖） | 真实浏览器（Ego Lite）/ Electron 验收、造数、UI 走查、录屏上传 | 部署 `develop` 后独立真机取证（含极简/`debug`）；本机配了 `test-desktop` 时纯 Web 派 `test`、Electron/需 Computer Use 派 `test-desktop` |
+| `test` / `test-desktop` | `gpt-6.2-sol (medium)`（`test-desktop` 按本机覆盖） | 真实浏览器（Ego Lite）/ Electron（CDP+按需 Computer Use）验收、造数、录屏上传 | 部署 `develop` 后独立真机取证（含极简/`debug`）；本机配了 `test-desktop` 时纯 Web 派 `test`、Electron/需原生交互派 `test-desktop` |
 | `test-writer` / `precheck` | `gpt-6.2-sol (high)` / `gpt-6.2-astra (low)` | 提前编写复杂用例矩阵 / 超大 diff 机械预审 | **纯可选**：仅超大改动、多步骤复杂测试矩阵时按需召唤，日常需求默认不叫 |
 | `test-herdr` | `gpt-6.2-sol (low)` | 需访问 Herdr socket 的验证任务 | 仅涉及 Herdr 自身工具/工作流改动时使用 |
 
@@ -107,6 +107,6 @@
 - **派活、自动闭环与收稿（禁裸 `hc wait` / `hc send --wait`，单条 prompt ≤2500 字，禁终端弹 `ask_question` 或私开内置子代理）**：
   - **常规开发+评审闭环**：`dev-review-loop.py`（后台挂起：`agy` 用 `WaitMsBeforeAsync: 500, IsDaemon: false`，`omp` 用 `bash async: true`），可与单步评审自由切换。连打回 2 轮或触发升级即熔断退出 `3`，凭 `--arch-ruling <裁定文件>`（核验 `role-ledger` 含 `arch`）或 `--user-ruling <评论链接>` 解锁；阻塞/鉴权退出 `5` 交用户。
   - **单步派活与回收**：`member-start.py <role> --task <任务> --cwd <目录>`（长上下文写 `.hwf/tmp/<任务>/dispatch-<角色>.md` 传路径，只写目标、范围、验收与交付路径）→ 同轮必挂 `member-wait.py <成员> --repo <主仓库> --task <任务>`（后台挂起；退出 `3` 续挂、`4` 换会话重派、`5` 报阻塞）→ `member-settle.py <成员> <落盘路径>` 收稿（校验 `finished: yes` 且非 `screen`；终端回复收至 `*-terminal.md`，撞名先恢复原会话）→ `member-release.py --issue <编号> --all-idle` 释放空闲成员。
-- **测试、验证基座与收尾**：领/还测试号 `test-account.py claim/release`；等部署 `wait-pipeline.py`；验证基座建标/硬门禁/自进化 `verify-bootstrap.py` / `repo-gate.py` / `verify-evolve.py`；红线预检 `semantic-lint.py`；传/验录屏 `upload-media.py create/check`；版本与凭证校验 `task-record.py release-check`；停服 `stop-test-services.py` → `wrapup.py` 整项收尾（仅用户明说关单加 `--close-request`，子单处置见门槛 4）。
+- **测试、验证基座与收尾**：领/还测试号 `test-account.py claim/release`；等部署 `wait-pipeline.py`；桌面端启停与 OAuth 接力 `test-electron.py`；验证基座建标/硬门禁/自进化 `verify-bootstrap.py` / `repo-gate.py` / `verify-evolve.py`；红线预检 `semantic-lint.py`；传/验录屏 `upload-media.py create/check`；版本与凭证校验 `task-record.py release-check`；停服 `stop-test-services.py` → `wrapup.py` 整项收尾（仅用户明说关单加 `--close-request`，子单处置见门槛 4）。
 - **记忆沉淀**：收到用户纠正、通用偏好、关键拍板或有跨会话价值的避坑根因时，按 `~/.agents/rules/topics/11-memory.md` 写入 `~/.agents/memory/<项目>/`，并用 `python3 ~/.agents/memory/memory-sync.py -m "<说明>"` 体检推送。
 - **终态/阻塞止步**：需要用户介入或整项交卷时，先完成 GitLab 评论回读与 `STATE.md` 更新再停下。进行中且 `待用户事项：无` 时，严禁零活跃成员、零后台等待静默结束回合。

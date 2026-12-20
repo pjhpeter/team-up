@@ -315,6 +315,22 @@ class StartTerminalTests(unittest.TestCase):
         self.assertEqual(caught.exception.returncode, HR.HC_NOT_FOUND_EXIT)
         self.assertIn("t999", str(caught.exception))
 
+    def test_team_terminal_env_appends_nvm_node_bin_when_missing_from_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            nvm_bin = fake_home / ".nvm/versions/node/v24.14.1/bin"
+            nvm_bin.mkdir(parents=True)
+            node_exe = nvm_bin / "node"
+            node_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+            node_exe.chmod(0o755)
+            local_bin = fake_home / ".local/bin"
+            local_bin.mkdir(parents=True)
+            out = HR.team_terminal_env(env={"PATH": "/usr/bin:/bin"}, home=fake_home)
+            self.assertEqual(out["AGENTS_MEMORY_QUIET"], "1")
+            parts = out["PATH"].split(os.pathsep)
+            self.assertIn(str(nvm_bin), parts)
+            self.assertIn(str(local_bin), parts)
+
 
 if __name__ == "__main__":
     unittest.main()

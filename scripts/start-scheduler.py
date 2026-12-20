@@ -75,7 +75,7 @@ def start(repo, model, thinking, prompt):
     }
     created = HR.start_terminal(
         argv=[kind, *args], cwd=repo, name=name, no_parent=True, keep=True,
-        no_notify=True, outlive_parent=True, labels=labels, terminal_env=HR.TEAM_TERMINAL_ENV,
+        no_notify=True, outlive_parent=True, labels=labels, terminal_env=HR.team_terminal_env(),
     )
     if not (tid := str(created.get("address") or "")):
         raise RuntimeError("hc run returned no terminal address")

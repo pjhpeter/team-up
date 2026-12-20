@@ -8,9 +8,9 @@ from urllib.parse import urlparse
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from hwf_core.accounts import lookup_password_in_file
 from hwf_core.io import mask_secret, read_keychain
 from hwf_core.proc import StageError
-from hwf_core.state_docs import split_pipe_row
 
 PROJECT_FILE, PROFILE_DIR, LOGIN_TIMEOUT_S = "docs/agents/herdr-project.yaml", "browser-profile", 180
 CHROME_ARGS, KEYCHAIN_SERVICE = ["--no-first-run", "--no-default-browser-check"], "hwf-test-account"
@@ -19,21 +19,28 @@ PROTECTED_PROD_HOSTS = frozenset({
     "lookai.cc", "www.lookai.cc", "app.lookai.cc", "git.bootingai.net", "admin.lookai.cc",
 })
 NON_PROD_HINTS = ("localhost", "127.0.0.1", "0.0.0.0", "develop", "test", "staging", "dev", "preview")
-_ACC_COLS = frozenset(
-    {"账号", "测试账号", "邮箱", "手机号", "手机", "用户名", "account", "email", "phone", "username", "user"}
-)
-_EGO_JS = r"""import fs from "node:fs";
+_EGO_JS = r"""const fs = await import("node:fs");
 const p = __CRED_PATH__, emit = (o) => process.stdout.write(JSON.stringify(o) + "\n");
 let c; try { c = JSON.parse(fs.readFileSync(p, "utf8")); } finally { try { fs.unlinkSync(p); } catch {} }
 try {
+  const spaces = (await listTaskSpaces()) || [];
   let task;
   if (c.space_id) {
-    const sp = (await listTaskSpaces())?.find?.((s) => s.id === c.space_id || s.spaceId === c.space_id);
-    task = sp?.claimable && typeof claimTaskSpace === "function" ? await claimTaskSpace(c.space_id)
-      : sp?.owned === false && typeof takeOverTaskSpace === "function" ? await takeOverTaskSpace(c.space_id)
-      : await taskSpace(c.space_id);
-  } else task = await taskSpace(c.space_name || "hwf-test");
-  let pg = (await task.pages())[0] || null;
+    const sp = spaces.find((s) => String(s.id ?? s.spaceId) === String(c.space_id));
+    task = !sp ? await createTaskSpace(c.space_name || "hwf-test")
+      : (sp.claimable || sp.ownership === "user") && typeof claimTaskSpace === "function" ? await claimTaskSpace(sp.id ?? c.space_id)
+      : (sp.owned === false || sp.ownership === "agentDelegatedToUser") && typeof takeOverTaskSpace === "function" ? await takeOverTaskSpace(sp.id ?? c.space_id)
+      : await taskSpace(sp.id ?? c.space_id);
+  } else {
+    const name = c.space_name || "hwf-test";
+    const sp = spaces.find((s) => s.name === name);
+    task = !sp && typeof createTaskSpace === "function" ? await createTaskSpace(name)
+      : sp && sp.ownership === "user" && typeof claimTaskSpace === "function" ? await claimTaskSpace(name)
+      : sp && sp.ownership === "agentDelegatedToUser" && typeof takeOverTaskSpace === "function" ? await takeOverTaskSpace(name)
+      : typeof useTaskSpace === "function" ? await useTaskSpace(name)
+      : await taskSpace(name);
+  }
+  let pg = (await task.pages())[0] || (typeof task.page === "function" ? task.page("p1") : null);
   if (!pg && typeof task.tabs === "function") {
     const t = await task.tabs(); pg = t?.[0]?.page ? await task.adopt(t[0].page) : null;
   }
@@ -43,9 +50,11 @@ try {
     await pg.evaluate(() => { try { localStorage.clear(); sessionStorage.clear(); } catch {} });
     const types = "cookies,local_storage,session_storage,indexeddb";
     await pg.cdp("Storage.clearDataForOrigin", { origin: u.origin, storageTypes: types });
-    for (const k of (await pg.cdp("Network.getAllCookies"))?.cookies || [])
-      if (String(k.domain || "").replace(/^\./, "").toLowerCase() === h)
-        await pg.cdp("Network.deleteCookies", { name: k.name, domain: k.domain, path: k.path || "/" });
+    try {
+      for (const k of (await pg.cdp("Network.getAllCookies"))?.cookies || [])
+        if (String(k.domain || "").replace(/^\./, "").toLowerCase() === h)
+          await pg.cdp("Network.deleteCookies", { name: k.name, domain: k.domain, path: k.path || "/" });
+    } catch {}
     await pg.goto(c.url);
   }
   const s = c.selectors || {}, pwS = s.password || "input[type='password']";
@@ -100,26 +109,7 @@ def validate_clear_origin_url(url):
 
 
 def lookup_password_in_markdown(path, account):
-    if not path.is_file():
-        return None
-    target, acol, pcol = account.strip().strip("`'\""), None, None
-    with suppress(OSError):
-        for raw in path.read_text(encoding="utf-8").splitlines():
-            cells = [c.strip().strip("`'\"") for c in split_pipe_row(raw)]
-            if not cells or all(not c or set(c) <= {"-", ":", " "} for c in cells):
-                continue
-            low = [c.lower() for c in cells]
-            if acol is None and not any("@" in h for h in low) and any(h in _ACC_COLS for h in low):
-                acol = next((i for i, h in enumerate(low) if h in _ACC_COLS), 0)
-                pcol = next((i for i, h in enumerate(low) if any(k in h for k in ("密码", "password", "口令", "pwd"))),
-                            None)
-                continue
-            if acol is None and len(cells) >= 2 and ("@" in cells[0] or cells[0] == target):
-                acol, pcol = 0, 1
-            if (acol is not None and pcol is not None and max(acol, pcol) < len(cells)
-                    and cells[acol] == target and cells[pcol]):
-                return cells[pcol]
-    return None
+    return lookup_password_in_file(path, account)
 
 
 def resolve_password(account, env, home, *, allow_keychain=False):
@@ -197,9 +187,13 @@ def _run_login(argv, *, worktree, cred, account, password, stage0, **kw):
     finally:
         cred.unlink(missing_ok=True)
     res = {}
-    for ln in reversed(done.stdout.strip().splitlines()):
+    # ego-browser nodejs 会把脚本输出写到 stderr，需合并 stdout/stderr 解析结果 JSON。
+    for ln in reversed(f"{done.stdout}\n{done.stderr}".splitlines()):
+        s = ln.strip()
+        if not s.startswith("{"):
+            continue
         with suppress(ValueError):
-            if isinstance(d := json.loads(ln), dict):
+            if isinstance(d := json.loads(s), dict) and "ok" in d:
                 res = d
                 break
     if done.returncode != 0 or not res.get("ok"):

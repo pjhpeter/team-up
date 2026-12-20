@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""统一自动化测试录屏工具：覆盖 ego-browser 网页与 Electron 单窗口，输出 H.264 .mp4。"""
+"""统一自动化测试录屏工具：覆盖 ego-browser 网页与 Electron 单窗口（含 CDP 无遮挡抓帧），输出 H.264 .mp4。"""
+
+from __future__ import annotations
 
 import argparse, json, os, platform, shutil, signal, subprocess, sys, time
 from contextlib import suppress
@@ -7,12 +9,13 @@ from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS_DIR))
+from hwf_core.cdp import CdpClient, CdpError, normalize_cdp_url, wait_for_cdp
 from hwf_core.cli import run_stage_cli
 from hwf_core.io import atomic_write_json, file_lock, read_json_dict, sha256_file
 from hwf_core.proc import StageError, pid_alive
 
 SWIFT_SOURCE, BIN_CACHE_DIR = SCRIPTS_DIR / "hwf_record_helper.swift", SCRIPTS_DIR.parent / "state" / "bin"
-DEFAULT_EGO_FPS, DEFAULT_WINDOW_FPS, DEFAULT_MAX_DURATION_S, DEFAULT_MAX_WIDTH = 4.0, 8, 300, 1440
+DEFAULT_EGO_FPS, DEFAULT_CDP_FPS, DEFAULT_WINDOW_FPS, DEFAULT_MAX_DURATION_S, DEFAULT_MAX_WIDTH = 4.0, 4.0, 8, 300, 1440
 DEFAULT_BITRATE, WARN_SIZE_BYTES = 600_000, 20 * 1024 * 1024
 is_pid_alive = pid_alive
 sidecar_dir = lambda out_mp4: out_mp4.parent / f".{out_mp4.name}.recording"
@@ -166,6 +169,75 @@ def run_ego_worker(args):
     return 0
 
 
+def run_cdp_worker(args):
+    wd = args.work_dir.resolve()
+    fdir, mf, rp, sp, dp = wd / "frames", wd / "manifest.jsonl", wd / "ready.json", wd / "stop", wd / "done.json"
+    fdir.mkdir(parents=True, exist_ok=True)
+    fail_d = lambda stg, err: (atomic_write_json(dp, {"ok": False, "stage": stg, "error": err}), 1)[1]
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: sp.touch())
+    try:
+        cdp_url = normalize_cdp_url(args.cdp_url or "", args.cdp_port)
+        target = wait_for_cdp(cdp_url, match=args.target_match or "", timeout_s=8.0)
+    except CdpError as exc:
+        return fail_d("cdp-connect", str(exc))
+
+    interval_s = max(0.15, 1.0 / max(0.5, float(args.fps)))
+    max_s = max(1.0, float(args.max_duration))
+    t0, seq, rdy = time.monotonic(), 0, False
+    client: CdpClient | None = None
+    last_err = ""
+    try:
+        while (time.monotonic() - t0) < max_s and not sp.exists():
+            tick = time.monotonic()
+            try:
+                if client is None:
+                    ws_url = str(target.get("webSocketDebuggerUrl") or "")
+                    client = CdpClient(ws_url, timeout=8.0)
+                    client.connect()
+                png = client.capture_screenshot(fmt="png", timeout=8.0)
+                ff = fdir / f"frame-{seq:05d}.png"
+                ff.write_bytes(png)
+                ms = max(0, int((time.monotonic() - t0) * 1000))
+                with mf.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"path": str(ff), "ms": ms}) + "\n")
+                seq += 1
+                if not rdy:
+                    atomic_write_json(rp, {
+                        "cdp_url": cdp_url,
+                        "target_url": str(target.get("url") or ""),
+                        "title": str(target.get("title") or ""),
+                    })
+                    rdy = True
+            except (CdpError, OSError) as exc:
+                last_err = str(exc)
+                if client is not None:
+                    client.close()
+                    client = None
+                if not rdy and (time.monotonic() - t0) > 6.0:
+                    return fail_d("cdp-capture", last_err)
+                # 页面重载或重建窗口时尝试重连目标一次，不立刻中断录制
+                with suppress(CdpError):
+                    target = wait_for_cdp(cdp_url, match=args.target_match or "", timeout_s=2.0, poll_s=0.2)
+            sleep_for = max(0.03, interval_s - (time.monotonic() - tick))
+            if not sp.exists():
+                time.sleep(sleep_for)
+    finally:
+        if client is not None:
+            client.close()
+
+    if not mf.is_file() or mf.stat().st_size == 0:
+        return fail_d("cdp-capture", last_err or "0 frames captured")
+    try:
+        enc = _helper_call(args.helper_bin, "encode-frames", ["--manifest", str(mf), "--out", str(args.out),
+                           "--max-width", str(args.max_width), "--bitrate", str(args.bitrate)],
+                           run=subprocess.run, timeout=120, stage="encode", fb="encode failed")
+    except RecordError as exc:
+        return fail_d(exc.stage, str(exc))
+    atomic_write_json(dp, enc)
+    return 0
+
+
 def cmd_windows(args, helper, run=subprocess.run):
     ex = (["--pids", ",".join(str(p) for p in process_tree_pids(args.pid, run=run))] if args.pid else [])
     return _helper_call(helper, "windows", ex + (["--app", args.app] if args.app else []),
@@ -194,6 +266,12 @@ def cmd_start(args, helper, run=subprocess.run):
         fps = str(float(DEFAULT_EGO_FPS if args.fps is None else args.fps))
         cmd = [sys.executable, str(Path(__file__).resolve()), "_ego-worker", "--helper-bin", str(helper),
                "--work-dir", str(wd), "--space-id", str(args.space_id), "--page", args.page or "", "--fps", fps, *com]
+        wait_s = 12.0
+    elif args.mode == "cdp":
+        fps = str(float(DEFAULT_CDP_FPS if args.fps is None else args.fps))
+        cdp_url = normalize_cdp_url(args.cdp_url or "", args.cdp_port)
+        cmd = [sys.executable, str(Path(__file__).resolve()), "_cdp-worker", "--helper-bin", str(helper),
+               "--work-dir", str(wd), "--cdp-url", cdp_url, "--target-match", args.target_match or "", "--fps", fps, *com]
         wait_s = 12.0
     else:
         fps_i = str(max(1, round(DEFAULT_WINDOW_FPS if args.fps is None else args.fps)))
@@ -230,7 +308,8 @@ def cmd_stop(out_arg, helper, run=subprocess.run):
     state = read_json_dict(sf)
     wpid = int(state.get("worker_pid") or 0)
     (wd / "stop").touch()
-    _wait_while(lambda: pid_alive(wpid), 45.0, 0.15)
+    # 对齐 encode-frames 120s 编码上限，避免长视频编码收尾时被过早 SIGTERM。
+    _wait_while(lambda: pid_alive(wpid), 125.0, 0.15)
     if pid_alive(wpid):
         with suppress(ProcessLookupError):
             os.kill(wpid, signal.SIGTERM)
@@ -247,21 +326,31 @@ def cmd_stop(out_arg, helper, run=subprocess.run):
 def build_parser():
     p = argparse.ArgumentParser(description="统一自动化测试录屏工具")
     sub = p.add_subparsers(dest="command", required=True)
-    w, st, sp, vf, ew = (sub.add_parser(c) for c in ("windows", "start", "stop", "verify", "_ego-worker"))
+    w, st, sp, vf, ew, cw = (sub.add_parser(c) for c in ("windows", "start", "stop", "verify", "_ego-worker", "_cdp-worker"))
     for sp0, fl, kw in (
-        (w, "--pid", {"type": int}), (w, "--app", {}), (st, "--mode", {"choices": ("ego", "window"), "required": True}),
-        (st, "--page", {}), (st, "--fps", {"type": float}), (ew, "--page", {"default": ""}),
-        (ew, "--fps", {"type": float, "required": True}),
+        (w, "--pid", {"type": int}), (w, "--app", {}),
+        (st, "--mode", {"choices": ("ego", "window", "cdp"), "required": True}),
+        (st, "--page", {}), (st, "--fps", {"type": float}),
+        (st, "--cdp-url", {"default": ""}), (st, "--target-match", {"default": ""}),
+        (ew, "--page", {"default": ""}), (ew, "--fps", {"type": float, "required": True}),
+        (cw, "--cdp-url", {"default": ""}), (cw, "--cdp-port", {"type": int}),
+        (cw, "--target-match", {"default": ""}), (cw, "--fps", {"type": float, "required": True}),
     ):
         sp0.add_argument(fl, **kw)
-    for sp0, fl in ((st, "--out"), (sp, "--out"), (vf, "--file"), (ew, "--helper-bin"), (ew, "--work-dir"), (ew, "--out")):
+    for sp0, fl in (
+        (st, "--out"), (sp, "--out"), (vf, "--file"),
+        (ew, "--helper-bin"), (ew, "--work-dir"), (ew, "--out"),
+        (cw, "--helper-bin"), (cw, "--work-dir"), (cw, "--out"),
+    ):
         sp0.add_argument(fl, type=Path, required=True)
-    for fl in ("--space-id", "--pid", "--window-id"):
+    for fl in ("--space-id", "--pid", "--window-id", "--cdp-port"):
         st.add_argument(fl, type=int)
     for fl, dv in (("--max-duration", DEFAULT_MAX_DURATION_S), ("--max-width", DEFAULT_MAX_WIDTH), ("--bitrate", DEFAULT_BITRATE)):
         st.add_argument(fl, type=int, default=dv)
-    for fl in ("--space-id", "--max-duration", "--max-width", "--bitrate"):
-        ew.add_argument(fl, type=int, required=True)
+    for sp0 in (ew, cw):
+        for fl in ("--max-duration", "--max-width", "--bitrate"):
+            sp0.add_argument(fl, type=int, required=True)
+    ew.add_argument("--space-id", type=int, required=True)
     return p
 
 
@@ -269,6 +358,8 @@ def main(argv=None, run=subprocess.run):
     a = build_parser().parse_args(argv)
     if a.command == "_ego-worker":
         return run_ego_worker(a)
+    if a.command == "_cdp-worker":
+        return run_cdp_worker(a)
 
     def _exec():
         if a.command == "windows":
@@ -277,6 +368,7 @@ def main(argv=None, run=subprocess.run):
             validate_out_path(a.out, run=run)
             _req(a.mode != "ego" or a.space_id is not None, "args", "--space-id required")
             _req(a.mode != "window" or a.pid or a.window_id, "args", "--pid/--window-id required")
+            _req(a.mode != "cdp" or a.cdp_port or a.cdp_url, "args", "--cdp-port or --cdp-url required")
         h = ensure_helper_binary()
         fns = {"windows": lambda: cmd_windows(a, h, run=run), "start": lambda: cmd_start(a, h, run=run),
                "stop": lambda: cmd_stop(a.out, h, run=run), "verify": lambda: cmd_verify(a.file, h, run=run)}

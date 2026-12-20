@@ -423,7 +423,8 @@ class ResetAndStartSchedulerAgyTests(unittest.TestCase):
                 name = START.start(str(repo), "", "", "run task")
             self.assertTrue(name.startswith("delivery-scheduler-"))
             self.assertIn("t_sched1", json.loads(claims_file.read_text(encoding="utf-8")))
-            self.assertEqual(mock_start.call_args.kwargs["terminal_env"], {"AGENTS_MEMORY_QUIET": "1"})
+            self.assertEqual(mock_start.call_args.kwargs["terminal_env"]["AGENTS_MEMORY_QUIET"], "1")
+            self.assertIn("PATH", mock_start.call_args.kwargs["terminal_env"])
             mock_send.assert_called_once()
 
             with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir)}), \

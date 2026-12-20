@@ -736,6 +736,46 @@ class TestVerifyBaseBootstrapAndGate(unittest.TestCase):
         bjson = json.loads((bdir / "baselines.json").read_text(encoding="utf-8"))
         self.assertNotIn("node-mutation-contract", bjson["commands"])
 
+    def test_json_syntax_check_skips_jsonc_configs_but_catches_invalid_json(self) -> None:
+        """回归 JSONC 误报：tsconfig.*.json / jsconfig.*.json / .vscode/*.json / turbo.json 不应触发严格 JSON 报错，真坏 JSON 仍必拦。"""
+        repo = _init_git_repo(self.root / "jsonc-repo", remote="git@git.example.com:fe/jsonc-repo.git")
+        _commit_file(repo, "package.json", '{"name": "demo"}\n', "init")
+        BOOT.bootstrap_repository(repo, state_root=self.state, skip_calibration=True)
+
+        _git(repo, "checkout", "-b", "feat-jsonc")
+        _commit_file(
+            repo,
+            "apps/studio/tsconfig.app.json",
+            "{\n  // TypeScript JSONC comment\n  \"compilerOptions\": { \"strict\": true, },\n}\n",
+            "add tsconfig.app.json with comments",
+        )
+        _commit_file(
+            repo,
+            ".vscode/settings.json",
+            "{\n  /* editor settings */\n  \"editor.tabSize\": 2,\n}\n",
+            "add vscode settings",
+        )
+        _commit_file(
+            repo,
+            "turbo.json",
+            "{\n  // turbo jsonc\n  \"tasks\": {},\n}\n",
+            "add turbo jsonc",
+        )
+        _commit_file(
+            repo,
+            "jsconfig.base.json",
+            "{\n  // jsconfig jsonc\n  \"compilerOptions\": {},\n}\n",
+            "add jsconfig",
+        )
+        rep_ok = GATE.run_repo_gate(repo, "main", task="team-jsonc-1", state_root=self.state)
+        self.assertEqual(rep_ok["exit_code"], VB.EXIT_OK, rep_ok)
+
+        # Genuine broken regular JSON MUST still fail with EXIT_VIOLATION
+        _commit_file(repo, "apps/studio/data.json", '{"broken": }\n', "add invalid json")
+        rep_bad = GATE.run_repo_gate(repo, "main", task="team-jsonc-1", state_root=self.state)
+        self.assertEqual(rep_bad["exit_code"], VB.EXIT_VIOLATION, rep_bad)
+        self.assertTrue(any(c["id"] == "json-syntax-check" and not c["passed"] for c in rep_bad["commands"]))
+
 
 if __name__ == "__main__":
     unittest.main()

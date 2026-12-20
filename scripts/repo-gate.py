@@ -64,6 +64,34 @@ def _git_rev(repo: Path, ref: str) -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
+_JSONC_EXACT_NAMES = frozenset({
+    "tsconfig.json",
+    "jsconfig.json",
+    "turbo.json",
+    "biome.json",
+    "devcontainer.json",
+    ".oxlintrc.json",
+    ".eslintrc.json",
+})
+_JSONC_DIRS = frozenset({".vscode", ".devcontainer"})
+
+
+def _is_jsonc_config(path: str) -> bool:
+    """识别常见允许注释与尾逗号的 JSONC 工具配置，避免严格 json.load 误报。"""
+    norm = path.replace("\\", "/").strip("/")
+    if not norm:
+        return False
+    parts = [p.lower() for p in norm.split("/") if p]
+    if not parts:
+        return False
+    name = parts[-1]
+    if name in _JSONC_EXACT_NAMES:
+        return True
+    if (name.startswith("tsconfig.") or name.startswith("jsconfig.")) and name.endswith(".json"):
+        return True
+    return any(seg in _JSONC_DIRS for seg in parts[:-1])
+
+
 def _render_cmd(
     template: str,
     *,
@@ -94,7 +122,7 @@ def _render_cmd(
             return None
         cmd = cmd.replace("{changed_js_files}", " ".join(shlex.quote(f) for f in js_files))
     if "{changed_json_files}" in cmd:
-        json_files = [f for f in existing if f.endswith(".json") and not f.endswith("tsconfig.json")]
+        json_files = [f for f in existing if f.endswith(".json") and not _is_jsonc_config(f)]
         if not json_files:
             return None
         cmd = cmd.replace("{changed_json_files}", " ".join(shlex.quote(f) for f in json_files))

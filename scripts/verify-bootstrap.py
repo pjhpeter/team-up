@@ -253,7 +253,6 @@ def bootstrap_repository(
         "schema_version": VB.SCHEMA_VERSION,
         "repo_id": probe["repo_id"],
         "slug": probe["slug"],
-        "main_root": probe["main_root"],
         "stack_fingerprint": probe["stack_fingerprint"],
         "detected_stacks": probe["detected_stacks"],
         "packs": probe["packs"],
@@ -281,6 +280,7 @@ def bootstrap_repository(
         bdir.mkdir(parents=True, exist_ok=True)
         with file_lock(bdir / "base.lock"):
             VB.dump_yaml(manifest_p, new_manifest)
+            VB.save_local_meta(bdir, main_root=probe["main_root"])
             if not rules_p.is_file():
                 VB.dump_yaml(rules_p, new_rules)
             atomic_write_json(baselines_p, new_baselines)
@@ -292,6 +292,7 @@ def bootstrap_repository(
                 before_rules=existing_rules or None,
                 meta={"fingerprint": probe["stack_fingerprint"]},
             )
+        VB.try_sync_push(state_root=state_root, reason=f"{action}: {probe['repo_id']}")
 
     return {
         "status": f"dry_run_{action}" if dry_run else action,

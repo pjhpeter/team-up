@@ -12,15 +12,22 @@
 3. **全路径统一硬拦截（`repo-gate.py`）**：常规、`dev-review-loop`、极简与 `debug` 全路径跑同一套 `always` 快检 + 命中 `on_paths` 重检 + 通用/演进反垃圾规则；退出码 `2` 秒打回 `dev` 自修（不耗评审预算），退出码 `1` 为环境/工具故障不死循环；终版 SHA 凭证由 `task-record.py release-check` 与 `delivery-done` 硬核验。
 4. **后续工作自动迭代（`verify-evolve.py`）**：任务收尾（`wrapup.py`）自动采集评审 `验证沉淀` 行、打回返修 diff、`test-evidence` 回归命令与真机逃逸线索；新规则必须过 **4 道沙盒校验**（正样本必拦 + 负样本必放 + 近 30 次正常 `main` 提交 0 误伤 + 耗时 < 2 秒）才自动生效，未通过防误伤校验的进周复盘待拍板；连续误报 ≥ 2 次或满 30 天零命中自动退场；跨 ≥ 2 个项目复现的通用模式提议升格进内置规则包。
 
-## 双层存储架构
+## 存储与多机共享架构（零入侵业务仓，严禁共享到 GitHub）
 
-- **本机托管基座层（默认，零污染业务分支）**：`~/.hwf/state/verify-bases/<repo-slug>/`
-  - `manifest.yaml`：自动探测并校准后的 `always` / `on_paths` / `high_risk_domains` / `packs` / `degraded`
-  - `rules.yaml`：自动演进的声明式规则（`enforced` / `retired`）与待复盘拍板候选（`pending_candidates`）
-  - `baselines.json`：单向棘轮存量债务快照
-  - `learnings.jsonl` / `telemetry.jsonl` / `changelog.jsonl`：学习账本、门禁遥测与可回滚版本快照
-  - `receipts/<sha>.json`：按终版提交 SHA 落盘的通过凭证
-- **仓库契约层（可选，并集叠加）**：`<repo>/.team-up/verify.yaml` 或 `<repo>/docs/agents/herdr-project.yaml` 的 `quality_gates`。运行时自动与托管层合并求并集；托管基座跑稳后可随时运行 `--promote` 一键导出 `.team-up/verify.yaml`，以独立 MR 同步进业务仓与 CI。
+- **本机托管基座层（默认，零污染业务仓）**：`~/.hwf/state/verify-bases/<repo-slug>/`
+  - **可跨机共享（便携、无本机路径）**：
+    - `manifest.yaml`：自动探测并校准后的 `always` / `on_paths` / `high_risk_domains` / `packs` / `degraded`
+    - `rules.yaml`：自动演进的声明式规则（`enforced` / `retired`）与待复盘拍板候选（`pending_candidates`）
+    - `baselines.json`：单向棘轮存量债务快照
+    - `learnings.jsonl` / `changelog.jsonl`：学习账本（相对路径）与可回滚版本快照
+  - **仅留每台机器本地（不入共享仓）**：
+    - `local.json`（本机主仓路径 `main_root`）、`receipts/<sha>.json`（提交通过凭证）、`telemetry.jsonl`（高频门禁遥测）、`base.lock`
+- **内网 GitLab 独立共享仓（推荐的多机共享方式，零入侵业务仓）**：
+  - 在内网 GitLab 单独建一个私有/内部仓库（如 `git@<gitlab-host>:<group>/verify-bases.git`），通过 `verify-sync.py` 挂载到 `~/.hwf/state/verify-bases/`。
+  - **三重防泄露红线**：① `verify-sync.py` 硬拒任何 `github.com` 远端及非白名单域名；② `.gitignore` 默认全忽略，仅白名单放行内网 GitLab 项目的上述 5 个共享文件，本机跑过的 GitHub 项目或纯本地项目绝不上传；③ 推送前自动剥离本机绝对路径（`main_root` 迁至 `local.json`，`report_file` 转相对路径）。
+  - **自动无感同步与语义合并**：建/刷基座、自动演进、规则豁免或棘轮收紧后自动带锁推送，常驻收件箱每 15 分钟后台拉新，`repo-gate.py` 执行前轻量拉新（5 分钟冷却，断网静默跳过不阻断开发）；多机并发修改同一项目时自动按字段做确定性语义合并（保留双方演进门禁与规则、棘轮取最紧），零冲突标记。
+  - **新机接入**：内网 GitLab 克隆的机器跑 `install.sh` 会自动探测同组 `verify-bases.git` 并接入（GitHub 克隆自动跳过），也可手动执行一次 `verify-sync.py init <gitlab-url>`。
+- **仓库契约层（可选只读兼容，非默认）**：若个别业务仓已有 `<repo>/.team-up/verify.yaml` 或 `<repo>/docs/agents/herdr-project.yaml` 的 `quality_gates`，运行时仍自动与托管层合并求并集；日常多机共享直接走内网独立共享仓，无需入侵业务仓。
 
 ## 常用命令速查
 
@@ -43,7 +50,13 @@ python3 ~/.hwf/scripts/verify-evolve.py evolve --repo <仓库>
 python3 ~/.hwf/scripts/verify-evolve.py status [--repo <仓库>]
 python3 ~/.hwf/scripts/verify-evolve.py rollback --repo <仓库> --steps 1
 
-# 6. 将跑稳的托管基座导出为仓库内 .team-up/verify.yaml（供独立 MR 入仓与 CI 共享）
+# 6. 内网 GitLab 多机共享同步（严禁 GitHub）
+python3 ~/.hwf/scripts/verify-sync.py init git@<gitlab-host>:<group>/verify-bases.git
+python3 ~/.hwf/scripts/verify-sync.py status
+python3 ~/.hwf/scripts/verify-sync.py pull
+python3 ~/.hwf/scripts/verify-sync.py push -m "手动同步基座"
+
+# 7. （可选，非默认）将基座导出为业务仓内 .team-up/verify.yaml
 python3 ~/.hwf/scripts/verify-bootstrap.py --repo ~/code/<仓库> --promote --apply
 ```
 

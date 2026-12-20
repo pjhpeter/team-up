@@ -77,7 +77,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 | 公共底座（`hwf_core/`） | `hwf_core/io.py`、`hwf_core/proc.py`、`hwf_core/state_docs.py`、`hwf_core/html_page.py`、`hwf_core/cli.py` |
 | 调度与成员编排 | `herdr_runtime.py`、`start-scheduler.py`、`find-scheduler.py`、`name-tab.py`、`reset-session.py`、`role_config.py`、`member-start.py`、`member-wait.py`、`member-settle.py`、`member-release.py`、`dev-review-loop.py`、`active_locks.py` |
 | 常驻服务与智能体 | `gitlab-inbox.py`、`gitlab_projects.py`、`feishu-bridge.py`、`secretary.py`、`secretary_agent.py`、`task_intent.py`、`proactive.py`、`retrospect.py`、`poll_backoff.py` |
-| 门禁、记录与收尾 | `task-record.py`、`verify_base.py`、`verify-bootstrap.py`、`repo-gate.py`、`verify-evolve.py`、`semantic-lint.py`、`jev_client.py`、`jev_gates.py`、`wait-pipeline.py`、`wrapup.py`、`clean-tmp.py`、`stop-test-services.py`、`init-project.py`、`update-runtime.py` |
+| 门禁、记录与收尾 | `task-record.py`、`verify_base.py`、`verify-bootstrap.py`、`repo-gate.py`、`verify-evolve.py`、`verify-sync.py`、`semantic-lint.py`、`jev_client.py`、`jev_gates.py`、`wait-pipeline.py`、`wrapup.py`、`clean-tmp.py`、`stop-test-services.py`、`init-project.py`、`update-runtime.py` |
 | 测试与证据上传 | `test-account.py`、`test-browser.py`、`test-evidence.py`、`test-record.py`、`upload-media.py`、`upload-html.py`、`upload-snippet.py` |
 
 ## 常用能力一览

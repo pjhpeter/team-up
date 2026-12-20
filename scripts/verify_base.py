@@ -30,6 +30,7 @@ from hwf_core.io import (
     clone_plain,
     file_lock,
     iso_local,
+    load_script,
     read_json_dict,
     read_jsonl,
     sha256_bytes,
@@ -351,6 +352,94 @@ def repo_identity(repo: str | Path) -> dict[str, str]:
 
 def base_dir_for(repo: str | Path, *, state_root: Optional[str | Path] = None) -> Path:
     return bases_root(state_root) / repo_identity(repo)["slug"]
+
+
+def strip_local_manifest_fields(manifest: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
+    """移除不应跨机共享的本机绝对路径字段（如 main_root），保证 manifest.yaml 便携。"""
+    if manifest is None:
+        return None
+    out = clone_plain(dict(manifest))
+    out.pop("main_root", None)
+    return out
+
+
+def portable_report_path(path: str | Path, main_root: Optional[str | Path] = None) -> str:
+    """将报告路径规整为仓库相对路径，避免共享基座里写入本机用户名或绝对目录。"""
+    raw = str(path or "").strip()
+    if not raw:
+        return ""
+    if main_root is not None:
+        with suppress(OSError, ValueError):
+            rel = Path(raw).expanduser().resolve().relative_to(Path(main_root).expanduser().resolve())
+            return rel.as_posix()
+    norm = raw.replace("\\", "/")
+    if "/.hwf/tmp/" in norm:
+        return ".hwf/tmp/" + norm.split("/.hwf/tmp/", 1)[1].lstrip("/")
+    return norm
+
+
+def save_local_meta(bdir: Path, *, main_root: str = "") -> None:
+    """将本机仓库路径等仅限本机的元信息写入不入库的 local.json。"""
+    if not main_root:
+        return
+    bdir.mkdir(parents=True, exist_ok=True)
+    lp = bdir / "local.json"
+    cur = read_json_dict(lp) if lp.is_file() else {}
+    if cur.get("main_root") == main_root:
+        return
+    atomic_write_json(lp, {**cur, "main_root": main_root, "updated_at": iso_local()})
+
+
+def load_local_main_root(bdir: Path, manifest: Optional[Mapping[str, Any]] = None) -> Optional[Path]:
+    """优先从本机 local.json 读取主仓路径，兼容旧版 manifest.yaml 中的 main_root。"""
+    lp = bdir / "local.json"
+    if lp.is_file():
+        if mr := str(read_json_dict(lp).get("main_root") or "").strip():
+            return Path(mr)
+    if isinstance(manifest, Mapping) and (mr := str(manifest.get("main_root") or "").strip()):
+        return Path(mr)
+    return None
+
+
+_SYNC_MOD = None
+
+
+def _sync_module():
+    global _SYNC_MOD
+    if _SYNC_MOD is None:
+        p = Path(__file__).resolve().parent / "verify-sync.py"
+        if not p.is_file():
+            return None
+        _SYNC_MOD = load_script("verify-sync.py", module_name="hwf_verify_sync")
+    return _SYNC_MOD
+
+
+def try_sync_pull(*, state_root: Optional[str | Path] = None, min_interval_s: float = 300.0) -> Optional[dict[str, Any]]:
+    """若已初始化内网 GitLab 共享仓，轻量尝试拉新（未配置或断网静默返回，绝不阻塞开发）。"""
+    broot = bases_root(state_root)
+    if not (broot / ".git").exists():
+        return None
+    mod = _sync_module()
+    if mod is None:
+        return None
+    try:
+        return mod.pull_bases(state_root=state_root, min_interval_s=min_interval_s)
+    except Exception:
+        return None
+
+
+def try_sync_push(*, state_root: Optional[str | Path] = None, reason: str = "") -> Optional[dict[str, Any]]:
+    """若已初始化内网 GitLab 共享仓，静默提交并推送共享基座变更（失败不阻塞业务流程）。"""
+    broot = bases_root(state_root)
+    if not (broot / ".git").exists():
+        return None
+    mod = _sync_module()
+    if mod is None:
+        return None
+    try:
+        return mod.push_bases(state_root=state_root, message=reason)
+    except Exception:
+        return None
 
 
 def load_yaml(path: Path, default: Any = None) -> Any:
@@ -1357,7 +1446,7 @@ def record_changelog(
             "at": iso_local(),
             "action": action,
             "summary": summary,
-            "before_manifest": clone_plain(before_manifest) if before_manifest is not None else None,
+            "before_manifest": strip_local_manifest_fields(before_manifest),
             "before_rules": clone_plain(before_rules) if before_rules is not None else None,
             "meta": dict(meta or {}),
         },

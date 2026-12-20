@@ -2785,7 +2785,7 @@ def watched_scripts(base_dir=None) -> tuple[Path, ...]:
     return tuple(root / n for n in (
         "gitlab-inbox.py", "herdr_runtime.py", "start-scheduler.py", "active_locks.py", "gitlab_projects.py",
         "find-scheduler.py", "proactive.py", "retrospect.py", "jev_client.py", "jev_gates.py",
-        "poll_backoff.py", "role_config.py", "update-runtime.py")) + core
+        "poll_backoff.py", "role_config.py", "update-runtime.py", "verify-sync.py")) + core
 
 
 def reload_targets(base_dir=None) -> tuple[tuple[Path, tuple[str, ...]], ...]:
@@ -2797,6 +2797,7 @@ def reload_targets(base_dir=None) -> tuple[tuple[Path, tuple[str, ...]], ...]:
         (root / "retrospect.py", ("Retrospect.tick_in_background",)),
         (root / "start-scheduler.py", ("main",)),
         (root / "update-runtime.py", ("AutoUpdater.tick_in_background", "auto_update_tick")),
+        (root / "verify-sync.py", ("VerifyBaseSyncer.tick_in_background", "pull_bases", "push_bases")),
     )
 
 
@@ -2817,7 +2818,7 @@ def main(argv=None) -> int:
     try:
         with file_lock(STATE_PATH.with_name("gitlab-inbox.lock"), nonblocking=True):
             inbox, pls = Inbox(cfg, load_json(STATE_PATH, {})), []
-            for k in (() if args.once else ("proactive", "retrospect", "update-runtime")):
+            for k in (() if args.once else ("proactive", "retrospect", "update-runtime", "verify-sync")):
                 try:
                     mod = load_script(f"{k}.py", module_name=k.replace("-", "_"))
                     pl = ((mod.Scout({**cfg, **({"projects": [], "local_projects": dict(cfg.get("projects") or {})}
@@ -2827,7 +2828,10 @@ def main(argv=None) -> int:
                           (mod.Retrospect(cfg) if _d(cfg.get("retrospect")).get("enabled", True) else log("retrospect off"))
                           if k == "retrospect" else
                           (mod.AutoUpdater(cfg, runtime=HWF_HOME, logger=log)
-                           if _d(cfg.get("auto_update")).get("enabled", True) else log("auto-update off")))
+                           if _d(cfg.get("auto_update")).get("enabled", True) else log("auto-update off"))
+                          if k == "update-runtime" else
+                          (mod.VerifyBaseSyncer(cfg, logger=log)
+                           if _d(cfg.get("verify_bases_sync")).get("enabled", True) else log("verify-sync off")))
                     pl is not None and pls.append(pl)
                 except Exception as err:
                     log(f"{k} off: {err!r}")

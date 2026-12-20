@@ -255,7 +255,7 @@ def capture_learnings(
                 "pattern": item["pattern"],
                 "bad_sha": default_bad,
                 "good_sha": default_good,
-                "report_file": str(fp),
+                "report_file": VB.portable_report_path(fp, main_root),
                 "prod_dirs": sorted({d for g in item["globs"] if (d := _dir_prefix(g.replace("*", "x")))}),
                 "status": "pending",
             })
@@ -277,8 +277,10 @@ def capture_learnings(
 
     if new_entries:
         with file_lock(bdir / "base.lock"):
+            VB.save_local_meta(bdir, main_root=str(main_root))
             for e in new_entries:
                 append_jsonl(learnings_p, e)
+        VB.try_sync_push(state_root=state_root, reason=f"capture: {ident['repo_id']} (+{len(new_entries)})")
 
     return {
         "ok": True,
@@ -572,6 +574,9 @@ def evolve_repository(
             from hwf_core.io import atomic_write_text
             atomic_write_text(learnings_p, "\n".join(updated_lines) + "\n")
 
+    if activated_rules or bound_tests or promoted_domains or retired_rules or pending_review_rules or processed_ids:
+        VB.try_sync_push(state_root=state_root, reason=f"evolve: {ident['repo_id']}")
+
     return {
         "ok": True,
         "repo_id": ident["repo_id"],
@@ -625,7 +630,7 @@ def _summarize_base_dir(bdir: Path, *, repo_path: Optional[Path] = None, since_t
         reverse=True,
     )
 
-    mroot = repo_path or (Path(manifest["main_root"]) if manifest.get("main_root") else None)
+    mroot = repo_path or VB.load_local_main_root(bdir, manifest)
     hotfix = scan_recent_hotfixes(mroot, days=7) if (mroot and mroot.is_dir()) else {"total_commits": 0, "hotfix_count": 0, "rate": 0.0}
 
     return {
@@ -667,7 +672,7 @@ def summarize_all_bases(
     covered_slugs: set[str] = set()
 
     if broot.is_dir():
-        for bdir in sorted(p for p in broot.iterdir() if p.is_dir()):
+        for bdir in sorted(p for p in broot.iterdir() if p.is_dir() and not p.name.startswith(".")):
             if not (bdir / "manifest.yaml").is_file():
                 continue
             covered_slugs.add(bdir.name)
@@ -772,6 +777,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             )
         else:
             res = VB.rollback_base(a.repo, steps=a.steps, state_root=a.state_dir)
+            VB.try_sync_push(state_root=a.state_dir, reason=f"rollback: {Path(a.repo).name}")
     except Exception as exc:  # noqa: BLE001
         print(f"verify-evolve error: {exc}", file=sys.stderr)
         return 1

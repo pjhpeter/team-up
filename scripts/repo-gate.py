@@ -331,6 +331,8 @@ def record_rule_override(
                 "auto_retired": retired,
             },
         )
+    if found:
+        VB.try_sync_push(state_root=state_root, reason=f"override: {rule_id}")
     return {"ok": True, "rule_id": rule_id, "found_evolved": found, "false_positives": fp_total, "auto_retired": retired}
 
 
@@ -355,6 +357,7 @@ def run_repo_gate(
     bootstrapped = False
 
     if auto_bootstrap:
+        VB.try_sync_pull(state_root=state_root, min_interval_s=300.0)
         # 共享基座统一以主仓为定标锚点，避免不同分支 worktree 交替刷新指纹或在缺依赖 worktree 上劣化基座。
         main_p = Path(ident["main_root"])
         probe_root = main_p if main_p.is_dir() else root
@@ -461,6 +464,7 @@ def run_repo_gate(
             baselines["commands"] = cmd_baselines
             baselines["updated_at"] = iso_local()
             atomic_write_json(bdir / "baselines.json", baselines)
+        VB.try_sync_push(state_root=state_root, reason=f"tighten: {ident['repo_id']}")
 
     # 2. Declarative anti-slop rules (builtin + repo contract + evolved)
     decl = VB.evaluate_declarative_rules(
@@ -507,6 +511,7 @@ def run_repo_gate(
 
 def _persist_result(root: Path, ident: Mapping[str, str], bdir: Path, rep: Mapping[str, Any], *, task: str) -> None:
     bdir.mkdir(parents=True, exist_ok=True)
+    VB.save_local_meta(bdir, main_root=ident["main_root"])
     # Detect whether this is the first attempt for this task (for first-pass trust KPI)
     tel_path = bdir / "telemetry.jsonl"
     first_try = True

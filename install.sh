@@ -97,7 +97,18 @@ if [ -f "$HWF/scripts/update-runtime.py" ] && [ -d "$HWF/.git" ]; then
   python3 "$HWF/scripts/update-runtime.py" --runtime "$HWF" --install-guard
 fi
 
-# 6. 依赖检查
+# 6. 内网 GitLab 验证基座共享仓自动接入（GitHub 克隆或未建共享仓时自动静默跳过）
+if [ -f "$HWF/scripts/verify-sync.py" ] && [ -d "$HWF/.git" ] && python3 -c 'import yaml' 2>/dev/null; then
+  sync_res=$(python3 "$HWF/scripts/verify-sync.py" auto-init --runtime "$HWF" 2>/dev/null || true)
+  case "$sync_res" in
+    *'"status": "initialized"'*|*'"status":"initialized"'*)
+      echo "[已接入] 验证基座内网共享仓 → $HWF/state/verify-bases" ;;
+    *'"status": "already_initialized"'*|*'"status":"already_initialized"'*)
+      echo "[已有]   验证基座内网共享仓 → $HWF/state/verify-bases" ;;
+  esac
+fi
+
+# 7. 依赖检查
 python3 -c 'import yaml' 2>/dev/null && echo "[已有]   python3 + PyYAML（只有测试用到）" || echo "[注意]   测试需要 PyYAML：python3 -m pip install pyyaml"
 for c in hc herdr-app glab swiftc omp claude codex droid agy; do
   command -v "$c" >/dev/null 2>&1 && echo "[已有]   $c" || echo "[注意]   没装 $c（角色配置里用到）"

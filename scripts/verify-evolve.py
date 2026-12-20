@@ -10,6 +10,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -22,6 +23,7 @@ import verify_base as VB
 from hwf_core.io import (
     append_jsonl,
     atomic_write_json,
+    atomic_write_text,
     file_lock,
     iso_local,
     load_script,
@@ -571,7 +573,6 @@ def evolve_repository(
                 if isinstance(lrn, dict) and str(lrn.get("learning_id") or "") in processed_ids:
                     lrn = {**lrn, "status": "processed", "processed_at": now_s}
                 updated_lines.append(json.dumps(lrn, ensure_ascii=False))
-            from hwf_core.io import atomic_write_text
             atomic_write_text(learnings_p, "\n".join(updated_lines) + "\n")
 
     if activated_rules or bound_tests or promoted_domains or retired_rules or pending_review_rules or processed_ids:
@@ -714,6 +715,516 @@ def summarize_all_bases(
     }
 
 
+def _normalize_prefix(prefix: str) -> str:
+    """规范化子目录前缀（如 './apps/studio/' -> 'apps/studio'），禁止 '..' 越界段。"""
+    p = str(prefix or "").strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    p = p.strip("/")
+    if not p:
+        return ""
+    parts = [seg for seg in p.split("/") if seg and seg != "."]
+    if any(seg == ".." for seg in parts):
+        raise ValueError(f"非法子目录前缀（不能包含 '..'）：{prefix!r}")
+    return "/".join(parts)
+
+
+def _prefix_glob(glob: str, prefix: str) -> str:
+    """幂等给路径 glob 加上子目录前缀（避免重复叠加 prefix/prefix/...）。"""
+    raw = str(glob or "").strip().replace("\\", "/")
+    if not raw or not prefix:
+        return raw
+    while raw.startswith("./"):
+        raw = raw[2:]
+    raw = raw.lstrip("/")
+    if raw == prefix or raw.startswith(f"{prefix}/"):
+        return raw
+    if raw in ("*", "**", "**/*"):
+        return f"{prefix}/**"
+    return f"{prefix}/{raw}"
+
+
+def _prefix_dir(path: str, prefix: str) -> str:
+    """幂等给目录路径加上子目录前缀。"""
+    raw = str(path or "").strip().replace("\\", "/")
+    if not raw or not prefix:
+        return raw
+    while raw.startswith("./"):
+        raw = raw[2:]
+    raw = raw.strip("/")
+    if raw == prefix or raw.startswith(f"{prefix}/"):
+        return raw
+    return f"{prefix}/{raw}"
+
+
+def _rewrite_cmd_for_prefix(cmd: str, prefix: str) -> str:
+    """幂等将旧仓命令改写为在 Monorepo 子目录下执行（优先用包管理器原生 --dir/--prefix/--cwd）。"""
+    norm = " ".join(str(cmd or "").split())
+    if not norm or not prefix:
+        return norm
+    q = shlex.quote(prefix)
+    # 已含目标子目录切换标记时保持原样（幂等）
+    already_markers = (
+        f"--dir {prefix}", f"--dir {q}",
+        f"-C {prefix}", f"-C {q}",
+        f"--prefix {prefix}", f"--prefix {q}",
+        f"--cwd {prefix}", f"--cwd {q}",
+        f"cd {prefix} &&", f"cd {q} &&",
+    )
+    if any(m in norm for m in already_markers):
+        return norm
+
+    if norm.startswith("pnpm "):
+        rest = norm[5:].strip()
+        if not rest.startswith(("--dir ", "-C ", "--filter ", "-F ")):
+            return f"pnpm --dir {q} {rest}"
+        return norm
+    if norm.startswith("npm "):
+        rest = norm[4:].strip()
+        if not rest.startswith(("--prefix ", "-w ", "--workspace ", "--workspaces")):
+            return f"npm --prefix {q} {rest}"
+        return norm
+    if norm.startswith("yarn "):
+        rest = norm[5:].strip()
+        if not rest.startswith("--cwd "):
+            return f"yarn --cwd {q} {rest}"
+        return norm
+    if norm.startswith("bun "):
+        rest = norm[4:].strip()
+        if not rest.startswith("--cwd "):
+            return f"bun --cwd {q} {rest}"
+        return norm
+    return f"cd {q} && {norm}"
+
+
+def resolve_base_spec(
+    spec: str | Path,
+    *,
+    state_root: Optional[str | Path] = None,
+    allow_create: bool = False,
+) -> dict[str, Any]:
+    """解析仓库验证基座标识：支持本地仓库路径、完整 repo_id、slug 或现有基座的唯一仓名后缀。"""
+    broot = VB.bases_root(state_root)
+    raw = str(spec or "").strip()
+    if not raw:
+        raise ValueError("仓库标识不能为空")
+
+    p = Path(raw).expanduser()
+    if p.is_dir():
+        rp = p.resolve()
+        # 允许直接传 verify-bases/<slug> 目录本身
+        with suppress(ValueError):
+            if (rp / "manifest.yaml").is_file() and (
+                rp.parent == broot.resolve() or not (rp / ".git").exists()
+            ):
+                m = VB.load_yaml(rp / "manifest.yaml", default={})
+                return {
+                    "slug": rp.name,
+                    "repo_id": str(m.get("repo_id") or rp.name),
+                    "base_dir": rp,
+                    "repo_path": VB.load_local_main_root(rp, m),
+                    "exists": True,
+                }
+        ident = VB.repo_identity(rp)
+        bdir = broot / ident["slug"]
+        return {
+            "slug": ident["slug"],
+            "repo_id": ident["repo_id"],
+            "base_dir": bdir,
+            "repo_path": Path(ident["main_root"]),
+            "exists": (bdir / "manifest.yaml").is_file(),
+        }
+
+    # 1. Exact slug directory
+    direct = broot / raw
+    if direct.is_dir() and (direct / "manifest.yaml").is_file():
+        m = VB.load_yaml(direct / "manifest.yaml", default={})
+        return {
+            "slug": direct.name,
+            "repo_id": str(m.get("repo_id") or direct.name),
+            "base_dir": direct,
+            "repo_path": VB.load_local_main_root(direct, m),
+            "exists": True,
+        }
+
+    # 2. repo_id (e.g. git.example.com/group/repo)
+    if "/" in raw:
+        norm_id = raw.strip("/")
+        slug = VB.slug_for_repo_id(norm_id)
+        bdir = broot / slug
+        exists = (bdir / "manifest.yaml").is_file()
+        if exists or allow_create:
+            m = VB.load_yaml(bdir / "manifest.yaml", default={}) if exists else {}
+            return {
+                "slug": slug,
+                "repo_id": str(m.get("repo_id") or norm_id),
+                "base_dir": bdir,
+                "repo_path": VB.load_local_main_root(bdir, m) if exists else None,
+                "exists": exists,
+            }
+        raise FileNotFoundError(f"未找到验证基座：{raw}（期望目录：{bdir}）")
+
+    # 3. Unique suffix match among existing bases (e.g. 'web-v1')
+    matches: list[Path] = []
+    if broot.is_dir():
+        for d in sorted(broot.iterdir()):
+            if not d.is_dir() or d.name.startswith(".") or not (d / "manifest.yaml").is_file():
+                continue
+            if d.name == raw or d.name.endswith(f"__{raw}"):
+                matches.append(d)
+    if len(matches) == 1:
+        bdir = matches[0]
+        m = VB.load_yaml(bdir / "manifest.yaml", default={})
+        return {
+            "slug": bdir.name,
+            "repo_id": str(m.get("repo_id") or bdir.name),
+            "base_dir": bdir,
+            "repo_path": VB.load_local_main_root(bdir, m),
+            "exists": True,
+        }
+    if len(matches) > 1:
+        names = ", ".join(d.name for d in matches)
+        raise ValueError(f"仓库标识 '{raw}' 匹配到多个验证基座：{names}，请改用完整 repo_id、slug 或本地路径")
+
+    if allow_create and "__" in raw:
+        bdir = broot / raw
+        return {
+            "slug": raw,
+            "repo_id": raw.replace("__", "/"),
+            "base_dir": bdir,
+            "repo_path": None,
+            "exists": False,
+        }
+    raise FileNotFoundError(f"未找到验证基座：{raw}（请先初始化或传入本地仓库路径 / 完整 repo_id）")
+
+
+def _unique_id(base_id: str, existing_ids: set[str], salt: str) -> str:
+    if base_id not in existing_ids:
+        return base_id
+    h = hashlib.sha256(f"{base_id}:{salt}".encode("utf-8")).hexdigest()[:6]
+    cand = f"{base_id}_m_{h}"
+    while cand in existing_ids:
+        h = hashlib.sha256(f"{cand}:{salt}".encode("utf-8")).hexdigest()[:6]
+        cand = f"{base_id}_m_{h}"
+    return cand
+
+
+def migrate_base(
+    src: str | Path,
+    dst: str | Path,
+    *,
+    prefix: str = "",
+    state_root: Optional[str | Path] = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """
+    将旧仓验证基座积累的可迁移资产按子目录前缀迁移到目标仓验证基座（适用于仓合并/Monorepo 迁入/改名）：
+      - 迁移：auto-evolved 门禁（改写路径与命令）、high_risk_domains、enforced 演进规则、
+              pending_candidates、learnings.jsonl（全部幂等去重并记录 changelog 可回滚）。
+      - 不迁移：auto-probe 探测门禁、baselines.json 历史旧债指纹、telemetry.jsonl、receipts/（由目标仓独立探测定标）。
+    """
+    norm_prefix = _normalize_prefix(prefix)
+    if not dry_run:
+        VB.try_sync_pull(state_root=state_root)
+    src_info = resolve_base_spec(src, state_root=state_root, allow_create=False)
+    dst_info = resolve_base_spec(dst, state_root=state_root, allow_create=True)
+    if src_info["slug"] == dst_info["slug"]:
+        raise ValueError(f"源基座与目标基座相同（{src_info['slug']}），无需迁移")
+    if not src_info["exists"]:
+        raise FileNotFoundError(f"源验证基座不存在：{src_info['base_dir']}")
+
+    src_bdir: Path = src_info["base_dir"]
+    dst_bdir: Path = dst_info["base_dir"]
+    src_repo_id = src_info["repo_id"]
+    dst_repo_id = dst_info["repo_id"]
+
+    src_manifest = VB.load_yaml(src_bdir / "manifest.yaml", default={})
+    src_rules_doc = VB.load_yaml(src_bdir / "rules.yaml", default={"rules": [], "pending_candidates": []})
+    src_learnings = read_jsonl(src_bdir / "learnings.jsonl")
+
+    now_s = iso_local()
+    dst_existed = (dst_bdir / "manifest.yaml").is_file()
+
+    def _compute_and_apply() -> dict[str, Any]:
+        if dst_existed:
+            dst_manifest = VB.load_yaml(dst_bdir / "manifest.yaml", default={})
+            before_m: Optional[dict[str, Any]] = VB.clone_plain(dst_manifest)
+        else:
+            # 留空 stack_fingerprint，确保目标仓首次跑 repo-gate / verify-bootstrap 时自动完整探测并实跑定标，
+            # 同时保留此处迁移进来的 auto-evolved 门禁、高危域与演进规则。
+            dst_manifest = {
+                "schema_version": VB.SCHEMA_VERSION,
+                "repo_id": dst_repo_id,
+                "slug": dst_info["slug"],
+                "stack_fingerprint": "",
+                "detected_stacks": list(src_manifest.get("detected_stacks") or ("generic",)),
+                "packs": list(dict.fromkeys(["universal", *(src_manifest.get("packs") or ())])),
+                "always": [],
+                "on_paths": [],
+                "high_risk_domains": [],
+                "degraded": [],
+                "created_at": now_s,
+                "updated_at": now_s,
+            }
+            before_m = None
+
+        dst_rules_existed = (dst_bdir / "rules.yaml").is_file()
+        if dst_rules_existed:
+            dst_rules_doc = VB.load_yaml(
+                dst_bdir / "rules.yaml",
+                default={"schema_version": VB.SCHEMA_VERSION, "rules": [], "pending_candidates": []},
+            )
+            before_r: Optional[dict[str, Any]] = VB.clone_plain(dst_rules_doc)
+        else:
+            dst_rules_doc = {
+                "schema_version": VB.SCHEMA_VERSION,
+                "rules": [],
+                "pending_candidates": [],
+                "updated_at": now_s,
+            }
+            before_r = None
+
+        dst_always: list[dict[str, Any]] = list(dst_manifest.get("always") or ())
+        dst_on_paths: list[dict[str, Any]] = list(dst_manifest.get("on_paths") or ())
+        dst_high_risk: list[str] = list(dst_manifest.get("high_risk_domains") or ())
+        dst_rules: list[dict[str, Any]] = list(dst_rules_doc.get("rules") or ())
+        dst_pending: list[dict[str, Any]] = list(dst_rules_doc.get("pending_candidates") or ())
+        dst_learnings: list[dict[str, Any]] = read_jsonl(dst_bdir / "learnings.jsonl") if (dst_bdir / "learnings.jsonl").is_file() else []
+
+        existing_gate_ids = {str(g.get("id") or "") for g in (*dst_always, *dst_on_paths) if isinstance(g, Mapping)}
+        existing_gate_cmds = {
+            " ".join(str(g.get("cmd") or "").split())
+            for g in (*dst_always, *dst_on_paths)
+            if isinstance(g, Mapping) and str(g.get("cmd") or "").strip()
+        }
+        migrated_gates: list[dict[str, Any]] = []
+
+        # 1. Migrate auto-evolved / migrated command gates (never copy auto-probe / ci-probe)
+        for src_bucket, gates in (("always", src_manifest.get("always") or ()), ("on_paths", src_manifest.get("on_paths") or ())):
+            for g in gates:
+                if not isinstance(g, Mapping):
+                    continue
+                src_tag = str(g.get("source") or "")
+                if not src_tag.startswith(("auto-evolved", "migrated")):
+                    continue
+                new_cmd = _rewrite_cmd_for_prefix(str(g.get("cmd") or ""), norm_prefix)
+                if not new_cmd or new_cmd in existing_gate_cmds:
+                    continue
+                gid = _unique_id(str(g.get("id") or _slug_id("evolved_gate", new_cmd)), existing_gate_ids, new_cmd)
+                entry = VB.clone_plain(dict(g))
+                for transient in ("calibrated", "ratchet", "baseline_duration_s"):
+                    entry.pop(transient, None)
+                entry["id"] = gid
+                entry["cmd"] = new_cmd
+                if not src_tag.startswith("auto-evolved"):
+                    entry["source"] = f"auto-evolved:{src_tag}"
+                entry["migrated_from"] = src_repo_id
+                entry["migrated_at"] = now_s
+
+                target_is_always = (src_bucket == "always" and not norm_prefix)
+                if target_is_always:
+                    entry.pop("paths", None)
+                    dst_always.append(entry)
+                else:
+                    raw_paths = list(g.get("paths") or ()) if src_bucket == "on_paths" else []
+                    new_paths = (
+                        list(dict.fromkeys(_prefix_glob(p, norm_prefix) for p in raw_paths if str(p).strip()))
+                        if raw_paths
+                        else ([f"{norm_prefix}/**"] if norm_prefix else ["**/*"])
+                    )
+                    entry["paths"] = new_paths
+                    dst_on_paths.append(entry)
+
+                existing_gate_ids.add(gid)
+                existing_gate_cmds.add(new_cmd)
+                migrated_gates.append({"id": gid, "cmd": new_cmd, "paths": entry.get("paths") or []})
+
+        # 2. Migrate high_risk_domains
+        migrated_domains: list[str] = []
+        existing_domains = set(dst_high_risk)
+        for d in src_manifest.get("high_risk_domains") or ():
+            ds = str(d or "").strip()
+            if not ds:
+                continue
+            nd = _prefix_glob(ds, norm_prefix)
+            if nd and nd not in existing_domains:
+                dst_high_risk.append(nd)
+                existing_domains.add(nd)
+                migrated_domains.append(nd)
+
+        # 3. Migrate enforced evolved rules (skip retired rules)
+        existing_rule_ids = {str(r.get("id") or "") for r in dst_rules if isinstance(r, Mapping)}
+        existing_rule_sigs = {
+            (
+                str(r.get("pattern") or ""),
+                str(r.get("scope") or "prod_code"),
+                tuple(sorted(str(x) for x in (r.get("globs") or ()))),
+            )
+            for r in dst_rules
+            if isinstance(r, Mapping) and str(r.get("status") or "enforced") in ("enforced", "active")
+        }
+        existing_id_patterns = {
+            str(r.get("id") or ""): str(r.get("pattern") or "")
+            for r in dst_rules
+            if isinstance(r, Mapping)
+        }
+        migrated_rules: list[dict[str, Any]] = []
+        skipped_retired_rules = 0
+
+        for r in src_rules_doc.get("rules") or ():
+            if not isinstance(r, Mapping):
+                continue
+            if str(r.get("status") or "enforced") not in ("enforced", "active"):
+                skipped_retired_rules += 1
+                continue
+            pat = str(r.get("pattern") or "").strip()
+            scope = str(r.get("scope") or "prod_code")
+            raw_globs = [str(x).strip() for x in (r.get("globs") or ()) if str(x).strip()]
+            new_globs = (
+                list(dict.fromkeys(_prefix_glob(x, norm_prefix) for x in raw_globs))
+                if raw_globs
+                else ([f"{norm_prefix}/**"] if norm_prefix else [])
+            )
+            raw_excl = [str(x).strip() for x in (r.get("exclude_globs") or ()) if str(x).strip()]
+            new_excl = list(dict.fromkeys(_prefix_glob(x, norm_prefix) for x in raw_excl))
+
+            sig = (pat, scope, tuple(sorted(new_globs)))
+            orig_id = str(r.get("id") or "").strip()
+            if sig in existing_rule_sigs or (orig_id and existing_id_patterns.get(orig_id) == pat):
+                continue
+
+            rid = _unique_id(orig_id or _slug_id("evolved", pat), existing_rule_ids, f"{src_repo_id}:{pat}")
+            nr = VB.clone_plain(dict(r))
+            nr["id"] = rid
+            nr["globs"] = new_globs
+            if new_excl:
+                nr["exclude_globs"] = new_excl
+            nr["migrated_from"] = src_repo_id
+            nr["migrated_at"] = now_s
+            dst_rules.append(nr)
+            existing_rule_ids.add(rid)
+            existing_rule_sigs.add(sig)
+            existing_id_patterns[rid] = pat
+            migrated_rules.append({"id": rid, "globs": new_globs, "message": nr.get("message") or ""})
+
+        # 4. Migrate pending_candidates
+        existing_pending_ids = {str(p.get("learning_id") or "") for p in dst_pending if isinstance(p, Mapping) and p.get("learning_id")}
+        migrated_pending: list[dict[str, Any]] = []
+        for p in src_rules_doc.get("pending_candidates") or ():
+            if not isinstance(p, Mapping):
+                continue
+            lid = str(p.get("learning_id") or "").strip()
+            if lid and lid in existing_pending_ids:
+                continue
+            np = VB.clone_plain(dict(p))
+            raw_globs = [str(x).strip() for x in (p.get("globs") or ()) if str(x).strip()]
+            if raw_globs:
+                np["globs"] = list(dict.fromkeys(_prefix_glob(x, norm_prefix) for x in raw_globs))
+            elif norm_prefix:
+                np["globs"] = [f"{norm_prefix}/**"]
+            if np.get("test_cmd"):
+                np["test_cmd"] = _rewrite_cmd_for_prefix(str(np["test_cmd"]), norm_prefix)
+            np["migrated_from"] = src_repo_id
+            np["migrated_at"] = now_s
+            dst_pending.append(np)
+            if lid:
+                existing_pending_ids.add(lid)
+            migrated_pending.append({"learning_id": lid, "kind": np.get("kind") or "", "summary": np.get("summary") or ""})
+
+        # 5. Migrate learnings.jsonl
+        existing_lrn_ids = {str(x.get("learning_id") or "") for x in dst_learnings if isinstance(x, Mapping) and x.get("learning_id")}
+        migrated_learnings: list[dict[str, Any]] = []
+        for lrn in src_learnings:
+            if not isinstance(lrn, Mapping):
+                continue
+            lid = str(lrn.get("learning_id") or "").strip()
+            if lid and lid in existing_lrn_ids:
+                continue
+            nl = VB.clone_plain(dict(lrn))
+            nl["repo_id"] = dst_repo_id
+            if nl.get("globs"):
+                nl["globs"] = list(dict.fromkeys(_prefix_glob(str(x), norm_prefix) for x in nl["globs"] if str(x).strip()))
+            if nl.get("prod_dirs"):
+                nl["prod_dirs"] = list(dict.fromkeys(_prefix_dir(str(x), norm_prefix) for x in nl["prod_dirs"] if str(x).strip()))
+            if nl.get("test_cmd"):
+                nl["test_cmd"] = _rewrite_cmd_for_prefix(str(nl["test_cmd"]), norm_prefix)
+            nl["migrated_from"] = src_repo_id
+            nl["migrated_at"] = now_s
+            migrated_learnings.append(nl)
+            if lid:
+                existing_lrn_ids.add(lid)
+
+        changed = bool(migrated_gates or migrated_domains or migrated_rules or migrated_pending or migrated_learnings)
+        if not dry_run and (changed or not dst_existed):
+            dst_bdir.mkdir(parents=True, exist_ok=True)
+            dst_manifest["always"] = dst_always
+            dst_manifest["on_paths"] = dst_on_paths
+            dst_manifest["high_risk_domains"] = dst_high_risk
+            dst_manifest["updated_at"] = now_s
+            dst_rules_doc["rules"] = dst_rules
+            dst_rules_doc["pending_candidates"] = dst_pending[-50:]
+            dst_rules_doc["updated_at"] = now_s
+
+            VB.dump_yaml(dst_bdir / "manifest.yaml", dst_manifest)
+            VB.dump_yaml(dst_bdir / "rules.yaml", dst_rules_doc)
+            if dst_info.get("repo_path"):
+                VB.save_local_meta(dst_bdir, main_root=str(dst_info["repo_path"]))
+            for nl in migrated_learnings:
+                append_jsonl(dst_bdir / "learnings.jsonl", nl)
+            if changed:
+                VB.record_changelog(
+                    dst_bdir,
+                    action="migrate",
+                    summary=(
+                        f"从 {src_repo_id} 迁移验证资产（prefix={norm_prefix or '/'}）："
+                        f"演进门禁 +{len(migrated_gates)}，高危域 +{len(migrated_domains)}，"
+                        f"演进规则 +{len(migrated_rules)}，待审候选 +{len(migrated_pending)}，"
+                        f"学习记录 +{len(migrated_learnings)}"
+                    ),
+                    before_manifest=before_m,
+                    before_rules=before_r,
+                    meta={
+                        "from_repo_id": src_repo_id,
+                        "from_slug": src_info["slug"],
+                        "prefix": norm_prefix,
+                        "migrated_gate_ids": [g["id"] for g in migrated_gates],
+                        "migrated_rule_ids": [r["id"] for r in migrated_rules],
+                        "migrated_domains": migrated_domains,
+                        "migrated_learnings_count": len(migrated_learnings),
+                    },
+                )
+
+        return {
+            "ok": True,
+            "dry_run": dry_run,
+            "changed": changed,
+            "from_repo_id": src_repo_id,
+            "from_slug": src_info["slug"],
+            "to_repo_id": dst_repo_id,
+            "to_slug": dst_info["slug"],
+            "to_base_dir": str(dst_bdir),
+            "target_initialized": not dst_existed,
+            "prefix": norm_prefix,
+            "migrated_gates": migrated_gates,
+            "migrated_high_risk_domains": migrated_domains,
+            "migrated_rules": migrated_rules,
+            "migrated_pending_candidates": migrated_pending,
+            "migrated_learnings_count": len(migrated_learnings),
+            "skipped_retired_rules": skipped_retired_rules,
+            "note": "未迁移 baselines.json / auto-probe 探测命令，目标仓下次运行 repo-gate 或 verify-bootstrap 时会自动探测并实跑定标。",
+        }
+
+    if dry_run:
+        res = _compute_and_apply()
+    else:
+        dst_bdir.mkdir(parents=True, exist_ok=True)
+        with file_lock(dst_bdir / "base.lock"):
+            res = _compute_and_apply()
+        if res["changed"] or res["target_initialized"]:
+            VB.try_sync_push(state_root=state_root, reason=f"migrate: {src_repo_id} -> {dst_repo_id}")
+    return res
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -748,6 +1259,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     pr.add_argument("--state-dir", default=None)
     pr.add_argument("--json", action="store_true")
 
+    pm = sub.add_parser("migrate", help="将旧仓验证基座积累的演进门禁、规则、高危域与学习记录按子目录前缀迁移到新仓")
+    pm.add_argument("--from", dest="src", required=True, help="源仓库（本地路径 / repo_id / slug / 唯一仓名后缀）")
+    pm.add_argument("--to", dest="dst", required=True, help="目标仓库（本地路径 / repo_id / slug / 唯一仓名后缀）")
+    pm.add_argument("--prefix", default="", help="目标仓中的子目录前缀（如 apps/studio；整仓改名时留空）")
+    pm.add_argument("--dry-run", action="store_true", help="仅预览将迁移的内容，不落盘、不推送")
+    pm.add_argument("--state-dir", default=None)
+    pm.add_argument("--json", action="store_true")
+
     a = ap.parse_args(argv)
     try:
         if a.cmd == "capture":
@@ -774,6 +1293,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                 summarize_repo_base(a.repo, state_root=a.state_dir)
                 if a.repo
                 else summarize_all_bases(state_root=a.state_dir)
+            )
+        elif a.cmd == "migrate":
+            res = migrate_base(
+                a.src,
+                a.dst,
+                prefix=a.prefix,
+                state_root=a.state_dir,
+                dry_run=a.dry_run,
             )
         else:
             res = VB.rollback_base(a.repo, steps=a.steps, state_root=a.state_dir)

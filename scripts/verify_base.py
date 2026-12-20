@@ -323,6 +323,11 @@ def canonical_repo_root(repo: str | Path) -> Path:
     return rp
 
 
+def slug_for_repo_id(repo_id: str) -> str:
+    """将规范 repo_id 转为目录安全的验证基座 slug。"""
+    return re.sub(r"[^A-Za-z0-9._-]+", "__", str(repo_id or "").strip()).strip("_.") or "repo"
+
+
 def repo_identity(repo: str | Path) -> dict[str, str]:
     """生成稳定的项目标识与目录 slug（优先使用 origin 规范仓名，无远端时使用主仓路径哈希）。"""
     work_root = Path(repo).expanduser().resolve()
@@ -341,7 +346,7 @@ def repo_identity(repo: str | Path) -> dict[str, str]:
     if not repo_id:
         h = hashlib.sha256(str(main_root).encode("utf-8")).hexdigest()[:8]
         repo_id = f"local/{main_root.name}-{h}"
-    slug = re.sub(r"[^A-Za-z0-9._-]+", "__", repo_id).strip("_.") or "repo"
+    slug = slug_for_repo_id(repo_id)
     return {
         "repo_id": repo_id,
         "slug": slug,
@@ -745,38 +750,338 @@ def _extract_ci_commands(repo: Path) -> list[str]:
     return out
 
 
-def _detect_high_risk_domains(repo: Path) -> list[str]:
-    """按目录拓扑自动初筛高危核心域（鉴权/账本/迁移/引擎/状态机等）。"""
+_NON_CODE_HIGH_RISK_DIRS = frozenset({
+    "assets", "images", "img", "icons", "fonts", "media", "static", "public",
+    "locales", "i18n", "openspec", "specs", "rfc", "rfcs", "adr", "adrs", "storybook",
+})
+
+
+def _detect_high_risk_domains(repo: Path, workspace_dirs: Sequence[Path] = ()) -> list[str]:
+    """按目录拓扑自动初筛高危核心域（鉴权/账本/迁移/引擎/状态机等），兼容 Monorepo 子包内部结构。"""
     hits: list[str] = []
     seen: set[str] = set()
+    limit = 24 if workspace_dirs else 12
 
-    def _walk(cur: Path, depth: int) -> None:
-        if depth > 3:
+    def _covered_by_existing(rel_repo: str) -> bool:
+        return any(existing.endswith("/**") and rel_repo.startswith(existing[:-2]) for existing in hits)
+
+    def _walk(base_dir: Path, cur: Path, depth: int) -> None:
+        if depth > 3 or len(hits) >= limit:
             return
         entries: list[Path] = []
         with suppress(OSError):
             entries = sorted(cur.iterdir(), key=lambda p: p.name)
         for entry in entries:
-            if not entry.is_dir() or entry.name.startswith(".") or entry.name in _IGNORE_DIRS:
-                continue
-            rel = entry.relative_to(repo).as_posix()
+            if len(hits) >= limit:
+                return
             low = entry.name.lower()
-            parts_low = [p.lower() for p in entry.relative_to(repo).parts]
+            if not entry.is_dir() or entry.name.startswith(".") or entry.name in _IGNORE_DIRS or low in _NON_CODE_HIGH_RISK_DIRS:
+                continue
+            rel_repo = entry.relative_to(repo).as_posix()
+            rel_base = entry.relative_to(base_dir).as_posix()
+            parts_low = [p.lower() for p in entry.relative_to(base_dir).parts]
             is_hit = (
                 low in _HIGH_RISK_TOKENS
-                or rel.lower() in ("electron/main", "src/composables/agent-core")
+                or rel_base.lower() in ("electron/main", "src/composables/agent-core")
                 or any(tok in low for tok in ("auth", "billing", "payment", "migration", "canvas-v2", "ledger"))
             )
             if is_hit and not any(p in _TEST_DIRS for p in parts_low):
-                glob = f"{rel}/**"
-                if glob not in seen:
+                glob = f"{rel_repo}/**"
+                if glob not in seen and not _covered_by_existing(rel_repo):
                     seen.add(glob)
                     hits.append(glob)
                 continue
-            _walk(entry, depth + 1)
+            _walk(base_dir, entry, depth + 1)
 
-    _walk(repo, 1)
-    return hits[:12]
+    _walk(repo, repo, 1)
+    for ws in workspace_dirs:
+        if len(hits) >= limit:
+            break
+        if ws.is_dir():
+            _walk(ws, ws, 1)
+    return hits[:limit]
+
+
+_WS_TURBO_RE = re.compile(r"\bturbo\s+(?:run\s+)?([a-zA-Z0-9:_-]+)")
+_WS_PNPM_R_RE = re.compile(r"\bpnpm\s+(?:-r|--recursive)\s+(?:run\s+)?([a-zA-Z0-9:_-]+)")
+_WS_NPM_WS_RE = re.compile(r"\bnpm\s+run\s+([a-zA-Z0-9:_-]+)\b[^\n]*(?:--workspaces|-ws)\b")
+_WS_YARN_WS_RE = re.compile(r"\byarn\s+workspaces\b[^\n]*\brun\s+([a-zA-Z0-9:_-]+)")
+_WS_LERNA_RE = re.compile(r"\blerna\s+run\s+([a-zA-Z0-9:_-]+)")
+_WS_NX_RE = re.compile(r"\bnx\s+run-many\b[^\n]*(?:-t\s+|--target(?:=|\s+))([a-zA-Z0-9:_-]+)")
+
+
+def _discover_node_workspaces(root: Path, root_pkg: Mapping[str, Any], *, max_packages: int = 64) -> list[Path]:
+    """发现 pnpm-workspace.yaml 或 package.json workspaces 声明的子包目录（排除忽略目录与根自身）。"""
+    raw_patterns: list[str] = []
+    pnpm_ws = root / "pnpm-workspace.yaml"
+    if pnpm_ws.is_file():
+        data = load_yaml(pnpm_ws, default={})
+        if isinstance(data, Mapping) and isinstance(data.get("packages"), list):
+            raw_patterns = [str(p).strip() for p in data["packages"] if isinstance(p, str) and str(p).strip()]
+    if not raw_patterns:
+        ws_field = root_pkg.get("workspaces")
+        if isinstance(ws_field, list):
+            raw_patterns = [str(p).strip() for p in ws_field if isinstance(p, str) and str(p).strip()]
+        elif isinstance(ws_field, Mapping) and isinstance(ws_field.get("packages"), list):
+            raw_patterns = [str(p).strip() for p in ws_field["packages"] if isinstance(p, str) and str(p).strip()]
+    if not raw_patterns:
+        return []
+
+    includes: list[str] = []
+    excludes: list[str] = []
+    for pat in raw_patterns:
+        neg = pat.startswith("!")
+        body = pat[1:].strip() if neg else pat
+        while body.startswith("./"):
+            body = body[2:]
+        body = body.strip("/")
+        if not body or body == ".":
+            continue
+        (excludes if neg else includes).append(body)
+
+    found: dict[str, Path] = {}
+    for inc in includes:
+        with suppress(OSError, ValueError):
+            for cand in root.glob(inc):
+                if not cand.is_dir():
+                    continue
+                resolved = cand.resolve()
+                if resolved == root or not (resolved / "package.json").is_file():
+                    continue
+                with suppress(ValueError):
+                    rel = resolved.relative_to(root)
+                    if any(part.startswith(".") or part in _IGNORE_DIRS for part in rel.parts):
+                        continue
+                    rel_posix = rel.as_posix()
+                    if any(match_glob(rel_posix, ex) for ex in excludes):
+                        continue
+                    found[rel_posix] = resolved
+    return [found[k] for k in sorted(found)][:max_packages]
+
+
+def _root_workspace_covered_scripts(root_scripts: Mapping[str, Any]) -> set[str]:
+    """识别根 package.json 已通过 turbo/pnpm -r/workspaces 等全仓代理执行的子包脚本名，避免重复探测。"""
+    covered: set[str] = set()
+    for val in root_scripts.values():
+        cmd = str(val or "").strip()
+        if not cmd:
+            continue
+        for rx in (_WS_TURBO_RE, _WS_PNPM_R_RE, _WS_NPM_WS_RE, _WS_YARN_WS_RE, _WS_LERNA_RE, _WS_NX_RE):
+            for m in rx.finditer(cmd):
+                covered.add(m.group(1))
+    root_test = str(root_scripts.get("test") or "").strip().lower()
+    if (
+        root_test
+        and "no test specified" not in root_test
+        and "--watch" not in root_test
+        and any(tok in root_test for tok in ("vitest", "jest", "turbo", "-r ", "--recursive", "workspaces"))
+    ):
+        covered.add("test")
+    return covered
+
+
+def _node_run_prefix(pm: str, pkg_rel: str = "") -> str:
+    if not pkg_rel:
+        return f"{pm} run"
+    q = shlex.quote(pkg_rel)
+    if pm == "pnpm":
+        return f"pnpm --dir {q} run"
+    if pm == "npm":
+        return f"npm --prefix {q} run"
+    return f"{pm} --cwd {q} run"
+
+
+def _scope_paths_for_pkg(paths: Sequence[str], pkg_rel: str) -> list[str]:
+    if not pkg_rel:
+        return list(paths)
+    if not paths:
+        return [f"{pkg_rel}/**"]
+    scoped: list[str] = []
+    for p in paths:
+        clean = p.replace("\\", "/")
+        while clean.startswith("./"):
+            clean = clean[2:]
+        clean = clean.lstrip("/")
+        if not clean or clean in ("*", "**", "**/*"):
+            scoped.append(f"{pkg_rel}/**")
+        elif clean == pkg_rel or clean.startswith(f"{pkg_rel}/"):
+            scoped.append(clean)
+        else:
+            scoped.append(f"{pkg_rel}/{clean}")
+    return list(dict.fromkeys(scoped))
+
+
+def _probe_node_package(
+    pkg_dir: Path,
+    pkg: Mapping[str, Any],
+    *,
+    pm: str,
+    pkg_rel: str,
+    stacks: list[str],
+    packs: list[str],
+    always_cands: list[dict[str, Any]],
+    on_paths_cands: list[dict[str, Any]],
+    add_gate: Callable[..., None],
+    root_covered: Sequence[str] = (),
+) -> str:
+    """探测单个 Node 包（根包或 Monorepo 子包）的技术栈与门禁，返回脚本正文用于后续守卫去重。"""
+    scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), Mapping) else {}
+    script_bodies = "\n".join(str(v) for v in scripts.values())
+    deps = {
+        **(pkg.get("dependencies") if isinstance(pkg.get("dependencies"), Mapping) else {}),
+        **(pkg.get("devDependencies") if isinstance(pkg.get("devDependencies"), Mapping) else {}),
+    }
+    stacks.append("node")
+    if (pkg_dir / "tsconfig.json").is_file() or "typescript" in deps:
+        stacks.append("typescript")
+    if "vue" in deps or "nuxt" in deps:
+        stacks.append("vue")
+    if "react" in deps:
+        stacks.append("react")
+    if "js_ts" not in packs:
+        packs.append("js_ts")
+
+    covered_set = set(root_covered) if pkg_rel else set()
+    run_pfx = _node_run_prefix(pm, pkg_rel)
+    if pkg_rel:
+        pkg_slug = re.sub(r"[^a-z0-9]+", "-", pkg_rel.lower()).strip("-")[:36] or "pkg"
+        id_pfx = f"pkg-{pkg_slug}"
+        primary_bucket = on_paths_cands
+        primary_paths = [f"{pkg_rel}/**"]
+    else:
+        id_pfx = "node"
+        primary_bucket = always_cands
+        primary_paths = None
+
+    # 1. Lint（每包最多选一个非改写主 lint，若已被根全仓代理则跳过）
+    for name, suffix, hint in (
+        ("lint:oxlint", "oxlint", "按 oxlint 报错修正代码问题"),
+        ("biome:check", "biome", "按 biome 检查结果修正"),
+        ("lint:check", "lint-check", "按 lint 报错逐行修正"),
+        ("lint", "lint", "按 lint 报错修正代码问题"),
+    ):
+        if name in scripts:
+            if name not in covered_set:
+                add_gate(primary_bucket, f"{id_pfx}-{suffix}", f"{run_pfx} {name}", paths=primary_paths, fix_hint=hint)
+            break
+
+    # 2. Repo guard
+    for name, suffix, hint in (
+        ("check:guard", "repo-guard", "按仓内守卫说明修正，禁止放宽基线"),
+        ("guard", "guard", "按仓内守卫说明修正"),
+    ):
+        if name in scripts:
+            if name not in covered_set:
+                add_gate(primary_bucket, f"{id_pfx}-{suffix}", f"{run_pfx} {name}", paths=primary_paths, fix_hint=hint)
+            break
+
+    # 3. Typecheck（若根代理 typecheck 但子包独立定义 type-check，两者名称不同不会被误跳过）
+    for name, suffix, hint in (
+        ("type-check", "type-check", "补齐明确类型定义，消除类型错误"),
+        ("typecheck", "typecheck", "补齐明确类型定义，消除类型错误"),
+        ("check:types", "check-types", "补齐明确类型定义，消除类型错误"),
+    ):
+        if name in scripts:
+            if name not in covered_set:
+                add_gate(primary_bucket, f"{id_pfx}-{suffix}", f"{run_pfx} {name}", paths=primary_paths, fix_hint=hint)
+            break
+
+    # 4. Path-scoped design / contract / i18n checks
+    if "audit:design-ai" in scripts and "audit:design-ai" not in covered_set:
+        add_gate(
+            on_paths_cands,
+            f"{id_pfx}-design-audit",
+            f"{run_pfx} audit:design-ai --base {{base}}",
+            paths=_scope_paths_for_pkg(["**/*.vue", "**/*.css", "**/*.scss", "**/*.less", "**/*.tsx", "**/*.jsx"], pkg_rel),
+            fix_hint="按项目设计规范修正样式/组件用法",
+            timeout_s=120,
+        )
+    if "sync:design-tokens" in scripts and "sync:design-tokens" not in covered_set:
+        add_gate(
+            on_paths_cands,
+            f"{id_pfx}-design-tokens",
+            f"{run_pfx} sync:design-tokens --check",
+            paths=_scope_paths_for_pkg(["**/*.vue", "**/*.css", "**/*.scss", "**/*.tsx", "**/tokens/**"], pkg_rel),
+            fix_hint=f"运行 {run_pfx} sync:design-tokens 同步设计令牌",
+            timeout_s=90,
+        )
+    if "check:mutation-contract" in scripts and "check:mutation-contract" not in covered_set:
+        add_gate(
+            on_paths_cands,
+            f"{id_pfx}-mutation-contract",
+            f"{run_pfx} check:mutation-contract",
+            paths=_scope_paths_for_pkg(["src/canvas*/**", "src/core/**", "src/store*/**"], pkg_rel),
+            fix_hint="检查状态变更契约违规项并修复内核逻辑",
+            timeout_s=120,
+        )
+    for name, suffix in (("i18n:check", "i18n-check"), ("check:i18n", "i18n-check")):
+        if name in scripts:
+            if name not in covered_set:
+                add_gate(
+                    on_paths_cands,
+                    f"{id_pfx}-{suffix}",
+                    f"{run_pfx} {name}",
+                    paths=_scope_paths_for_pkg(["**/*.vue", "**/*.tsx", "**/*.ts", "**/locales/**", "**/i18n/**"], pkg_rel),
+                    fix_hint="按国际化文案检查报错补齐或修正多语言键值",
+                    timeout_s=90,
+                )
+            break
+
+    # 5. Invariants / property tests
+    for name, suffix in (("test:invariants", "invariants"), ("test:pbt", "pbt"), ("test:property", "property")):
+        if name in scripts and name not in covered_set:
+            add_gate(
+                on_paths_cands,
+                f"{id_pfx}-{suffix}",
+                f"{run_pfx} {name}",
+                paths=_scope_paths_for_pkg(["src/**", "tests/**", "electron/**"], pkg_rel),
+                fix_hint="违反核心不变量/属性测试，请定位失败反例并修复",
+                timeout_s=180,
+            )
+
+    # 6. Unit tests
+    for name, suffix in (("test:unit", "test-unit"), ("test:vitest", "test-vitest"), ("test", "test")):
+        if name in scripts:
+            sc_val = str(scripts.get(name) or "")
+            if name not in covered_set and "no test specified" not in sc_val.lower() and "--watch" not in sc_val.lower():
+                add_gate(
+                    on_paths_cands,
+                    f"{id_pfx}-{suffix}",
+                    f"{run_pfx} {name}",
+                    paths=_scope_paths_for_pkg(["src/**", "lib/**", "apps/**", "packages/**", "scripts/**", "tests/**"], pkg_rel),
+                    fix_hint="修复失败的单元测试",
+                    timeout_s=180,
+                )
+            break
+
+    # 7. Subpackage-local scripts/guard/check* (root guard dir is scanned separately below)
+    if pkg_rel:
+        guard_dir = pkg_dir / "scripts/guard"
+        if guard_dir.is_dir():
+            for sc in sorted(guard_dir.iterdir()):
+                if not sc.is_file() or not sc.name.startswith("check"):
+                    continue
+                rel_in_pkg = sc.relative_to(pkg_dir).as_posix()
+                if rel_in_pkg in script_bodies:
+                    continue
+                runner = ""
+                if sc.suffix == ".sh":
+                    runner = f"bash {rel_in_pkg}"
+                elif sc.suffix == ".py":
+                    runner = f"python3 {rel_in_pkg}"
+                elif sc.suffix in (".mjs", ".js"):
+                    runner = f"node {rel_in_pkg}"
+                if runner:
+                    stem_slug = re.sub(r"[^a-z0-9]+", "-", sc.stem.lower()).strip("-")
+                    add_gate(
+                        on_paths_cands,
+                        f"{id_pfx}-guard-{stem_slug}",
+                        f"cd {shlex.quote(pkg_rel)} && {runner}",
+                        paths=[f"{pkg_rel}/**"],
+                        fix_hint=f"修复子包守卫 {pkg_rel}/{rel_in_pkg} 报出的问题",
+                    )
+
+    return script_bodies
 
 
 def _has_any_files(repo: Path, suffix: str, *, max_depth: int = 3, name_prefix: str = "") -> bool:
@@ -817,105 +1122,43 @@ def probe_repository(repo: str | Path) -> dict[str, Any]:
             item["fix_hint"] = fix_hint
         bucket.append(item)
 
-    # 1. Node / TypeScript / Vue / React
+    # 1. Node / TypeScript / Vue / React（支持根包与 Monorepo workspace 子包自动探测）
     pkg_script_bodies = ""
+    workspace_dirs: list[Path] = []
     pkg_path = root / "package.json"
     if pkg_path.is_file():
         pkg = read_json_dict(pkg_path, strict=False)
-        scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), Mapping) else {}
-        pkg_script_bodies = "\n".join(str(v) for v in scripts.values())
-        deps = {
-            **(pkg.get("dependencies") if isinstance(pkg.get("dependencies"), Mapping) else {}),
-            **(pkg.get("devDependencies") if isinstance(pkg.get("devDependencies"), Mapping) else {}),
-        }
+        root_scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), Mapping) else {}
         pm = _detect_node_pm(root, pkg)
-        stacks.append("node")
-        if (root / "tsconfig.json").is_file() or "typescript" in deps:
-            stacks.append("typescript")
-        if "vue" in deps or "nuxt" in deps:
-            stacks.append("vue")
-        if "react" in deps:
-            stacks.append("react")
-        if "js_ts" not in packs:
-            packs.append("js_ts")
-
-        run_pfx = f"{pm} run"
-        # Pick the primary non-mutating lint command without duplicating lint + lint:check + lint:oxlint
-        for name, gid, hint in (
-            ("lint:oxlint", "node-oxlint", "按 oxlint 报错修正代码问题"),
-            ("biome:check", "node-biome", "按 biome 检查结果修正"),
-            ("lint:check", "node-lint-check", "按 lint 报错逐行修正"),
-            ("lint", "node-lint", "按 lint 报错修正代码问题"),
-        ):
-            if name in scripts:
-                _add_gate(always_cands, gid, f"{run_pfx} {name}", fix_hint=hint)
-                break
-        for name, gid, hint in (
-            ("check:guard", "node-repo-guard", "按仓内守卫说明修正，禁止放宽基线"),
-            ("guard", "node-guard", "按仓内守卫说明修正"),
-        ):
-            if name in scripts:
-                _add_gate(always_cands, gid, f"{run_pfx} {name}", fix_hint=hint)
-                break
-        for name, gid, hint in (
-            ("type-check", "node-type-check", "补齐明确类型定义，消除类型错误"),
-            ("typecheck", "node-typecheck", "补齐明确类型定义，消除类型错误"),
-            ("check:types", "node-check-types", "补齐明确类型定义，消除类型错误"),
-        ):
-            if name in scripts:
-                _add_gate(always_cands, gid, f"{run_pfx} {name}", fix_hint=hint)
-                break
-
-        if "audit:design-ai" in scripts:
-            _add_gate(
-                on_paths_cands,
-                "node-design-audit",
-                f"{run_pfx} audit:design-ai --base {{base}}",
-                paths=["**/*.vue", "**/*.css", "**/*.scss", "**/*.less", "**/*.tsx", "**/*.jsx"],
-                fix_hint="按项目设计规范修正样式/组件用法",
-                timeout_s=120,
-            )
-        if "sync:design-tokens" in scripts:
-            _add_gate(
-                on_paths_cands,
-                "node-design-tokens",
-                f"{run_pfx} sync:design-tokens --check",
-                paths=["**/*.vue", "**/*.css", "**/*.scss", "**/*.tsx", "**/tokens/**"],
-                fix_hint=f"运行 {run_pfx} sync:design-tokens 同步设计令牌",
-                timeout_s=90,
-            )
-        if "check:mutation-contract" in scripts:
-            _add_gate(
-                on_paths_cands,
-                "node-mutation-contract",
-                f"{run_pfx} check:mutation-contract",
-                paths=["src/canvas*/**", "src/core/**", "src/store*/**"],
-                fix_hint="检查状态变更契约违规项并修复内核逻辑",
-                timeout_s=120,
-            )
-        for name, gid in (("test:invariants", "node-invariants"), ("test:pbt", "node-pbt"), ("test:property", "node-property")):
-            if name in scripts:
-                _add_gate(
-                    on_paths_cands,
-                    gid,
-                    f"{run_pfx} {name}",
-                    paths=["src/**", "tests/**", "electron/**"],
-                    fix_hint="违反核心不变量/属性测试，请定位失败反例并修复",
-                    timeout_s=180,
+        pkg_script_bodies = _probe_node_package(
+            root,
+            pkg,
+            pm=pm,
+            pkg_rel="",
+            stacks=stacks,
+            packs=packs,
+            always_cands=always_cands,
+            on_paths_cands=on_paths_cands,
+            add_gate=_add_gate,
+        )
+        workspace_dirs = _discover_node_workspaces(root, pkg)
+        if workspace_dirs:
+            root_covered = _root_workspace_covered_scripts(root_scripts)
+            for ws_dir in workspace_dirs:
+                ws_pkg = read_json_dict(ws_dir / "package.json", strict=False)
+                ws_rel = ws_dir.relative_to(root).as_posix()
+                _probe_node_package(
+                    ws_dir,
+                    ws_pkg,
+                    pm=pm,
+                    pkg_rel=ws_rel,
+                    stacks=stacks,
+                    packs=packs,
+                    always_cands=always_cands,
+                    on_paths_cands=on_paths_cands,
+                    add_gate=_add_gate,
+                    root_covered=root_covered,
                 )
-        for name, gid in (("test:unit", "node-test-unit"), ("test:vitest", "node-test-vitest"), ("test", "node-test")):
-            if name in scripts:
-                sc_val = str(scripts.get(name) or "")
-                if "no test specified" not in sc_val.lower() and "--watch" not in sc_val.lower():
-                    _add_gate(
-                        on_paths_cands,
-                        gid,
-                        f"{run_pfx} {name}",
-                        paths=["src/**", "lib/**", "packages/**", "scripts/**", "tests/**"],
-                        fix_hint="修复失败的单元测试",
-                        timeout_s=180,
-                    )
-                break
 
     # 2. Go
     if (root / "go.mod").is_file():
@@ -1075,7 +1318,7 @@ def probe_repository(repo: str | Path) -> dict[str, Any]:
         "packs": dedup_packs,
         "always_candidates": always_cands,
         "on_paths_candidates": on_paths_cands,
-        "high_risk_domains": _detect_high_risk_domains(root),
+        "high_risk_domains": _detect_high_risk_domains(root, workspace_dirs),
     }
 
 

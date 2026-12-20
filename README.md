@@ -15,7 +15,7 @@
 | [Herdr 团队模式详解](docs/team-mode.md) | 完整架构与运行指南：角色与模型、四道交卷硬门槛、大任务拆单、10 标签体系、自动清脑与收尾清理 |
 | [飞书接入与秘书指南](docs/feishu-setup.md) | 飞书自然语言提需求、工具化智能秘书（半小时巡检 / 空转快检 / 暂停巡检 / 临时静音）、接入步骤与排障 |
 | [GitLab 主动接活指南](docs/proactive.md) | 无人触发时跨全量非归档项目的只读排查（`auto` 档）、交互报告、标注与规则回归验证 |
-| [通用验证基座与自动迭代](docs/verification-base.md) | 面向任意项目的自动建验证基座、单向棘轮、确定性硬门禁（`repo-gate.py`）、四道沙盒自进化与 `--promote` 入仓指南 |
+| [通用验证基座与自动迭代](docs/verification-base.md) | 面向任意项目的自动建验证基座（含 Monorepo 子包探测）、单向棘轮、确定性硬门禁（`repo-gate.py`）、四道沙盒自进化、跨仓迁移（`migrate`）与内网共享同步指南 |
 | [多桌面客户端演进思路](docs/desktop-ideas.md) | 不依赖 Herdr，在 Claude Code 桌面版 / Codex App 中复用同套交付规矩的架构思路（未实现） |
 
 ## 快速安装与启动

@@ -229,16 +229,16 @@ def bootstrap_repository(
             "env_errors": env_degraded_count,
         }
 
-    # Preserve previously auto-evolved on_paths / high_risk_domains across incremental refreshes!
+    # Preserve previously auto-evolved / migrated on_paths / high_risk_domains across incremental refreshes!
     seen_ids = {g["id"] for g in (*always_final, *on_paths_final)}
     for prev in existing_manifest.get("on_paths") or ():
-        if isinstance(prev, Mapping) and str(prev.get("source") or "").startswith("auto-evolved"):
+        if isinstance(prev, Mapping) and str(prev.get("source") or "").startswith(("auto-evolved", "migrated")):
             pid = str(prev.get("id") or "")
             if pid and pid not in seen_ids:
                 on_paths_final.append(dict(prev))
                 seen_ids.add(pid)
     for prev in existing_manifest.get("always") or ():
-        if isinstance(prev, Mapping) and str(prev.get("source") or "").startswith("auto-evolved"):
+        if isinstance(prev, Mapping) and str(prev.get("source") or "").startswith(("auto-evolved", "migrated")):
             pid = str(prev.get("id") or "")
             if pid and pid not in seen_ids:
                 always_final.append(dict(prev))

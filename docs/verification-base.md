@@ -7,7 +7,7 @@
 **要解决什么问题**：不同项目技术栈五花八门，靠人工逐仓手写门禁脚本既慢又容易漏，新项目和免评审短路径（极简/`debug`）很容易裸奔；单靠往 `AGENTS.md` 贴文字纸条，Agent 也会照样忘。
 
 **怎么解决**：
-1. **一进门自动建基座（`verify-bootstrap.py`）**：任意仓库第一次进入交付（或 `init-project.py --apply`、或 `repo-gate.py` 首次运行），自动扫描语言、构建/CI/lint/测试/已有 guard 脚本与高危目录，在干净基准分支上实跑定标，自动生成一套即开即用的确定性验证基座。
+1. **一进门自动建基座（`verify-bootstrap.py`）**：任意仓库第一次进入交付（或 `init-project.py --apply`、或 `repo-gate.py` 首次运行），自动扫描语言、构建/CI/lint/测试/已有 guard 脚本与高危目录，在干净基准分支上实跑定标，自动生成一套即开即用的确定性验证基座。支持 **Monorepo 子包自动探测**：解析 `pnpm-workspace.yaml` 与 `package.json` `workspaces`，自动跳过已被根目录 `turbo` / `pnpm -r` 代理的通用脚本，把各子包独有的 lint/守卫/设计审计/不变量/单测与深层高危目录探测为按子包路径隔离的 `on_paths` 门禁（改 A 应用不触发 B 应用检查）。
 2. **老项目零阵痛（单向棘轮 Ratchet）**：基线分支原本就报错的检查项自动拍摄 `baselines.json` 快照冻结存量旧债（不卡死当前需求，旧债进除草清单），本次 diff 新增任何同类问题零容忍秒拦；顺手消债时自动收紧基线。
 3. **全路径统一硬拦截（`repo-gate.py`）**：常规、`dev-review-loop`、极简与 `debug` 全路径跑同一套 `always` 快检 + 命中 `on_paths` 重检 + 通用/演进反垃圾规则；退出码 `2` 秒打回 `dev` 自修（不耗评审预算），退出码 `1` 为环境/工具故障不死循环；终版 SHA 凭证由 `task-record.py release-check` 与 `delivery-done` 硬核验。
 4. **后续工作自动迭代（`verify-evolve.py`）**：任务收尾（`wrapup.py`）自动采集评审 `验证沉淀` 行、打回返修 diff、`test-evidence` 回归命令与真机逃逸线索；新规则必须过 **4 道沙盒校验**（正样本必拦 + 负样本必放 + 近 30 次正常 `main` 提交 0 误伤 + 耗时 < 2 秒）才自动生效，未通过防误伤校验的进周复盘待拍板；连续误报 ≥ 2 次或满 30 天零命中自动退场；跨 ≥ 2 个项目复现的通用模式提议升格进内置规则包。
@@ -50,13 +50,21 @@ python3 ~/.hwf/scripts/verify-evolve.py evolve --repo <仓库>
 python3 ~/.hwf/scripts/verify-evolve.py status [--repo <仓库>]
 python3 ~/.hwf/scripts/verify-evolve.py rollback --repo <仓库> --steps 1
 
-# 6. 内网 GitLab 多机共享同步（严禁 GitHub）
+# 6. 仓库改名或合并迁入 Monorepo 时，一键迁移已积累的演进资产（支持 --dry-run 预览，幂等、可回滚）
+# 仅迁移 auto-evolved 门禁、high_risk_domains、enforced 演进规则、pending_candidates 与 learnings.jsonl，
+# 并自动按 --prefix 改写路径 glob 与执行命令（如 pnpm --dir <prefix> ...）；不迁移 baselines.json 与 auto-probe
+python3 ~/.hwf/scripts/verify-evolve.py migrate \
+  --from <旧仓路径或仓名> --to <新仓路径或仓名> --prefix apps/<子包> --dry-run
+python3 ~/.hwf/scripts/verify-evolve.py migrate \
+  --from <旧仓路径或仓名> --to <新仓路径或仓名> --prefix apps/<子包>
+
+# 7. 内网 GitLab 多机共享同步（严禁 GitHub）
 python3 ~/.hwf/scripts/verify-sync.py init git@<gitlab-host>:<group>/verify-bases.git
 python3 ~/.hwf/scripts/verify-sync.py status
 python3 ~/.hwf/scripts/verify-sync.py pull
 python3 ~/.hwf/scripts/verify-sync.py push -m "手动同步基座"
 
-# 7. （可选，非默认）将基座导出为业务仓内 .team-up/verify.yaml
+# 8. （可选，非默认）将基座导出为业务仓内 .team-up/verify.yaml
 python3 ~/.hwf/scripts/verify-bootstrap.py --repo ~/code/<仓库> --promote --apply
 ```
 

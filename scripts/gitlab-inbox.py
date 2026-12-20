@@ -487,7 +487,7 @@ def _start_origin(b, todo, *, body_mention: bool) -> None:
         return _done(b, todo)
     if not body_mention and not b.dynamic_projects and b.label not in iss.get("labels", []):
         return
-    if not (repo := b.ensure_repo(proj := todo["project"]["path_with_namespace"])):
+    if not (repo := b.resolve_issue_repo(url, proj := todo["project"]["path_with_namespace"])):
         return log(f"skip start {url}: no repo {proj}")
     actor = todo["author"]["username"]
     init = actor if actor in b.allowed else (sorted(b.allowed)[0] if b.allowed else "pengjh")
@@ -711,6 +711,80 @@ class Inbox:
             self.repo_resolver.ensure(project) if (clone and not repo and self.auto_clone) else "")
         found and self.projects.__setitem__(project, found)
         return found
+
+    def _repo_exists(self, repo: str) -> bool:
+        return bool(repo) and (not self.dynamic_projects or Path(repo).exists())
+
+    def _session_repos_for(self, cu: str) -> list[str]:
+        out, seen = [], set()
+        for meta in sorted(
+            (m for m in _d(self.state.get("scheduler_sessions")).values() if _isd(m) and _canon(_s(m, "url")) == cu),
+            key=lambda m: float(m.get("last_activity_at") or 0.0), reverse=True,
+        ):
+            srp = _s(meta, "repo")
+            if self._repo_exists(srp) and (k := _rp(srp)) not in seen:
+                seen.add(k)
+                out.append(srp)
+        return out
+
+    def _bound_issue_repo(self, url: str) -> str:
+        """若 issue 已绑定 origin 或有存活调度会话记录，返回其当前可用的本地仓库目录。"""
+        cu = _canon(url)
+        if not cu:
+            return ""
+        orig = _cget(self.state["origins"], cu)
+        if _isd(orig) and self._repo_exists(rp := _s(orig, "repo")):
+            return rp
+        for srp in self._session_repos_for(cu):
+            if _try(lambda r=srp: bool(self.owner(r, cu)[1]), False):
+                if _isd(orig) and _s(orig, "repo") != srp:
+                    orig["repo"] = srp
+                return srp
+        return ""
+
+    def resolve_issue_repo(self, url: str, project: str = "", *, clone: bool = True) -> str:
+        """优先复用已绑定 origin 或存活会话的本地目录，避免切换配置路径后同单分裂出双调度。"""
+        if bound := self._bound_issue_repo(url):
+            return bound
+        cu = _canon(url)
+        orig = _cget(self.state["origins"], cu) if cu else None
+        proj = project or (_s(orig, "project") if _isd(orig) else "") or _proj_of(cu)
+        rp = self.ensure_repo(proj, clone=clone) if proj else ""
+        if rp and _isd(orig) and _s(orig, "repo") != rp:
+            orig["repo"] = rp
+        return rp
+
+    def _alt_live_owner(self, repo: str, url: str, cs: set[str], exp, sfn) -> tuple[str, str, str] | None:
+        """当前目录无在线调度者时，回查同 issue 在其他克隆目录中的存活调度者，防止跨目录重拉。"""
+        cu, cur_rp = _canon(url), _rp(repo) if repo else ""
+        cands, seen = [], ({cur_rp} if cur_rp else set())
+        def _add(p: str) -> None:
+            if self._repo_exists(p) and (k := _rp(p)) not in seen:
+                seen.add(k)
+                cands.append(p)
+        if _isd(orig := _cget(self.state["origins"], cu)):
+            _add(_s(orig, "repo"))
+        for srp in self._session_repos_for(cu):
+            _add(srp)
+        ags = _try(lambda: self._hc_list_agents(detailed=False), None)
+        for a in (ags or ()):
+            if _is_sc(a):
+                _add(_s(a, "cwd"))
+        fs = find_scheduler_module()
+        for alt in cands:
+            info = _try(
+                lambda r=alt: fs.owner_of(url, r, ags) if (self.run is subprocess.run and ags is not None) else self.owner_info(r, url),
+                None,
+            )
+            if not _isd(info):
+                continue
+            tk, pn = info.get("task"), info.get("pane")
+            if not pn:
+                continue
+            if tk and cs and not (tk in cs or (exp and callable(sfn) and sfn(tk, exp))):
+                continue
+            return alt, str(tk or ""), str(pn)
+        return None
 
     def register_watched_issue(self, *, url: str, project: str, project_id, iid: int, title: str, kind: str,
                                actor: str, event_key: str, status: str, note_url="", excerpt="",
@@ -1139,6 +1213,11 @@ class Inbox:
         bor = bool(task and cs and not (task in cs or (exp and callable(sfn) and sfn(task, exp))))
         if bor and url in origs:
             task, pane, bor = None, None, False
+        if not pane and (alt := self._alt_live_owner(repo, url, cs, exp, sfn)) is not None:
+            repo, task, pane = alt
+            bor = False
+            if _isd(orig := _cget(origs, _canon(url))) and _s(orig, "repo") != repo:
+                orig["repo"] = repo
         if pane:
             if not self.prompt(pane, text):
                 return None
@@ -1247,7 +1326,9 @@ class Inbox:
         return _reply(self, where, msg, save=True)
 
     def handle_note(self, url: str, repo: str, note, where, *, recent_notes=None) -> bool:
-        orig, au, body = self.state["origins"].get(url), note["author"]["username"], _s(note, "body")
+        orig, au, body = _cget(self.state["origins"], _canon(url)), note["author"]["username"], _s(note, "body")
+        if _isd(orig) and self._repo_exists(orp := _s(orig, "repo")):
+            repo = orp
         auth, ws = au in self.allowed, self.words(body)
         if self.is_feishu_retraction(body):
             _, pane = self.owner(repo, url)
@@ -1264,12 +1345,12 @@ class Inbox:
             if c0 == "/go" or (len(ws) <= 2 and "".join(ws).lower() in _C["dbg"]):
                 return self.handle_go(url, repo, note, where, resumed=_resume_stage(self, url, where))
             if orig is not None and len(ws) == 1 and c0 in ("/new", "/clear"):
-                tk, pn = self.owner(orig["repo"], url)
+                tk, pn = self.owner(repo, url)
                 if tk is None:
                     return _reply(self, orig, f"@{au} 现在没有对应的交付记录。")
                 if pn is None:
                     t = f"{url}（清上下文接续，note_{note['id']}）"
-                    return self.launch(orig["repo"], f"{CHAT_TAG}{t}" if _mode(self, url) == CHAT else t, tk, url)
+                    return self.launch(repo, f"{CHAT_TAG}{t}" if _mode(self, url) == CHAT else t, tk, url)
                 s = self.reset(pn, tk)
                 return False if s is None else _reply(self, orig, f"@{au} 已清空调度者上下文（`{Path(s).stem}`）。")
             if len(ws) == 1 and c0 in _C["ncmd"]:
@@ -1330,7 +1411,7 @@ class Inbox:
                 log(f"skip mention addressed to others: {url}#note_{nid}")
                 self.remember(nid)
                 save_state(st)
-            elif not (repo := self.ensure_repo(proj)):
+            elif not (repo := self.resolve_issue_repo(url, proj)):
                 return log(f"skip mention {url}#note_{nid}: no repo")
             elif not self.handle_note(url, repo, note, {**iss, "project": iss.get("project", proj)}):
                 return
@@ -1490,7 +1571,7 @@ class Inbox:
 
     def _handle_closed_followed(self, url: str, repo: str, project: str, issue: dict) -> bool:
         pj = project or _proj_of(url)
-        rp = repo or (self.ensure_repo(pj, clone=False) if pj else "")
+        rp = self._bound_issue_repo(url) or repo or (self.resolve_issue_repo(url, pj, clone=False) if pj else "")
         where = {**issue, **({"project": issue.get("project", pj)} if pj else {})}
         return self._notify_closed_issue(url, rp, where, issue, mode=CHAT, strict_owner=True)
 
@@ -1570,7 +1651,7 @@ class Inbox:
         for ru, m in list(st["followed"].items()):
             url, pj, iid = _canon(ru), (_s(m, "project") or _proj_of(_canon(ru)) if _isd(m) else ""), _d(m).get("iid")
             if (url in origin_urls or url in closed_checked or not pj or iid is None or not self.is_project_allowed(pj)
-                    or not (rp := self.ensure_repo(pj, clone=False))):
+                    or not (rp := self.resolve_issue_repo(url, pj, clone=False))):
                 continue
             tids = set(task_id_candidates(url)) | {f"{pj.replace('/', '-')}-{iid}"}
             ft = fn(url) if callable(fn := getattr(fs, "task_id_for", None)) else None
@@ -1683,8 +1764,10 @@ class Inbox:
                 kept = [n for n in fresh if pred(n) or (self.remember(n["id"]) and False)]
                 len(kept) != len(fresh) and save_state(st)
                 fresh = kept
-        if fresh and not repo and project and not (repo := self.ensure_repo(project)):
-            return _log_ret(f"skip followed {url}: no repo", False)
+        if fresh:
+            repo = self._bound_issue_repo(url) or repo
+            if not repo and project and not (repo := self.resolve_issue_repo(url, project)):
+                return _log_ret(f"skip followed {url}: no repo", False)
         where = {**issue, **({"project": issue.get("project", project)} if project else {})}
         for n in fresh:
             if not self.handle_note(url, repo, n, where, recent_notes=notes):
@@ -1771,7 +1854,11 @@ class Inbox:
         if issue is None:
             raise InboxError(f"empty issue: {base}")
         self.labels_seen[url] = list(issue.get("labels") or [])
-        orig.get("mode") == CHAT and task_in_delivery_mode(orig["repo"], _def_tid(orig)) and (
+        old_repo = _s(orig, "repo")
+        repo = self.resolve_issue_repo(url, _s(orig, "project") or _proj_of(url)) or old_repo
+        if _s(orig, "repo") != old_repo:
+            save_state(st)
+        orig.get("mode") == CHAT and task_in_delivery_mode(repo, _def_tid(orig)) and (
             orig.__setitem__("mode", DELIVER), save_state(st))
         stamp = GP.issue_stamp(issue, with_state=False)
         notes = GP.notes_since(self.poll_api, base, orig["last_note_id"]) if (
@@ -1784,7 +1871,7 @@ class Inbox:
                     self.remember(n["id"])
                 else:
                     orig["note_retry"] = True
-                    if not self.handle_note(url, orig["repo"], n, orig, recent_notes=notes):
+                    if not self.handle_note(url, repo, n, orig, recent_notes=notes):
                         return
                     self.remember(n["id"])
             orig["last_note_id"] = n["id"]
@@ -1793,7 +1880,7 @@ class Inbox:
         orig.pop("note_retry", None)
         if issue.get("state") != "opened":
             self._notify_closed_issue(
-                url, orig["repo"], orig, issue, mode=orig.get("mode", DELIVER), orig=orig, strict_owner=False)
+                url, repo, orig, issue, mode=orig.get("mode", DELIVER), orig=orig, strict_owner=False)
             co = st["origins"].pop(url)
             _archive_origin(self, url, co)
             if not co.get("is_subtask"):
@@ -1801,7 +1888,7 @@ class Inbox:
                 self._notify_linked_standby_on_parent_close(url, co)
             return save_state(st) or log(f"origin closed: {url}")
         self.ensure_type_label(url, orig, issue.get("labels"))
-        _, pn = self.owner(orig["repo"], url)
+        _, pn = self.owner(repo, url)
         if (self.agent_state(pn) if pn else "") != "blocked":
             if orig.get("blocked_notified") or orig.get("blocked_dialog"):
                 orig["blocked_notified"] = False

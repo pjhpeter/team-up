@@ -7483,6 +7483,337 @@ class ProactiveFollowedTests(unittest.TestCase):
             self.assertNotIn("after_note_id", state["followed"][u768])
 
 
+class RepoSwitchSingleSchedulerTests(unittest.TestCase):
+    """回归：切换项目本地克隆目录配置后，在途任务不得因 @提及/跟进 查新目录而多开双调度。"""
+
+    def setUp(self) -> None:
+        self.tmp_obj = tempfile.TemporaryDirectory(prefix="hwf-repo-switch-")
+        self.addCleanup(self.tmp_obj.cleanup)
+        self.tmp = Path(self.tmp_obj.name)
+        patcher = patch.object(INBOX, "STATE_PATH", self.tmp / "state.json")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _repo_aware_runner(
+        owners_by_repo: dict[tuple[str, str], tuple[str | None, str | None]],
+        *,
+        notes: list[dict[str, Any]] | None = None,
+        todos: list[dict[str, Any]] | None = None,
+        agents: list[dict[str, Any]] | None = None,
+        by_iid: list[dict[str, Any]] | None = None,
+        issue_details: dict[str, dict[str, Any]] | None = None,
+    ):
+        notes_list = list(notes or [])
+        todos_list = list(todos or [])
+        agents_list = list(agents or [])
+        by_iid_list = list(by_iid or [])
+        details = dict(issue_details or {})
+        rec: dict[str, Any] = {
+            "prompts": [], "launches": [], "comments": [], "done": [], "owner_queries": [],
+        }
+
+        def run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+            if argv[:2] == ["glab", "api"]:
+                method, path = argv[5], argv[6]
+                if method == "POST" and path.endswith("/notes"):
+                    rec["comments"].append(str(FakeWorld._read_json_input(argv)["body"]))
+                    return subprocess.CompletedProcess(argv, 0, "{}", "")
+                if method == "POST":
+                    rec["done"].append(path)
+                    return subprocess.CompletedProcess(argv, 0, "{}", "")
+                if method == "PUT":
+                    return subprocess.CompletedProcess(argv, 0, "{}", "")
+                if path == "user":
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"username": "pjhagent"}), "")
+                if path.startswith("todos?"):
+                    return subprocess.CompletedProcess(argv, 0, json.dumps(todos_list), "")
+                if path.startswith("projects/") and "/issues?state=all" in path:
+                    base, _, query = path.partition("?")
+                    rows = []
+                    for iid in map(int, parse_qs(query).get("iids[]", [])):
+                        if (info := details.get(f"{base}/{iid}")) is not None:
+                            rows.append({"iid": iid, **info})
+                    return subprocess.CompletedProcess(argv, 0, json.dumps(rows), "")
+                if "/issues?scope=all" in path:
+                    return subprocess.CompletedProcess(argv, 0, json.dumps([] if "author_username=" in path else by_iid_list), "")
+                if "/issues?" in path:
+                    return subprocess.CompletedProcess(argv, 0, "[]", "")
+                if "/notes/" in path:
+                    hit = next((n for n in notes_list if path.endswith(f"/{n['id']}")), None)
+                    return subprocess.CompletedProcess(argv, 0 if hit else 1, json.dumps(hit) if hit else "", "" if hit else "404")
+                if "/notes?" in path:
+                    return subprocess.CompletedProcess(argv, 0, json.dumps(sorted(notes_list, key=lambda n: -n["id"])), "")
+                if path.startswith("projects/") and "/issues/" in path and path in details:
+                    return subprocess.CompletedProcess(argv, 0, json.dumps(details[path]), "")
+                if path.startswith("projects/") and "/issues" not in path:
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"archived": False}), "")
+                return subprocess.CompletedProcess(argv, 0, "{}", "")
+            if len(argv) >= 5 and argv[1].endswith("find-scheduler.py") and argv[3] == "--owner-of":
+                repo_arg, url_arg = argv[2], argv[4]
+                rec["owner_queries"].append((repo_arg, url_arg))
+                tk, pn = owners_by_repo.get((repo_arg, url_arg), (None, None))
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    json.dumps({
+                        "task": tk, "pane": pn, "live_pane": pn,
+                        "scheduler": f"delivery-scheduler-{pn}" if tk else None,
+                        "status": "in-progress" if tk else None,
+                    }),
+                    "",
+                )
+            if len(argv) >= 3 and argv[1].endswith("start-scheduler.py") and "--launch" in argv:
+                repo_val = argv[argv.index("--repo") + 1] if "--repo" in argv else ""
+                task_val = argv[argv.index("--task") + 1] if "--task" in argv else ""
+                rec["launches"].append((repo_val, task_val))
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    json.dumps({"ok": True, "pane_id": "t-new", "scheduler": "delivery-scheduler-new", "launch_target": "delivery-scheduler-new"}),
+                    "",
+                )
+            if argv[:2] == ["hc", "ls"]:
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps({"hidden_finished": 0, "terminals": [_to_hc_terminal(a) for a in agents_list]}), ""
+                )
+            if argv[:2] == ["hc", "get"]:
+                target = argv[-1]
+                hit = next((a for a in agents_list if (a.get("address") or a.get("pane_id")) == target), None)
+                if hit is not None:
+                    return subprocess.CompletedProcess(argv, 0, json.dumps(_to_hc_terminal(hit)), "")
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps({"address": target, "state": "live", "status": {"state": "working"}, "labels": {}}), ""
+                )
+            if argv[:2] == ["hc", "send"]:
+                pos = [a for a in argv[2:] if not a.startswith("-")]
+                rec["prompts"].append((pos[0], pos[1]))
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True}), "")
+            return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+        return run, rec
+
+    def test_mention_on_existing_origin_reuses_origin_repo_after_local_config_switch(self) -> None:
+        """local 配置切到新克隆目录后，对已有 origin 的 @提及 必须复用 orig['repo']，禁止双开。"""
+        old_repo = self.tmp / "demo-monorepo-old"
+        new_repo = self.tmp / "demo-monorepo"
+        old_repo.mkdir()
+        new_repo.mkdir()
+        proj = "frontend/demo-monorepo"
+        u15 = f"https://git.example/{proj}/-/issues/15"
+
+        td = {
+            "id": 9001,
+            "action_name": "mentioned",
+            "target_type": "Issue",
+            "target_url": f"{u15}#note_42600",
+            "author": {"username": "alice"},
+            "project": {"id": 155, "path_with_namespace": proj},
+            "target": {
+                "id": 150, "iid": 15, "project_id": 155, "title": "发布迁移",
+                "state": "opened", "labels": ["需求", "状态:等你处理"], "web_url": u15,
+            },
+        }
+        notes = [note(42600, author="alice", body="@pjhagent 有没有用到 ENV_BUCKET？\n\n_（来自飞书秘书）_")]
+        owners = {
+            (str(old_repo), u15): ("frontend-demo-monorepo-15", "t1x4"),
+            (str(new_repo), u15): (None, None),
+        }
+        run, rec = self._repo_aware_runner(owners, notes=notes, todos=[td])
+        cfg = {
+            "host": "git.example",
+            "allowed_users": ["alice"],
+            "dynamic_projects": True,
+            "projects": {proj: str(new_repo)},
+            "code_root": str(self.tmp),
+            "auto_clone": False,
+        }
+        state: dict[str, Any] = {
+            "origins": {
+                u15: {
+                    "project": proj, "project_id": 155, "iid": 15,
+                    "repo": str(old_repo), "initiator": "alice",
+                    "last_note_id": 42599, "mode": INBOX.DELIVER,
+                    "launch_pane": "t1x4", "launch_target": "delivery-scheduler-t1x4",
+                },
+            },
+            "follow_since": 1000.0,
+        }
+        inbox = INBOX.Inbox(cfg, state, run=run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.handle_mention(td)
+
+        self.assertEqual(rec["launches"], [], "不应在新目录另起第二个调度者")
+        self.assertEqual(len(rec["prompts"]), 1)
+        self.assertEqual(rec["prompts"][0][0], "t1x4")
+        self.assertIn("ENV_BUCKET", rec["prompts"][0][1])
+        self.assertEqual(state["origins"][u15]["repo"], str(old_repo))
+        self.assertEqual(state["origins"][u15]["launch_pane"], "t1x4")
+
+    def test_followed_chat_session_reuses_live_old_repo_and_switches_when_dead(self) -> None:
+        """非 origin 对话单在旧目录仍有存活会话时，@提及与普通跟进均复用旧目录；旧调度退出后切回新配置目录。"""
+        old_repo = self.tmp / "demo-monorepo-old"
+        new_repo = self.tmp / "demo-monorepo-new"
+        old_repo.mkdir()
+        new_repo.mkdir()
+        proj = "frontend/demo-monorepo"
+        u30 = f"https://git.example/{proj}/-/issues/30"
+
+        td1 = {
+            "id": 9101,
+            "action_name": "mentioned",
+            "target_type": "Issue",
+            "target_url": f"{u30}#note_501",
+            "author": {"username": "alice"},
+            "project": {"id": 155, "path_with_namespace": proj},
+            "target": {"id": 300, "iid": 30, "project_id": 155, "title": "排查", "state": "opened", "labels": [], "web_url": u30},
+        }
+        td2 = {
+            **td1, "id": 9102, "target_url": f"{u30}#note_503",
+        }
+        notes = [
+            note(501, author="alice", body="@pjhagent 继续看下", created_at="2026-12-20T10:01:00Z"),
+            note(502, author="alice", body="补充一段日志", created_at="2026-12-20T10:02:00Z"),
+        ]
+        owners = {
+            (str(old_repo), u30): ("frontend-demo-monorepo-30", "t-old"),
+            (str(new_repo), u30): (None, None),
+        }
+        run, rec = self._repo_aware_runner(owners, notes=notes)
+        cfg = {
+            "host": "git.example",
+            "allowed_users": ["alice"],
+            "dynamic_projects": True,
+            "projects": {proj: str(new_repo)},
+            "code_root": str(self.tmp),
+            "auto_clone": False,
+        }
+        state: dict[str, Any] = {
+            "followed": {u30: {"project": proj, "iid": 30}},
+            "scheduler_sessions": {
+                "t-old": {
+                    "started_at": 100.0, "turns": 2, "last_activity_at": 200.0,
+                    "name": "delivery-scheduler-t-old", "repo": str(old_repo),
+                    "task": "frontend-demo-monorepo-30", "url": u30,
+                },
+            },
+            "follow_since": INBOX.parse_time("2026-12-20T10:00:00Z"),
+        }
+        inbox = INBOX.Inbox(cfg, state, run=run, jev=None)
+        inbox.me = "pjhagent"
+
+        # 1. @提及 命中旧目录存活会话 t-old
+        inbox.handle_mention(td1)
+        self.assertEqual(rec["launches"], [])
+        self.assertEqual([p[0] for p in rec["prompts"]], ["t-old"])
+
+        # 2. 不带 @提及 的普通跟进评论也复用旧目录存活会话 t-old
+        iss_row = {
+            "iid": 30, "project_id": 155, "web_url": u30, "state": "opened",
+            "labels": [], "updated_at": "2026-12-20T10:02:05Z", "user_notes_count": 2,
+        }
+        self.assertTrue(inbox.poll_followed_issue(u30, "", iss_row, INBOX.parse_time("2026-12-20T10:00:00Z"), project=proj))
+        self.assertEqual(rec["launches"], [])
+        self.assertEqual([p[0] for p in rec["prompts"]], ["t-old", "t-old"])
+
+        # 3. 旧调度者退出后，新 @提及 切换到新配置目录 new_repo 启动
+        owners[(str(old_repo), u30)] = ("frontend-demo-monorepo-30", None)
+        notes2 = [*notes, note(503, author="alice", body="@pjhagent 旧窗口关了，重开继续", created_at="2026-12-20T10:03:00Z")]
+        inbox.run, rec2 = self._repo_aware_runner(owners, notes=notes2)
+        inbox.handle_mention(td2)
+        self.assertEqual(len(rec2["launches"]), 1)
+        self.assertEqual(rec2["launches"][0][0], str(new_repo))
+
+    def test_deliver_falls_back_to_live_same_issue_owner_in_other_clone_and_ignores_borrowed(self) -> None:
+        """deliver() 兜底：即使无 origin/会话记录，另一克隆目录有同单存活调度者也直接复用；他单借壳则不劫持。"""
+        old_repo = self.tmp / "clone-a"
+        new_repo = self.tmp / "clone-b"
+        old_repo.mkdir()
+        new_repo.mkdir()
+        proj = "frontend/demo-monorepo"
+        u15 = f"https://git.example/{proj}/-/issues/15"
+        u16 = f"https://git.example/{proj}/-/issues/16"
+
+        agents = [
+            {
+                "pane_id": "t-clone-a", "name": "delivery-scheduler-a",
+                "cwd": str(old_repo), "agent_status": "idle", "state": "live",
+            },
+        ]
+        owners = {
+            (str(new_repo), u15): (None, None),
+            (str(old_repo), u15): ("frontend-demo-monorepo-15", "t-clone-a"),
+            (str(new_repo), u16): (None, None),
+            # 模拟 #15 的 STATE 顺带提到了 #16（借壳关系），不应把 #16 劫持给 #15
+            (str(old_repo), u16): ("frontend-demo-monorepo-15", "t-clone-a"),
+        }
+        run, rec = self._repo_aware_runner(owners, agents=agents)
+        cfg = {
+            "host": "git.example",
+            "allowed_users": ["alice"],
+            "dynamic_projects": True,
+            "projects": {proj: str(new_repo)},
+            "code_root": str(self.tmp),
+            "auto_clone": False,
+        }
+        inbox = INBOX.Inbox(cfg, {}, run=run, jev=None)
+        inbox.me = "pjhagent"
+
+        rcpt15 = inbox.deliver(str(new_repo), u15, "转交 #15", INBOX.DELIVER)
+        self.assertIn("已转交", rcpt15 or "")
+        self.assertEqual(rec["launches"], [])
+        self.assertEqual(rec["prompts"], [("t-clone-a", "转交 #15" + INBOX.NOTIFY_REMINDER)])
+
+        rcpt16 = inbox.deliver(str(new_repo), u16, "转交 #16", INBOX.DELIVER)
+        self.assertIn("目前没有在线负责人", rcpt16 or "")
+        self.assertEqual(len(rec["launches"]), 1)
+        self.assertEqual(rec["launches"][0][0], str(new_repo))
+
+    def test_deleted_origin_repo_self_heals_to_new_configured_repo(self) -> None:
+        """当旧 origin 目录已从磁盘删除时，resolve_issue_repo/poll_origin 自动切回新配置目录并同步 origins['repo']。"""
+        deleted_old = self.tmp / "deleted-old-clone"
+        new_repo = self.tmp / "new-clone"
+        new_repo.mkdir()
+        proj = "frontend/demo-monorepo"
+        u15 = f"https://git.example/{proj}/-/issues/15"
+
+        owners = {(str(new_repo), u15): ("frontend-demo-monorepo-15", "t-new")}
+        notes = [note(600, author="alice", body="继续推进")]
+        run, rec = self._repo_aware_runner(
+            owners,
+            notes=notes,
+            issue_details={
+                "projects/155/issues/15": {
+                    "iid": 15, "project_id": 155, "state": "opened",
+                    "labels": ["需求", "状态:开发中"], "updated_at": "2026-12-20T12:00:00Z", "user_notes_count": 2,
+                },
+            },
+        )
+        cfg = {
+            "host": "git.example",
+            "allowed_users": ["alice"],
+            "dynamic_projects": True,
+            "projects": {proj: str(new_repo)},
+            "code_root": str(self.tmp),
+            "auto_clone": False,
+        }
+        state: dict[str, Any] = {
+            "origins": {
+                u15: {
+                    "project": proj, "project_id": 155, "iid": 15,
+                    "repo": str(deleted_old), "initiator": "alice",
+                    "last_note_id": 599, "mode": INBOX.DELIVER,
+                },
+            },
+        }
+        inbox = INBOX.Inbox(cfg, state, run=run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.poll_origin(u15, state["origins"][u15])
+
+        self.assertEqual(state["origins"][u15]["repo"], str(new_repo))
+        self.assertEqual(rec["launches"], [])
+        self.assertEqual([p[0] for p in rec["prompts"]], ["t-new"])
+
+
+
 
 
 

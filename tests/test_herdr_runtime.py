@@ -325,7 +325,10 @@ class StartTerminalTests(unittest.TestCase):
             node_exe.chmod(0o755)
             local_bin = fake_home / ".local/bin"
             local_bin.mkdir(parents=True)
-            out = HR.team_terminal_env(env={"PATH": "/usr/bin:/bin"}, home=fake_home)
+            # 使用不含 node 的隔离目录作为初始 PATH，避免 Linux CI 的 /usr/bin/node 干扰判定
+            empty_bin = fake_home / "empty-bin"
+            empty_bin.mkdir(parents=True)
+            out = HR.team_terminal_env(env={"PATH": str(empty_bin)}, home=fake_home)
             self.assertEqual(out["AGENTS_MEMORY_QUIET"], "1")
             parts = out["PATH"].split(os.pathsep)
             self.assertIn(str(nvm_bin), parts)

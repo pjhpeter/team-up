@@ -174,6 +174,44 @@ class IndexTests(Case):
         self.assertEqual(path.read_text(encoding="utf-8"),
                          f"| `{TASK}` | 需求 | `{SCHED}` / `w1:pS` | in-progress |\n")
 
+    def test_explicit_scheduler_terminal_id_resolves_to_scheduler_name(self) -> None:
+        # 2026-12-21：调度者误传 --scheduler "$HC_TERMINAL_ID" 写进 INDEX.md，
+        # 导致 find-scheduler 识别不到归属、巡检误报「调度者已退出」。
+        err = io.StringIO()
+        with patch("sys.stderr", err):
+            line = TR.index_add(self.repo, TASK, ISSUE, "开发中", False, "w1:pS")
+        self.assertIn(f"`{SCHED}` / `w1:pS`", line)
+        self.assertIn("规范化调度者", err.getvalue())
+        owner = TR._FS.owner_of(ISSUE, self.repo, [{"name": SCHED, "pane_id": "w1:pS"}])
+        self.assertEqual((owner["task"], owner["pane"], owner["scheduler"]), (TASK, "w1:pS", SCHED))
+        with patch("sys.stderr", io.StringIO()):
+            TR.index_set(self.repo, TASK, "测试中", "w1:pS")
+        self.assertEqual(TR._FS.read_index(self.repo)[-1].status, "测试中")
+
+    def test_explicit_scheduler_rejects_invalid_or_non_scheduler_and_allows_offline_valid_name(self) -> None:
+        agents = [{"name": SCHED, "pane_id": "w1:pS"}, {"name": "i47-dev-be", "pane_id": "w1:pM"}]
+        with patch.object(TR._WR, "list_agents", return_value=agents):
+            for bad in ("t999", "w1:pM", "delivery-scheduler-", "   ", f"{SCHED} | bad"):
+                with self.assertRaises(TR.RecordError, msg=f"should reject {bad!r}"):
+                    TR.index_add(self.repo, TASK, ISSUE, "in-progress", False, bad)
+            # 非调度者终端省略 --scheduler 也应被拒绝，不把成员名写进 INDEX
+            with patch.dict(os.environ, {"HC_TERMINAL_ID": "w1:pM"}):
+                with self.assertRaises(TR.RecordError):
+                    TR.index_add(self.repo, TASK, ISSUE, "in-progress", False, None)
+        self.assertFalse((Path(self.repo) / TR._FS.INDEX_RELATIVE).exists())
+
+        # 合法的 delivery-scheduler-* 名称不依赖 hc / list_agents（离线退路）
+        with patch.object(TR._WR, "list_agents", side_effect=RuntimeError("hc offline")):
+            line = TR.index_add(self.repo, TASK, ISSUE, "in-progress", False, f"`{SCHED}`")
+            self.assertIn(f"`{SCHED}`", line)
+            with self.assertRaises(TR.RecordError) as ctx:
+                TR.scheduler_of("t999")
+            self.assertIn("反查终端失败", str(ctx.exception))
+
+        # 存储层兜底：INDEX_STORE.append_row 同样拒绝非 delivery-scheduler-* 的 owner_scheduler
+        with self.assertRaises(ValueError):
+            TR.INDEX_STORE.append_row(self.repo, TASK, ISSUE, "`t27r`", "in-progress", owner_scheduler="t27r")
+
 
 class StateTests(Case):
     def test_top_block_keeps_existing_body_and_other_fields(self) -> None:

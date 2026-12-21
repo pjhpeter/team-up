@@ -18,7 +18,7 @@ from hwf_core.io import atomic_write_json, atomic_write_text, file_lock, load_sc
 from hwf_core.proc import run_cmd
 from hwf_core.state_docs import (
     INDEX_STORE, ISSUE_URL_RE, TOP_CLOSE as _TOP_CLOSE, TOP_OPEN as _TOP_OPEN,
-    read_state_top, task_id_candidates,
+    read_state_top, resolve_scheduler_identity, task_id_candidates,
 )
 
 _FS = load_script("find-scheduler.py", module_name="find_scheduler")
@@ -109,11 +109,14 @@ def parse_issue(url: str):
 
 
 def current_scheduler(explicit) -> str:
-    if explicit:
-        return explicit
-    tid = HR.current_terminal_id()
-    name = str(next((a.get("name") for a in list_agents() if a.get("pane_id") == tid), "") or "")
-    _req(name.startswith(_FS.NAME_PREFIX), f"当前终端 {tid} 非调度者；请传 --scheduler")
+    try:
+        name, _ = resolve_scheduler_identity(
+            explicit, pane_id=HR.current_terminal_id(), list_agents_fn=list_agents,
+        )
+    except ValueError as exc:
+        raise WrapupError(str(exc)) from exc
+    if explicit is not None and str(explicit).strip().strip("`").strip() not in ("", name):
+        print(f"规范化调度者：{str(explicit).strip()} -> {name}", file=sys.stderr)
     return name
 
 
@@ -751,7 +754,8 @@ def main(argv=None) -> int:
     req, flag = {"required": True}, {"action": "store_true"}
     for fl, kw in (("--repo", req), ("--task", req), ("--issue", req), ("--release", {"default": ""}),
                    ("--status", req), ("--port", {"type": int, "action": "append", "default": []}),
-                   ("--scheduler", {}), ("--close-request", {}),
+                   ("--scheduler", {"help": "可选；默认从 HC_TERMINAL_ID 自动识别，显式指定须传 delivery-scheduler-* 名称（传终端号会自动反查）"}),
+                   ("--close-request", {}),
                    ("--close-child", {"action": "append", "default": []}),
                    ("--keep-child", {"action": "append", "default": []}),
                    ("--no-issue-note", flag), ("--dry-run", flag)):

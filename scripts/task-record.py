@@ -20,8 +20,9 @@ from hwf_core.state_docs import (
     BARE_ISSUE_TASK_RE, INDEX_RELATIVE, INDEX_STORE, ISSUE_URL_RE, ROLE_LEDGER_INDEX,
     TOP_CLOSE, TOP_OPEN, IndexRow, canon_issue_url, format_kind_tag, format_split_steps_wait_summary,
     is_no_user_todo, merge_progress_steps, normalize_step_commits, normalize_wait_for_packages,
-    parse_issue_triple, read_progress_json, read_state_top, sanitize_cell, state_history_path,
-    state_path, step_child_key, task_id_candidates, validate_step_dag,
+    parse_issue_triple, read_progress_json, read_state_top, resolve_scheduler_identity,
+    sanitize_cell, state_history_path, state_path, step_child_key, task_id_candidates,
+    validate_step_dag,
 )
 
 _LAZY = {
@@ -198,12 +199,16 @@ def normalize_task_id(repo: str, task: str) -> str:
 
 
 def scheduler_of(explicit=None) -> tuple[str, str]:
-    if explicit:
-        return explicit, ""
     pane = (os.environ.get("HC_TERMINAL_ID") or os.environ.get("HERDR_PANE") or "").strip()
-    hit = next((a for a in (_wr().list_agents() if pane else ()) if a.get("pane_id") == pane and a.get("name")), None)
-    _req(hit, "无法识别调度者，请传 --scheduler")
-    return str(hit["name"]), pane
+    try:
+        name, resolved_pane = resolve_scheduler_identity(
+            explicit, pane_id=pane, list_agents_fn=lambda: _wr().list_agents(),
+        )
+    except ValueError as exc:
+        raise RecordError(str(exc)) from exc
+    if explicit is not None and str(explicit).strip().strip("`").strip() not in ("", name):
+        print(f"规范化调度者：{str(explicit).strip()} -> {name}", file=sys.stderr)
+    return name, resolved_pane
 
 
 def index_add(repo: str, task: str, input_text: str, status: str, queued: bool, scheduler=None) -> str:
@@ -1360,6 +1365,7 @@ def main(argv=None) -> int:
         "brief-html 0 --repo --task --state --out --open?",
     )
     ch = {"--field": TOP_FIELDS, "--kind": sorted(KINDS)}
+    hlp = {"--scheduler": "可选；默认从 HC_TERMINAL_ID 自动识别，显式指定须传 delivery-scheduler-* 名称（传终端号会自动反查）"}
     p, cm = argparse.ArgumentParser(description="交付调度者记录工具"), argparse.ArgumentParser(add_help=False)
     [cm.add_argument(f, required=True) for f in ("--repo", "--task")]
     sub = p.add_subparsers(dest="command", required=True)
@@ -1371,6 +1377,7 @@ def main(argv=None) -> int:
             nm_f = fl.rstrip("!?*")
             sp.add_argument(nm_f, **{
                 **({"choices": ch[nm_f]} if nm_f in ch else {}),
+                **({"help": hlp[nm_f]} if nm_f in hlp else {}),
                 **({"type": int, "default": int(d)} if d and d.isdigit() else ({"default": d} if d else {})),
                 **({"required": True} if fl.endswith("!") else {}),
                 **({"action": "store_true"} if fl.endswith("?") else {}),

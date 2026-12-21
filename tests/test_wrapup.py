@@ -447,6 +447,21 @@ class WrapupTest(Case):
         self.assertEqual(herdr.closed, [])
         self.assertEqual(self.scripts, [])
 
+    def test_explicit_scheduler_terminal_id_resolves_and_invalid_name_rejected(self) -> None:
+        herdr = FakeHerdr([agent(SCHED, "w1:pS"), agent("i47-dev", "w1:pA")])
+        err = io.StringIO()
+        with patch("sys.stderr", err):
+            code, _ = self.run_wrapup(herdr, "--scheduler", "w1:pS", "--dry-run")
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertIn("规范化调度者", err.getvalue())
+
+        for bad in ("t999", "w1:pA"):
+            err = io.StringIO()
+            with patch("sys.stderr", err):
+                code, _ = self.run_wrapup(herdr, "--scheduler", bad, "--dry-run")
+            self.assertEqual(code, 1, f"should reject --scheduler {bad!r}")
+            self.assertIn("delivery-scheduler-", err.getvalue())
+
     def test_status_must_be_terminal(self) -> None:
         with patch("sys.stderr", io.StringIO()):
             out = io.StringIO()

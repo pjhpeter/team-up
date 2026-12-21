@@ -108,7 +108,8 @@ def _release_batch(iid, *, names=None, session=None, scheduler=None, dry_run=Fal
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     for fl, kw in (("--issue", {"type": int, "required": True}), ("--pane", {}), ("--session", {}),
-                   ("--scheduler", {}), ("--name", {"action": "append", "default": []}),
+                   ("--scheduler", {"help": "可选；默认从 HC_TERMINAL_ID 自动识别，显式指定须传 delivery-scheduler-* 名称（传终端号会自动反查）"}),
+                   ("--name", {"action": "append", "default": []}),
                    ("--all-idle", {"action": "store_true"}), ("--dry-run", {"action": "store_true"})):
         p.add_argument(fl, **kw)
     a = p.parse_args(argv)

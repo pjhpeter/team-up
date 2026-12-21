@@ -105,6 +105,61 @@ def extract_scheduler_names(cell: str) -> list[str]:
     return SCHEDULER_NAME_RE.findall(cell or "")
 
 
+def resolve_scheduler_identity(
+    explicit: Any = None,
+    *,
+    pane_id: str = "",
+    list_agents_fn: Optional[Callable[[], Sequence[Mapping[str, Any]]]] = None,
+) -> tuple[str, str]:
+    """解析并校验调度者名称：合法 delivery-scheduler-* 直通，传终端号时反查其调度者名，否则报错。"""
+    def _lookup(pid: str) -> tuple[Optional[Mapping[str, Any]], str]:
+        if not pid or list_agents_fn is None:
+            return None, ""
+        try:
+            agents = list_agents_fn() or ()
+        except Exception as exc:
+            return None, str(exc)
+        for ag in agents:
+            if not isinstance(ag, Mapping):
+                continue
+            if pid in (str(ag.get("pane_id") or "").strip(), str(ag.get("address") or "").strip()):
+                return ag, ""
+        return None, ""
+
+    if explicit is not None and explicit != "":
+        raw = str(explicit).strip().strip("`").strip()
+        if not raw:
+            raise ValueError(f"无效的 --scheduler={explicit!r}：不能为空白，须为 {NAME_PREFIX}* 名称或省略")
+        if SCHEDULER_NAME_RE.fullmatch(raw):
+            return raw, ""
+        hit, err = _lookup(raw)
+        if hit is not None:
+            name = str(hit.get("name") or "").strip()
+            if SCHEDULER_NAME_RE.fullmatch(name):
+                return name, raw
+            raise ValueError(
+                f"终端 {raw} 对应「{name or '未命名终端'}」，不是 {NAME_PREFIX}* 调度者；"
+                f"请传 {NAME_PREFIX}* 名称或省略由 HC_TERMINAL_ID 自动识别"
+            )
+        detail = f"（反查终端失败：{err}）" if err else ""
+        raise ValueError(
+            f"无效的 --scheduler={raw!r}{detail}：须为 {NAME_PREFIX}* 名称（或在线调度者终端 ID），"
+            "也可省略由 HC_TERMINAL_ID 自动识别"
+        )
+
+    pane = str(pane_id or "").strip()
+    if not pane:
+        raise ValueError(f"无法识别调度者（未设置 HC_TERMINAL_ID），请传 --scheduler {NAME_PREFIX}*")
+    hit, err = _lookup(pane)
+    if err:
+        raise ValueError(f"查询当前终端 {pane} 失败（{err}）；请传 --scheduler {NAME_PREFIX}*")
+    name = str(hit.get("name") or "").strip() if hit is not None else ""
+    if not SCHEDULER_NAME_RE.fullmatch(name):
+        who = f"（{name or '未命名终端'}）" if hit is not None else ""
+        raise ValueError(f"当前终端 {pane}{who}非调度者；请传 --scheduler {NAME_PREFIX}*")
+    return name, pane
+
+
 def parse_index_row(line: str, *, allow_legacy_5col: bool = False) -> Optional[IndexRow]:
     if len(cols := split_pipe_row(line)) < 4:
         return None
@@ -151,6 +206,8 @@ class IndexStore(StatCache):
         self, repo: str | Path, task: str, text: str, owner_cell: str, status: str,
         *, owner_scheduler: str = "", reject_duplicate: bool = True,
     ) -> str:
+        if owner_scheduler and not SCHEDULER_NAME_RE.fullmatch(owner_scheduler):
+            raise ValueError(f"无效的调度者名称：{owner_scheduler!r}（须符合 {NAME_PREFIX}*）")
         path = Path(repo) / INDEX_RELATIVE
         path.parent.mkdir(parents=True, exist_ok=True)
         line = f"| `{task}` | {sanitize_cell(text)} | {owner_cell} | {sanitize_cell(status)} |\n"

@@ -392,7 +392,7 @@ class SecretaryTest(unittest.TestCase):
         self.assertNotIn("调度者正在干活", self.w.issues[7]["notes"][-1]["body"])
         receipt = self.w.replies[-1]["text"]
         self.assertTrue(receipt.startswith("已转给"), receipt)
-        self.assertIn(f"目前 [#7]({URL7}) 调度者正在干活。", receipt)
+        self.assertIn(f"目前 [frontend/web-v1#7]({URL7}) 调度者正在干活。", receipt)
 
     def test_task_status_question_is_answered_without_disturbing_scheduler(self) -> None:
         # 2026-12-08 用户改口：进度、在干什么、卡在哪，秘书按需调工具现查实时状态后直接答，不再原话转给调度者。
@@ -461,7 +461,7 @@ class SecretaryTest(unittest.TestCase):
         finally:
             self.sec.run_agent_turn = orig_turn
         self.assertEqual(self.w.writes[-1][2]["body"], "@pjhagent 顺便看下日志\n\n_（来自飞书）_")
-        self.assertTrue(self.w.replies[-1]["text"].startswith("已转给 [#7]"), self.w.replies[-1]["text"])
+        self.assertTrue(self.w.replies[-1]["text"].startswith("已转给 [frontend/web-v1#7]"), self.w.replies[-1]["text"])
         self.assertNotIn("已关联", self.w.replies[-1]["text"])
 
     def test_bind_distinguishes_first_bind_and_already_tracked_in_private_chat(self) -> None:
@@ -475,7 +475,7 @@ class SecretaryTest(unittest.TestCase):
         try:
             self.b.handle(msg("om_b1", "#9 首次补充"))
             first_reply = self.w.replies[-1]["text"]
-            self.assertIn("已关联 [#9]", first_reply)
+            self.assertIn("已关联 [frontend/web-v1#9]", first_reply)
             self.assertIn("你的话已转给调度者。", first_reply)
             self.assertTrue(any("bound om_b1 → frontend/web-v1#9" in l for l in logs), logs)
             u9 = "https://git.example.com/frontend/web-v1/-/issues/9"
@@ -489,18 +489,18 @@ class SecretaryTest(unittest.TestCase):
             finally:
                 self.sec.run_agent_turn = orig_turn
             second_reply = self.w.replies[-1]["text"]
-            self.assertTrue(second_reply.startswith("已转给 [#9]"), second_reply)
+            self.assertTrue(second_reply.startswith("已转给 [frontend/web-v1#9]"), second_reply)
             self.assertNotIn("已关联", second_reply)
             self.assertTrue(any("relayed om_b2 → frontend/web-v1#9" in l for l in logs), logs)
             self.assertFalse(any("bound om_b2 →" in l for l in logs), logs)
             scope = self.b.intent_scope(msg("om_b2", "#9 另外问下重大版本更新逻辑"))
             last_entry = self.state["secretary_chat"][scope][-1]
-            self.assertTrue(any("转交 #9" in a for a in (last_entry.get("actions") or ())), last_entry)
+            self.assertTrue(any("转交 frontend/web-v1#9" in a for a in (last_entry.get("actions") or ())), last_entry)
 
             # 3. 对已跟踪任务只发裸 #编号：提示「已在跟进」且可被 _RCPT_HEAD 识别为机器人回执
             self.b.handle(msg("om_b3", "#9"))
             third_reply = self.w.replies[-1]["text"]
-            self.assertTrue(third_reply.startswith("已在跟进 [#9]"), third_reply)
+            self.assertTrue(third_reply.startswith("已在跟进 [frontend/web-v1#9]"), third_reply)
             self.assertNotIn("已关联", third_reply)
             self.assertIsNotNone(TFB.FB._RCPT_HEAD.match(third_reply))
             self.assertFalse(any("bound om_b3 →" in l for l in logs), logs)
@@ -548,7 +548,7 @@ class SecretaryTest(unittest.TestCase):
         self.assertEqual(len(self.w.nudges), 1)
         pane, nudge = self.w.nudges[0]
         self.assertEqual(pane, "w1:p1")
-        self.assertIn("[秘书巡检催办] #7", nudge)
+        self.assertIn("[秘书巡检催办] frontend/web-v1#7", nudge)
         self.assertIn("空闲约 16 分钟", nudge)
         self.assertIn("不构成任何开工、合并或上线授权", nudge)
         self.assertEqual(len(self.w.sent), sent_before)
@@ -641,16 +641,16 @@ class SecretaryTest(unittest.TestCase):
         head, todo_title, todo_line, quiet = second.split("\n")
         self.assertIn("半小时巡检", head)
         self.assertEqual(todo_title, "**等你处理 1 件**")
-        self.assertEqual(todo_line, f"- [#8]({urls[8]}) 任务8：需要你决定：方案 A 还是方案 B？")
-        self.assertEqual(quiet, f"其余 2 个没有变化：[#7]({URL7})、[#9]({urls[9]})")
+        self.assertEqual(todo_line, f"- [frontend/web-v1#8]({urls[8]}) 任务8：需要你决定：方案 A 还是方案 B？")
+        self.assertEqual(quiet, f"其余 2 个没有变化：[frontend/web-v1#7]({URL7})、[frontend/web-v1#9]({urls[9]})")
         self.assertIn("要你处理：需要你决定：方案 A 还是方案 B？", self.sec.state["status_snapshot"]["lines"][urls[8]])
         # 只有 #9 变了：只展开它，#7 仍合成一行。
         self.w.issues[9]["labels"] = ["状态:测试中"]
         self.now += 30 * 60
         third = self.sec.patrol()
         self.assertIn("**等你处理 1 件**", third)
-        self.assertIn(f"**有变化或异常 1 件**\n- [#9]({urls[9]}) 任务9：状态:测试中", third)
-        self.assertIn(f"其余 1 个没有变化：[#7]({URL7})", third)
+        self.assertIn(f"**有变化或异常 1 件**\n- [frontend/web-v1#9]({urls[9]}) 任务9：状态:测试中", third)
+        self.assertIn(f"其余 1 个没有变化：[frontend/web-v1#7]({URL7})", third)
         # 用户主动要全量时不折叠。
         forced = self.sec.patrol(force=True)
         self.assertIn("**其他在跑 2 件**", forced)
@@ -1059,21 +1059,36 @@ class SecretaryTest(unittest.TestCase):
         self.w.omp_out = json.dumps({"type": "turn_end", "message": {"content": [
             {"type": "text", "text": json.dumps(decision)}]}})
         self.b.handle(msg("om_q2", "现在哪个最急？"))
-        self.assertEqual(self.w.replies[-1]["text"], f"[#7]({URL7}) 在开发")
+        self.assertEqual(self.w.replies[-1]["text"], f"[frontend/web-v1#7]({URL7}) 在开发")
         self.assertFalse(self.w.replies[-1]["in_thread"])
         self.w.omp_out = ""
         self.b.handle(msg("om_q3", "还有吗？"))
         self.assertIn("尚未新建或启动", self.w.replies[-1]["text"])
 
     def test_model_answer_links_known_issue_numbers(self) -> None:
-        answer = "**#7 旧单**：开发中；[#7](x) 已有链接不重复；#70 不认识；见 note#7a"
+        answer = (
+            "**#7 旧单**：开发中；frontend/web-v1#7 也能加链；"
+            "[#7](x) 已有链接不重复；[父 frontend/web-v1#7 · 子1] 不拆括号；"
+            f"{URL7}#note_1 不改链接；#70 不认识；见 note#7a"
+        )
         decision = {"action": "answer", "mode": "analyze", "reply": answer, "issue": None,
                     "reference": "none", "evidence": ""}
         self.w.omp_out = json.dumps({"type": "turn_end", "message": {"content": [
             {"type": "text", "text": json.dumps(decision)}]}})
         self.b.handle(msg("om_q4", "现在有哪些需求？"))
-        self.assertEqual(self.w.replies[-1]["text"],
-                         f"**[#7]({URL7}) 旧单**：开发中；[#7](x) 已有链接不重复；#70 不认识；见 note#7a")
+        self.assertEqual(
+            self.w.replies[-1]["text"],
+            f"**[frontend/web-v1#7]({URL7}) 旧单**：开发中；[frontend/web-v1#7]({URL7}) 也能加链；"
+            f"[#7](x) 已有链接不重复；[父 frontend/web-v1#7 · 子1] 不拆括号；"
+            f"{URL7}#note_1 不改链接；#70 不认识；见 note#7a",
+        )
+        # 跨仓同编号时，裸 #7 不乱链，带项目路径各自精准链接
+        u_other = "https://git.example.com/backend/api/-/issues/7"
+        self.sec.state["issues"][u_other] = {"project": "backend/api", "iid": 7}
+        self.assertEqual(
+            self.sec.linkify("同时看 #7、frontend/web-v1#7 和 backend/api#7"),
+            f"同时看 #7、[frontend/web-v1#7]({URL7}) 和 [backend/api#7]({u_other})",
+        )
 
     def test_question_material_includes_bot_usage(self) -> None:
         self.w.respond({"reply": "直接说需求就行。"})
@@ -1563,7 +1578,7 @@ class SecretaryTest(unittest.TestCase):
         self.sec.forward(indep_url, indep_issue, {"id": 21, "body": "阻塞需要确认"})
         self.assertEqual(len(self.w.sent), sent_before + 1)
         msg_text = self.w.sent[-1]["text"]
-        self.assertIn("父#100 → 子#102", msg_text)
+        self.assertIn("frontend/web-v1 父#100 → 子#102", msg_text)
         self.assertIn("独立子单", msg_text)
         # 引用该消息回复时可直接路由到子单 #102，无需单独建话题
         msg_id = list(self.sec.state["msgs"].keys())[-1]
@@ -2603,14 +2618,14 @@ class SecretaryTest(unittest.TestCase):
         # 幂等：重复轮询不再重复推卡片
         self.sec.announce_watched_issues()
         self.assertEqual(len(self.w.sent), sent_before + 1)
-        # 跨仓子单标题清晰区分父子仓库；同仓子单维持原格式
+        # 跨仓子单清晰区分父子仓库；同仓子单也统一带上项目名
         self.assertEqual(
             self.sec._dref({"project": "frontend/web-v1", "iid": 720, "parent_iid": 14, "parent_url": parent_u}),
             "父 frontend/look-monorepo#14 → 子 frontend/web-v1#720",
         )
         self.assertEqual(
             self.sec._dref({"project": "frontend/web-v1", "iid": 722, "parent_iid": 720, "parent_url": url720}),
-            "父#720 → 子#722",
+            "frontend/web-v1 父#720 → 子#722",
         )
 
     def test_last_question_cleared_on_user_reply_and_waiting_exit(self) -> None:
@@ -2707,15 +2722,15 @@ class SecretaryTest(unittest.TestCase):
         self.assertIn("调度者等待子单（2/3 已完成，进行中：#21）", patrol)
         self.assertIn("#21", patrol)
         # 已完成 shared 子单 #19（即使带 状态:待上线）与 #20（即使旧标签开发中、窗格未回收）均不出现在巡检与等你处理中
-        self.assertNotIn("[#19]", patrol)
-        self.assertNotIn("[#20]", patrol)
+        self.assertNotIn("frontend/web-v1#19", patrol)
+        self.assertNotIn("frontend/web-v1#20", patrol)
         self.assertNotIn("超过 3 小时没有动静", patrol)
         self.assertNotIn("已待上线，但调度者没 @你", patrol)
         self.assertEqual(self.sec.pending_review_count(self.sec.overview()), 0)
 
-        # 但直接查询 #19 时（status_facts），仍须如实告知「已合入父单 #15 发布分支，待父单统一上线」，不得误报已关闭
+        # 但直接查询 #19 时（status_facts），仍须如实告知「已合入父单 frontend/web-v1#15 发布分支，待父单统一上线」，不得误报已关闭
         facts = self.sec.status_facts("19 怎么样了", [{"project": "frontend/web-v1", "iid": 19}], linked_issue=19)
-        self.assertIn("已合入父单 #15 发布分支，待父单统一上线", facts)
+        self.assertIn("已合入父单 frontend/web-v1#15 发布分支，待父单统一上线", facts)
         self.assertNotIn("issue 已关闭", facts)
 
         # 若人工把已完成 shared 子单切回「状态:等你处理」，必须重新浮出到巡检等你处理区
@@ -2835,9 +2850,9 @@ class SecretaryTest(unittest.TestCase):
         self.assertIn("#733", patrol_txt)
         self.assertNotIn("#734", patrol_txt)
         self.assertNotIn("look-monorepo#23", patrol_txt)
-        # 显式查子单状态时，如实返回「统一在父单 #733 验收」
+        # 显式查子单状态时，如实返回「统一在父单 frontend/web-v1#733 验收」
         line734 = self.sec.task_line(u734, self.state["secretary"]["issues"][u734])
-        self.assertIn("统一在父单 #733 验收", line734)
+        self.assertIn("统一在父单 frontend/web-v1#733 验收", line734)
 
     def test_run_agent_turn_retries_transient_failures_and_logs_diagnostics(self) -> None:
         """回归 #733：秘书模型瞬时失败先记录诊断日志并自动重试，不直接甩「请回复重试」给用户。"""

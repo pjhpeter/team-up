@@ -271,7 +271,9 @@ def extract_project_from_web_url(url: str) -> str:
     return path.split("/-/", 1)[0].strip("/") if "/-/" in path else ""
 
 def format_issue_ref(project: str, iid: int, default_project: str = "") -> str:
-    return f"#{iid}" if (not project or project == default_project) else f"{project}#{iid}"
+    """统一输出带项目路径的 issue 编号（所有仓库一律带项目名，仅缺少项目路径时兜底 #iid）。"""
+    proj = str(project or "").strip().strip("/")
+    return f"{proj}#{iid}" if proj else f"#{iid}"
 
 def read_keychain_token(spec: Any) -> str:
     if tok := os.environ.get("HWF_GITLAB_USER_TOKEN"):

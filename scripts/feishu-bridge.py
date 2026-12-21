@@ -617,10 +617,11 @@ class Bridge:
         if msg.get("sender_type") != "user" or msg.get("sender_id") not in self.users:
             return
         priv, url = self.is_private_chat(ch, msg), self.issue_url(t["project"], t["iid"]) if t else ""
+        ref = self.issue_ref(t["project"], t["iid"]) if t else ""
         hint = "请回复这条消息或带编号说「开始修复」/「开工」。" if priv else "请在这条消息下回复「开始修复」或「开工」。"
         txt = self.relay_summary or (
-            f"[#{t['iid']}]({url}) 已建单，但开工指令未发送成功。不要重发需求；{hint}" if t and t.get("execution_pending")
-            else f"[#{t['iid']}]({url}) 已收到这条消息，只是回执没发出去，不用重发。" if t else FAILED_TEXT
+            f"[{ref}]({url}) 已建单，但开工指令未发送成功。不要重发需求；{hint}" if t and t.get("execution_pending")
+            else f"[{ref}]({url}) 已收到这条消息，只是回执没发出去，不用重发。" if t else FAILED_TEXT
         )
         in_th = bool(mid in th or msg.get("thread_id") or msg.get("root_id") in th)
         try:
@@ -1138,7 +1139,7 @@ class Bridge:
         if send_reply:
             st = ("已发修复指令（debug）。" if mode == "debug" else
                   "已发交付指令。" if mode == "deliver" else "Agent 会先只读分析；回复「开工」即可交付。")
-            rep = f"已建 [#{iid}]({url})：{title}\n{st}"
+            rep = f"已建 [{ref}]({url})：{title}\n{st}"
             rid = self._r(mid, rep, "created", in_th if priv else True)
             self.record_delivery_reply(mid, rid)
             self.secretary.remember_message(rid, url) if priv else self.link_thread(mid, mid)
@@ -1289,7 +1290,7 @@ class Bridge:
                     continue
             if iss["state"] == "closed":
                 self._close_th(rt, t)
-                not priv and self.reply(rt, f"#{t['iid']} 已关闭。", f"gl-closed-{t['iid']}-{rt[-12:]}")
+                not priv and self.reply(rt, f"{self.issue_ref(t['project'], t['iid'])} 已关闭。", f"gl-closed-{t['iid']}-{rt[-12:]}")
                 continue
             uts = parse_iso_ts(iss.get("updated_at")) if isinstance(iss.get("updated_at"), str) else None
             la = max(float(t.get("last_active_at") or 0), uts or 0)
@@ -1323,7 +1324,7 @@ class Bridge:
             t["fails"] = t.get("fails", 0) + 1
             if t["fails"] < NOTE_RETRIES:
                 return False
-        return bool(_try(lambda: (self.reply(rt, f"#{t['iid']} 有新评论没能搬过来，见 [GitLab]({url})。", f"{k}-link"), True)[1], False))
+        return bool(_try(lambda: (self.reply(rt, f"{self.issue_ref(t['project'], t['iid'])} 有新评论没能搬过来，见 [GitLab]({url})。", f"{k}-link"), True)[1], False))
 
     def render_note(self, t, n):
         url = f"{self.issue_url(t['project'], t['iid'])}#note_{n['id']}"

@@ -56,6 +56,13 @@ _UACT = re.compile(r"需要你决定|等你确认|待你确认|请确认|请回�
 _ST_VB = re.compile(r"^- 通知模式：详尽", re.M)
 _WSTAGE = re.compile(r"待上线|等待?(?:用户|发起人)|等你处理|待用户|对话模式|只读分析|已交付|已关闭|已取消|收尾完成")
 _FOLD, _BARE = re.compile(r"<details>.*?</details>", re.S), re.compile(r"(?<![\[\w/&])#(\d+)(?!\d)")
+_LINKIFY_RE = re.compile(
+    r"\[[^\]]*\]\([^)\s]+\)"
+    r"|\[父[^\]\n]*\]"
+    r"|https?://[^\s<>()\[\]\"'，。；！？、]+"
+    r"|(?<![\w./-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)#(\d+)(?!\d)"
+    r"|(?<![\[\w/&])#(\d+)(?!\d)"
+)
 _MDLNK = re.compile(r"\[([^\]]*)\]\(https?://[^)\s]+\)")
 _UST = re.compile(r"[（(]\s*https?://[^\s（）()]+\s*[）)]|https?://[^\s（）()，。；]+")
 _LPFX = re.compile(r"^(?:[#>*\-\s]+|@\S+\s+)+")
@@ -230,13 +237,12 @@ class Secretary:
         return self.cfg
 
     def _dref(self, iss):
-        p, i = str(iss.get("project") or ""), int(iss["iid"])
+        p, i = str(iss.get("project") or "").strip().strip("/"), int(iss["iid"])
         if pid := iss.get("parent_iid"):
             pp = _mod("_GP").extract_project_from_web_url(str(iss.get("parent_url") or ""))
             if pp and p and pp != p:
                 return f"父 {pp}#{pid} → 子 {p}#{i}"
-            dp = getattr(self.bridge, "project", "")
-            return f"{f'{p} ' if p and dp and p != dp else ''}父#{pid} → 子#{i}"
+            return f"{f'{p} ' if p else ''}父#{pid} → 子#{i}"
         return self.ref(p, i)
 
     def _ok_proj(self, p):
@@ -1114,13 +1120,15 @@ class Secretary:
             pane = own.get("live_pane")
             if not pane or self.agent_status(pane) not in ("working", "blocked", "error"):
                 pi = comp_shared.get("parent_iid")
-                msg = f"已合入父单 #{pi} 发布分支，待父单统一上线" if pi else "已合入父单发布分支，待父单统一上线"
+                pp = _mod("_GP").extract_project_from_web_url(str(comp_shared.get("parent_url") or "")) or str(iss.get("project") or "")
+                msg = f"已合入父单 {self.ref(pp, int(pi))} 发布分支，待父单统一上线" if pi else "已合入父单发布分支，待父单统一上线"
                 return done([msg], [], task, hide_in_patrol=True)
         if (deliv_indep := self._delivered_independent_subtask(url, iss, al, own)) is not None:
             pane = own.get("live_pane")
             if not pane or self.agent_status(pane) not in ("working", "blocked", "error"):
                 pi = deliv_indep.get("parent_iid")
-                msg = f"已交卷待上线，统一在父单 #{pi} 验收" if pi else "已交卷待上线，统一在父单验收"
+                pp = _mod("_GP").extract_project_from_web_url(str(deliv_indep.get("parent_url") or "")) or str(iss.get("project") or "")
+                msg = f"已交卷待上线，统一在父单 {self.ref(pp, int(pi))} 验收" if pi else "已交卷待上线，统一在父单验收"
                 return done([msg], [], task, hide_in_patrol=True)
         ps, als, wa, sa = ["、".join(ls) or "没有进度标签"], [], False, False
         add_a = lambda m: (als.append(m), aal.append(m), asks.append(m))
@@ -1369,10 +1377,27 @@ class Secretary:
         self.remember_message(rid, cu)
 
     def linkify(self, text):
-        bi = {}
-        [bi.setdefault(str(i["iid"]), []).append(u) for u, i in self.state["issues"].items()]
+        bi, br = {}, {}
+        for u, it in self.state["issues"].items():
+            if not _isd(it) or it.get("iid") is None:
+                continue
+            p, sid = str(it.get("project") or "").strip().strip("/"), str(it["iid"])
+            bi.setdefault(sid, []).append((p, u))
+            if p:
+                br[(p.lower(), sid)] = (p, u)
         us = {k: v[0] for k, v in bi.items() if len(v) == 1}
-        return _BARE.sub(lambda m: f"[#{m.group(1)}]({us[m.group(1)]})" if m.group(1) in us else m.group(0), text)
+
+        def _rep(m):
+            if m.group(1) and m.group(2):
+                if hit := br.get((m.group(1).lower(), m.group(2))):
+                    return f"[{self.ref(hit[0], int(m.group(2)))}]({hit[1]})"
+                return m.group(0)
+            if sid := m.group(3):
+                if hit := us.get(sid):
+                    return f"[{self.ref(hit[0], int(sid))}]({hit[1]})"
+            return m.group(0)
+
+        return _LINKIFY_RE.sub(_rep, text)
 
     def recent_notes(self, *, candidates=None):
         b, out = self.bridge, []

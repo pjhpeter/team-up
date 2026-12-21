@@ -298,7 +298,7 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.b.secretary.state["msgs"]["om_1"], url8)
         self.assertEqual(self.w.replies[0]["to"], "om_1")
         self.assertFalse(self.w.replies[0]["in_thread"])
-        self.assertIn("#8", self.w.replies[0]["text"])
+        self.assertIn(f"[frontend/web-v1#8]({url8})", self.w.replies[0]["text"])
 
     def test_image_before_requirement_creates_issue_with_attachment(self) -> None:
         # 实时事件和历史补漏使用不同图片标记，两者都不能挡住后面的需求。
@@ -456,12 +456,13 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.uploads[-1][1], "img_v3_abc-1.jpg")
 
     def test_failed_reply_after_issue_created_says_no_need_to_resend(self) -> None:
+        url8 = "https://git.example.com/frontend/web-v1/-/issues/8"
         self.w.reply_failures = 1  # 单已建好，只是「已建」这条回帖没发出去
         self.b.handle(msg("om_1", "需求：做个东西"))
         self.assertEqual(sum(1 for w in self.w.writes if w[1].endswith("/issues")), 1)
         self.assertEqual(len(self.w.replies), 1)
         self.assertFalse(self.w.replies[0]["in_thread"])
-        self.assertIn("#8", self.w.replies[0]["text"])
+        self.assertIn(f"[frontend/web-v1#8]({url8})", self.w.replies[0]["text"])
         self.assertIn("不用重发", self.w.replies[0]["text"])
         self.assertNotIn(FB.FAILED_TEXT, self.w.replies[0]["text"])
 
@@ -543,7 +544,7 @@ class BridgeTest(unittest.TestCase):
         self.w.issues[8]["state"] = "closed"
         self.b.poll_gitlab()
         self.b.poll_gitlab()
-        self.assertEqual(sum("已关闭" in r["text"] for r in self.w.replies), 1)
+        self.assertEqual(sum("frontend/web-v1#8 已关闭。" in r["text"] for r in self.w.replies), 1)
         self.b.handle(msg("om_2", "还有个问题", root="om_1", chat="oc_group", chat_type="group", mentions=[{"id": BOT}]))
         self.assertIn("已关闭", self.w.replies[-1]["text"])
         self.assertFalse([w for w in self.w.writes if w[1].endswith("/notes")])
@@ -1106,6 +1107,7 @@ class BridgeTest(unittest.TestCase):
         self.assertIn("不要重发需求", self.w.replies[0]["text"])
         hint_mid = "om_r1"
         url8 = "https://git.example.com/frontend/web-v1/-/issues/8"
+        self.assertIn(f"[frontend/web-v1#8]({url8})", self.w.replies[0]["text"])
         self.assertEqual(self.b.secretary.state["msgs"].get(hint_mid), url8)
 
         # 直接引用提示消息回复 /go debug，补发开工指令到 #8
@@ -1141,7 +1143,7 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(len(self.w.writes), writes_before)
         self.assertEqual(len(self.w.downloads), downloads_before)
         self.assertEqual(self.state["threads"]["om_g7"]["iid"], 7)
-        self.assertIn("仍关联 #7", self.w.replies[-1]["text"])
+        self.assertIn("仍关联 frontend/web-v1#7", self.w.replies[-1]["text"])
         self.assertIn("未转发", self.w.replies[-1]["text"])
 
     def test_lock_bridge_rejects_second_consumer(self) -> None:

@@ -90,7 +90,7 @@ class BatchRelayTest(unittest.TestCase):
         self.response["tool_calls"][1]["args"]["iid"] = 999
         self.b.handle(msg("om_invalid", "告诉484和999测试环境已经可以使用了，继续工作"))
         self.assertEqual(len(self.w.issues[484]["notes"]), 1)
-        self.assertIn("没找到 #999", self.w.replies[-1]["text"])
+        self.assertIn("没找到 frontend/web-v1#999", self.w.replies[-1]["text"])
 
     def test_model_failure_never_relays_to_quoted_other_task(self):
         self.prepare()

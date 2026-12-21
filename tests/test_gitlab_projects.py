@@ -59,9 +59,11 @@ class GitLabProjectsTest(unittest.TestCase):
         for url in GP.find_issue_urls(text):
             GP.parse_issue_url("git.example.com", url)
         self.assertEqual(GP.find_issue_urls("看 https://git.example.com/a/b/-/merge_requests/3 和普通话"), [])
-    def test_format_issue_ref_shortens_default_project_only(self) -> None:
-        self.assertEqual(GP.format_issue_ref("frontend/web-v1", 7, "frontend/web-v1"), "#7")
+    def test_format_issue_ref_always_includes_project(self) -> None:
+        self.assertEqual(GP.format_issue_ref("frontend/web-v1", 7, "frontend/web-v1"), "frontend/web-v1#7")
         self.assertEqual(GP.format_issue_ref("backend/api-server", 7, "frontend/web-v1"), "backend/api-server#7")
+        self.assertEqual(GP.format_issue_ref("/frontend/look-monorepo/", 30), "frontend/look-monorepo#30")
+        self.assertEqual(GP.format_issue_ref("", 7, "frontend/web-v1"), "#7")
 
     def test_project_activity_cache_excludes_archived_and_caches_result(self) -> None:
         calls: list[str] = []

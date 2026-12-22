@@ -569,7 +569,10 @@ def format_split_steps_wait_summary(steps: Sequence[Any], *, default_project: st
     if dn >= len(steps):
         return ""
     dp_low = str(default_project or "").strip().strip("/").lower()
-    refs: list[str] = []
+    ship_refs: list[str] = []
+    wait_refs: list[str] = []
+    run_refs: list[str] = []
+    seen_refs: set[str] = set()
     for s, sv in zip(steps, svs):
         if sv != "running" or not isinstance(s, Mapping):
             continue
@@ -579,10 +582,25 @@ def format_split_steps_wait_summary(steps: Sequence[Any], *, default_project: st
             continue
         sp = str(s.get("project") or "").strip().strip("/")
         ref = f"{sp}#{cid}" if (sp and dp_low and sp.lower() != dp_low) else f"#{cid}"
-        if ref not in refs:
-            refs.append(ref)
+        if ref in seen_refs:
+            continue
+        seen_refs.add(ref)
+        st_lbl = str(s.get("status") or "").strip()
+        if st_lbl == "待上线":
+            ship_refs.append(ref)
+        elif st_lbl == "等你处理":
+            wait_refs.append(ref)
+        else:
+            run_refs.append(ref)
+    parts: list[str] = []
+    if ship_refs:
+        parts.append(f"待上线：{'、'.join(ship_refs)}")
+    if wait_refs:
+        parts.append(f"等你处理：{'、'.join(wait_refs)}")
+    if run_refs:
+        parts.append(f"进行中：{'、'.join(run_refs)}")
     tl = (
-        f"进行中：{'、'.join(refs)}" if refs
+        "；".join(parts) if parts
         else (f"进行中 {rn} 个" if rn else f"待拉起 {len(steps) - dn - rn} 个")
     )
     return f"等待子单（{dn}/{len(steps)} 已完成，{tl}）"

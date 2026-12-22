@@ -2453,6 +2453,58 @@ class StageLabelSyncTests(Case):
             self.assertEqual(rc, TR.EXIT_OK, msg=f"should allow {real_todo!r}, got {out.getvalue()}")
             self.assertEqual(self.glab.issue_labels, ["需求", "状态:等你处理"])
 
+    def test_render_steps_and_wait_summary_show_child_ready_to_ship_and_waiting_statuses(self) -> None:
+        """回归 #35：子单处于待上线或等你处理时，父单进度清单与等待摘要须如实区分，不再笼统写死进行中。"""
+        TR.index_add(self.repo, TASK, f"{ISSUE} 拆单子单实时状态", "in-progress", False, None)
+        TR.state_set(self.repo, TASK, "当前阶段", "开发中")
+        TR.state_set(self.repo, TASK, "待用户事项", "无")
+        steps = [
+            {
+                "id": 1, "title": "前端降档", "project": "group/proj",
+                "state": "running", "status": "等你处理", "child": 38,
+                "child_url": "https://git.example.com/group/proj/-/issues/38",
+            },
+            {
+                "id": 2, "title": "后端小图", "project": "backend/media",
+                "state": "running", "status": "待上线", "child": 3,
+                "child_url": "https://git.example.com/backend/media/-/issues/3",
+            },
+            {"id": 3, "title": "补图链路", "project": "backend/board", "blocked_by": [2], "state": "pending", "status": "未开始"},
+            {"id": 4, "title": "代理变换", "project": "group/proj", "blocked_by": [1], "state": "pending", "status": "未开始"},
+        ]
+        rendered = "\n".join(TR.render_steps(
+            "git.example.com", "release-47", steps,
+            release_mode="independent", main_branch="main", default_project="group/proj",
+        ))
+        self.assertIn("- [ ] 1. **等你处理**｜前端降档 → #38（子 issue）", rendered)
+        self.assertIn("- [ ] 2. **待上线**｜后端小图 → https://git.example.com/backend/media/-/issues/3（跨仓子 issue）", rendered)
+        self.assertEqual(
+            TR.format_split_steps_wait_summary(steps, default_project="group/proj"),
+            "等待子单（0/4 已完成，待上线：backend/media#3；等你处理：#38）",
+        )
+        # 后端合入后子3启动、子1待上线：三类状态按 待上线 / 进行中 清晰展示
+        steps_next = [
+            {**steps[0], "status": "待上线"},
+            {**steps[1], "state": "done", "status": "已完成", "merged_to_main": True},
+            {**steps[2], "state": "running", "status": "进行中", "child": 3, "child_url": "https://git.example.com/backend/board/-/issues/3"},
+            steps[3],
+        ]
+        self.assertEqual(
+            TR.format_split_steps_wait_summary(steps_next, default_project="group/proj"),
+            "等待子单（1/4 已完成，待上线：#38；进行中：backend/board#3）",
+        )
+        # 写入 progress.json 并执行 progress 同步到 issue 描述
+        pf = TR.progress_path(self.repo, TASK)
+        pf.parent.mkdir(parents=True, exist_ok=True)
+        pf.write_text(json.dumps({
+            "issue": ISSUE, "release_mode": "independent", "approved_by": f"{ISSUE}#note_1",
+            "main_branch": "main", "steps": steps,
+        }, ensure_ascii=False), encoding="utf-8")
+        TR.progress(self.repo, TASK, ISSUE)
+        self.assertIn("- **现在**：交付中：等待子单（0/4 已完成，待上线：backend/media#3；等你处理：#38）", self.glab.issue_description)
+        self.assertIn("- [ ] 1. **等你处理**｜前端降档 → #38（子 issue）", self.glab.issue_description)
+        self.assertIn("- [ ] 2. **待上线**｜后端小图 → https://git.example.com/backend/media/-/issues/3（跨仓子 issue）", self.glab.issue_description)
+
 
 if __name__ == "__main__":
     unittest.main()

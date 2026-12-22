@@ -1116,16 +1116,18 @@ class Secretary:
             return done(["、".join(ls) or "待你发话启动", *(["暂未拉起 Agent"] if info.get("state") == "opened" else [])], [])
         own = own if own is not None else self.owner(iss.get("repo") or "", url, _oc=_oc)
         task = str(own.get("task") or "")
-        if (comp_shared := self._completed_shared_subtask(url, iss, own)) is not None and WAITING_LABEL not in ls:
+        comp_shared = self._completed_shared_subtask(url, iss, own) if WAITING_LABEL not in ls else None
+        if comp_shared is not None:
             pane = own.get("live_pane")
-            if not pane or self.agent_status(pane) not in ("working", "blocked", "error"):
+            if not pane or self.agent_status(pane) not in ("blocked", "error"):
                 pi = comp_shared.get("parent_iid")
                 pp = _mod("_GP").extract_project_from_web_url(str(comp_shared.get("parent_url") or "")) or str(iss.get("project") or "")
                 msg = f"已合入父单 {self.ref(pp, int(pi))} 发布分支，待父单统一上线" if pi else "已合入父单发布分支，待父单统一上线"
                 return done([msg], [], task, hide_in_patrol=True)
-        if (deliv_indep := self._delivered_independent_subtask(url, iss, al, own)) is not None:
+        deliv_indep = self._delivered_independent_subtask(url, iss, al, own)
+        if deliv_indep is not None:
             pane = own.get("live_pane")
-            if not pane or self.agent_status(pane) not in ("working", "blocked", "error"):
+            if not pane or self.agent_status(pane) not in ("blocked", "error"):
                 pi = deliv_indep.get("parent_iid")
                 pp = _mod("_GP").extract_project_from_web_url(str(deliv_indep.get("parent_url") or "")) or str(iss.get("project") or "")
                 msg = f"已交卷待上线，统一在父单 {self.ref(pp, int(pi))} 验收" if pi else "已交卷待上线，统一在父单验收"
@@ -1134,7 +1136,7 @@ class Secretary:
         add_a = lambda m: (als.append(m), aal.append(m), asks.append(m))
         if WAITING_LABEL in ls:
             ps.append("你已回复，等调度者接着处理") if self._uspk(iss) else (als.append("等你处理"), aal.append("等你处理"), (wa := True))
-        if SHIP_LABEL in ls and info.get("state") == "opened" and not self._uspk(iss):
+        if SHIP_LABEL in ls and info.get("state") == "opened" and not self._uspk(iss) and deliv_indep is None and comp_shared is None:
             add_a("已待上线，但调度者没 @你 请求授权合并") if self._ship_nr(iss, info) else (sa := True)
         wa and asks.insert(0, self.user_todo(iss, task) or "看最新评论并答复")
         sa and asks.append(self.user_todo(iss, task) or "验收后授权合并上线")

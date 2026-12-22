@@ -417,6 +417,7 @@ _DELIVERY_MARKER_RE = re.compile(
     r"|^\s*-\s*(?:\*\*)?发布模式(?:\*\*)?[：:]\s*(?:`?(?:shared|independent)`?|一起上线|分开上线)"
 )
 _NON_STAGE_RE = re.compile(r"已收尾|已关闭|已取消|\bcancelled\b|\bclosed\b|对话模式|只读|未开工", re.I)
+_WAIT_SUBTASK_STAGE_RE = re.compile(r"^(?:交付中[：:]\s*)?等待子单（")
 _FUTURE_CUT_RE = re.compile(r"(?:准备|即将|随后|之后再|以便|完成后再|解完[^，。,；;]*后)")
 _EXPLICIT_STAGE_RE = re.compile("|".join(re.escape(l) for l in STAGE_LABELS))
 _STAGE_RULES = tuple((re.compile(p, re.I), lbl) for p, lbl in (
@@ -486,6 +487,8 @@ def infer_delivery_stage_from_text(stage_text: str) -> str | None:
         return explicit[-1]
     cut = _FUTURE_CUT_RE.search(clean)
     active = (clean[:cut.start()].strip(" ，,。；;（(") if cut and cut.start() >= 4 else clean) or clean
+    if _WAIT_SUBTASK_STAGE_RE.match(active):
+        return DEV_STAGE_LABEL
     return next((lbl for pat, lbl in _STAGE_RULES if pat.search(active)), None)
 
 def infer_delivery_stage_from_task(repo: str, task: str | None) -> str | None:

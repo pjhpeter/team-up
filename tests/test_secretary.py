@@ -2854,6 +2854,66 @@ class SecretaryTest(unittest.TestCase):
         line734 = self.sec.task_line(u734, self.state["secretary"]["issues"][u734])
         self.assertIn("统一在父单 frontend/web-v1#733 验收", line734)
 
+    def test_delivered_independent_subtask_working_pane_still_hides_and_error_pane_never_asks_standalone_merge(self) -> None:
+        """回归 #38（11:01 巡检竞态）：刚交卷进待上线但窗格仍在 working 收尾的 independent 子单绝不误进等你处理；仅 blocked/error 报窗格故障且不附加独立合并催办。"""
+        u35 = "https://git.example.com/frontend/web-v1/-/issues/35"
+        u38 = "https://git.example.com/frontend/web-v1/-/issues/38"
+        self.w.issues[35] = {"iid": 35, "title": "父单", "state": "opened", "labels": ["需求", "状态:开发中"], "notes": []}
+        self.w.issues[38] = {
+            "iid": 38, "title": "[父#35 · 子1] 前端降档", "state": "opened",
+            "labels": ["子任务", "状态:待上线"], "notes": [],
+        }
+        pf = self.home / "repo/.hwf/tmp/frontend-web-v1-35/progress.json"
+        pf.parent.mkdir(parents=True, exist_ok=True)
+        pf.write_text(json.dumps({
+            "issue": u35, "release_mode": "independent", "approved_by": f"{u35}#note_1",
+            "steps": [
+                {"id": 1, "title": "前端降档", "child": 38, "child_url": u38, "state": "running", "status": "待上线"},
+                {"id": 2, "title": "后端小图", "project": "backend/media", "child": 3, "state": "running", "status": "待上线"},
+            ],
+        }), encoding="utf-8")
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {
+                u35: {"project": "frontend/web-v1", "iid": 35, "repo": str(self.home / "repo")},
+                u38: {"project": "frontend/web-v1", "iid": 38, "repo": str(self.home / "repo"),
+                      "is_subtask": True, "parent_iid": 35, "parent_url": u35, "release_mode": "independent"},
+            },
+            "subtasks": {
+                u38: {"parent_url": u35, "parent_iid": 35, "child_iid": 38, "status": "running", "release_mode": "independent"},
+            },
+        }), encoding="utf-8")
+        self.sec.poll()
+        self.sec.pause_patrol(URL7, project="frontend/web-v1", iid=7, title="旧单")
+        owners = {
+            u35: {"task": "frontend-web-v1-35", "live_pane": "w1:p35", "status": "in-progress"},
+            u38: {"task": "frontend-web-v1-38", "live_pane": "w1:p38", "status": "in-progress"},
+        }
+        self.sec.owner = lambda repo, url, _oc=None: owners.get(url, {"task": "", "live_pane": None, "status": ""})
+
+        # 1. 子单刚贴「状态:待上线」但窗格仍在 working 收尾输出：必须照常隐藏归口父单，绝不误进「等你处理」
+        self.w.agents = [
+            {"pane_id": "w1:p35", "name": "delivery-scheduler-35", "agent_status": "done"},
+            {"pane_id": "w1:p38", "name": "delivery-scheduler-38", "agent_status": "working"},
+        ]
+        self.sec.agent_status = lambda p: {"w1:p35": "done", "w1:p38": "working"}.get(p, "unknown")
+        self.now += 31 * 60
+        patrol_working = self.sec.patrol(force=True)
+        self.assertIsNotNone(patrol_working)
+        self.assertNotIn("等你处理", patrol_working)
+        self.assertNotIn("验收后授权合并上线", patrol_working)
+        self.assertNotIn("已待上线，但调度者没 @你", patrol_working)
+        self.assertNotIn("[frontend/web-v1#38]", patrol_working)
+        self.assertIn("等待子单（0/2 已完成，待上线：#38、backend/media#3）", patrol_working)
+
+        # 2. 窗格真的进入 error：仍需告警窗格停住，但绝不误报独立子单「验收后授权合并上线」或「没 @你 请求授权合并」
+        self.w.agents[1]["agent_status"] = "error"
+        self.sec.agent_status = lambda p: {"w1:p35": "done", "w1:p38": "error"}.get(p, "unknown")
+        st38_err = self.sec._task_status(u38, self.state["secretary"]["issues"][u38], act=False)
+        self.assertIsNotNone(st38_err)
+        self.assertFalse(st38_err.get("hide_in_patrol", False))
+        self.assertTrue(any("报错停住" in a for a in st38_err["alerts"]), st38_err)
+        self.assertFalse(any("授权合并" in a for a in st38_err["asks"] + st38_err["alerts"]), st38_err)
+
     def test_run_agent_turn_retries_transient_failures_and_logs_diagnostics(self) -> None:
         """回归 #733：秘书模型瞬时失败先记录诊断日志并自动重试，不直接甩「请回复重试」给用户。"""
         logs: list[str] = []

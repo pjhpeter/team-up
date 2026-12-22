@@ -2148,7 +2148,7 @@ class Inbox:
             for u in step_updates:
                 kd, ch, ti, ix = _s(u, "kind"), u.get("child"), _norm(u.get("title")), int(u.get("step_index") or 0)
                 uk = step_child_key(u, dproj)
-                if kd == "mark_done" and (ch or uk):
+                if kd in ("mark_done", "status") and (ch or uk):
                     tgt = (next((s for s in steps if uk and step_child_key(s, dproj) == uk), None)
                            or (next((s for s in steps if _d(s).get("child") == ch and not _d(s).get("project")), None)
                                if (ch and not u.get("project") and not u.get("child_url")) else None))
@@ -2161,6 +2161,8 @@ class Inbox:
                 if kd == "mark_done":
                     tgt.update(state="done", status="已完成",
                                **{k: u[k] for k in ("merged_to_release", "merged_to_main") if k in u})
+                elif kd == "status" and _s(tgt, "state", "pending") == "running" and u.get("status"):
+                    tgt["status"] = str(u["status"])
                 elif kd in ("created", "launched") and _s(tgt, "state", "pending") != "done" and (
                     not tgt.get("child") or not ch or tgt.get("child") == ch
                 ):
@@ -2533,6 +2535,8 @@ class Inbox:
                     if eff_rm == "shared" and ci is not None and cu_step:
                         self._sync_shared_done_child_label(cu_step, tgt["project_id"], ci, sm, force_check=True)
                     _clear_fails(self, cp, idx)
+                    cref = f"#{ci}" if tgt["same_project"] else f"{tgt['project']}#{ci}"
+                    log(f"split-plan parent #{o['iid']} step {idx} ({cref}) marked done ({fk})")
                     chg = dirty = True
                     act += 1
                 elif sv == "running":
@@ -2676,8 +2680,38 @@ class Inbox:
                     global_slots, p_slots, act = global_slots + 1, p_slots + 1, act + 1
                     plan_slots[p_key] = p_slots
                     launched_any = True
+                    cref = f"#{ci}" if tgt["same_project"] else f"{tgt['project']}#{ci}"
+                    log(f"split-plan parent #{pi} launched step {idx} ({cref}, {eff_rm}, slots={p_slots}/{plan_cap})")
                 else:
                     act += int(_record_step_fail(self, po, pl, pp, sp, idx, "launch", lerr or f"launch #{ci} False"))
+            for idx, sp in enumerate(steps, 1):
+                if _s(sp, "state") != "running" or (ci := self._step_child_iid(sp)) is None:
+                    continue
+                tgt = self._step_target(po, pl, sp)
+                cu = _canon(_s(sp, "child_url") or f"{tgt['base']}/-/issues/{ci}")
+                ciss = child_iss_c.get(cu)
+                if ciss is None:
+                    ciss = _try_api(self, f"projects/{tgt['project_id']}/issues/{ci}", None)
+                    if _isd(ciss):
+                        child_iss_c[cu] = ciss
+                if not (_isd(ciss) and ciss.get("state") == "opened"):
+                    continue
+                lbs, cur_st = set(ciss.get("labels") or ()), _s(sp, "status").strip()
+                live_st = (
+                    "等你处理" if WAITING_LABEL in lbs
+                    else ("待上线" if READY_TO_SHIP_LABEL in lbs else "进行中")
+                )
+                if live_st != cur_st and (live_st in ("待上线", "等你处理") or cur_st in ("", "未开始", "待上线", "等你处理")):
+                    sp["status"] = live_st
+                    upds.append({
+                        "kind": "status", "step_index": idx, "title": sp.get("title"), "child": ci,
+                        **({"child_url": cu} if cu else {}),
+                        **({"project": tgt["project"]} if not tgt["same_project"] else {}),
+                        "status": live_st,
+                    })
+                    cref = f"#{ci}" if tgt["same_project"] else f"{tgt['project']}#{ci}"
+                    log(f"split-plan parent #{pi} step {idx} ({cref}) status -> {live_st}")
+                    dirty, act = True, act + 1
             if steps and all(_s(s, "state") == "done" for s in steps) and not pl.get("parent_notified_at"):
                 def _step_ref(s: dict) -> str:
                     stgt = self._step_target(po, pl, s)
@@ -2690,6 +2724,7 @@ class Inbox:
                       f"请汇总结果并请用户确认关闭父单（收到确认后在父单执行 wrapup.py --close-request 将自动联动关闭全部已完成子单）。")
                 if _guard(lambda: self.deliver(_s(pl, "repo") or _s(po, "repo"), pu, wk, DELIVER), f"wake #{pi}") is not None:
                     nat = pl["parent_notified_at"] = iso_utc(self.now())
+                    log(f"split-plan parent #{pi} woken ({rm}, all {len(steps)} steps done)")
                     dirty, act = True, act + 1
             elif steps and not launched_any:
                 # 当前批次全部可运行 independent 子单均已交卷进入「状态:待上线」且无未阻塞待拉起步骤时，唤醒父单统一向用户汇总验收。
@@ -2743,6 +2778,7 @@ class Inbox:
                             if _guard(lambda: self.deliver(_s(pl, "repo") or _s(po, "repo"), pu, wk, DELIVER),
                                       f"wake-accept #{pi}") is not None:
                                 pak = pl["parent_acceptance_notified_key"] = wkey
+                                log(f"split-plan parent #{pi} woken for batch acceptance ({len(delivered_rows)} child(ren): {wkey})")
                                 dirty, act = True, act + 1
             if dirty:
                 sv = self._save_progress_plan(

@@ -6851,6 +6851,114 @@ class LinkedParentAndCancelledReapTests(unittest.TestCase):
         self.assertIn("#note_41552", wakeups[1])
         self.assertIn("41552", json.loads(pp.read_text(encoding="utf-8")).get("parent_acceptance_notified_key", ""))
 
+    def test_orchestrate_split_plans_syncs_child_live_status_and_logs_key_events(self) -> None:
+        """回归 #35：orchestrate_split_plans 须同步子单「待上线 / 等你处理 / 进行中」到 progress.json，并记录建单、改状态、完成与唤醒事件日志。"""
+        mono_repo = self.repo.parent / "media-repo"
+        mono_repo.mkdir(parents=True, exist_ok=True)
+        parent_url = "https://git.example/frontend/web-v1/-/issues/35"
+        c1_url = "https://git.example/frontend/web-v1/-/issues/38"
+        c2_url = "https://git.example/backend/media/-/issues/3"
+        pp = self.repo / ".hwf/tmp/frontend-web-v1-35/progress.json"
+        pp.parent.mkdir(parents=True, exist_ok=True)
+        pp.write_text(json.dumps({
+            "issue": parent_url, "repo": str(self.repo), "task": "frontend-web-v1-35",
+            "release_mode": "independent", "approved_by": f"{parent_url}#note_1", "max_concurrency": 2,
+            "steps": [
+                {"id": 1, "title": "前端降档", "child": 38, "child_url": c1_url, "state": "running", "status": "进行中"},
+                {"id": 2, "title": "后端小图", "project": "backend/media", "child": 3, "child_url": c2_url, "state": "running", "status": "进行中"},
+                {"id": 3, "title": "下游补图", "blocked_by": [2], "state": "pending", "status": "未开始"},
+            ],
+        }), encoding="utf-8")
+        c1_notes = self.repo / ".hwf/tmp/frontend-web-v1-38/notes.jsonl"
+        c2_notes = mono_repo / ".hwf/tmp/backend-media-3/notes.jsonl"
+        c1_notes.parent.mkdir(parents=True, exist_ok=True)
+        c2_notes.parent.mkdir(parents=True, exist_ok=True)
+        c2_notes.write_text(json.dumps({
+            "at": "2026-12-21T16:27:17Z", "kind": "delivery-done", "link": f"{c2_url}#note_43377",
+            "delivery_meta": {"mr_urls": ["https://git.example/backend/media/-/merge_requests/69"]},
+        }) + "\n", encoding="utf-8")
+
+        c1_labels = ["子任务", "状态:等你处理"]
+        c2_labels = ["子任务", "状态:待上线"]
+        merged_media_mrs: list[dict[str, Any]] = []
+        progress_syncs: list[list[str]] = []
+        wakeups: list[str] = []
+        events: list[str] = []
+
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if len(cmd) >= 3 and "task-record.py" in cmd[1] and cmd[2] == "progress":
+                progress_syncs.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, "ok", "")
+            if cmd[:2] == ["glab", "api"]:
+                ep = cmd[6]
+                if ep == "projects/10/issues/38":
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"iid": 38, "state": "opened", "labels": c1_labels}), "")
+                if ep in ("projects/149/issues/3", "projects/backend%2Fmedia/issues/3"):
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"iid": 3, "state": "opened", "labels": c2_labels}), "")
+                if "projects/149/merge_requests" in ep or "projects/backend%2Fmedia/merge_requests" in ep:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(merged_media_mrs), "")
+                if ep == "projects/10/issues" and "-X" in cmd and "POST" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"iid": 39, "project_id": 10, "web_url": "https://git.example/frontend/web-v1/-/issues/39"}), "")
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        state: dict[str, Any] = {
+            "origins": {
+                parent_url: {"project": "frontend/web-v1", "project_id": 10, "iid": 35, "repo": str(self.repo), "initiator": "alice", "last_note_id": 1, "mode": INBOX.DELIVER, "notify": INBOX.QUIET},
+                c1_url: {"project": "frontend/web-v1", "project_id": 10, "iid": 38, "repo": str(self.repo), "is_subtask": True, "parent_url": parent_url, "parent_iid": 35, "release_mode": "independent"},
+                c2_url: {"project": "backend/media", "project_id": 149, "iid": 3, "repo": str(mono_repo), "is_subtask": True, "parent_url": parent_url, "parent_iid": 35, "release_mode": "independent"},
+            },
+            "subtasks": {
+                c1_url: {"parent_url": parent_url, "parent_iid": 35, "child_iid": 38, "step_index": 1, "release_mode": "independent", "status": "running"},
+                c2_url: {"parent_url": parent_url, "parent_iid": 35, "child_iid": 3, "step_index": 2, "release_mode": "independent", "project": "backend/media", "status": "running"},
+            },
+        }
+        cfg = {**CONFIG, "projects": {**CONFIG["projects"], "backend/media": str(mono_repo)}}
+        inbox = INBOX.Inbox(cfg, state, run=fake_run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.deliver = lambda repo, url, text, mode=INBOX.CHAT: (wakeups.append(text) or "sent")  # type: ignore[method-assign]
+        inbox.launch = lambda repo, prompt, key, url=None: True  # type: ignore[method-assign]
+
+        with patch.object(INBOX, "log", side_effect=events.append):
+            # 1. 子1 等你处理、子2 待上线 -> 立即同步回 progress.json 并刷新父单描述，不提前唤醒汇总
+            inbox.orchestrate_split_plans()
+            plan1 = json.loads(pp.read_text(encoding="utf-8"))
+            self.assertEqual([s["status"] for s in plan1["steps"][:2]], ["等你处理", "待上线"])
+            self.assertEqual([s["state"] for s in plan1["steps"][:2]], ["running", "running"])
+            self.assertEqual(len(progress_syncs), 1)
+            self.assertEqual(wakeups, [])
+            self.assertTrue(any("status -> 等你处理" in e for e in events), events)
+            self.assertTrue(any("status -> 待上线" in e for e in events), events)
+
+            # 2. 同状态再次轮询不重复写盘/刷描述
+            inbox.orchestrate_split_plans()
+            self.assertEqual(len(progress_syncs), 1)
+
+            # 3. 子1 恢复测试中 -> 状态切回进行中
+            c1_labels[:] = ["子任务", "状态:测试中"]
+            inbox.orchestrate_split_plans()
+            plan2 = json.loads(pp.read_text(encoding="utf-8"))
+            self.assertEqual([s["status"] for s in plan2["steps"][:2]], ["进行中", "待上线"])
+            self.assertEqual(len(progress_syncs), 2)
+
+            # 4. 子1 交卷进待上线 -> 状态同步为待上线 + 唤醒父单统一验收 + 记录唤醒日志
+            c1_labels[:] = ["子任务", "状态:待上线"]
+            c1_notes.write_text(json.dumps({
+                "at": "2026-12-22T03:01:06Z", "kind": "delivery-done", "link": f"{c1_url}#note_43447",
+                "delivery_meta": {"mr_urls": ["https://git.example/frontend/web-v1/-/merge_requests/350"]},
+            }) + "\n", encoding="utf-8")
+            inbox.orchestrate_split_plans()
+            plan3 = json.loads(pp.read_text(encoding="utf-8"))
+            self.assertEqual([s["status"] for s in plan3["steps"][:2]], ["待上线", "待上线"])
+            self.assertEqual(len(wakeups), 1)
+            self.assertTrue(any("woken for batch acceptance" in e for e in events), events)
+
+            # 5. 子2 合入 main -> 记完成日志并自动解锁拉起子3（记拉起日志）
+            merged_media_mrs.append({"source_branch": "release-3", "target_branch": "main", "state": "merged"})
+            inbox.orchestrate_split_plans()
+            self.assertTrue(any("marked done" in e for e in events), events)
+            self.assertTrue(any("launched step 3" in e for e in events), events)
+
     def test_recover_errored_schedulers_auto_resumes_transient_network_error_and_circuit_breaks(self) -> None:
         """回归 #23（t1tt 15:40 断网死机 2 小时）：屏尾报网络错误自动发「继续」续跑，无效/超次熔断并通知父单，恢复后自动清零。"""
         parent_url = "https://git.example/frontend/web-v1/-/issues/733"

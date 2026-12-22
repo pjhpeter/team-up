@@ -1130,7 +1130,7 @@ unregister_split_plan = lambda issue_url: _mutate_split_reg(issue_url, None)
 def render_steps(host: str, release: str, steps, *, release_mode="shared",
                  main_branch="main", default_project="") -> list[str]:
     ok_st = ("待核实", "未开始", "进行中", "修复中", "待验证", "待汇总",
-             "受阻", "已完成", "已合入 release", "已合入 main")
+             "待上线", "等你处理", "受阻", "已完成", "已合入 release", "已合入 main")
     lns, ind = [], release_mode == "independent"
     dp_low = str(default_project or "").strip().strip("/").lower()
     in_r = lambda c, tgt: bool(_try(lambda: isinstance(mb := _glab(

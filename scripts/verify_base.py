@@ -86,11 +86,16 @@ _SAFE_CI_CMD_RE = re.compile(
 _DANGEROUS_SHELL_RE = re.compile(
     r"(?:&&|\|\||;|\||`|\$\(|>\s*/|\b(?:rm|curl|wget|ssh|scp|docker|kubectl|deploy|publish|push|apt-get|brew|pip\s+install)\b)"
 )
+_CI_ONLY_ENV_ERROR_RE = re.compile(
+    r"(?:JOB_TOKEN_REQUIRED|(?:CI_JOB_TOKEN|GITLAB_TOKEN|GITHUB_TOKEN)[^\n]{0,40}(?:required|missing|not set))",
+    re.I,
+)
 _ENV_ERROR_RE = re.compile(
-    r"(?:command not found|not recognized as an internal|No such file or directory|ENOENT|"
-    r"Cannot find module|ModuleNotFoundError|Permission denied|executable file not found|"
+    r"(?:command not found|not recognized as an internal|No such file or directory|ENOENT|ENOEXEC|"
+    r"Failed to switch pnpm to|Cannot find module|ModuleNotFoundError|Permission denied|executable file not found|"
     r"is not installed|unable to resolve|ECONNREFUSED|Could not resolve host|ETIMEDOUT|EAI_AGAIN|"
-    r"JOB_TOKEN_REQUIRED|(?:CI_JOB_TOKEN|GITLAB_TOKEN|GITHUB_TOKEN)[^\n]{0,40}(?:required|missing|not set))",
+    + _CI_ONLY_ENV_ERROR_RE.pattern
+    + r")",
     re.I,
 )
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\r")
@@ -1362,8 +1367,32 @@ def extract_issue_fingerprints(output: str, *, returncode: int = 0) -> Counter[s
     return counts
 
 
+def is_ci_only_environment_error(returncode: int, output: str) -> bool:
+    """识别依赖 CI 专用凭据（如 CI_JOB_TOKEN / JOB_TOKEN_REQUIRED）导致的确定性本机不可运行错误。"""
+    if returncode != 0 and _CI_ONLY_ENV_ERROR_RE.search(output or ""):
+        if _ISSUE_LINE_RE.search(output or ""):
+            return False
+        return True
+    return False
+
+
+def is_env_error_baseline(record: Mapping[str, Any]) -> bool:
+    """识别被工具/环境错误（如 ENOEXEC、缺 CI Token）污染的伪棘轮基线。"""
+    if not isinstance(record, Mapping) or record.get("mode") != "ratchet":
+        return False
+    if int(record.get("baseline_exit_code") or 0) == 0 or record.get("tightened_at"):
+        return False
+    fps = record.get("fingerprints")
+    if not isinstance(fps, Mapping) or not fps:
+        return False
+    lines = [str(k) for k in fps.keys() if str(k).strip()]
+    if not lines:
+        return False
+    return is_environment_error(1, "\n".join(lines))
+
+
 def has_broken_ratchet_baseline(baselines: Mapping[str, Any]) -> bool:
-    """识别历史空指纹棘轮基线（baseline_exit_code!=0、非正常清零且无指纹），供 repo-gate 自动自愈刷新。"""
+    """识别历史空指纹或被环境错误污染的棘轮基线，供 repo-gate 自动自愈刷新。"""
     cmds = baselines.get("commands") if isinstance(baselines, Mapping) else None
     if not isinstance(cmds, Mapping):
         return False
@@ -1374,6 +1403,8 @@ def has_broken_ratchet_baseline(baselines: Mapping[str, Any]) -> bool:
             continue
         fps = rec.get("fingerprints")
         if int(rec.get("issue_count") or 0) <= 0 and not (isinstance(fps, Mapping) and fps):
+            return True
+        if is_env_error_baseline(rec):
             return True
     return False
 

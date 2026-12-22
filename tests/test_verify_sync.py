@@ -381,6 +381,57 @@ class TestVerifySync(unittest.TestCase):
         self.assertEqual(res["status"], "skipped_non_gitlab_origin")
         self.assertFalse((VB.bases_root(st) / ".git").exists())
 
+    def test_push_when_remote_matches_head_does_not_resurrect_removed_baselines(self) -> None:
+        """回归同 HEAD 同步复活脏基线：远端与本地 HEAD 一致时 push/pull 不得用旧快照反向合并复活已清理的过期基线。"""
+        bare = _init_bare(self.root / "no-resurrect.git")
+        st = self.root / "state-no-resurrect"
+        slug = "git.example.net__fe__mono"
+        bdir = VB.bases_root(st) / slug
+        bdir.mkdir(parents=True)
+        VB.dump_yaml(bdir / "manifest.yaml", {
+            "schema_version": 1,
+            "repo_id": "git.example.net/fe/mono",
+            "slug": slug,
+            "always": [{"id": "guard-a", "cmd": "node a.mjs", "ratchet": True, "calibrated": "ratchet"}],
+            "on_paths": [{"id": "pkg-clean", "cmd": "pnpm lint", "calibrated": "clean"}],
+            "high_risk_domains": [],
+            "degraded": [],
+            "updated_at": "2026-12-20T19:44:40+08:00",
+        })
+        (bdir / "baselines.json").write_text(json.dumps({
+            "schema_version": 1,
+            "updated_at": "2026-12-20T19:44:40+08:00",
+            "commands": {
+                "guard-a": {"baseline_sha": "sha1", "issue_count": 2, "fingerprints": {"err": 2}, "mode": "ratchet"},
+                "pkg-clean": {"baseline_sha": "sha1", "issue_count": 2, "fingerprints": {"line | ENOEXEC": 1}, "mode": "ratchet"},
+            },
+        }), encoding="utf-8")
+
+        init_res = SYNC.init_sync(str(bare), state_root=st, allowed_hosts=["git.example.net"], allow_local_remote=True)
+        self.assertTrue(init_res["ok"] and init_res["pushed"])
+
+        # 本地清理掉已变成 clean 的脏基线 pkg-clean，远端此时无任何新提交（r_sha == l_sha）
+        (bdir / "baselines.json").write_text(json.dumps({
+            "schema_version": 1,
+            "updated_at": "2026-12-22T10:30:00+08:00",
+            "commands": {
+                "guard-a": {"baseline_sha": "sha1", "issue_count": 2, "fingerprints": {"err": 2}, "mode": "ratchet"},
+            },
+        }), encoding="utf-8")
+
+        push_res = SYNC.push_bases(state_root=st, message="prune stale baseline", allow_local_remote=True)
+        self.assertTrue(push_res["ok"] and push_res["pushed"], push_res)
+
+        local_b = json.loads((bdir / "baselines.json").read_text(encoding="utf-8"))
+        remote_b = json.loads(_remote_show(bare, f"{slug}/baselines.json"))
+        self.assertEqual(list(local_b["commands"]), ["guard-a"])
+        self.assertEqual(list(remote_b["commands"]), ["guard-a"])
+
+        # 再次 pull 也不得改动或复活任何已删条目
+        pull_res = SYNC.pull_bases(state_root=st, allow_local_remote=True)
+        self.assertTrue(pull_res["ok"] and not pull_res.get("changed"), pull_res)
+        self.assertEqual(list(json.loads((bdir / "baselines.json").read_text(encoding="utf-8"))["commands"]), ["guard-a"])
+
 
 if __name__ == "__main__":
     unittest.main()

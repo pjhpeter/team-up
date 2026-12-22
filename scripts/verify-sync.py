@@ -638,11 +638,13 @@ def _merge_remote_into_local(
     else:
         r_sha = _must_git(broot, "rev-parse", remote_ref, runner=runner)
         l_sha = _must_git(broot, "rev-parse", "HEAD", runner=runner)
-        if r_sha != l_sha:
-            # 若远端已是本地祖先，说明仅本地领先，无需重设
-            if _git(broot, "merge-base", "--is-ancestor", r_sha, l_sha, runner=runner).returncode == 0:
-                return False
-            _must_git(broot, "reset", "--hard", remote_ref, runner=runner)
+        # 远端与本地 HEAD 一致，或远端已是本地祖先时，本地修改严格基于最新远端，
+        # 绝不能拿远端旧快照反向并集合并，否则会把本地刚删除的过期基线/门禁复活。
+        if r_sha == l_sha:
+            return False
+        if _git(broot, "merge-base", "--is-ancestor", r_sha, l_sha, runner=runner).returncode == 0:
+            return False
+        _must_git(broot, "reset", "--hard", remote_ref, runner=runner)
 
     all_rels = sorted(set(local_files) | set(remote_files))
     changed = False

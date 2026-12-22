@@ -736,6 +736,149 @@ class TestVerifyBaseBootstrapAndGate(unittest.TestCase):
         bjson = json.loads((bdir / "baselines.json").read_text(encoding="utf-8"))
         self.assertNotIn("node-mutation-contract", bjson["commands"])
 
+    def test_enoexec_polluted_ratchet_and_ci_only_token_self_heal_without_resurrection(self) -> None:
+        """回归 CI 专用门禁与 pnpm ENOEXEC 污染：ENOEXEC 归类环境错误；被污染的非空假棘轮与 CI 凭据缺失刷新时不复活，并自动清孤儿基线。"""
+        enoexec_out = (
+            'ERROR Failed to switch pnpm to v12.23.0. Looks like pnpm CLI is missing at "/Users/dev/Library/pnpm/.tools/pnpm/12.23.0/bin" or is incorrect\n'
+            "spawnSync /Users/dev/Library/pnpm/.tools/pnpm/12.23.0/bin/pnpm ENOEXEC\n"
+        )
+        self.assertTrue(VB.is_environment_error(1, enoexec_out))
+        self.assertFalse(VB.is_ci_only_environment_error(1, enoexec_out))
+        self.assertTrue(VB.is_ci_only_environment_error(1, "$ node scripts/ci/check.mjs\nJOB_TOKEN_REQUIRED\n"))
+        self.assertFalse(VB.is_ci_only_environment_error(1, "tests/ci.test.ts:9:2: AssertionError: JOB_TOKEN_REQUIRED\n"))
+
+        repo = _init_git_repo(self.root / "enoexec-ci", remote="git@git.example.com:fe/enoexec-ci.git")
+        (repo / "pnpm-lock.yaml").write_text("lockfileVersion: 9\n", encoding="utf-8")
+        _commit_file(
+            repo,
+            "package.json",
+            json.dumps({"scripts": {"lint:oxlint": "oxlint", "check:mutation-contract": "node scripts/ci/check.mjs"}}),
+            "init pkg",
+        )
+        _commit_file(repo, "src/canvas-v2/board.ts", "export const v = 1;\n", "init canvas")
+
+        # 复现真实污染现场：on_paths 里存着带非空 ENOEXEC 指纹的假 ratchet，且 baselines.json 残留已变 clean 与孤儿旧项
+        bdir = VB.base_dir_for(repo, state_root=self.state)
+        bdir.mkdir(parents=True, exist_ok=True)
+        cur_fp = VB.compute_stack_fingerprint(repo)
+        VB.dump_yaml(bdir / "manifest.yaml", {
+            "schema_version": 1,
+            "repo_id": "git.example.com/fe/enoexec-ci",
+            "slug": bdir.name,
+            "stack_fingerprint": cur_fp,
+            "detected_stacks": ["node"],
+            "packs": ["universal", "js_ts"],
+            "always": [{"id": "node-oxlint", "cmd": "pnpm run lint:oxlint", "calibrated": "clean"}],
+            "on_paths": [{
+                "id": "node-mutation-contract",
+                "cmd": "pnpm run check:mutation-contract",
+                "paths": ["src/canvas*/**"],
+                "ratchet": True,
+                "calibrated": "ratchet",
+            }],
+            "high_risk_domains": [],
+            "degraded": [],
+        })
+        polluted_baselines = {
+            "schema_version": 1,
+            "commands": {
+                "node-mutation-contract": {
+                    "baseline_sha": "abc123",
+                    "baseline_exit_code": 1,
+                    "issue_count": 2,
+                    "fingerprints": {
+                        "line | ERROR Failed to switch pnpm to v12.23.0. Looks like pnpm CLI is missing": 1,
+                        "line | spawnSync /Users/dev/Library/pnpm/.tools/pnpm/12.23.0/bin/pnpm ENOEXEC": 1,
+                    },
+                    "mode": "ratchet",
+                },
+                "node-oxlint": {
+                    "baseline_sha": "abc123",
+                    "baseline_exit_code": 1,
+                    "issue_count": 2,
+                    "fingerprints": {"line | spawnSync /tmp/pnpm ENOEXEC": 1},
+                    "mode": "ratchet",
+                },
+                "obsolete-removed-gate": {
+                    "baseline_sha": "abc123",
+                    "baseline_exit_code": 1,
+                    "issue_count": 0,
+                    "fingerprints": {},
+                    "tightened_at": "2026-12-20T00:00:00+08:00",
+                    "mode": "ratchet",
+                },
+            },
+        }
+        (bdir / "baselines.json").write_text(json.dumps(polluted_baselines, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.assertTrue(VB.has_broken_ratchet_baseline(polluted_baselines))
+
+        _git(repo, "checkout", "-b", "feat-canvas")
+        _commit_file(repo, "src/canvas-v2/board.ts", "export const v = 2;\n", "feat: update canvas")
+
+        boot_calls: list[str] = []
+
+        def run_with_ci_token_missing(cmd: str, cwd: Path, timeout_s: float):
+            boot_calls.append(cmd)
+            if "check:mutation-contract" in cmd:
+                return 1, "$ node scripts/ci/check.mjs\nJOB_TOKEN_REQUIRED\n[ELIFECYCLE] Command failed with exit code 1.\n", 0.09, False
+            return 0, "ok", 0.12, False
+
+        # repo-gate 自动识别 ENOEXEC 污染基线并触发一次自愈刷新：CI 专用门禁直接进 degraded，不被 prev_verified 复活
+        rep1 = GATE.run_repo_gate(
+            repo,
+            "main",
+            task="fe-enoexec-40",
+            state_root=self.state,
+            run_fn=lambda c, r, t: (0, "ok", 5.0, False),
+            bootstrap_run_fn=run_with_ci_token_missing,
+        )
+        self.assertEqual(rep1["exit_code"], VB.EXIT_OK, rep1)
+        self.assertTrue(rep1["bootstrapped"])
+        self.assertGreaterEqual(len(boot_calls), 2)
+
+        manifest = VB.load_yaml(bdir / "manifest.yaml", default={})
+        self.assertNotIn("node-mutation-contract", [g["id"] for g in manifest["on_paths"]])
+        deg = [g for g in manifest["degraded"] if g["id"] == "node-mutation-contract"]
+        self.assertEqual(len(deg), 1)
+        self.assertNotIn("ratchet", deg[0])
+        self.assertIn("CI 专用环境变量", deg[0]["reason"])
+        bjson = json.loads((bdir / "baselines.json").read_text(encoding="utf-8"))
+        self.assertEqual(bjson["commands"], {})
+        self.assertFalse(VB.has_broken_ratchet_baseline(bjson))
+
+        # 下一轮直接通过，不再重复自愈重刷
+        prev_boot_calls = len(boot_calls)
+        rep2 = GATE.run_repo_gate(
+            repo,
+            "main",
+            task="fe-enoexec-40",
+            state_root=self.state,
+            run_fn=lambda c, r, t: (0, "ok", 5.0, False),
+            bootstrap_run_fn=run_with_ci_token_missing,
+        )
+        self.assertEqual(rep2["exit_code"], VB.EXIT_OK)
+        self.assertFalse(rep2["bootstrapped"])
+        self.assertEqual(len(boot_calls), prev_boot_calls)
+
+        # 非 force 增量刷新：原 clean 门禁改为依赖 CI_JOB_TOKEN 时也必须正常降级（不报 refresh_skipped_env_error）
+        _git(repo, "checkout", "main")
+        VB.dump_yaml(bdir / "manifest.yaml", {
+            **manifest,
+            "stack_fingerprint": "force-incremental-refresh",
+            "on_paths": [{
+                "id": "node-mutation-contract",
+                "cmd": "pnpm run check:mutation-contract",
+                "paths": ["src/canvas*/**"],
+                "calibrated": "clean",
+            }],
+            "degraded": [],
+        })
+        inc = BOOT.bootstrap_repository(repo, state_root=self.state, force=False, run_fn=run_with_ci_token_missing)
+        self.assertEqual(inc["status"], "refresh", inc)
+        inc_m = VB.load_yaml(bdir / "manifest.yaml", default={})
+        self.assertNotIn("node-mutation-contract", [g["id"] for g in inc_m["on_paths"]])
+        self.assertEqual([g["id"] for g in inc_m["degraded"]], ["node-mutation-contract"])
+
     def test_json_syntax_check_skips_jsonc_configs_but_catches_invalid_json(self) -> None:
         """回归 JSONC 误报：tsconfig.*.json / jsconfig.*.json / .vscode/*.json / turbo.json 不应触发严格 JSON 报错，真坏 JSON 仍必拦。"""
         repo = _init_git_repo(self.root / "jsonc-repo", remote="git@git.example.com:fe/jsonc-repo.git")

@@ -55,13 +55,13 @@ def _calibrate_candidate(
     is_always: bool,
     run_fn: Callable[[str, Path, float], tuple[int, str, float, bool]],
     skip_dry_run: bool = False,
-) -> tuple[str, dict[str, Any], Optional[dict[str, Any]], bool]:
+) -> tuple[str, dict[str, Any], Optional[dict[str, Any]], bool, bool]:
     """
     在干净基线上试跑单条候选检查并分类：
       - 'always': 绿灯且 <= ALWAYS_BUDGET_S（或套用单向棘轮且耗时达标）
       - 'on_paths': 含路径占位符，或试跑耗时 > ALWAYS_BUDGET_S，或本就属于路径门禁
-      - 'degraded': 缺环境依赖 / 超时无法在基线完成
-    返回 (bucket, gate_entry, ratchet_baseline_or_None, env_failed)
+      - 'degraded': 缺环境依赖 / CI 专用凭据缺失 / 超时无法在基线完成
+    返回 (bucket, gate_entry, ratchet_baseline_or_None, env_failed, ci_only_env)
     """
     entry = dict(cand)
     cmd = str(entry.get("cmd") or "")
@@ -71,24 +71,26 @@ def _calibrate_candidate(
         if bucket == "on_paths" and not entry.get("paths"):
             entry["paths"] = ["**/*"]
         entry["calibrated"] = "placeholder-deferred" if has_placeholder else "skipped"
-        return bucket, entry, None, False
+        return bucket, entry, None, False, False
 
     budget = VB.ALWAYS_BUDGET_S if is_always else VB.ON_PATHS_BUDGET_S
     rc, out, dur_s, timed_out = run_fn(cmd, repo, min(float(entry.get("timeout_s") or budget), budget))
     entry["baseline_duration_s"] = dur_s
     if timed_out:
-        return "degraded", {**entry, "reason": f"基线试跑超时（>{budget:.0f}s）"}, None, False
+        return "degraded", {**entry, "reason": f"基线试跑超时（>{budget:.0f}s）"}, None, False, False
     if rc == 0:
         entry["calibrated"] = "clean"
         if is_always and dur_s <= VB.ALWAYS_BUDGET_S:
-            return "always", entry, None, False
+            return "always", entry, None, False, False
         if not entry.get("paths"):
             entry["paths"] = ["**/*"]
-        return "on_paths", entry, None, False
+        return "on_paths", entry, None, False, False
 
     if VB.is_environment_error(rc, out):
         snippet = next((ln.strip() for ln in out.splitlines() if ln.strip()), f"exit={rc}")[:200]
-        return "degraded", {**entry, "reason": f"环境/依赖缺失：{snippet}"}, None, True
+        if VB.is_ci_only_environment_error(rc, out):
+            return "degraded", {**entry, "reason": f"依赖 CI 专用环境变量（仅在 CI 流水线执行）：{snippet}"}, None, True, True
+        return "degraded", {**entry, "reason": f"环境/依赖缺失：{snippet}"}, None, True, False
 
     # Baseline already has legacy issues -> engage single-direction ratchet (Decision 3A)!
     fps = VB.extract_issue_fingerprints(out, returncode=rc)
@@ -103,10 +105,10 @@ def _calibrate_candidate(
     entry["ratchet"] = True
     entry["calibrated"] = "ratchet"
     if is_always and dur_s <= VB.ALWAYS_BUDGET_S:
-        return "always", entry, baseline_record, False
+        return "always", entry, baseline_record, False, False
     if not entry.get("paths"):
         entry["paths"] = ["**/*"]
-    return "on_paths", entry, baseline_record, False
+    return "on_paths", entry, baseline_record, False, False
 
 
 def bootstrap_repository(
@@ -161,10 +163,14 @@ def bootstrap_repository(
                 continue
             cal = str(prev_g.get("calibrated") or "")
             pb = prev_cmd_baselines.get(gid) if isinstance(prev_cmd_baselines.get(gid), Mapping) else {}
-            valid_ratchet = cal == "ratchet" and (
-                int(pb.get("issue_count") or 0) > 0
-                or bool(isinstance(pb.get("fingerprints"), Mapping) and pb.get("fingerprints"))
-                or bool(pb.get("tightened_at"))
+            valid_ratchet = (
+                cal == "ratchet"
+                and not VB.is_env_error_baseline(pb)
+                and (
+                    int(pb.get("issue_count") or 0) > 0
+                    or bool(isinstance(pb.get("fingerprints"), Mapping) and pb.get("fingerprints"))
+                    or bool(pb.get("tightened_at"))
+                )
             )
             if cal == "clean" or valid_ratchet:
                 prev_verified[gid] = (b_name, dict(prev_g))
@@ -179,9 +185,14 @@ def bootstrap_repository(
             ran_live = not skip_calibration and not bool(_PLACEHOLDER_RE.search(str(cand.get("cmd") or "")))
             if ran_live:
                 runnable_calibrated += 1
-            bucket, entry, b_rec, env_failed = _calibrate_candidate(
+            bucket, entry, b_rec, env_failed, ci_only_env = _calibrate_candidate(
                 root, cand, is_always=is_always, run_fn=run_fn, skip_dry_run=skip_calibration
             )
+            if ci_only_env:
+                # 确定性 CI 专用门禁（缺 CI_JOB_TOKEN 等）直接降级，不走 prev_verified 复活保护也不中止整次刷新。
+                degraded_final.append(entry)
+                cmd_baselines.pop(entry["id"], None)
+                continue
             if env_failed:
                 env_degraded_count += 1
                 gid = str(cand.get("id") or "")
@@ -243,6 +254,14 @@ def bootstrap_repository(
             if pid and pid not in seen_ids:
                 always_final.append(dict(prev))
                 seen_ids.add(pid)
+
+    # 清理不再处于活跃棘轮状态的孤儿/已清零/已降级历史基线，避免陈旧脏指纹长期滞留 baselines.json。
+    active_ratchet_ids = {
+        str(g.get("id") or "")
+        for g in (*always_final, *on_paths_final)
+        if isinstance(g, Mapping) and g.get("ratchet")
+    }
+    cmd_baselines = {gid: rec for gid, rec in cmd_baselines.items() if gid in active_ratchet_ids}
 
     high_risk = list(dict.fromkeys([
         *(probe["high_risk_domains"]),

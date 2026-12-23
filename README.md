@@ -92,7 +92,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 - 报告与标注命令：`proactive.py report` / `mark` / `replay` / `tick`，详见 [GitLab 主动接活指南](docs/proactive.md)。
 
 ### 3. 周期复盘（每周二、周五 12:00）
-- 由常驻收件箱自动触发（合盖休眠 72 小时内唤醒自动补跑），调用 `services.retrospect`（默认 `droid` + `gemini-4-carbon`，high）围绕「松绑但不放纵，反对纯打补丁」产出双向体检，并对 Jev 关卡执行受保护自动演进（锁死安全/授权红线、淘汰长期零命中或高豁免旧项，须过单测才生效；结果落盘至不入库的 `~/.hwf/state/jev-gates.override.json`，不改脏只读代码区）。
+- 由常驻收件箱自动触发（合盖休眠 72 小时内唤醒自动补跑），调用 `services.retrospect`（默认 `droid` + `gemini-4-carbon`，high）围绕「松绑但不放纵，反对纯打补丁」产出双向体检，并同步评估**共用记忆库有效性**（代码锚点失真、结构错误、条目膨胀、整理间隔与任务引用率）与**验证沉淀有效性**（沉淀产出、自动化转化漏斗、待拍板积压归因、门禁实战拦截与热修逃逸），同时对 Jev 关卡执行受保护自动演进（锁死安全/授权红线、淘汰长期零命中或高豁免旧项，须过单测才生效；结果落盘至不入库的 `~/.hwf/state/jev-gates.override.json`，不改脏只读代码区）。
 - 完后推送飞书私聊，并生成本机浅色单文件交互报告 `~/.hwf/state/retrospect-latest.html`。
 
 | 复盘与关卡常用命令 | 说明 |

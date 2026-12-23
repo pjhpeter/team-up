@@ -36,6 +36,17 @@ _B_TS_GEN = re.compile(rb'"timestamp"\s*:\s*"([^"]+)"')
 _B_HC_RE = re.compile(rb"hc\s+send\s+(?:--\S+\s+)*\S+\s+(['\"])(.*?)\1", re.S)
 _B_HR_RE = re.compile(rb"herdr\s+agent\s+prompt\s+(?:--\S+\s+)*\S+\s+(['\"])(.*?)\1", re.S)
 _CATCHUP_RE, _TAIL_RE = re.compile(r"catch-up skip chat (\S+):"), re.compile(r"-(\d+)$")
+_MEM_LINK_RE = re.compile(r"\(([^)]+\.md)\)")
+_MEM_WIKI_RE = re.compile(r"\[\[([^\]]+)\]\]")
+_MEM_REF_RE = re.compile(r"(?:\.agents/memory/|MEMORY\.md|共用记忆|记忆库)", re.I)
+_MEM_DREAM_RE = re.compile(r"dream|整理|consolidat", re.I)
+_MEM_VALID_TYPES = frozenset({"user", "feedback", "project", "reference"})
+_MEM_BANNED_AUTHORS = {"agy": "antigravity"}
+_MEM_MAX_INDEX_LINES, _MEM_WARN_PROJ, _MEM_WARN_GLOBAL = 200, 60, 15
+_MEM_NEAR_PROJ, _MEM_NEAR_GLOBAL = 50, 13
+_MEM_WARN_BYTES, _MEM_ERR_BYTES = 3072, 6144
+_MEM_STALE_DAYS, _MEM_DREAM_WARN_DAYS = 30.0, 14.0
+_VALID_AREAS = frozenset({"交付流程", "飞书桥", "收件箱", "Jev关卡", "记忆库", "验证沉淀"})
 RECEIPT_NOTE_RE = re.compile(
     r"^(@\S+\s+)?(?:已收到(?:，已转交目标 issue|目标 issue)|开始跑交付流程"
     r"|已切到(?:免打扰|详尽)模式|已清空调度者上下文)"
@@ -297,7 +308,263 @@ def _collect_gitlab_issues(host, projs, allowed, by_p, since, now, run):
     return out
 
 
-def _collect_workflow_health(hwf_home, projs, inb, since, jsum):
+def _parse_mem_frontmatter(text):
+    m = re.match(r"^---\n(.*?)\n---\n", text or "", re.S)
+    if not m:
+        return None, []
+    data, anchors, in_anc = {}, [], False
+    for ln in m.group(1).splitlines():
+        if im := re.match(r"^\s*anchors:\s*\[(.*)\]\s*$", ln):
+            anchors.extend(x.strip().strip("'\"") for x in im.group(1).split(",") if x.strip())
+            in_anc = False
+            continue
+        if re.match(r"^\s*anchors:\s*$", ln):
+            in_anc = True
+            continue
+        if in_anc:
+            if bm := re.match(r"^\s*-\s+(.+?)\s*$", ln):
+                anchors.append(bm.group(1).strip().strip("'\""))
+                continue
+            in_anc = False
+        if kv := re.match(r"^\s*([a-zA-Z0-9_]+):\s*(.+?)\s*$", ln):
+            data[kv.group(1)] = kv.group(2).strip().strip("'\"")
+    return data, anchors
+
+
+def _resolve_mem_repo(proj, projs, hwf_home, allow_home_code):
+    if proj == "_global":
+        return None
+    if proj == "team-up":
+        return hwf_home if hwf_home.is_dir() else None
+    for pkey, rstr in (projs or {}).items():
+        if not rstr:
+            continue
+        rp = Path(str(rstr)).expanduser()
+        if not rp.is_dir():
+            continue
+        tail = str(pkey).rstrip("/").rsplit("/", 1)[-1]
+        if proj in (tail, rp.name):
+            return rp
+    if allow_home_code:
+        direct = Path.home() / "code" / proj
+        if direct.is_dir():
+            return direct
+    return None
+
+
+def _collect_memory_health(mem_root, projs, tasks, since_ts, now_ts, *, run=subprocess.run, hwf_home=HWF_HOME):
+    """采集共用记忆库的结构健康、锚点失真、陈旧膨胀、维护活性与交付引用信号。"""
+    root = Path(mem_root).expanduser() if mem_root else None
+    if not root or not root.is_dir():
+        return dict(
+            available=False, memory_root=str(root or ""), total_projects=0, total_entries=0, total_kb=0.0,
+            structural_errors_count=0, structural_errors_samples=[], broken_anchors_count=0,
+            broken_anchors_samples=[], broken_wikilinks_count=0, bloat_entries_count=0,
+            stale_30d_count=0, anchor_coverage_rate=None, near_limit_projects=[],
+            commits_in_window=0, entries_added_in_window=0, entries_deleted_in_window=0,
+            days_since_last_dream=None, tasks_referencing_memory=0, active_tasks_count=len(tasks or ()),
+            memory_reference_rate=None, memory_reference_samples=[], uncovered_projects=[],
+            projects=[], warnings=[],
+        )
+    allow_home = os.path.realpath(root) == os.path.realpath(Path.home() / ".agents/memory")
+    pdirs = sorted(
+        d for d in root.iterdir()
+        if d.is_dir() and not d.name.startswith(".") and d.name != "skills" and (d / "MEMORY.md").is_file()
+    )
+    gdir = root / "_global"
+    global_stems = {f.stem for f in gdir.glob("*.md") if f.name != "MEMORY.md"} if gdir.is_dir() else set()
+
+    struct_errs, broken_ancs, broken_wikis, near_limits, proj_rows = [], [], [], [], []
+    all_entry_stems = set()
+    total_entries = total_bytes = bloat_cnt = stale_cnt = non_global_entries = non_global_anchored = 0
+
+    for pdir in pdirs:
+        pname = pdir.name
+        mp = pdir / "MEMORY.md"
+        idx_lines = [ln for ln in _rtxt(mp).splitlines() if ln.strip()]
+        idx_files = [m.group(1) for ln in idx_lines if (m := _MEM_LINK_RE.search(ln))]
+        p_errs = []
+        if len(idx_lines) > _MEM_MAX_INDEX_LINES:
+            p_errs.append(f"{pname}/MEMORY.md 超 {_MEM_MAX_INDEX_LINES} 行上限（{len(idx_lines)} 行）")
+        disk_files = sorted(f.name for f in pdir.glob("*.md") if f.name != "MEMORY.md")
+        disk_set, idx_set = set(disk_files), set(idx_files)
+        stems = {f[:-3] for f in disk_files} | global_stems
+        all_entry_stems.update(f[:-3] for f in disk_files)
+        for miss in sorted(idx_set - disk_set):
+            p_errs.append(f"{pname}/MEMORY.md 引用缺失文件：{miss}")
+        for orph in sorted(disk_set - idx_set):
+            p_errs.append(f"{pname}/{orph} 未登记在 MEMORY.md")
+        if len(idx_files) != len(idx_set):
+            dups = sorted({x for x in idx_files if idx_files.count(x) > 1})
+            p_errs.append(f"{pname}/MEMORY.md 重复索引：{', '.join(dups)}")
+
+        lim = _MEM_WARN_GLOBAL if pname == "_global" else _MEM_WARN_PROJ
+        near = _MEM_NEAR_GLOBAL if pname == "_global" else _MEM_NEAR_PROJ
+        if len(disk_files) >= near:
+            near_limits.append(dict(project=pname, entries=len(disk_files), limit=lim, over=len(disk_files) > lim))
+
+        repo_dir = _resolve_mem_repo(pname, projs, Path(hwf_home), allow_home)
+        p_bytes = _try(lambda p=mp: p.stat().st_size, 0)
+        p_anc_cov = p_anc_bad = p_bloat = p_stale = p_win_upd = 0
+        by_type = Counter()
+
+        for fn in disk_files:
+            fp = pdir / fn
+            st = _try(fp.stat)
+            sz, mt = (st.st_size, st.st_mtime) if st else (0, 0.0)
+            p_bytes += sz
+            if mt >= since_ts:
+                p_win_upd += 1
+            if sz > _MEM_ERR_BYTES:
+                p_errs.append(f"{pname}/{fn} 体积过大（{sz} B > {_MEM_ERR_BYTES} B）")
+                p_bloat += 1
+            elif sz > _MEM_WARN_BYTES:
+                p_bloat += 1
+            txt = _rtxt(fp)
+            fm, anchors = _parse_mem_frontmatter(txt)
+            tval = ""
+            if fm is None:
+                p_errs.append(f"{pname}/{fn} 缺 frontmatter")
+            else:
+                if not fm.get("name"):
+                    p_errs.append(f"{pname}/{fn} 缺 name")
+                if not fm.get("description"):
+                    p_errs.append(f"{pname}/{fn} 缺 description")
+                tval = str(fm.get("type") or "")
+                if tval not in _MEM_VALID_TYPES:
+                    p_errs.append(f"{pname}/{fn} type 非法：{tval!r}")
+                else:
+                    by_type[tval] += 1
+                for k in ("created_by", "updated_by"):
+                    av = str(fm.get(k) or "")
+                    if not av:
+                        p_errs.append(f"{pname}/{fn} 缺 {k}")
+                    elif av in _MEM_BANNED_AUTHORS:
+                        p_errs.append(f"{pname}/{fn} {k} 用非标别名 {av!r}")
+            body = re.sub(r"^---\n.*?\n---\n", "", txt, count=1, flags=re.S)
+            for wm in _MEM_WIKI_RE.finditer(body):
+                if (tgt := wm.group(1)) not in stems:
+                    broken_wikis.append(f"{pname}/{fn} -> [[{tgt}]]")
+            if anchors:
+                p_anc_cov += 1
+                if repo_dir:
+                    for anc in anchors:
+                        if not (repo_dir / anc).exists():
+                            p_anc_bad += 1
+                            broken_ancs.append(f"{pname}/{fn} -> {anc}（{repo_dir.name}）")
+            age_d = (now_ts - mt) / 86400.0 if mt > 0 else 0.0
+            if age_d >= _MEM_STALE_DAYS and tval in ("project", "reference"):
+                p_stale += 1
+
+        struct_errs.extend(p_errs)
+        total_entries += len(disk_files)
+        total_bytes += p_bytes
+        bloat_cnt += p_bloat
+        stale_cnt += p_stale
+        if pname != "_global":
+            non_global_entries += len(disk_files)
+            non_global_anchored += p_anc_cov
+        proj_rows.append(dict(
+            project=pname, entries=len(disk_files), limit=lim, index_lines=len(idx_lines),
+            total_kb=round(p_bytes / 1024.0, 1), by_type=dict(by_type),
+            anchors_covered=p_anc_cov,
+            anchor_coverage_rate=(round(p_anc_cov / len(disk_files), 3) if disk_files and pname != "_global" else None),
+            broken_anchors=p_anc_bad, bloat_entries=p_bloat, stale_30d=p_stale,
+            updated_in_window=p_win_upd, structural_errors=len(p_errs),
+        ))
+
+    # Git 维护活性（窗口提交数、增删条数、距上次 dream 整理天数）
+    commits_win = added_win = deleted_win = 0
+    days_since_dream = None
+    if (root / ".git").exists():
+        gl = _run(run, ["git", "-C", str(root), "log", f"--since={iso_local(since_ts)}", "--name-status", "--format=@@@%H"])
+        if gl and gl.returncode == 0:
+            for ln in gl.stdout.splitlines():
+                if ln.startswith("@@@"):
+                    commits_win += 1
+                elif ln.startswith("A\t") and ln.endswith(".md") and not ln.endswith("MEMORY.md"):
+                    added_win += 1
+                elif ln.startswith("D\t") and ln.endswith(".md") and not ln.endswith("MEMORY.md"):
+                    deleted_win += 1
+        gd = _run(run, ["git", "-C", str(root), "log", "-n", "60", "--format=%at\t%s"])
+        if gd and gd.returncode == 0:
+            for ln in gd.stdout.splitlines():
+                ts_s, _, subj = ln.partition("\t")
+                if _MEM_DREAM_RE.search(subj) and (dts := _try(lambda s=ts_s: float(s))) is not None:
+                    days_since_dream = round(max(0.0, (now_ts - dts) / 86400.0), 1)
+                    break
+
+    # 交付任务中记忆实际引用信号（只扫本周期活跃任务的文本交付记录，零额外开销）
+    ref_tasks, ref_samples = 0, []
+    stem_tokens = [s for s in all_entry_stems if len(s) >= 8]
+    for t in (tasks or ()):
+        td = Path(t["path"]) if _isd(t) and t.get("path") else None
+        if not (td and td.is_dir()):
+            continue
+        hit_label = ""
+        cand_files = [td / "STATE.md", *(sorted((td / "analysis").glob("*.md"))[:4] if (td / "analysis").is_dir() else ()),
+                      *(sorted((td / "reviews").glob("*.md"))[:4] if (td / "reviews").is_dir() else ()),
+                      *sorted(td.glob("dispatch-*.md"))[:4]]
+        for cf in cand_files:
+            if not cf.is_file():
+                continue
+            txt = _rtxt(cf)
+            if _MEM_REF_RE.search(txt):
+                hit_label = f"{t['task_id']}/{cf.name}"
+                break
+            if any(f"{st}.md" in txt for st in stem_tokens):
+                hit_label = f"{t['task_id']}/{cf.name}"
+                break
+        if hit_label:
+            ref_tasks += 1
+            len(ref_samples) < 5 and ref_samples.append(hit_label)
+
+    # 活跃/配置仓库的记忆建库覆盖度
+    mem_names = {r["project"] for r in proj_rows}
+    uncovered_projs = []
+    for pkey, rstr in sorted((projs or {}).items()):
+        if not rstr or not Path(str(rstr)).expanduser().is_dir():
+            continue
+        tail = str(pkey).rstrip("/").rsplit("/", 1)[-1]
+        rname = Path(str(rstr)).name
+        if tail not in mem_names and rname not in mem_names:
+            uncovered_projs.append(pkey)
+
+    act_n = len(tasks or ())
+    ref_rate = round(ref_tasks / act_n, 3) if act_n else None
+    anc_rate = round(non_global_anchored / non_global_entries, 3) if non_global_entries else None
+    warnings = []
+    if struct_errs:
+        warnings.append(f"记忆库结构错误 {len(struct_errs)} 项（{struct_errs[0]}）")
+    if broken_ancs:
+        warnings.append(f"{len(broken_ancs)} 处记忆代码锚点失效（{broken_ancs[0]}）")
+    if near_limits:
+        nl_s = "、".join(f"{x['project']} {x['entries']}/{x['limit']}" for x in near_limits[:3])
+        warnings.append(f"记忆条目逼近/超限（{nl_s}）")
+    if days_since_dream is not None and days_since_dream > _MEM_DREAM_WARN_DAYS:
+        warnings.append(f"距上次 dream 记忆整理已 {days_since_dream:.0f} 天（建议 ≤14 天）")
+    if stale_cnt >= 5:
+        warnings.append(f"{stale_cnt} 条项目/参考记忆超 30 天未核对")
+    if act_n >= 3 and ref_tasks == 0:
+        warnings.append(f"本周期 {act_n} 个活跃任务中未观测到引用记忆库")
+
+    return dict(
+        available=True, memory_root=str(root), total_projects=len(proj_rows),
+        total_entries=total_entries, total_kb=round(total_bytes / 1024.0, 1),
+        structural_errors_count=len(struct_errs), structural_errors_samples=struct_errs[:8],
+        broken_anchors_count=len(broken_ancs), broken_anchors_samples=broken_ancs[:10],
+        broken_wikilinks_count=len(broken_wikis), bloat_entries_count=bloat_cnt,
+        stale_30d_count=stale_cnt, anchor_coverage_rate=anc_rate,
+        near_limit_projects=near_limits, commits_in_window=commits_win,
+        entries_added_in_window=added_win, entries_deleted_in_window=deleted_win,
+        days_since_last_dream=days_since_dream, tasks_referencing_memory=ref_tasks,
+        active_tasks_count=act_n, memory_reference_rate=ref_rate,
+        memory_reference_samples=ref_samples, uncovered_projects=uncovered_projs,
+        projects=proj_rows, warnings=warnings,
+    )
+
+
+def _collect_workflow_health(hwf_home, projs, inb, since, jsum, *, mem_health=None, vb_summary=None):
     rp = (hwf_home / "PROTOCOL.md").read_bytes() if (hwf_home / "PROTOCOL.md").is_file() else b""
     pb, pw, bt, ulk, vc = len(rp), len(rp) > PROTOCOL_SIZE_WARN_BYTES, 0, 0, Counter()
     ok = lambda v: (t := parse_any_ts(v)) is None or t >= since
@@ -343,14 +610,19 @@ def _collect_workflow_health(hwf_home, projs, inb, since, jsum):
             (bool(hfr), f"高豁免软规则（{'、'.join(r['rule_id'] for r in hfr[:3])}）"),
             (vc["unclear"] >= 2, f"评审 {vc['unclear']} 次 unclear"),
             (acr["age"] > 0, f"{acr['age']} 次按 age 清脑"),
-        ) if cond],
+        ) if cond] + list((mem_health or {}).get("warnings") or ())[:3]
+        + list(((vb_summary or {}).get("sedimentation") or {}).get("warnings") or ())[:3],
     )
 
 
 def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
-                   hwf_home=HWF_HOME, omp_root=None, worktrees_root=None):
+                   hwf_home=HWF_HOME, omp_root=None, worktrees_root=None, memory_root=None):
     omp = omp_root if omp_root is not None else Path.home() / ".omp/agent/sessions"
     wtd = worktrees_root if worktrees_root is not None else Path.home() / ".herdr/worktrees"
+    mroot = (
+        memory_root if memory_root is not None
+        else Path(os.environ.get("AGENTS_MEMORY_ROOT") or Path.home() / ".agents/memory")
+    )
     rp, ist = cfg.get("projects") or {}, files.read_json(files.inbox_state, {})
     projs = dict(rp) if _isd(rp) else {str(p): "" for p in rp}
     for p, r in (
@@ -428,11 +700,21 @@ def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
         ),
         {},
     ) or {}
+    if _isd(vbsum.get("sedimentation")):
+        vbsed = vbsum["sedimentation"]
+        vbsed["active_tasks_in_window"] = len(tasks)
+        vbsed["task_sedimentation_rate"] = (
+            round(min(len(tasks), int(vbsed.get("tasks_with_learnings_in_window") or 0)) / len(tasks), 3)
+            if tasks else None
+        )
+    mhealth = _collect_memory_health(mroot, projs, tasks, since_ts, now_ts, run=run, hwf_home=hwf_home)
     return dict(
         window=dict(since=iso_local(since_ts), until=iso_local(now_ts), since_label=fmt_local(since_ts),
                     until_label=fmt_local(now_ts), hours=round((now_ts - since_ts) / 3600.0, 1)),
-        hwf_home=str(hwf_home), jev_gates=jsum, verify_bases=vbsum,
-        workflow_health=_collect_workflow_health(hwf_home, projs, inb, since_ts, jsum), delivery=dict(
+        hwf_home=str(hwf_home), jev_gates=jsum, verify_bases=vbsum, memory_health=mhealth,
+        workflow_health=_collect_workflow_health(
+            hwf_home, projs, inb, since_ts, jsum, mem_health=mhealth, vb_summary=vbsum,
+        ), delivery=dict(
             active_tasks_count=len(tasks), active_tasks=tasks, watch_guard_events_count=len(wg),
             watch_guard_samples=wg[-10:], scheduler_omp_sessions=_collect_omp_sessions(omp, since_ts),
             hygiene=dict(registered_members_count=len(mems), live_member_panes=ln, idle_member_panes=idl,
@@ -464,12 +746,15 @@ def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
     )
 
 
-ANALYSIS_PROMPT_TEMPLATE = """你是研发交付体系的周期复盘架构师。请阅读当前目录下的 `digest-input.json`（周期：{since_label} 至 {until_label}），对「交付流程」「飞书桥（含秘书）」「收件箱（含主动接活）」「Jev关卡（`jev_gates`）」「通用验证基座（`verify_bases`）」与「流程健康度（`workflow_health`）」做深度体检，输出结构化复盘报告，并在数据达标时给出可自动生效的 `gate_updates` 关卡演进指令。
+ANALYSIS_PROMPT_TEMPLATE = """你是研发交付体系的周期复盘架构师。请阅读当前目录下的 `digest-input.json`（周期：{since_label} 至 {until_label}），对「交付流程」「飞书桥（含秘书）」「收件箱（含主动接活）」「Jev关卡（`jev_gates`）」「通用验证基座与验证沉淀有效性（`verify_bases` / `verify_bases.sedimentation`）」「共用记忆库有效性（`memory_health`）」与「流程健康度（`workflow_health`）」做深度体检，输出结构化复盘报告，并在数据达标时给出可自动生效的 `gate_updates` 关卡演进指令。
 
 核心治理原则：**松绑但不放纵，反对只针对问题叠补丁**（本周期每一条结论都必须对照这三条标尺）：
 1. **主动做减法（松绑去摩擦）**：不能只盯着报错找补丁。必须同时检查本周期是否存在**过紧/误伤的硬锁或软规则**（例如 `workflow_health.soft_rules.high_friction_rules`、零命中待淘汰规则）、**长期 0 使用的脚本或条款**（如 `workflow_health.low_usage_scripts`）、**超 20 KB 的协议膨胀/重复长文**、**被塞进全局流程的单个业务仓规则**，以及**高频误触发的自动化机制**。凡是制造无谓摩擦或已过时的约束，优先提出「松绑 / 降级 / 删减 / 迁回业务仓」建议。
 2. **死守硬底线（绝不放纵）**：松绑绝不等于放松真正保命的硬门槛。必须核查四道核心底线有无松动、绕过或漏检：① 常规/复杂需求验收清单本人确认（极简模式/`debug` 免开工前确认，保留交付后逐条对账验收）；② 角色独立（写代码 ≠ 审代码 ≠ 真机验收）；③ 真实单测与 `develop` 真机录屏证据；④ 安全与不可逆红线（以及用户已拍板保留的人工把关：默认对话模式等 `/go`、常规/复杂需求编码前验收卡确认、手动关单与手动合 `main`）。核心底线若出现漏检或脚本漏洞，直接修复漏洞本身。
 3. **反打补丁审查（禁止叠床架屋）**：每次想建议「新增规则/新增校验/加硬锁」前，先自问能不能通过**修脚本 Bug、删提示词歧义、合并既有规则、或写回单个业务仓 `AGENTS.md`** 根治。能用修 Bug 或做减法解决的，绝不往上再叠一层全局规则；确需新增全局规则或硬锁（`category: "新增规则"`），必须在 `action` 中写清为何不能靠修 Bug/归业务仓解决、正常路径如何自动清零/放行、以及退场条件。
+4. **记忆与验证沉淀有效性必审（拒绝「只写不用 / 只积不转」）**：
+   - **记忆有效性（`memory_health`）**：逐项核对代码锚点失真（`broken_anchors_samples`）、结构错误（`structural_errors_samples`）、逼近/超过条目上限的项目（`near_limit_projects`）、距上次 `dream` 整理天数（`days_since_last_dream`）、30 天陈旧易变条目（`stale_30d_count`）、锚点覆盖率（`anchor_coverage_rate`）及本周期任务实际引用率（`memory_reference_rate`）。明确指出哪些失效/臃肿记忆应立即清理或跑 `memory-dream`，哪些反复踩坑的硬约束不应停留在文字记忆里而应升格进验证基座硬门禁。
+   - **验证沉淀有效性（`verify_bases.sedimentation`）**：沿着「任务沉淀产出 → 自动生效规则/回归单测 → 待拍板积压归因（`pending_by_kind`）→ 门禁真实拦截/演进规则命中与沉睡/7 日热修逃逸」四级漏斗核查实效。重点查清为什么自动化转化率低（例如评审 `验证沉淀：` 只写自然语言没附 `regex:` 堆满 `manual_guard_candidate`，或回归单测绑定试跑失败 `test_bind_failed`）、是否存在未校准门禁或全量测试超时降级盲区、以及生效规则是否长期 0 命中沉睡。
 
 硬性工具预算（必须严格遵守，防止超时）：
 - 整个会话**最多只允许调用 3 次 `Script`**（总文件读取不超过 10 个片段），必须在 3 分钟内收口输出最终 JSON！
@@ -505,6 +790,10 @@ JSON 结构要求：
     "loosen_or_prune": "可松绑/减法核查：本周期哪些规则、硬锁、脚本或全局条款过紧/误伤/零使用/越权污染，建议如何减负（若确无冗余，说明核查了哪些指标且保持清爽）",
     "patch_guard": "反打补丁自检：本轮建议是否优先采用修 Bug、删歧义、归口业务仓而非堆叠新规；如有新增规则，简述不可替代原因"
   }},
+  "effectiveness_check": {{
+    "memory": "记忆有效性核查：附锚点失真/条目膨胀/整理周期/任务引用率等真实数字，说明哪些记忆有效、哪些失效需清理或该升格成硬门禁",
+    "sedimentation": "验证沉淀有效性核查：附沉淀产出、自动化转化率、积压归因（缺正则/沙盒拒/绑测败）与门禁真实拦截/热修逃逸数据，说明沉淀是否真起作用及卡点在哪"
+  }},
   "items": [
     {{
       "priority": "P1",
@@ -519,7 +808,7 @@ JSON 结构要求：
   ],
   "gate_updates": []
 }}
-其中 `priority` 只能是 `"P1"` / `"P2"` / `"P3"`，`area` 只能是 `"交付流程"` / `"飞书桥"` / `"收件箱"` / `"Jev关卡"`，`category` 只能是 `"松绑减负"` / `"修缺陷提效"` / `"守底线加固"` / `"新增规则"`，`effort` 只能是 `"小"` / `"中"` / `"大"`。
+其中 `priority` 只能是 `"P1"` / `"P2"` / `"P3"`，`area` 只能是 `"交付流程"` / `"飞书桥"` / `"收件箱"` / `"Jev关卡"` / `"记忆库"` / `"验证沉淀"`，`category` 只能是 `"松绑减负"` / `"修缺陷提效"` / `"守底线加固"` / `"新增规则"`，`effort` 只能是 `"小"` / `"中"` / `"大"`。
 """
 
 
@@ -538,14 +827,15 @@ def parse_analysis_json(raw):
         p = _s(it.get("priority") or "P2").upper()
         out.append(dict(
             priority=p if p in {"P1", "P2", "P3"} else "P2", title=ti, symptom_and_evidence=sy,
-            area=pk(it, "area", {"交付流程", "飞书桥", "收件箱", "Jev关卡"}, "交付流程"), action=ac,
+            area=pk(it, "area", _VALID_AREAS, "交付流程"), action=ac,
             category=pk(it, "category", {"松绑减负", "修缺陷提效", "守底线加固", "新增规则"}, "修缺陷提效"),
             root_cause=_s(it.get("root_cause")) or "见证据", effort=pk(it, "effort", {"小", "中", "大"}, "小")))
     out.sort(key=lambda x: {"P1": 0, "P2": 1, "P3": 2}.get(x["priority"], 9))
-    rgu, rb = d.get("gate_updates"), d.get("balance_check")
+    rgu, rb, reff = d.get("gate_updates"), d.get("balance_check"), d.get("effectiveness_check")
     return {
-        **{k: _s(d[k]) for k in rf}, "items": out, "balance_check": {k: _s(rb.get(k)) if _isd(rb) else ""
-                          for k in ("keep_strict", "loosen_or_prune", "patch_guard")},
+        **{k: _s(d[k]) for k in rf}, "items": out,
+        "balance_check": {k: _s(rb.get(k)) if _isd(rb) else "" for k in ("keep_strict", "loosen_or_prune", "patch_guard")},
+        "effectiveness_check": {k: _s(reff.get(k)) if _isd(reff) else "" for k in ("memory", "sedimentation")},
         "gate_updates": [dict(u) for u in rgu[:8] if _isd(u)] if isinstance(rgu, list) else [],
     }
 
@@ -593,6 +883,7 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
     wfp, wfr, wfs = (wf.get(k) or {} for k in ("protocol", "review_budget", "soft_rules"))
     wfw = f" ⚠{e('；'.join(wf['warnings']))}" if wf.get("warnings") else ""
     bc = analysis.get("balance_check") if _isd(analysis.get("balance_check")) else {}
+    eff = analysis.get("effectiveness_check") if _isd(analysis.get("effectiveness_check")) else {}
     period = f"{win['since_label']} ~ {win['until_label']}"
     pjson = _jd({"p": period, "i": [{"i": i, "t": it["title"]} for i, it in enumerate(items, 1)]})
     cg = lambda t, ps: f"<h2>{t}</h2><div class='card-grid'>" + "".join(
@@ -607,20 +898,71 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
     fbl, inbl, hyg = fb["log_summary"], inb["log_summary"], dlv["hygiene"]
     hfn = len(wfs.get("high_friction_rules") or ())
     vb = digest.get("verify_bases") if _isd(digest.get("verify_bases")) else {}
+    vbs = vb.get("sedimentation") if _isd(vb.get("sedimentation")) else {}
     vbrepos = list(vb.get("repos") or ())
-    vb_fp = f"{vb['overall_first_pass_rate'] * 100:.0f}%" if vb.get("overall_first_pass_rate") is not None else "—"
+    _pct = lambda v: f"{v * 100:.0f}%" if v is not None else "—"
+    vb_fp = _pct(vb.get("overall_first_pass_rate"))
+    vb_conv = _pct(vbs.get("automation_conversion_rate"))
+    pbk = vbs.get("pending_by_kind") if _isd(vbs.get("pending_by_kind")) else {}
+    pbk_s = "、".join(f"{k}:{v}" for k, v in sorted(pbk.items())) if pbk else "无积压"
     vb_rows = [
         [
             e(r.get("repo_id")),
             e(",".join(r.get("detected_stacks") or ())),
-            f"always {r.get('always_count', 0)} / path {r.get('on_paths_count', 0)} / 演进规则 {r.get('enforced_evolved_rules', 0)}",
-            (f"{r['first_pass_rate'] * 100:.0f}% ({r.get('first_try_runs', 0)}次)"
-             if r.get("first_pass_rate") is not None else "—"),
-            f"旧债 {r.get('baseline_debt_total', 0)} · 待拍板 {len(r.get('pending_candidates') or ())} · "
+            f"always {r.get('always_count', 0)} / path {r.get('on_paths_count', 0)} / "
+            f"演进规则 {r.get('enforced_evolved_rules', 0)} · 绑测 {rs.get('bound_evolved_tests', 0)}",
+            f"采集 {rs.get('learnings_total', 0)}（窗内 {rs.get('learnings_in_window', 0)}）→ "
+            f"转化 {_pct(rs.get('automation_conversion_rate'))} · "
+            f"积压 {rs.get('pending_total', len(r.get('pending_candidates') or ()))}",
+            (f"{_pct(r.get('first_pass_rate'))} ({r.get('first_try_runs', 0)}次) · 拦{rs.get('gate_blocks_in_window', 0)}"
+             f" · 演进拦{rs.get('evolved_test_catches_in_window', 0)}/{rs.get('evolved_rule_hits_in_window', 0)}"
+             if r.get("first_pass_rate") is not None else f"拦{rs.get('gate_blocks_in_window', 0)} · 旧债{r.get('baseline_debt_total', 0)}"),
+            f"旧债 {r.get('baseline_debt_total', 0)} · 沉睡规则 {rs.get('zero_hit_enforced_rules', 0)} · "
             f"7日热修 {(r.get('hotfix_7d') or {}).get('hotfix_count', 0)}",
         ]
-        for r in vbrepos
-    ] or [["—", "—", "尚无活跃验证基座", "—", "—"]]
+        for r in vbrepos for rs in (r.get("sedimentation") if _isd(r.get("sedimentation")) else {},)
+    ] or [["—", "—", "尚无活跃验证基座", "—", "—", "—"]]
+    mh = digest.get("memory_health") if _isd(digest.get("memory_health")) else {}
+    mh_projs = list(mh.get("projects") or ())
+    mh_anc = _pct(mh.get("anchor_coverage_rate"))
+    mh_ref = _pct(mh.get("memory_reference_rate"))
+    mh_dream = f"{mh['days_since_last_dream']:.0f}天前" if mh.get("days_since_last_dream") is not None else "—"
+    mh_rows = [
+        [
+            e(p.get("project")),
+            f"{p.get('entries', 0)}/{p.get('limit', 60)} 条 · {p.get('total_kb', 0)} KB",
+            (f"{p.get('anchors_covered', 0)}/{p.get('entries', 0)}（失真 {p.get('broken_anchors', 0)}）"
+             if p.get("project") != "_global" else "全局免锚点"),
+            f"窗内更新 {p.get('updated_in_window', 0)} · 30天陈旧 {p.get('stale_30d', 0)} · 偏大 {p.get('bloat_entries', 0)}",
+            (tag("结构错", "warn") if p.get("structural_errors") else "")
+            + (tag("锚点失效", "warn") if p.get("broken_anchors") else "")
+            + (tag("逼近上限", "warn") if int(p.get("entries") or 0) >= (_MEM_NEAR_GLOBAL if p.get("project") == "_global" else _MEM_NEAR_PROJ) else "")
+            + (tag("健康", "ok") if not (p.get("structural_errors") or p.get("broken_anchors") or int(p.get("entries") or 0) >= (_MEM_NEAR_GLOBAL if p.get("project") == "_global" else _MEM_NEAR_PROJ)) else ""),
+        ]
+        for p in mh_projs
+    ] or [["—", "未检出共用记忆库", "—", "—", "—"]]
+    mh_warn_box = (
+        f"<div class='w'>记忆有效性预警：{e('；'.join(mh['warnings']))}"
+        + (f"<br>失真锚点样本：{e(' ； '.join(mh['broken_anchors_samples'][:5]))}" if mh.get("broken_anchors_samples") else "")
+        + "</div>"
+        if mh.get("warnings") else ""
+    )
+    sed_warn_box = (
+        f"<div class='w'>验证沉淀预警：{e('；'.join(vbs['warnings']))}</div>"
+        if vbs.get("warnings") else ""
+    )
+    eff_mem_fb = (
+        f"{mh.get('total_projects', 0)} 库 {mh.get('total_entries', 0)} 条（{mh.get('total_kb', 0)} KB），"
+        f"锚点覆盖 {mh_anc}、失真 {mh.get('broken_anchors_count', 0)} 处，上次整理 {mh_dream}，"
+        f"本周期任务引用率 {mh_ref}"
+        if mh.get("available") else "当前环境未检出共用记忆库目录"
+    )
+    eff_sed_fb = (
+        f"采集 {vbs.get('learnings_total', 0)} 条（窗内 {vbs.get('learnings_in_window', 0)}），"
+        f"自动化转化率 {vb_conv}（生效规则 {vbs.get('enforced_evolved_rules_total', 0)} + 绑测 {vbs.get('bound_evolved_tests_total', 0)}，"
+        f"待拍板 {vbs.get('pending_total', 0)}：{pbk_s}），窗内门禁拦截 {vbs.get('gate_blocks_in_window', 0)} 次"
+        if vb.get("bases_count") else "尚无活跃验证基座数据"
+    )
     tbls = (
         (f"优化点（{len(items)}｜{e(csum)}）", ban, ["P", "环节", "问题", "建议", "拍板"], [
             [f"#{i}{tag(it['priority'])}", f"{tag(it['area'])} {e(it.get('category') or '修缺陷提效')}",
@@ -631,15 +973,23 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
             *([tag("护栏拦截", "warn"), e(r.get("op")), e(r.get("rule_id") or r.get("key")),
                e(r.get("reason"))] for r in rej),
         ] or [["—", "—", "稳", "—"]]),
-        (f"通用验证基座与自进化看板（覆盖 {vb.get('bases_count', 0)} 仓 · 首轮通过率 {vb_fp}）", "",
-         ["项目", "技术栈", "基座规模", "门禁首轮通过率", "存量旧债 / 待拍板 / 热修"], vb_rows),
+        (f"通用验证基座与验证沉淀有效性看板（覆盖 {vb.get('bases_count', 0)} 仓 · 转化率 {vb_conv} · 首轮通过率 {vb_fp}）",
+         sed_warn_box,
+         ["项目", "技术栈", "基座与演进资产", "沉淀转化漏斗", "实战拦截成效", "旧债 / 沉睡 / 热修"], vb_rows),
+        (f"共用记忆库有效性看板（{mh.get('total_projects', 0)} 库 {mh.get('total_entries', 0)} 条 · 锚点覆盖 {mh_anc} · 失真 {mh.get('broken_anchors_count', 0)} · 引用率 {mh_ref}）",
+         mh_warn_box,
+         ["项目", "规模", "代码锚点", "活性与陈旧", "状态"], mh_rows),
         ("过程指标", "", ["环节", "指标"], [
             ["飞书桥", f"建{fbl['created_issues']}/关{fbl['bound_issues']} 错{fbl['api_or_catchup_errors']}"],
             ["收件箱", f"启{inbl['launched_team_up']}/在途{inb['open_origins_count']} 败{inbl['poll_failed']}"],
             ["调度", f"任务{dlv['active_tasks_count']} 窗{hyg['live_member_panes']}/wt{hyg['worktree_count']}"],
-            ["验证基座", f"覆盖{vb.get('bases_count', 0)}仓 · 演进规则{vb.get('total_enforced_evolved_rules', 0)} · "
-             f"跨仓升格候选{len(vb.get('cross_repo_promotion_candidates') or ())} · "
-             f"存量旧债{vb.get('total_baseline_debt', 0)}"],
+            ["验证沉淀有效性", f"覆盖{vb.get('bases_count', 0)}仓 · 自动化转化{vb_conv} · "
+             f"规则{vb.get('total_enforced_evolved_rules', 0)}/绑测{vbs.get('bound_evolved_tests_total', 0)} · "
+             f"窗内拦{vbs.get('gate_blocks_in_window', 0)}(演进测{vbs.get('evolved_test_catches_in_window', 0)}) · "
+             f"积压{vb.get('total_pending_candidates', 0)}({pbk_s}) · 旧债{vb.get('total_baseline_debt', 0)}"],
+            ["记忆有效性", f"{mh.get('total_projects', 0)}库{mh.get('total_entries', 0)}条({mh.get('total_kb', 0)}KB) · "
+             f"锚点覆盖{mh_anc}/失真{mh.get('broken_anchors_count', 0)} · 结构错{mh.get('structural_errors_count', 0)} · "
+             f"上次整理{mh_dream} · 任务引用{mh.get('tasks_referencing_memory', 0)}/{mh.get('active_tasks_count', 0)}({mh_ref})"],
             ["流程健康度体检", f"协议{wfp.get('kb',0)}KB·低用脚本：无 审{wfr.get('pass_rounds',0)}/"
              f"{wfr.get('needs_fix_rounds',0)} 软规则{wfs.get('non_protected_total',0)}"
              f"(高豁免误伤 {hfn}){wfw}"]]),
@@ -652,6 +1002,9 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
             ("不放纵 · 硬底线核查", _s(bc.get("keep_strict")) or "红线已锁死"),
             ("该松绑 · 减法与去摩擦", _s(bc.get("loosen_or_prune")) or "；".join(wf.get("warnings") or ()) or "无"),
             ("反打补丁自检", _s(bc.get("patch_guard")) or csum))),
+        cg("记忆与验证沉淀 · 有效性体检", (
+            ("记忆有效性", _s(eff.get("memory")) or eff_mem_fb),
+            ("验证沉淀有效性", _s(eff.get("sedimentation")) or eff_sed_fb))),
         f"<h2>链路</h2><div class='card'>{_retro_svg(ns('飞书桥'), ns('收件箱'), ns('交付流程'), js)}</div>",
         *(f"<h2>{t}</h2>{ex}{html_table(h, r, raw_cells=True)}" for t, ex, h, r in tbls),
         cg("本周期核心四问自检", (
@@ -673,12 +1026,29 @@ def format_feishu_markdown(digest, analysis, report_path, *, gate_evolution=None
     win, items, evo = digest["window"], analysis["items"], gate_evolution or {}
     app, rej = list(evo.get("applied") or ()), list(evo.get("rejected") or ())
     bc = analysis.get("balance_check") if _isd(analysis.get("balance_check")) else {}
+    eff = analysis.get("effectiveness_check") if _isd(analysis.get("effectiveness_check")) else {}
     git, wfw = evo.get("git") or {}, list((digest.get("workflow_health") or {}).get("warnings") or ())
     vb = digest.get("verify_bases") if _isd(digest.get("verify_bases")) else {}
+    vbs = vb.get("sedimentation") if _isd(vb.get("sedimentation")) else {}
+    vb_conv = (f"{vbs['automation_conversion_rate'] * 100:.0f}%"
+               if vbs.get("automation_conversion_rate") is not None else "—")
     vb_line = (
-        f"\n**通用验证基座：** 已覆盖 {vb.get('bases_count', 0)} 仓 · 演进规则 {vb.get('total_enforced_evolved_rules', 0)} 条 · "
-        f"待拍板候选 {vb.get('total_pending_candidates', 0)} · 存量旧债 {vb.get('total_baseline_debt', 0)}"
-        if vb.get("bases_count") else ""
+        f"\n**验证沉淀有效性：** 已覆盖 {vb.get('bases_count', 0)} 仓 · 自动化转化 {vb_conv}"
+        f"（演进规则 {vb.get('total_enforced_evolved_rules', 0)} + 绑测 {vbs.get('bound_evolved_tests_total', 0)} · "
+        f"待拍板 {vb.get('total_pending_candidates', 0)}）· 窗内门禁拦 {vbs.get('gate_blocks_in_window', 0)} 次 · "
+        f"存量旧债 {vb.get('total_baseline_debt', 0)}"
+        + (f"\n- 研判：{eff['sedimentation']}" if eff.get("sedimentation") else "")
+        if vb.get("bases_count") or eff.get("sedimentation") else ""
+    )
+    mh = digest.get("memory_health") if _isd(digest.get("memory_health")) else {}
+    mh_anc = f"{mh['anchor_coverage_rate'] * 100:.0f}%" if mh.get("anchor_coverage_rate") is not None else "—"
+    mh_ref = f"{mh['memory_reference_rate'] * 100:.0f}%" if mh.get("memory_reference_rate") is not None else "—"
+    mh_line = (
+        f"\n**记忆有效性：** {mh.get('total_projects', 0)} 库 {mh.get('total_entries', 0)} 条（{mh.get('total_kb', 0)} KB）· "
+        f"锚点覆盖 {mh_anc} / 失真 {mh.get('broken_anchors_count', 0)} · 结构错 {mh.get('structural_errors_count', 0)} · "
+        f"任务引用率 {mh_ref}"
+        + (f"\n- 研判：{eff['memory']}" if eff.get("memory") else "")
+        if mh.get("available") or eff.get("memory") else ""
     )
     sha = f"（`{git.get('sha')}`）" if git.get("committed") else ""
     return "\n".join([
@@ -696,6 +1066,7 @@ def format_feishu_markdown(digest, analysis, report_path, *, gate_evolution=None
            *(f"- {a.get('summary')}：{a.get('reason')}" for a in app)] if app else []),
         *([f"- 护栏拦截 {len(rej)} 项。"] if rej else []),
         *([vb_line] if vb_line else []),
+        *([mh_line] if mh_line else []),
         *([f"\n**流程健康度提醒：** {'；'.join(wfw)}"] if wfw else []),
         *([f"\n报告：{report_url}", f"\n备份：{report_path}"] if report_url else [f"\n报告：{report_path}"]),
     ])
@@ -792,6 +1163,13 @@ class Retrospect:
                         _try(lambda rp=str(rstr): ve.evolve_repository(rp, state_root=f.dir))
                 return ve.summarize_all_bases(state_root=f.dir, known_repos=projs, since_ts=since_ts)
             if refreshed := _try(_sweep_verify_bases):
+                if _isd(refreshed.get("sedimentation")):
+                    act_cnt = int((dg.get("delivery") or {}).get("active_tasks_count") or 0)
+                    refreshed["sedimentation"]["active_tasks_in_window"] = act_cnt
+                    refreshed["sedimentation"]["task_sedimentation_rate"] = (
+                        round(min(act_cnt, int(refreshed["sedimentation"].get("tasks_with_learnings_in_window") or 0)) / act_cnt, 3)
+                        if act_cnt else None
+                    )
                 dg["verify_bases"] = refreshed
         f.reports_dir.mkdir(parents=True, exist_ok=True)
         st = datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d-%H%M")
@@ -806,7 +1184,9 @@ class Retrospect:
         f.append_jsonl(f.history, dict(
             slot=slot_id or f"manual-{st}", at=iso_local(now_ts), since=dg["window"]["since"],
             until=dg["window"]["until"], headline=an["headline"],
-            balance_check=an.get("balance_check") or {}, item_count=len(an["items"]),
+            balance_check=an.get("balance_check") or {},
+            effectiveness_check=an.get("effectiveness_check") or {},
+            item_count=len(an["items"]),
             items=an["items"], gate_applied_count=len(evo.get("applied") or ()),
             gate_evolution=evo, report_path=str(rp), report_url=rurl))
         if notify:

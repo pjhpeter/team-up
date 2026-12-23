@@ -746,6 +746,278 @@ class RetrospectTests(unittest.TestCase):
         self.assertEqual(rows[0]["user_notes_in_window"], 0)
         self.assertIsNone(rows[0]["unanswered_user_note_id"])
 
+    def test_collect_memory_health_detects_broken_anchors_structure_staleness_dream_and_task_refs(self) -> None:
+        """周期复盘应准确量化记忆有效性：锚点失真、结构错误、陈旧条目、dream 整理间隔、未覆盖仓与交付任务引用率。"""
+        now = ts_of(2026, 12, 23, 12, 0)
+        since = ts_of(2026, 12, 19, 12, 0)
+
+        # 构造测试业务仓（包含真实锚点文件）与一个未建记忆的仓库
+        (self.repo_dir / "src").mkdir(parents=True, exist_ok=True)
+        (self.repo_dir / "src" / "live.ts").write_text("export const ok = 1;\n", encoding="utf-8")
+        other_repo = self.root / "svc-other"
+        other_repo.mkdir(parents=True, exist_ok=True)
+        cfg = {
+            **self.cfg,
+            "projects": {
+                "group/web-v1": str(self.repo_dir),
+                "group/svc-other": str(other_repo),
+            },
+        }
+
+        # 构造本周期 2 个活跃任务：1 个引用了记忆，1 个未引用
+        t1 = self.repo_dir / ".hwf" / "tmp" / "group-web-v1-10"
+        t2 = self.repo_dir / ".hwf" / "tmp" / "group-web-v1-11"
+        (t1 / "analysis").mkdir(parents=True)
+        t2.mkdir(parents=True)
+        (t1 / "STATE.md").write_text("# #10\n", encoding="utf-8")
+        (t1 / "analysis" / "01-arch.md").write_text("已核对 ~/.agents/memory/web-v1/MEMORY.md 与 ok-entry.md\n", encoding="utf-8")
+        (t2 / "STATE.md").write_text("# #11\n纯普通分析未提记忆\n", encoding="utf-8")
+        for fp in (t1 / "STATE.md", t1 / "analysis" / "01-arch.md", t2 / "STATE.md"):
+            os.utime(fp, (now - 3600, now - 3600))
+
+        # 构造隔离记忆库并初始化 git 历史（模拟 20 天前的 dream 整理与窗口内新增提交）
+        mem = self.root / "memory"
+        (mem / "_global").mkdir(parents=True)
+        (mem / "web-v1").mkdir(parents=True)
+        (mem / "_global" / "MEMORY.md").write_text("- [偏好](pref.md) — 全局偏好\n", encoding="utf-8")
+        (mem / "_global" / "pref.md").write_text(
+            "---\nname: pref\ndescription: 全局偏好\ntype: user\ncreated_by: codex\nupdated_by: codex\n---\n内容\n",
+            encoding="utf-8",
+        )
+        (mem / "web-v1" / "MEMORY.md").write_text(
+            "- [有效锚点](ok-entry.md) — 有效\n"
+            "- [失真锚点](stale-broken.md) — 锚点已删且陈旧\n",
+            encoding="utf-8",
+        )
+        ok_p = mem / "web-v1" / "ok-entry.md"
+        ok_p.write_text(
+            "---\nname: ok-entry\ndescription: 有效条目\ntype: project\ncreated_by: codex\nupdated_by: codex\n"
+            "anchors: [src/live.ts]\n---\n内容\n",
+            encoding="utf-8",
+        )
+        bad_p = mem / "web-v1" / "stale-broken.md"
+        bad_p.write_text(
+            "---\nname: stale-broken\ndescription: 失效锚点\ntype: project\ncreated_by: codex\nupdated_by: codex\n"
+            "anchors:\n  - src/deleted.ts\n---\n引用 [[missing-link]]\n",
+            encoding="utf-8",
+        )
+        orphan_p = mem / "web-v1" / "orphan.md"
+        orphan_p.write_text("无 frontmatter 的孤儿文件\n", encoding="utf-8")
+        old_ts = now - 40 * 86400
+        os.utime(bad_p, (old_ts, old_ts))
+        os.utime(ok_p, (now - 1800, now - 1800))
+
+        # 写入真实 git 提交历史以验证 dream 间隔与窗口提交统计
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "tester", "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "tester", "GIT_COMMITTER_EMAIL": "t@example.com",
+        }
+        subprocess.run(["git", "init", "-q"], cwd=mem, check=True)
+        subprocess.run(["git", "add", "."], cwd=mem, check=True)
+        dream_date = str(int(now - 20 * 86400)) + " +0800"
+        subprocess.run(
+            ["git", "commit", "-q", "-m", "memory: dream 整理"],
+            cwd=mem, check=True, env={**git_env, "GIT_AUTHOR_DATE": dream_date, "GIT_COMMITTER_DATE": dream_date},
+        )
+        # 复原 bad_p 的旧 mtime
+        os.utime(bad_p, (old_ts, old_ts))
+
+        def real_git_only(cmd, **kwargs):
+            if Path(cmd[0]).name == "git":
+                return subprocess.run(cmd, **kwargs)
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+        digest = retro_mod.collect_digest(
+            cfg, self.files, since, now,
+            run=real_git_only, hwf_home=self.root,
+            omp_root=self.root / "no-omp", worktrees_root=self.root / "no-wt",
+            memory_root=mem,
+        )
+        mh = digest["memory_health"]
+        self.assertTrue(mh["available"])
+        self.assertEqual(mh["total_projects"], 2)
+        self.assertEqual(mh["total_entries"], 4)
+        self.assertEqual(mh["broken_anchors_count"], 1)
+        self.assertTrue(any("src/deleted.ts" in s for s in mh["broken_anchors_samples"]))
+        self.assertGreaterEqual(mh["structural_errors_count"], 2)  # orphan + missing frontmatter
+        self.assertEqual(mh["broken_wikilinks_count"], 1)
+        self.assertEqual(mh["stale_30d_count"], 1)
+        self.assertAlmostEqual(mh["days_since_last_dream"], 20.0, delta=0.5)
+        self.assertEqual(mh["tasks_referencing_memory"], 1)
+        self.assertEqual(mh["active_tasks_count"], 2)
+        self.assertAlmostEqual(mh["memory_reference_rate"], 0.5, places=3)
+        self.assertEqual(mh["uncovered_projects"], ["group/svc-other"])
+        self.assertTrue(any("代码锚点失效" in w for w in mh["warnings"]))
+        self.assertTrue(any("dream" in w for w in mh["warnings"]))
+
+        # 缺失记忆库目录时应优雅降级不报错
+        digest_none = retro_mod.collect_digest(
+            cfg, self.files, since, now,
+            run=real_git_only, hwf_home=self.root,
+            omp_root=self.root / "no-omp", worktrees_root=self.root / "no-wt",
+            memory_root=self.root / "no-memory-dir",
+        )
+        self.assertFalse(digest_none["memory_health"]["available"])
+
+    def test_memory_and_sedimentation_effectiveness_prompt_parse_html_and_feishu(self) -> None:
+        """提示词、JSON 解析、浅色 HTML 报告与飞书摘要均须完整呈现记忆有效性与验证沉淀有效性。"""
+        prompt = retro_mod.ANALYSIS_PROMPT_TEMPLATE
+        self.assertIn("memory_health", prompt)
+        self.assertIn("verify_bases.sedimentation", prompt)
+        self.assertIn("effectiveness_check", prompt)
+        self.assertIn('"记忆库"', prompt)
+        self.assertIn('"验证沉淀"', prompt)
+
+        rich_raw = json.dumps({
+            "headline": "本周期需清理失效记忆锚点并提高验证沉淀自动化转化率。",
+            "problem_plain": "部分记忆锚点已随重构失效，评审沉淀多为纯文字缺少正则导致积压。",
+            "solution_plain": "跑一次 dream 清理失真锚点，并推动评审沉淀补齐可执行正则。",
+            "why_plain": "避免陈旧记忆误导分析，同时让验证沉淀真正转化为硬门禁拦截。",
+            "balance_check": {
+                "keep_strict": "四道核心底线零绕过。",
+                "loosen_or_prune": "下线失真记忆条目并清理沉睡规则。",
+                "patch_guard": "优先修流程模板与清理积压，不新增全局纸条。",
+            },
+            "effectiveness_check": {
+                "memory": "2 库 10 条，发现 2 处代码锚点失真，本周期任务引用率 50%。",
+                "sedimentation": "自动化转化率 40%（2/5），主要卡在 3 条纯文字候选缺少正则。",
+            },
+            "items": [
+                {
+                    "priority": "P1",
+                    "area": "记忆库",
+                    "category": "松绑减负",
+                    "title": "清理失真代码锚点记忆",
+                    "symptom_and_evidence": "2 处代码锚点已不存在",
+                    "root_cause": "代码重构后未同步整理记忆",
+                    "action": "运行 memory-dream 清理失效条目",
+                    "effort": "小",
+                },
+                {
+                    "priority": "P2",
+                    "area": "验证沉淀",
+                    "category": "修缺陷提效",
+                    "title": "消化验证沉淀待拍板积压",
+                    "symptom_and_evidence": "自动化转化率 40%，积压 3 条 manual_guard_candidate",
+                    "root_cause": "评审沉淀行未附可执行正则",
+                    "action": "对可静态匹配的模式补齐 regex 片段并清理冗余候选",
+                    "effort": "小",
+                },
+            ],
+            "gate_updates": [],
+        }, ensure_ascii=False)
+        parsed = retro_mod.parse_analysis_json(rich_raw)
+        self.assertEqual([it["area"] for it in parsed["items"]], ["记忆库", "验证沉淀"])
+        self.assertIn("2 处代码锚点失真", parsed["effectiveness_check"]["memory"])
+        self.assertIn("40%", parsed["effectiveness_check"]["sedimentation"])
+
+        since_ts = ts_of(2026, 12, 19, 12, 0)
+        digest = {
+            "window": {"since_label": "12-19 12:00", "until_label": "12-23 12:00"},
+            "delivery": {
+                "active_tasks_count": 2,
+                "active_tasks": [],
+                "scheduler_omp_sessions": [],
+                "watch_guard_events_count": 0,
+                "hygiene": {"live_member_panes": 0, "idle_member_panes": 0, "duplicate_idle_same_role": {}, "worktree_count": 0},
+            },
+            "feishu_bridge": {
+                "active_threads_count": 0, "held_unsent_notes_count": 0, "pending_intents_count": 0,
+                "log_summary": {
+                    "created_issues": 0, "bound_issues": 0, "intent_failed": 0,
+                    "api_or_catchup_errors": 0, "poll_failed": 0, "unreachable_chats_repeated": {},
+                },
+            },
+            "gitlab_inbox": {
+                "open_origins_count": 0, "proactive_verdicts_in_window": {}, "proactive_marks_in_window": {},
+                "log_summary": {
+                    "launched_team_up": 0, "protocol_update_broadcasts": 0, "poll_failed": 0,
+                    "poll_timeouts": 0, "prompt_rejected": 0, "status_query_failed": 0, "resume_stage_failed": 0,
+                },
+            },
+            "jev_gates": {},
+            "verify_bases": {
+                "bases_count": 1,
+                "overall_first_pass_rate": 0.5,
+                "total_enforced_evolved_rules": 1,
+                "total_pending_candidates": 3,
+                "total_baseline_debt": 0,
+                "cross_repo_promotion_candidates": [],
+                "sedimentation": {
+                    "learnings_total": 6,
+                    "learnings_in_window": 4,
+                    "bound_evolved_tests_total": 1,
+                    "enforced_evolved_rules_total": 1,
+                    "pending_total": 3,
+                    "pending_by_kind": {"manual_guard_candidate": 2, "test_bind_failed": 1},
+                    "automation_conversion_rate": 0.4,
+                    "gate_blocks_in_window": 5,
+                    "evolved_test_catches_in_window": 2,
+                    "warnings": ["验证沉淀自动化转化率偏低（40%，待拍板积压 3 项）"],
+                },
+                "repos": [{
+                    "repo_id": "git.example/group/app-a",
+                    "detected_stacks": ["node", "typescript"],
+                    "always_count": 2,
+                    "on_paths_count": 4,
+                    "enforced_evolved_rules": 1,
+                    "first_try_runs": 4,
+                    "first_pass_rate": 0.5,
+                    "baseline_debt_total": 0,
+                    "pending_candidates": [{}, {}, {}],
+                    "hotfix_7d": {"hotfix_count": 0},
+                    "sedimentation": {
+                        "learnings_total": 6,
+                        "learnings_in_window": 4,
+                        "bound_evolved_tests": 1,
+                        "pending_total": 3,
+                        "automation_conversion_rate": 0.4,
+                        "gate_blocks_in_window": 5,
+                        "evolved_test_catches_in_window": 2,
+                        "evolved_rule_hits_in_window": 1,
+                        "zero_hit_enforced_rules": 0,
+                    },
+                }],
+            },
+            "memory_health": {
+                "available": True,
+                "total_projects": 2,
+                "total_entries": 10,
+                "total_kb": 12.5,
+                "structural_errors_count": 0,
+                "broken_anchors_count": 2,
+                "broken_anchors_samples": ["app-a/note.md -> src/old.ts（app-a）"],
+                "anchor_coverage_rate": 0.8,
+                "days_since_last_dream": 5.0,
+                "tasks_referencing_memory": 1,
+                "active_tasks_count": 2,
+                "memory_reference_rate": 0.5,
+                "warnings": ["2 处记忆代码锚点失效（app-a/note.md -> src/old.ts）"],
+                "projects": [{
+                    "project": "app-a", "entries": 8, "limit": 60, "total_kb": 10.0,
+                    "anchors_covered": 6, "broken_anchors": 2, "updated_in_window": 3,
+                    "stale_30d": 0, "bloat_entries": 0, "structural_errors": 0,
+                }],
+            },
+            "workflow_health": {"protocol": {"kb": 18.0}, "review_budget": {}, "soft_rules": {}, "warnings": []},
+        }
+        html_doc = retro_mod.render_html_report(digest, parsed, generated_at=since_ts + 3600)
+        self.assertIn("记忆与验证沉淀 · 有效性体检", html_doc)
+        self.assertIn("共用记忆库有效性看板", html_doc)
+        self.assertIn("通用验证基座与验证沉淀有效性看板", html_doc)
+        self.assertIn("转化率 40%", html_doc)
+        self.assertIn("src/old.ts", html_doc)
+        self.assertNotIn("prefers-color-scheme", html_doc.lower())
+        svg_part = html_doc.split("<svg", 1)[1].split("</svg>", 1)[0]
+        self.assertNotIn("#", svg_part.replace("url(#arrow)", ""))
+
+        md = retro_mod.format_feishu_markdown(digest, parsed, self.root / "r.html")
+        self.assertIn("**验证沉淀有效性：**", md)
+        self.assertIn("**记忆有效性：**", md)
+        self.assertIn("自动化转化 40%", md)
+        self.assertIn("失真 2", md)
+
 
 if __name__ == "__main__":
     unittest.main()

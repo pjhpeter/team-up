@@ -1011,6 +1011,89 @@ class TestVerifyBaseBootstrapAndGate(unittest.TestCase):
         self.assertNotIn("runtime}/**", m2["high_risk_domains"])
         self.assertNotIn("src/{broken/**", m2["high_risk_domains"])
 
+    def test_summarize_all_bases_computes_sedimentation_funnel_catches_and_warnings(self) -> None:
+        """verify-evolve 汇总看板应输出完整的验证沉淀转化漏斗、演进测试建功数、未校准门禁与健康告警。"""
+        repo = _init_git_repo(self.root / "sed-repo", remote="git@git.example.com:team/sed-repo.git")
+        _commit_file(repo, "app.py", "def run():\n    return 1\n", "init")
+        BOOT.bootstrap_repository(repo, state_root=self.state, skip_calibration=True)
+        bdir = VB.bases_root(self.state) / VB.repo_identity(repo)["slug"]
+
+        # 注入 1 条未校准门禁 + 1 条自动绑定回归单测
+        m = VB.load_yaml(bdir / "manifest.yaml", default={})
+        m["always"] = [{"id": "py-check", "cmd": "python3 -V", "calibrated": "skipped"}]
+        m["on_paths"] = [
+            *m.get("on_paths", []),
+            {
+                "id": "evolved_test_demo_1",
+                "cmd": "python3 -c 'print(1)'",
+                "paths": ["app.py"],
+                "source": "auto-evolved:demo-1",
+            },
+        ]
+        VB.dump_yaml(bdir / "manifest.yaml", m)
+
+        # 注入 1 条生效 0 命中规则 + 5 条待拍板候选（覆盖 3 类归因）
+        VB.dump_yaml(bdir / "rules.yaml", {
+            "schema_version": 1,
+            "rules": [{
+                "id": "evolved_demo_rule",
+                "status": "enforced",
+                "pattern": "BAD_CALL",
+                "message": "禁 BAD_CALL",
+                "stats": {"evals": 12, "hits": 0, "false_positives": 0},
+            }],
+            "pending_candidates": [
+                {"learning_id": "l1", "kind": "manual_guard_candidate", "summary": "s1"},
+                {"learning_id": "l2", "kind": "manual_guard_candidate", "summary": "s2"},
+                {"learning_id": "l3", "kind": "manual_guard_candidate", "summary": "s3"},
+                {"learning_id": "l4", "kind": "test_bind_failed", "summary": "s4"},
+                {"learning_id": "l5", "kind": "rule_sandbox_rejected", "summary": "s5"},
+            ],
+        })
+
+        # 注入 append-only learnings（含同一 learning_id 两次记录验证去重）
+        (bdir / "learnings.jsonl").write_text(
+            "\n".join(json.dumps(x, ensure_ascii=False) for x in (
+                {"learning_id": "l1", "at": "2026-12-22T10:00:00+08:00", "task": "demo-1", "source": "review", "status": "pending"},
+                {"learning_id": "l1", "at": "2026-12-22T10:05:00+08:00", "task": "demo-1", "source": "review", "status": "processed"},
+                {"learning_id": "l2", "at": "2026-12-22T11:00:00+08:00", "task": "demo-2", "source": "debug_fix", "status": "processed"},
+            )) + "\n",
+            encoding="utf-8",
+        )
+
+        # 注入窗口内 telemetry（1 次演进回归单测建功拦住违规 + 1 次通过）
+        (bdir / "telemetry.jsonl").write_text(
+            "\n".join(json.dumps(x, ensure_ascii=False) for x in (
+                {
+                    "at": "2026-12-22T12:00:00+08:00", "event": "gate_run", "task": "demo-3",
+                    "exit_code": 2, "status": "violation", "first_try": True,
+                    "cmd_failures": ["evolved_test_demo_1"], "rule_hits": {},
+                },
+                {
+                    "at": "2026-12-22T12:05:00+08:00", "event": "gate_run", "task": "demo-3",
+                    "exit_code": 0, "status": "passed", "first_try": False,
+                    "cmd_failures": [], "rule_hits": {},
+                },
+            )) + "\n",
+            encoding="utf-8",
+        )
+
+        summary = EVOLVE.summarize_all_bases(state_root=self.state, known_repos={"team/sed-repo": str(repo)})
+        sed = summary["sedimentation"]
+        self.assertEqual(sed["learnings_total"], 2)  # l1 去重后剩 2 条
+        self.assertEqual(sed["bound_evolved_tests_total"], 1)
+        self.assertEqual(sed["enforced_evolved_rules_total"], 1)
+        self.assertEqual(sed["pending_total"], 5)
+        self.assertEqual(sed["pending_by_kind"]["manual_guard_candidate"], 3)
+        self.assertAlmostEqual(sed["automation_conversion_rate"], round(2 / 7, 3), places=3)
+        self.assertEqual(sed["gate_blocks_in_window"], 1)
+        self.assertEqual(sed["evolved_test_catches_in_window"], 1)
+        self.assertEqual(sed["zero_hit_enforced_rules"], 1)
+        self.assertEqual(sed["uncalibrated_repos"], ["git.example.com/team/sed-repo"])
+        self.assertTrue(any("未实跑校准" in w for w in sed["warnings"]))
+        self.assertTrue(any("自动化转化率偏低" in w for w in sed["warnings"]))
+        self.assertTrue(any("全部 0 命中" in w for w in sed["warnings"]))
+
 
 if __name__ == "__main__":
     unittest.main()

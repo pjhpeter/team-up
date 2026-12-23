@@ -53,7 +53,7 @@ flowchart LR
 | `precheck` / `test-writer` / `test-herdr` | 按需可选：超大 diff 机械预审 / 复杂改造用例矩阵 / 需访问 Herdr socket 的验证任务 | `codex`（见 `roles.yaml`） |
 | `secretary` 秘书（后台服务） | 飞书消息意图识别、批量传话、巡检管理与总览问答 | `omp` + `jc-gpt/gpt-6-luna`，medium |
 | `proactive` 主动接活（后台服务） | GitLab 闲置 issue / 失败流水线研判与只读排查 | `omp` + `jc-gpt/gpt-6-luna`，medium |
-| `retrospect` 周期复盘（后台服务） | 周二/周五中午过程复盘、双向体检与 Jev 关卡演进 | `droid` + `gemini-4-carbon`，high |
+| `retrospect` 周期复盘（后台服务） | 周二/周五中午过程复盘、双向体检、记忆与验证沉淀有效性评估及 Jev 关卡演进 | `droid` + `gemini-4-carbon`，high |
 | `typesafe` Jev（后台服务） | 概率快筛、免打扰补判、红线语义预检 | `typesafe` + `jev-1.14.0` |
 
 **成员具体作业手册放在 `skills/`**（由 `install.sh` 链接到 `~/.agents/skills/` 和 `~/.claude/skills/`，单人模式也可直接复用）：
@@ -191,7 +191,7 @@ flowchart TD
 
 - **飞书指挥与私聊秘书**：详见 [飞书接入与秘书指南](feishu-setup.md)。
 - **GitLab 主动接活**：详见 [GitLab 主动接活指南](proactive.md)。
-- **每周二、周五 12:00 周期复盘**：常驻收件箱自动汇总本周期交付流程、飞书桥、收件箱、Jev 五道决策关卡与流程健康度数据，由 `services.retrospect`（默认 `droid` + `gemini-4-carbon`，high）围绕「**松绑但不放纵，反对纯打补丁**」输出双向体检与分类建议，并对 Jev 关卡做受保护自动演进（安全/授权红线锁死不动，跨仓重复 ≥2 次疏漏才沉淀提示项，满 30 天零命中或高豁免误伤旧规则自动淘汰，须跑过单测才生效；演进结果落盘至不入库的 `~/.hwf/state/jev-gates.override.json` 运行态覆盖，与入库基线 `jev-gates.json` 自动合并，不改脏只读代码区）。完后推送飞书私聊，并生成本机交互报告 `~/.hwf/state/retrospect-latest.html`（合盖漏过 12:00 时 72 小时内唤醒自动补跑）。
+- **每周二、周五 12:00 周期复盘**：常驻收件箱自动汇总本周期交付流程、飞书桥、收件箱、Jev 五道决策关卡、通用验证基座与验证沉淀有效性（产出/自动化转化漏斗/积压归因/实战拦截与热修逃逸）、共用记忆库有效性（锚点失真/结构错误/条目膨胀/整理间隔/交付引用率）及流程健康度数据，由 `services.retrospect`（默认 `droid` + `gemini-4-carbon`，high）围绕「**松绑但不放纵，反对纯打补丁**」输出双向体检、记忆与验证沉淀有效性评估及分类建议，并对 Jev 关卡做受保护自动演进（安全/授权红线锁死不动，跨仓重复 ≥2 次疏漏才沉淀提示项，满 30 天零命中或高豁免误伤旧规则自动淘汰，须跑过单测才生效；演进结果落盘至不入库的 `~/.hwf/state/jev-gates.override.json` 运行态覆盖，与入库基线 `jev-gates.json` 自动合并，不改脏只读代码区）。完后推送飞书私聊，并生成本机交互报告 `~/.hwf/state/retrospect-latest.html`（合盖漏过 12:00 时 72 小时内唤醒自动补跑）。
 
 ## 怎么装与日常运行
 

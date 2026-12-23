@@ -604,6 +604,7 @@ def _summarize_base_dir(bdir: Path, *, repo_path: Optional[Path] = None, since_t
     rules_doc = VB.load_yaml(bdir / "rules.yaml", default={})
     baselines = read_json_dict(bdir / "baselines.json", strict=False)
     tel_rows = read_jsonl(bdir / "telemetry.jsonl")
+    raw_learnings = read_jsonl(bdir / "learnings.jsonl")
 
     in_win = [
         r for r in tel_rows
@@ -611,16 +612,65 @@ def _summarize_base_dir(bdir: Path, *, repo_path: Optional[Path] = None, since_t
     ]
     first_runs = [r for r in in_win if r.get("first_try")]
     first_pass = sum(1 for r in first_runs if r.get("exit_code") == 0)
-    rule_hits: Counter[str] = Counter()
-    for r in in_win:
-        for rid, cnt in (r.get("rule_hits") or {}).items() if isinstance(r.get("rule_hits"), Mapping) else ():
-            rule_hits[str(rid)] += int(cnt or 0)
+    gate_blocks = sum(1 for r in in_win if r.get("exit_code") == VB.EXIT_VIOLATION)
+    gate_env_errors = sum(1 for r in in_win if r.get("exit_code") == VB.EXIT_ENV_ERROR)
+
+    all_gates = [g for g in (*(manifest.get("always") or ()), *(manifest.get("on_paths") or ())) if isinstance(g, Mapping)]
+    evolved_test_ids = {
+        str(g.get("id") or "")
+        for g in all_gates
+        if str(g.get("source") or "").startswith(("auto-evolved", "migrated")) and g.get("id")
+    }
+    uncalibrated_gates = sum(1 for g in all_gates if str(g.get("calibrated") or "") == "skipped")
 
     rules = [r for r in (rules_doc.get("rules") or ()) if isinstance(r, Mapping)]
     enforced = [r for r in rules if r.get("status") == "enforced"]
     retired = [r for r in rules if r.get("status") == "retired"]
+    enforced_ids = {str(r.get("id") or "") for r in enforced if r.get("id")}
+    total_evals = sum(int((r.get("stats") or {}).get("evals") or 0) for r in rules)
     total_hits = sum(int((r.get("stats") or {}).get("hits") or 0) for r in rules)
     total_fp = sum(int((r.get("stats") or {}).get("false_positives") or 0) for r in rules)
+    zero_hit_enforced = sum(1 for r in enforced if int((r.get("stats") or {}).get("hits") or 0) == 0)
+
+    rule_hits: Counter[str] = Counter()
+    evolved_test_catches = 0
+    evolved_test_caught_ids: Counter[str] = Counter()
+    evolved_rule_hits_win = 0
+    for r in in_win:
+        for rid, cnt in (r.get("rule_hits") or {}).items() if isinstance(r.get("rule_hits"), Mapping) else ():
+            n_cnt = int(cnt or 0)
+            rule_hits[str(rid)] += n_cnt
+            if str(rid) in enforced_ids or str(rid).startswith("evolved_"):
+                evolved_rule_hits_win += n_cnt
+        for fid in (r.get("cmd_failures") or ()) if isinstance(r.get("cmd_failures"), list) else ():
+            sfid = str(fid)
+            if sfid in evolved_test_ids or sfid.startswith("evolved_test_"):
+                evolved_test_catches += 1
+                evolved_test_caught_ids[sfid] += 1
+
+    # Deduplicate append-only learnings.jsonl by learning_id (keep latest state)
+    dedup_learnings: dict[str, Mapping[str, Any]] = {}
+    for idx, lrn in enumerate(raw_learnings):
+        if not isinstance(lrn, Mapping):
+            continue
+        lid = str(lrn.get("learning_id") or f"anon-{idx}")
+        dedup_learnings[lid] = lrn
+    uniq_learnings = list(dedup_learnings.values())
+    win_learnings = [
+        x for x in uniq_learnings
+        if not since_ts or (parse_iso_ts(str(x.get("at") or "")) or 0.0) >= since_ts
+    ]
+    by_source = Counter(str(x.get("source") or "unknown") for x in uniq_learnings)
+    win_by_source = Counter(str(x.get("source") or "unknown") for x in win_learnings)
+    explicit_total = sum(1 for x in uniq_learnings if str(x.get("source") or "") in ("review", "test_escape", "explicit"))
+    explicit_win = sum(1 for x in win_learnings if str(x.get("source") or "") in ("review", "test_escape", "explicit"))
+    tasks_with_learnings_win = sorted({str(x.get("task") or "") for x in win_learnings if str(x.get("task") or "").strip()})
+
+    all_pending = [c for c in (rules_doc.get("pending_candidates") or ()) if isinstance(c, Mapping)]
+    pending_by_kind = Counter(str(c.get("kind") or "unknown") for c in all_pending)
+    automated_assets = len(enforced) + len(evolved_test_ids)
+    conv_denom = automated_assets + len(all_pending)
+    conversion_rate = round(automated_assets / conv_denom, 3) if conv_denom else None
 
     # Top 3 baseline debt items for bi-weekly weeding list
     debt_items = sorted(
@@ -650,7 +700,7 @@ def _summarize_base_dir(bdir: Path, *, repo_path: Optional[Path] = None, since_t
         "first_pass_rate": round(first_pass / len(first_runs), 3) if first_runs else None,
         "enforced_evolved_rules": len(enforced),
         "retired_evolved_rules": len(retired),
-        "pending_candidates": list(rules_doc.get("pending_candidates") or ())[-10:],
+        "pending_candidates": list(all_pending)[-10:],
         "evolved_hits_total": total_hits,
         "evolved_false_positives_total": total_fp,
         "false_positive_rate": round(total_fp / max(1, total_hits + total_fp), 3) if (total_hits + total_fp) else 0.0,
@@ -658,6 +708,29 @@ def _summarize_base_dir(bdir: Path, *, repo_path: Optional[Path] = None, since_t
         "baseline_debt_total": sum(d["issue_count"] for d in debt_items),
         "baseline_debt_top3": debt_items[:3],
         "hotfix_7d": hotfix,
+        "sedimentation": {
+            "learnings_total": len(uniq_learnings),
+            "learnings_in_window": len(win_learnings),
+            "by_source": dict(by_source),
+            "in_window_by_source": dict(win_by_source),
+            "explicit_sediment_total": explicit_total,
+            "explicit_sediment_in_window": explicit_win,
+            "tasks_with_learnings_in_window": tasks_with_learnings_win,
+            "bound_evolved_tests": len(evolved_test_ids),
+            "enforced_evolved_rules": len(enforced),
+            "retired_evolved_rules": len(retired),
+            "zero_hit_enforced_rules": zero_hit_enforced,
+            "evolved_evals_total": total_evals,
+            "pending_total": len(all_pending),
+            "pending_by_kind": dict(pending_by_kind),
+            "automation_conversion_rate": conversion_rate,
+            "gate_blocks_in_window": gate_blocks,
+            "gate_env_errors_in_window": gate_env_errors,
+            "evolved_test_catches_in_window": evolved_test_catches,
+            "evolved_test_ids_caught": [k for k, _ in evolved_test_caught_ids.most_common(5)],
+            "evolved_rule_hits_in_window": evolved_rule_hits_win,
+            "uncalibrated_gates": uncalibrated_gates,
+        },
     }
 
 
@@ -667,7 +740,7 @@ def summarize_all_bases(
     known_repos: Optional[Mapping[str, str]] = None,
     since_ts: float = 0.0,
 ) -> dict[str, Any]:
-    """汇总全部项目的验证基座健康度、跨仓升格候选与全局信任度看板（供 retrospect.py 调用）。"""
+    """汇总全部项目的验证基座健康度、沉淀转化有效性、跨仓升格候选与全局信任度看板（供 retrospect.py 调用）。"""
     broot = VB.bases_root(state_root)
     per_repo: list[dict[str, Any]] = []
     pattern_repos: dict[str, set[str]] = {}
@@ -704,15 +777,87 @@ def summarize_all_bases(
     first_runs = sum(x["first_try_runs"] for x in per_repo)
     first_passes = sum(round((x["first_pass_rate"] or 0.0) * x["first_try_runs"]) for x in per_repo)
     total_active = len(per_repo) + len(uncovered)
+
+    # Aggregate sedimentation effectiveness funnel across all repositories
+    src_counts: Counter[str] = Counter()
+    pending_kind_counts: Counter[str] = Counter()
+    uncalibrated_repos: list[str] = []
+    tasks_sediment_win: set[str] = set()
+    for x in per_repo:
+        sd = x.get("sedimentation") or {}
+        src_counts.update(sd.get("by_source") or {})
+        pending_kind_counts.update(sd.get("pending_by_kind") or {})
+        tasks_sediment_win.update(sd.get("tasks_with_learnings_in_window") or ())
+        if int(sd.get("uncalibrated_gates") or 0) > 0:
+            uncalibrated_repos.append(x["repo_id"])
+
+    bound_tests_total = sum(int((x.get("sedimentation") or {}).get("bound_evolved_tests") or 0) for x in per_repo)
+    enforced_total = sum(x["enforced_evolved_rules"] for x in per_repo)
+    retired_total = sum(x["retired_evolved_rules"] for x in per_repo)
+    pending_total = sum(int((x.get("sedimentation") or {}).get("pending_total") or 0) for x in per_repo)
+    auto_assets_total = enforced_total + bound_tests_total
+    conv_denom = auto_assets_total + pending_total
+    conv_rate = round(auto_assets_total / conv_denom, 3) if conv_denom else None
+    gate_runs_win = sum(int(x.get("runs_in_window") or 0) for x in per_repo)
+    gate_blocks_win = sum(int((x.get("sedimentation") or {}).get("gate_blocks_in_window") or 0) for x in per_repo)
+    gate_env_err_win = sum(int((x.get("sedimentation") or {}).get("gate_env_errors_in_window") or 0) for x in per_repo)
+    evolved_test_catches_win = sum(int((x.get("sedimentation") or {}).get("evolved_test_catches_in_window") or 0) for x in per_repo)
+    evolved_rule_hits_win = sum(int((x.get("sedimentation") or {}).get("evolved_rule_hits_in_window") or 0) for x in per_repo)
+    evolved_rule_hits_total = sum(int(x.get("evolved_hits_total") or 0) for x in per_repo)
+    evolved_rule_evals_total = sum(int((x.get("sedimentation") or {}).get("evolved_evals_total") or 0) for x in per_repo)
+    evolved_rule_fp_total = sum(int(x.get("evolved_false_positives_total") or 0) for x in per_repo)
+    zero_hit_enforced_total = sum(int((x.get("sedimentation") or {}).get("zero_hit_enforced_rules") or 0) for x in per_repo)
+    degraded_total = sum(int(x.get("degraded_count") or 0) for x in per_repo)
+    hotfix_7d_total = sum(int((x.get("hotfix_7d") or {}).get("hotfix_count") or 0) for x in per_repo)
+
+    sed_warnings: list[str] = []
+    if uncalibrated_repos:
+        sed_warnings.append(f"{len(uncalibrated_repos)} 仓存在未实跑校准门禁（{'、'.join(uncalibrated_repos[:3])}）")
+    if pending_total >= 5 and conv_rate is not None and conv_rate < 0.5:
+        top_kind = "、".join(f"{k}={v}" for k, v in pending_kind_counts.most_common(3))
+        sed_warnings.append(f"验证沉淀自动化转化率偏低（{conv_rate * 100:.0f}%，待拍板积压 {pending_total} 项：{top_kind}）")
+    if enforced_total > 0 and zero_hit_enforced_total == enforced_total and evolved_rule_evals_total >= 10:
+        sed_warnings.append(f"已生效的 {enforced_total} 条演进规则全部 0 命中（累计评估 {evolved_rule_evals_total} 次）")
+    if gate_runs_win >= 5 and gate_env_err_win / max(1, gate_runs_win) >= 0.2:
+        sed_warnings.append(f"窗口内门禁环境故障占比偏高（{gate_env_err_win}/{gate_runs_win} 次）")
+    if hotfix_7d_total >= 2:
+        sed_warnings.append(f"近 7 天出现 {hotfix_7d_total} 次热修/回滚（存在验证逃逸，需优先补齐回归门禁）")
+
     return {
         "bases_count": len(per_repo),
         "uncovered_repos": uncovered,
         "coverage_rate": round(len(per_repo) / total_active, 3) if total_active else 1.0,
         "overall_first_pass_rate": round(first_passes / first_runs, 3) if first_runs else None,
-        "total_enforced_evolved_rules": sum(x["enforced_evolved_rules"] for x in per_repo),
-        "total_pending_candidates": sum(len(x["pending_candidates"]) for x in per_repo),
+        "total_enforced_evolved_rules": enforced_total,
+        "total_pending_candidates": pending_total,
         "total_baseline_debt": sum(x["baseline_debt_total"] for x in per_repo),
         "cross_repo_promotion_candidates": cross_repo_candidates,
+        "sedimentation": {
+            "learnings_total": sum(int((x.get("sedimentation") or {}).get("learnings_total") or 0) for x in per_repo),
+            "learnings_in_window": sum(int((x.get("sedimentation") or {}).get("learnings_in_window") or 0) for x in per_repo),
+            "explicit_sediment_in_window": sum(int((x.get("sedimentation") or {}).get("explicit_sediment_in_window") or 0) for x in per_repo),
+            "tasks_with_learnings_in_window": len(tasks_sediment_win),
+            "by_source": dict(src_counts),
+            "bound_evolved_tests_total": bound_tests_total,
+            "enforced_evolved_rules_total": enforced_total,
+            "retired_evolved_rules_total": retired_total,
+            "pending_total": pending_total,
+            "pending_by_kind": dict(pending_kind_counts),
+            "automation_conversion_rate": conv_rate,
+            "gate_runs_in_window": gate_runs_win,
+            "gate_blocks_in_window": gate_blocks_win,
+            "gate_env_errors_in_window": gate_env_err_win,
+            "evolved_test_catches_in_window": evolved_test_catches_win,
+            "evolved_rule_hits_in_window": evolved_rule_hits_win,
+            "evolved_rule_hits_total": evolved_rule_hits_total,
+            "evolved_rule_evals_total": evolved_rule_evals_total,
+            "evolved_rule_fp_total": evolved_rule_fp_total,
+            "zero_hit_enforced_rules": zero_hit_enforced_total,
+            "uncalibrated_repos": uncalibrated_repos,
+            "degraded_gates_total": degraded_total,
+            "hotfix_7d_total": hotfix_7d_total,
+            "warnings": sed_warnings,
+        },
         "repos": per_repo,
     }
 

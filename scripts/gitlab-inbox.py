@@ -376,6 +376,19 @@ def _resume_stage(b, url: str, where) -> str:
     return _guard(_go, f"resume {url}", "")
 
 
+def _task_has_user_todo(repo: str, url: str, where) -> bool:
+    if not repo:
+        return False
+    tids = [*task_id_candidates(url), *([t] if (t := _def_tid(where)) else [])]
+    for tid in dict.fromkeys(tids):
+        p = Path(repo) / ".hwf/tmp" / tid / "STATE.md"
+        if p.is_file():
+            top = read_state_top(_try(lambda fp=p: fp.read_text(encoding="utf-8"), ""))
+            val = str(top.get("待用户事项") or "").strip()
+            return bool(val and not is_no_user_todo(val))
+    return False
+
+
 def _detect_natural_go(b, clean: str, where, before_id: int, recent_notes):
     if b.jev is None or not clean.strip():
         return None
@@ -1272,6 +1285,37 @@ class Inbox:
             f"为避免双调度撞车，已将消息转交父单调度者，未另起新调度；若确需单独拉起，请回复 `@{me} /go 独立`。",
         )
 
+    def _deliver_go_wake_reason(self, url: str, repo: str, where) -> str:
+        """交付模式下收到纯 /go 时，仅在调度者离线或彻底空闲干等时放行唤醒，避免打断在忙调度者。"""
+        info = _guard(lambda: self.owner_info(repo, url), f"go-owner {url}", None)
+        if not _isd(info):
+            return ""
+        tk, pn = _s(info, "task"), _s(info, "pane")
+        fs = find_scheduler_module()
+        exp = (fn(url) if callable(fn := getattr(fs, "task_id_for", None)) else None) or _def_tid(where)
+        cs = set(task_id_candidates(url)) | ({str(exp)} if exp else set())
+        sfn = getattr(fs, "is_same_issue_task", None)
+        if tk and cs and not (tk in cs or (exp and callable(sfn) and sfn(tk, exp))):
+            pn = ""
+        if not pn:
+            return "offline"
+        ast = _try(lambda: self.agent_state(pn), "")
+        if ast not in ("idle", "done", "error"):
+            return ""
+        if _blocking(self, _s(info, "scheduler"), pn, task=tk):
+            return ""
+        sw = parent_subtask_wait(
+            url,
+            repo=repo,
+            task=tk,
+            project=str(where.get("project") or _proj_of(url)),
+            iid=where.get("iid") if type(where.get("iid")) is int else None,
+            host=str(getattr(self, "host", "") or ""),
+            inbox=self.state,
+            state_dir=_sdir(),
+        )
+        return "" if (sw and sw.get("waiting")) else "idle"
+
     def handle_go(self, url: str, repo: str, note, where, *, natural_flow=None, resumed="") -> bool:
         user, ws, origs = note["author"]["username"], self.words(note["body"]), self.state["origins"]
         first_ws = self.words((note["body"] or "").splitlines()[0] if note.get("body") else "")
@@ -1291,9 +1335,45 @@ class Inbox:
         if origin is not None and _mode(self, url) == DELIVER:
             mn = (f"\n[模式切换] 用户已显式切入{'极简模式' if fmode == 'minimal' else 'debug 模式'}："
                   "免等用户确认验收条件，记 STATE 自动推进。") if fmode in ("debug", "minimal") else ""
-            fwd = bool(mn or rest) and self.deliver(repo, url, self.message(url, note, True) + resumed + mn, DELIVER) is not None
-            _ensure_delivery_labels(self, url, where, repo=repo, keep_waiting=False)
-            return _reply(self, where, f"@{user} 这个 issue 已经在交付流程中了。" + ("补充已转交。" if fwd else ""))
+            has_extra = bool(mn or rest)
+            cur_lbs = where["labels"] if where.get("labels") is not None else self.labels_seen.get(url)
+            waiting_user = (
+                bool(resumed)
+                or WAITING_LABEL in (cur_lbs or ())
+                or _task_has_user_todo(repo, url, where)
+                or origin.get("waiting_go_note_id") == note["id"]
+            )
+            wake = "waiting" if waiting_user else ("" if has_extra else self._deliver_go_wake_reason(url, repo, where))
+            eff_lbs = self.labels_seen.get(url) if (resumed and self.labels_seen.get(url) is not None) else None
+            if not (has_extra or wake):
+                cleared = origin.pop("waiting_go_note_id", None) is not None
+                _ensure_delivery_labels(self, url, where, repo=repo, labels=eff_lbs, keep_waiting=False)
+                return _reply(self, where, f"@{user} 这个 issue 已经在交付流程中了。", save=cleared)
+            wake_note = (
+                "" if has_extra else
+                "\n[用户确认] 用户在等待处理期间回复 /go，确认继续推进；请按待拍板事项继续执行。" if wake == "waiting" else
+                "\n[接续] 调度者当前不在线，用户回复 /go 要求继续交付；请读 STATE.md 接续推进。" if wake == "offline" else
+                "\n[用户确认] 调度者当前空闲且无后台子任务，用户回复 /go 确认继续推进；请结合最近评论与 STATE.md 继续执行。"
+            )
+            rcpt = self.deliver(repo, url, self.message(url, note, True) + resumed + mn + wake_note, DELIVER)
+            if rcpt is None:
+                # 首次已先摘掉「状态:等你处理」时保留等待标记，防止下轮重试把同一条 /go 误判成普通重复指令。
+                if waiting_user and origin.get("waiting_go_note_id") != note["id"]:
+                    origin["waiting_go_note_id"] = note["id"]
+                    save_state(self.state)
+                return False
+            cleared_retry = origin.pop("waiting_go_note_id", None) is not None
+            self.promote_watched_active(url)
+            _ensure_delivery_labels(self, url, where, repo=repo, labels=eff_lbs, keep_waiting=False)
+            if wake == "waiting":
+                ht = _C["ghint"][fmode]
+                rh = f"（已切回「{m[1]}」）" if (m := re.search(r"已改回「([^」]+)」", resumed)) else ""
+                msg = f"@{user} 已收到确认，已转交调度者继续推进{ht}{rh}。\n\n<!-- hwf-kind:record -->"
+            elif has_extra:
+                msg = f"@{user} 这个 issue 已经在交付流程中了。补充已转交。"
+            else:
+                msg = f"@{user} {rcpt}"
+            return _reply(self, where, msg, save=cleared_retry)
         if origin is None and where.get("state", "opened") != "opened":
             return _reply(self, where, f"@{user} 已关闭，重开后再发 /go。")
         if origin is None and not standalone:

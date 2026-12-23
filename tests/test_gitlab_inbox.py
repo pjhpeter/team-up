@@ -1554,6 +1554,162 @@ class WaitingLabelTests(unittest.TestCase):
         self.assertIsNone(retro_mod.RECEIPT_NOTE_RE.match(world.comments[0]))
         self.assertIsNone(retro_mod.RECEIPT_NOTE_RE.match(world_go.comments[0]))
 
+    def test_bare_go_in_delivery_mode_forwards_when_waiting_user_or_state_todo(self) -> None:
+        # 回归：已在交付模式时，处于等待用户拍板/待用户事项下用户回复纯 /go 绝不能被吞掉。
+        # 1. 带「状态:等你处理」且有前置阶段标签：恢复阶段、转发给调度者、发确认存档回执。
+        state = self.origin_state()
+        state["origins"][URL]["mode"] = INBOX.DELIVER
+        world = FakeWorld([], notes=[note(6, body="/go")])
+        world.issue_labels = ["需求", "状态:等你处理"]
+        world.label_events = EVENTS_481
+        make(world, state).poll()
+        self.assertEqual(len(world.prompts), 1)
+        self.assertIn("[用户确认]", world.prompts[0])
+        self.assertIn("改回「状态:开发中」", world.prompts[0])
+        self.assertEqual(
+            world.label_updates,
+            ["projects/10/issues/7?add_labels=状态:开发中&remove_labels=状态:等你处理"],
+        )
+        self.assertEqual(len(world.comments), 1)
+        self.assertIn("已收到确认，已转交调度者继续推进（已切回「状态:开发中」）", world.comments[0])
+        self.assertIn("<!-- hwf-kind:record -->", world.comments[0])
+        self.assertNotIn("已经在交付流程中了", world.comments[0])
+
+        # 2. 首次即为「状态:等你处理」（无历史阶段，_resume_stage 返回空串）：依然转发并清理等待标签。
+        state_no_prev = self.origin_state()
+        state_no_prev["origins"][URL]["mode"] = INBOX.DELIVER
+        world_no_prev = FakeWorld([], notes=[note(6, body="/go")])
+        world_no_prev.issue_labels = ["需求", "状态:等你处理"]
+        world_no_prev.label_events = [label_event("add", "状态:等你处理", "2026-01-01")]
+        make(world_no_prev, state_no_prev).poll()
+        self.assertEqual(len(world_no_prev.prompts), 1)
+        self.assertIn("[用户确认]", world_no_prev.prompts[0])
+        self.assertEqual(
+            world_no_prev.label_updates,
+            ["projects/10/issues/7?remove_labels=状态:等你处理&add_labels=状态:待开始"],
+        )
+        self.assertIn("已收到确认，已转交调度者继续推进", world_no_prev.comments[0])
+        self.assertIn("<!-- hwf-kind:record -->", world_no_prev.comments[0])
+
+        # 3. 无等待标签但本地 STATE.md 写着非空「待用户事项」：即使调度者标 working 也必须转发。
+        with tempfile.TemporaryDirectory() as tmp_repo:
+            tdir = Path(tmp_repo) / ".hwf/tmp/frontend-web-v1-7"
+            tdir.mkdir(parents=True)
+            (tdir / "STATE.md").write_text(
+                "# frontend-web-v1-7 调度记录\n\n"
+                "<!-- hwf:top 本段只由 task-record.py 改 -->\n"
+                "- 通知模式：免打扰\n"
+                "- 当前阶段：测试中\n"
+                "- 下一动作：等待用户拍板\n"
+                "- 待用户事项：在 issue #7 拍板是否回复 /go 接手修复\n"
+                "- 最近用户通知：answer\n"
+                "<!-- /hwf:top -->\n",
+                encoding="utf-8",
+            )
+            cfg = {**CONFIG, "projects": {"frontend/web-v1": tmp_repo}}
+            state_todo = self.origin_state()
+            state_todo["origins"][URL]["repo"] = tmp_repo
+            state_todo["origins"][URL]["mode"] = INBOX.DELIVER
+            world_todo = FakeWorld([], notes=[note(6, body="/go")])
+            world_todo.issue_labels = ["需求", "状态:测试中"]
+            INBOX.Inbox(cfg, state_todo, run=world_todo).poll()
+            self.assertEqual(len(world_todo.prompts), 1)
+            self.assertIn("[用户确认]", world_todo.prompts[0])
+            self.assertIn("已收到确认，已转交调度者继续推进", world_todo.comments[0])
+            self.assertIn("<!-- hwf-kind:record -->", world_todo.comments[0])
+
+    def test_bare_go_in_delivery_mode_wakes_offline_or_idle_scheduler_but_respects_busy(self) -> None:
+        # 1. 调度者已离线：纯 /go 必须重新拉起交付调度者，不能只回「已经在交付流程中了」。
+        state_off = self.origin_state()
+        state_off["origins"][URL]["mode"] = INBOX.DELIVER
+        world_off = FakeWorld([], notes=[note(6, body="/go")], owners={URL: ("frontend-web-v1-7", None)})
+        make(world_off, state_off).poll()
+        self.assertEqual(len(world_off.launched), 1)
+        self.assertFalse(world_off.launched[0].startswith(INBOX.CHAT_TAG))
+        self.assertIn("[接续]", world_off.launched[0])
+        self.assertNotIn("已经在交付流程中了", world_off.comments[0])
+
+        # 2. 调度者在线空闲且无后台活动/无等子单：纯 /go 必须转发唤醒。
+        state_idle = self.origin_state()
+        state_idle["origins"][URL]["mode"] = INBOX.DELIVER
+        world_idle = FakeWorld([], notes=[note(6, body="/go")])
+        world_idle.agent_status = "idle"
+        make(world_idle, state_idle).poll()
+        self.assertEqual(len(world_idle.prompts), 1)
+        self.assertIn("[用户确认]", world_idle.prompts[0])
+        self.assertIn("已转交目标 issue", world_idle.comments[0])
+
+        # 3. 反例：调度者虽 idle 但仍有后台活动锁（如 dev-review-loop / 子成员）或在等子单：不打断。
+        state_busy = self.origin_state()
+        state_busy["origins"][URL]["mode"] = INBOX.DELIVER
+        world_busy = FakeWorld([], notes=[note(6, body="/go")])
+        world_busy.agent_status = "idle"
+        with patch.object(INBOX, "_blocking", return_value="active-loop:dev-review-loop"):
+            make(world_busy, state_busy).poll()
+        self.assertEqual(world_busy.prompts, [])
+        self.assertIn("这个 issue 已经在交付流程中了", world_busy.comments[0])
+
+        state_sub = self.origin_state()
+        state_sub["origins"][URL]["mode"] = INBOX.DELIVER
+        world_sub = FakeWorld([], notes=[note(6, body="/go")])
+        world_sub.agent_status = "idle"
+        with patch.object(INBOX, "parent_subtask_wait", return_value={"waiting": True, "summary": "等待子单"}):
+            make(world_sub, state_sub).poll()
+        self.assertEqual(world_sub.prompts, [])
+        self.assertIn("这个 issue 已经在交付流程中了", world_sub.comments[0])
+
+        # 4. 通过 @提及 触发交付中等待态 /go：已切回前置阶段后不再被旧 where["labels"] 误覆盖。
+        state_m = self.origin_state()
+        state_m["origins"][URL]["mode"] = INBOX.DELIVER
+        t_m = todo("mentioned", url=f"{URL}#note_6", labels=("需求", "状态:等你处理"))
+        world_m = FakeWorld([t_m], notes=[note(6, body="@pjhagent /go")])
+        world_m.issue_labels = ["需求", "状态:等你处理"]
+        world_m.label_events = EVENTS_481
+        make(world_m, state_m).poll()
+        self.assertEqual(len(world_m.prompts), 1)
+        self.assertEqual(
+            world_m.label_updates,
+            ["projects/10/issues/7?add_labels=状态:开发中&remove_labels=状态:等你处理"],
+        )
+        self.assertIn("已收到确认，已转交调度者继续推进（已切回「状态:开发中」）", world_m.comments[0])
+
+    def test_deliver_mode_go_retries_cleanly_after_prompt_failure_without_dropping_waiting_flag(self) -> None:
+        # 1. 带「状态:等你处理」的纯 /go 首轮投递失败（即使标签已先切回）：不推进水位，次轮重试仍照常转发。
+        state = self.origin_state()
+        state["origins"][URL]["mode"] = INBOX.DELIVER
+        world = FakeWorld([], notes=[note(6, body="/go")], prompt_rc=1)
+        world.issue_labels = ["需求", "状态:等你处理"]
+        world.label_events = EVENTS_481
+        inbox = make(world, state)
+        inbox.poll()
+        self.assertEqual(state["origins"][URL]["last_note_id"], 5)
+        self.assertEqual(world.comments, [])
+        self.assertEqual(state["origins"][URL].get("waiting_go_note_id"), 6)
+
+        world.prompt_rc = 0
+        inbox.poll()
+        self.assertEqual(state["origins"][URL]["last_note_id"], 6)
+        self.assertNotIn("waiting_go_note_id", state["origins"][URL])
+        self.assertEqual(len(world.prompts), 2)
+        self.assertEqual(len(world.comments), 1)
+        self.assertIn("已收到确认，已转交调度者继续推进", world.comments[0])
+        self.assertIn("<!-- hwf-kind:record -->", world.comments[0])
+
+        # 2. 带模式切换/补充的 /go 投递失败同样不得静默吞掉。
+        state2 = self.origin_state()
+        state2["origins"][URL]["mode"] = INBOX.DELIVER
+        world2 = FakeWorld([], notes=[note(6, body="/go 极简")], prompt_rc=1)
+        inbox2 = make(world2, state2)
+        inbox2.poll()
+        self.assertEqual(state2["origins"][URL]["last_note_id"], 5)
+        self.assertEqual(world2.comments, [])
+
+        world2.prompt_rc = 0
+        inbox2.poll()
+        self.assertEqual(state2["origins"][URL]["last_note_id"], 6)
+        self.assertEqual(len(world2.comments), 1)
+        self.assertIn("补充已转交", world2.comments[0])
+
 
 class ProtocolChangeTests(unittest.TestCase):
     def setUp(self) -> None:

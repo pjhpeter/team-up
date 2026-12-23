@@ -96,13 +96,43 @@ def latest_mtime(path: Path, max_files: int = 50_000, *, fail_safe_on_cap: bool 
     return lat
 
 
-def expired_dirs(repo: str, days: int, now: float) -> list[Path]:
+def find_nested_git_dirs(path: Path, *, max_depth: int = 4) -> list[Path]:
+    """检测 .hwf/tmp 过期目录内是否误建了嵌套 Git worktree 或克隆，防止直接 rmtree 造成代码丢失。"""
+    found: list[Path] = []
+    for rt, ds, fs in os.walk(path):
+        rel = Path(rt).relative_to(path)
+        depth = 0 if rel == Path(".") else len(rel.parts)
+        if ".git" in fs or ".git" in ds:
+            found.append(Path(rt) / ".git")
+            ds[:] = [d for d in ds if d != ".git"]
+        ds[:] = (
+            [d for d in ds if d not in _SKIP
+             and not d.endswith((".app", ".asar.unpacked", ".framework", ".dSYM"))]
+            if depth < max_depth else []
+        )
+    return sorted(found)
+
+
+def inspect_expired_dirs(repo: str, days: int, now: float) -> tuple[list[Path], list[tuple[Path, str, str]]]:
     disc = _mod("DISCOVERY")
     if not (tmp := Path(repo) / disc.INDEX_RELATIVE.parent).is_dir():
-        return []
+        return [], []
     keep, cut = {r.task for r in disc.active_rows(repo)} | {"archive"}, now - days * 86400
-    return sorted(e for e in tmp.iterdir()
-                  if e.is_dir() and not e.is_symlink() and e.name not in keep and latest_mtime(e) < cut)
+    rem, skipped = [], []
+    for e in sorted(tmp.iterdir()):
+        if not (e.is_dir() and not e.is_symlink() and e.name not in keep and latest_mtime(e) < cut):
+            continue
+        if nested := find_nested_git_dirs(e):
+            sample = ", ".join(p.relative_to(e).as_posix() for p in nested[:3])
+            more = f" 等 {len(nested)} 处" if len(nested) > 3 else ""
+            skipped.append((e, "nested_git", f"含嵌套 .git（{sample}{more}），禁止直接 rmtree，请先核实推送并用 git worktree remove 清理"))
+            continue
+        rem.append(e)
+    return rem, skipped
+
+
+def expired_dirs(repo: str, days: int, now: float) -> list[Path]:
+    return inspect_expired_dirs(repo, days, now)[0]
 
 
 def _repo_sets(rp: str):
@@ -238,7 +268,8 @@ def main(argv=None) -> int:
                    ("--no-worktrees", {"action": "store_true"}), ("--dry-run", {"action": "store_true"})):
         p.add_argument(fl, **kw)
     args, now, fail, skip = p.parse_args(argv), time.time(), False, []
-    tgts = [(pt, "") for pt in expired_dirs(args.repo, args.days, now)]
+    exp_dirs, skip_dirs = inspect_expired_dirs(args.repo, args.days, now)
+    tgts = [(pt, "") for pt in exp_dirs]
     if not args.no_worktrees:
         wr = _mod("_WR")
         wts, skip = inspect_worktrees(args.repo, args.days, now, strip_caches=not args.dry_run)
@@ -279,6 +310,7 @@ def main(argv=None) -> int:
                 print(f"removed {tag}{path}")
             except OSError as err:
                 fail = bool(print(f"failed {tag}{path}: {err}", file=sys.stderr) or True)
+    [print(f"kept tmp dir {p}: {c} ({d})") for p, c, d in skip_dirs]
     [print(ln) for ln in format_skipped_summary(skip)]
     return int(fail)
 

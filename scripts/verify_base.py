@@ -556,6 +556,106 @@ def match_any_glob(path: str, patterns: Sequence[str]) -> bool:
     return any(match_glob(path, p) for p in patterns if p)
 
 
+def is_valid_glob(pattern: str) -> bool:
+    """校验 glob 语法完整性：拒绝含未配对或空花括号的破损路径片段（如 `runtime}/**`、`src/{a`）。"""
+    pat = str(pattern or "").strip()
+    if not pat:
+        return False
+    depth = 0
+    for i, ch in enumerate(pat):
+        if ch == "{":
+            depth += 1
+            if i + 1 < len(pat) and pat[i + 1] == "}":
+                return False
+        elif ch == "}":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
+
+
+def _split_top_level_globs(raw: str) -> list[str]:
+    """按顶层逗号/顿号/空白拆分路径列表，不切断 `{a,b}` 花括号内部的逗号。"""
+    items: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in raw or "":
+        if ch == "{":
+            depth += 1
+            buf.append(ch)
+        elif ch == "}":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif depth == 0 and (ch in ",，、;" or ch.isspace()):
+            if tok := "".join(buf).strip().strip("`\"'"):
+                items.append(tok)
+            buf = []
+        else:
+            buf.append(ch)
+    if tok := "".join(buf).strip().strip("`\"'"):
+        items.append(tok)
+    return items
+
+
+def _expand_braces(pattern: str, *, max_items: int = 32) -> list[str]:
+    """展开成对 `{a,b}` 花括号为标准 glob 列表，避免 match_glob 不认花括号且防止组合爆炸。"""
+    if not is_valid_glob(pattern):
+        return []
+    if "{" not in pattern:
+        return [pattern]
+    results = [pattern]
+    while any("{" in item for item in results):
+        next_results: list[str] = []
+        for item in results:
+            if "{" not in item:
+                next_results.append(item)
+                continue
+            start = item.find("{")
+            depth = 0
+            end = -1
+            parts: list[str] = []
+            part_start = start + 1
+            for i in range(start, len(item)):
+                ch = item[i]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        parts.append(item[part_start:i])
+                        end = i
+                        break
+                elif ch == "," and depth == 1:
+                    parts.append(item[part_start:i])
+                    part_start = i + 1
+            if end < 0:
+                return []
+            prefix, suffix = item[:start], item[end + 1 :]
+            for alt in parts:
+                next_results.append(f"{prefix}{alt.strip()}{suffix}")
+                if len(next_results) >= max_items:
+                    break
+            if len(next_results) >= max_items:
+                break
+        if len(next_results) >= max_items:
+            return [x for x in next_results[:max_items] if is_valid_glob(x)]
+        results = next_results
+    return results
+
+
+def split_and_expand_globs(raw: str) -> list[str]:
+    """花括号感知拆分并展开路径 glob 列表，自动剔除残缺花括号与非路径噪音。"""
+    out: list[str] = []
+    for tok in _split_top_level_globs(raw):
+        if not ("/" in tok or "*" in tok or "." in tok):
+            continue
+        for expanded in _expand_braces(tok):
+            clean = expanded.strip().strip("`\"'")
+            if clean and is_valid_glob(clean) and ("/" in clean or "*" in clean or "." in clean) and clean not in out:
+                out.append(clean)
+    return out
+
+
 def _parse_semver_tuple(name: str) -> tuple[int, ...]:
     nums = [int(x) for x in re.findall(r"\d+", name.lstrip("vV"))]
     return tuple(nums) if nums else (0,)
@@ -885,6 +985,14 @@ def _root_workspace_covered_scripts(root_scripts: Mapping[str, Any]) -> set[str]
     return covered
 
 
+_GUARD_TEST_FILE_RE = re.compile(r"(?:^test_|[._-](?:test|spec)\.[a-z0-9]+$)", re.I)
+
+
+def _is_guard_test_file(path: Path) -> bool:
+    """过滤 scripts/guard/ 下的单元测试文件，避免裸 node/python 直接执行测试框架脚本造成假棘轮。"""
+    return bool(_GUARD_TEST_FILE_RE.search(path.name))
+
+
 def _node_run_prefix(pm: str, pkg_rel: str = "") -> str:
     if not pkg_rel:
         return f"{pm} run"
@@ -894,6 +1002,21 @@ def _node_run_prefix(pm: str, pkg_rel: str = "") -> str:
     if pm == "npm":
         return f"npm --prefix {q} run"
     return f"{pm} --cwd {q} run"
+
+
+def _node_exec_prefix(pm: str, pkg_rel: str = "") -> str:
+    if not pkg_rel:
+        if pm == "pnpm":
+            return "pnpm exec"
+        if pm == "npm":
+            return "npx --no-install"
+        return pm
+    q = shlex.quote(pkg_rel)
+    if pm == "pnpm":
+        return f"pnpm --dir {q} exec"
+    if pm == "npm":
+        return f"npm --prefix {q} exec --"
+    return f"{pm} --cwd {q}"
 
 
 def _scope_paths_for_pkg(paths: Sequence[str], pkg_rel: str) -> list[str]:
@@ -981,15 +1104,28 @@ def _probe_node_package(
             break
 
     # 3. Typecheck（若根代理 typecheck 但子包独立定义 type-check，两者名称不同不会被误跳过）
+    has_typecheck_script = False
     for name, suffix, hint in (
         ("type-check", "type-check", "补齐明确类型定义，消除类型错误"),
         ("typecheck", "typecheck", "补齐明确类型定义，消除类型错误"),
         ("check:types", "check-types", "补齐明确类型定义，消除类型错误"),
     ):
         if name in scripts:
+            has_typecheck_script = True
             if name not in covered_set:
                 add_gate(primary_bucket, f"{id_pfx}-{suffix}", f"{run_pfx} {name}", paths=primary_paths, fix_hint=hint)
             break
+    if not has_typecheck_script and "typecheck" not in covered_set and "type-check" not in covered_set:
+        # 常见 Vite+TS 模板把 tsc 写在 build 脚本里（如 `tsc -b && vite build`），无独立 typecheck 脚本时自动补全无产物类型检查
+        build_sc = str(scripts.get("build") or "")
+        exec_pfx = _node_exec_prefix(pm, pkg_rel)
+        if re.search(r"\bvue-tsc\b", build_sc):
+            add_gate(primary_bucket, f"{id_pfx}-typecheck", f"{exec_pfx} vue-tsc --noEmit", paths=primary_paths, fix_hint="补齐明确类型定义，消除类型错误")
+        elif re.search(r"\btsc\b", build_sc):
+            if (pkg_dir / "tsconfig.app.json").is_file():
+                add_gate(primary_bucket, f"{id_pfx}-typecheck", f"{exec_pfx} tsc --noEmit -p tsconfig.app.json", paths=primary_paths, fix_hint="补齐明确类型定义，消除类型错误")
+            elif (pkg_dir / "tsconfig.json").is_file():
+                add_gate(primary_bucket, f"{id_pfx}-typecheck", f"{exec_pfx} tsc --noEmit", paths=primary_paths, fix_hint="补齐明确类型定义，消除类型错误")
 
     # 4. Path-scoped design / contract / i18n checks
     if "audit:design-ai" in scripts and "audit:design-ai" not in covered_set:
@@ -1064,7 +1200,7 @@ def _probe_node_package(
         guard_dir = pkg_dir / "scripts/guard"
         if guard_dir.is_dir():
             for sc in sorted(guard_dir.iterdir()):
-                if not sc.is_file() or not sc.name.startswith("check"):
+                if not sc.is_file() or not sc.name.startswith("check") or _is_guard_test_file(sc):
                     continue
                 rel_in_pkg = sc.relative_to(pkg_dir).as_posix()
                 if rel_in_pkg in script_bodies:
@@ -1277,7 +1413,7 @@ def probe_repository(repo: str | Path) -> dict[str, Any]:
     guard_dir = root / "scripts/guard"
     if guard_dir.is_dir():
         for sc in sorted(guard_dir.iterdir()):
-            if not sc.is_file() or not sc.name.startswith("check"):
+            if not sc.is_file() or not sc.name.startswith("check") or _is_guard_test_file(sc):
                 continue
             rel = sc.relative_to(root).as_posix()
             if rel in pkg_script_bodies:

@@ -67,6 +67,8 @@ def _slug_id(prefix: str, text: str) -> str:
 
 
 def _dir_prefix(path: str, depth: int = 2) -> str:
+    if "{" in path or "}" in path:
+        return ""
     parts = [p for p in path.replace("\\", "/").lstrip("./").split("/") if p]
     if len(parts) <= 1:
         return ""
@@ -84,7 +86,7 @@ def _parse_sediment_lines(text: str) -> list[dict[str, Any]]:
         summary = parts[0] if parts else raw
         kind = parts[1] if len(parts) >= 2 else "未分类"
         globs_raw = parts[2] if len(parts) >= 3 else ""
-        globs = [g.strip().strip("`") for g in re.split(r"[,，\s]+", globs_raw) if g.strip() and ("/" in g or "*" in g or "." in g)]
+        globs = VB.split_and_expand_globs(globs_raw)
         rx_m = _REGEX_INLINE_RE.search(raw)
         out.append({
             "raw": raw,
@@ -513,7 +515,7 @@ def evolve_repository(
         # 3. Promote hot failure directories (>=2 distinct tasks) into high_risk_domains
         for d, tset in sorted(dir_tasks.items()):
             glob = f"{d}/**"
-            if len(tset) >= 2 and glob not in high_risk:
+            if len(tset) >= 2 and VB.is_valid_glob(glob) and glob not in high_risk:
                 high_risk.append(glob)
                 promoted_domains.append(glob)
 

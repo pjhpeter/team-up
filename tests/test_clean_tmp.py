@@ -66,6 +66,39 @@ class ExpiredDirsTest(unittest.TestCase):
             names = [p.name for p in CLEAN.expired_dirs(self.repo, 10, self.now)]
         self.assertNotIn("archive", names)
 
+    def test_expired_dir_containing_nested_git_worktree_or_clone_is_preserved(self) -> None:
+        """过期 .hwf/tmp 任务目录内误建嵌套 .git（worktree 文件或克隆目录）时，绝不直接 rmtree 防止代码丢失。"""
+        self.make("closed-with-wt", age_days=25)
+        wt = self.tmp / "closed-with-wt" / "be-wt"
+        wt.mkdir()
+        (wt / ".git").write_text("gitdir: /somewhere/.git/worktrees/be-wt\n", encoding="utf-8")
+        stamp = self.now - 25 * DAY
+        for p in (wt / ".git", wt, self.tmp / "closed-with-wt"):
+            os.utime(p, (stamp, stamp))
+
+        self.make("closed-with-clone", age_days=25)
+        cl = self.tmp / "closed-with-clone" / "subrepo" / ".git"
+        cl.mkdir(parents=True)
+        for p in (cl, cl.parent, self.tmp / "closed-with-clone"):
+            os.utime(p, (stamp, stamp))
+
+        with patch.object(CLEAN.DISCOVERY, "open_origin_tasks", return_value=frozenset({"origin-open"})):
+            rem, skipped = CLEAN.inspect_expired_dirs(self.repo, 10, self.now)
+        self.assertEqual([p.name for p in rem], ["closed-old", "orphan-old"])
+        self.assertEqual([(p.name, code) for p, code, _ in skipped], [
+            ("closed-with-clone", "nested_git"),
+            ("closed-with-wt", "nested_git"),
+        ])
+
+        # 移除嵌套 .git 后恢复正常清理放行
+        (wt / ".git").unlink()
+        os.utime(wt, (stamp, stamp))
+        os.utime(self.tmp / "closed-with-wt", (stamp, stamp))
+        with patch.object(CLEAN.DISCOVERY, "open_origin_tasks", return_value=frozenset({"origin-open"})):
+            rem_after = [p.name for p in CLEAN.expired_dirs(self.repo, 10, self.now)]
+        self.assertIn("closed-with-wt", rem_after)
+        self.assertNotIn("closed-with-clone", rem_after)
+
 
 class ExpiredWorktreesTest(unittest.TestCase):
     def setUp(self) -> None:

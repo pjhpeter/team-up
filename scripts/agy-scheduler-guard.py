@@ -28,10 +28,14 @@ _T = {
     "ed": _fs("write_to_file write_file edit_file replace_file_content "
               "multi_replace_file_content sed_file write edit"),
     "pk": _fs("path file_path filepath targetfile target_file absolutepath absolute_path"),
+    "git_arg": _fs("-C -c --git-dir --work-tree --namespace --super-prefix --config-env"),
+    "wt_arg": _fs("-b -B --reason"),
 }
 _RX = {
     "env": _rc(r"^[A-Za-z_][A-Za-z0-9_]*="), "idx_f": _rc(r"(?:^|/)\.hwf/tmp/INDEX\.md$"),
-    "tmp": _rc(r"(?:^|/)\.hwf/tmp/"), "note": _rc(r"\bglab\s+issue\s+(note|comment)\b"),
+    "tmp": _rc(r"(?:^|/)\.hwf/tmp/"), "hwf_tmp": _rc(r"(?:^|/)\.hwf/tmp(?:/|$)"),
+    "sys_tmp": _rc(r"^(?:/private)?/tmp(?:/|$)|^\$\{?TMPDIR\}?(?:/|$)"),
+    "note": _rc(r"\bglab\s+issue\s+(note|comment)\b"),
     "idx_w": _rc(r"(>>?\s*[\"']?[^\s\"'|;&]*\.hwf/tmp/INDEX\.md)|"
                  r"(\b(sed\s+-i|tee|perl\s+-[a-z]*i)\b[^|;&]*\.hwf/tmp/INDEX\.md)"),
     "api_n": _rc(r"\bglab\s+api\b[^|;&]*/issues/[^/\s]+/notes(?![/\w])"),
@@ -68,6 +72,61 @@ def _allowed_cmd(toks, joined: str) -> bool:
     return False
 
 
+def _unsafe_worktree_add_reason(toks) -> str | None:
+    """拦截把 git worktree add 目标指向 .hwf/tmp 或系统 /tmp，防止被清理强删或重启丢代码。"""
+    i, n = 0, len(toks)
+    while i < n and _RX["env"].match(toks[i]):
+        i += 1
+    if i < n and os.path.basename(toks[i]).lower() == "env":
+        i += 1
+        while i < n and (_RX["env"].match(toks[i]) or toks[i].startswith("-")):
+            i += 1
+    if i >= n or os.path.basename(toks[i]).lower() != "git":
+        return None
+    i += 1
+    while i < n and toks[i].startswith("-"):
+        tok = toks[i]
+        i += 2 if tok in _T["git_arg"] else 1
+    if i + 1 >= n or toks[i] != "worktree" or toks[i + 1] != "add":
+        return None
+    i += 2
+    target = ""
+    while i < n:
+        tok = toks[i]
+        if tok in ("-h", "--help"):
+            return None
+        if tok == "--":
+            target = toks[i + 1] if i + 1 < n else ""
+            break
+        if tok in _T["wt_arg"]:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        target = tok
+        break
+    if not target:
+        return None
+    raw = target.strip("\"'")
+    exp = os.path.expanduser(raw) if raw == "~" or raw.startswith("~/") else raw
+    norm = os.path.normpath(exp.replace("\\", "/")).replace("\\", "/")
+    tmp_base = os.path.normpath(tempfile.gettempdir().replace("\\", "/")).replace("\\", "/").rstrip("/")
+    tmp_real = os.path.normpath(os.path.realpath(tmp_base).replace("\\", "/")).replace("\\", "/").rstrip("/")
+    in_sys_tmp = (
+        bool(_RX["sys_tmp"].search(raw))
+        or bool(_RX["sys_tmp"].search(norm))
+        or norm == tmp_base or norm.startswith(tmp_base + "/")
+        or norm == tmp_real or norm.startswith(tmp_real + "/")
+    )
+    if _RX["hwf_tmp"].search(norm) or in_sys_tmp:
+        return (
+            f"禁止在 .hwf/tmp 或 /tmp 下创建 git worktree（目标：{raw}；会被清理强删或重启丢失）。"
+            "跨仓或本仓 worktree 统一建在 ~/.herdr/worktrees/<仓库名>/<任务标识>-<用途>/。"
+        )
+    return None
+
+
 def pre_tool_violation(tool_name: str, args):
     lo = (name := (tool_name or "").strip()).lower()
     if lo in _T["ask"] or lo in _T["sub"]:
@@ -85,11 +144,12 @@ def pre_tool_violation(tool_name: str, args):
         return next((
             msg for ts in segs if not _allowed_cmd(ts, sg := " ".join(ts)) and (msg := (
                 _M_IDX if _RX["idx_w"].search(sg)
-                else f"禁直调 glab 评论，用 {SCRIPT} note。" if (
+                else _unsafe_worktree_add_reason(ts)
+                or (f"禁直调 glab 评论，用 {SCRIPT} note。" if (
                     _RX["note"].search(sg) or (_RX["api_n"].search(sg) and _RX["api_w"].search(sg)))
-                else "等成员用后台 member-wait.py。" if _RX["wait"].search(sg)
-                else (f"派活 {len(sg)} 字超 2500 字，落盘 dispatch-<角色>.md。"
-                      if (_RX["prompt"].search(sg) and len(sg) > 2500) else None)))), None)
+                    else "等成员用后台 member-wait.py。" if _RX["wait"].search(sg)
+                    else (f"派活 {len(sg)} 字超 2500 字，落盘 dispatch-<角色>.md。"
+                          if (_RX["prompt"].search(sg) and len(sg) > 2500) else None))))), None)
     if lo in _T["ed"]:
         tmp, mem = tempfile.gettempdir(), os.path.expanduser("~/.agents/memory")
         np = lambda x: os.path.normpath(x.replace("\\", "/")).replace("\\", "/")

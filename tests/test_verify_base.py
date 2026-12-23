@@ -919,6 +919,98 @@ class TestVerifyBaseBootstrapAndGate(unittest.TestCase):
         self.assertEqual(rep_bad["exit_code"], VB.EXIT_VIOLATION, rep_bad)
         self.assertTrue(any(c["id"] == "json-syntax-check" and not c["passed"] for c in rep_bad["commands"]))
 
+    def test_probe_skips_guard_test_files_and_detects_build_tsc_typecheck(self) -> None:
+        """scripts/guard/check*.test.* 不应被裸 node 探测为门禁；无独立 typecheck 脚本但 build 含 tsc 时补无产物类型检查。"""
+        repo = _init_git_repo(self.root / "ts-app", remote="git@git.example.com:fe/ts-app.git")
+        _commit_file(
+            repo,
+            "package.json",
+            json.dumps({
+                "name": "ts-app",
+                "scripts": {
+                    "lint": "eslint .",
+                    "build": "tsc -b && vite build",
+                },
+                "devDependencies": {"typescript": "^5.8.0", "react": "^19.0.0"},
+            }),
+            "init pkg",
+        )
+        _commit_file(repo, "pnpm-lock.yaml", "lockfileVersion: '9.0'\n", "add lock")
+        _commit_file(repo, "tsconfig.json", '{"files": [], "references": [{"path": "./tsconfig.app.json"}]}\n', "tsconfig")
+        _commit_file(repo, "tsconfig.app.json", '{"compilerOptions": {"noEmit": true}}\n', "tsconfig app")
+        _commit_file(repo, "scripts/guard/check-style.mjs", "console.log('ok')\n", "real guard")
+        _commit_file(repo, "scripts/guard/check-style.test.mjs", "import { describe } from 'vitest'\n", "guard test")
+        _commit_file(repo, "scripts/guard/check-style.spec.js", "import { it } from 'vitest'\n", "guard spec")
+
+        probe = VB.probe_repository(repo)
+        always_ids = [c["id"] for c in probe["always_candidates"]]
+        always_cmds = {c["id"]: c["cmd"] for c in probe["always_candidates"]}
+        self.assertIn("guard-check-style", always_ids)
+        self.assertNotIn("guard-check-style-test", always_ids)
+        self.assertNotIn("guard-check-style-spec", always_ids)
+        self.assertEqual(always_cmds.get("node-typecheck"), "pnpm exec tsc --noEmit -p tsconfig.app.json")
+
+        # 无 tsconfig.app.json 且 build 用 vue-tsc 时补 vue-tsc --noEmit
+        vue_repo = _init_git_repo(self.root / "vue-app", remote="git@git.example.com:fe/vue-app.git")
+        _commit_file(
+            vue_repo,
+            "package.json",
+            json.dumps({"name": "vue-app", "scripts": {"build": "vue-tsc --noEmit && vite build"}}),
+            "init vue",
+        )
+        _commit_file(vue_repo, "tsconfig.json", '{"compilerOptions": {"strict": true}}\n', "tsconfig")
+        vue_cmds = {c["id"]: c["cmd"] for c in VB.probe_repository(vue_repo)["always_candidates"]}
+        self.assertEqual(vue_cmds.get("node-typecheck"), "npx --no-install vue-tsc --noEmit")
+
+    def test_brace_globs_expand_cleanly_and_refresh_prunes_broken_high_risk_domains(self) -> None:
+        """含 `{a,b}` 花括号的验证沉淀路径必须按花括号展开，不得切碎为 `runtime}/**` 污染高危域。"""
+        expanded = VB.split_and_expand_globs(
+            "`apps/pkg/src/mod/{assets,engine/image,runtime}/**`, `apps/pkg/src/{a/f1,b/f2}.ts`"
+        )
+        self.assertEqual(
+            expanded,
+            [
+                "apps/pkg/src/mod/assets/**",
+                "apps/pkg/src/mod/engine/image/**",
+                "apps/pkg/src/mod/runtime/**",
+                "apps/pkg/src/a/f1.ts",
+                "apps/pkg/src/b/f2.ts",
+            ],
+        )
+        self.assertFalse(VB.is_valid_glob("runtime}/**"))
+        self.assertFalse(VB.is_valid_glob("apps/pkg/src/{assets"))
+        self.assertTrue(VB.is_valid_glob("apps/pkg/src/mod/runtime/**"))
+
+        # 端到端验证 capture + evolve 不产生脏目录，且 bootstrap 刷新自动剔除历史脏高危域
+        repo = _init_git_repo(self.root / "brace-repo", remote="git@git.example.com:fe/brace-repo.git")
+        _commit_file(repo, "src/mod/assets/a.py", "x = 1\n", "init")
+        BOOT.bootstrap_repository(repo, state_root=self.state, skip_calibration=True)
+        bdir = VB.bases_root(self.state) / VB.repo_identity(repo)["slug"]
+
+        for idx in (1, 2):
+            task = f"fe-brace-{idx}"
+            rev = repo / ".hwf/tmp" / task / "reviews/r1.md"
+            rev.parent.mkdir(parents=True, exist_ok=True)
+            rev.write_text(
+                "验证沉淀：上传链路漏测 ｜ 补定向回归 ｜ `src/mod/{assets,runtime}/**`\n",
+                encoding="utf-8",
+            )
+            EVOLVE.capture_learnings(repo, task=task, state_root=self.state)
+
+        ev = EVOLVE.evolve_repository(repo, state_root=self.state)
+        self.assertIn("src/mod/**", ev["promoted_domains"])
+        self.assertFalse(any("{" in d or "}" in d for d in ev["promoted_domains"]))
+
+        # 模拟历史已污染的 manifest.yaml，确认刷新时自动剔除破损花括号项并保留合法高危域
+        m = VB.load_yaml(bdir / "manifest.yaml", default={})
+        m["high_risk_domains"] = ["src/mod/**", "runtime}/**", "src/{broken/**"]
+        VB.dump_yaml(bdir / "manifest.yaml", m)
+        BOOT.bootstrap_repository(repo, state_root=self.state, force=True, skip_calibration=True)
+        m2 = VB.load_yaml(bdir / "manifest.yaml", default={})
+        self.assertIn("src/mod/**", m2["high_risk_domains"])
+        self.assertNotIn("runtime}/**", m2["high_risk_domains"])
+        self.assertNotIn("src/{broken/**", m2["high_risk_domains"])
+
 
 if __name__ == "__main__":
     unittest.main()

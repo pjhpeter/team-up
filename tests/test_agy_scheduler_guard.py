@@ -63,8 +63,28 @@ class AgyPreToolUseTests(unittest.TestCase):
         # 相对路径与路径穿越同样拦截
         self.assertIsNotNone(GUARD.pre_tool_violation("edit_file", {"Path": "src/views/CanvasV2View.vue"}))
         self.assertIsNotNone(GUARD.pre_tool_violation("write_file", {"Path": "/repo/.hwf/tmp/../../src/app.ts"}))
+        # 禁止把 git worktree add 目标指向 .hwf/tmp 或系统 /tmp（跨仓配合极易误删丢代码）
+        for bad_cmd in (
+            "git -C ~/code/backend worktree add /repo/.hwf/tmp/task-1/be-wt -b feat/x origin/main",
+            "git worktree add -b feat/x ~/.hwf/tmp/be-wt origin/main",
+            "git worktree add --detach .hwf/tmp/task-1/wt HEAD",
+            "git -C /repo worktree add /tmp/repo-wt origin/main",
+            "git worktree add /private/tmp/repo-wt -B fix/1 origin/main",
+            "git worktree add -- $TMPDIR/repo-wt HEAD",
+        ):
+            wt_err = GUARD.pre_tool_violation("run_command", {"CommandLine": bad_cmd})
+            self.assertIsNotNone(wt_err, f"should block unsafe worktree add: {bad_cmd}")
+            self.assertIn("~/.herdr/worktrees/", wt_err or "")
 
     def test_allows_safe_commands_and_scripts(self) -> None:
+        self.assertIsNone(
+            GUARD.pre_tool_violation(
+                "run_command",
+                {"CommandLine": "git -C ~/code/backend worktree add ~/.herdr/worktrees/backend/task-1-be -b feat/x origin/main"},
+            )
+        )
+        self.assertIsNone(GUARD.pre_tool_violation("run_command", {"CommandLine": "git worktree list"}))
+        self.assertIsNone(GUARD.pre_tool_violation("run_command", {"CommandLine": "git worktree add --help"}))
         self.assertIsNone(
             GUARD.pre_tool_violation(
                 "run_command",

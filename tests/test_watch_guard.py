@@ -103,6 +103,11 @@ console.log(JSON.stringify({{
   blockWorktree: violation("edit", {{ path: "/Users/p/.herdr/worktrees/web-v1/i517-develop-int/src/views/CanvasV2View.vue" }}),
   blockLegacyEdit: violation("edit", {{ input: "src/app.ts\\n@@ -1 +1 @@" }}),
   blockTraversal: violation("write", {{ path: "/repo/.hwf/tmp/../../src/app.ts" }}),
+  blockWtHwfTmp: violation("bash", {{ command: "git -C ~/code/backend worktree add /repo/.hwf/tmp/t1/be-wt -b feat/x origin/main" }}),
+  blockWtHomeTmp: violation("bash", {{ command: "git worktree add -b feat/x ~/.hwf/tmp/be-wt origin/main" }}),
+  blockWtSysTmp: violation("bash", {{ command: "git worktree add --detach /tmp/be-wt HEAD" }}),
+  okWtHerdr: violation("bash", {{ command: "git -C ~/code/backend worktree add ~/.herdr/worktrees/backend/t1-be -b feat/x origin/main" }}),
+  okWtList: violation("bash", {{ command: "git worktree list" }}),
 }}));
 """
             res = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
@@ -115,6 +120,11 @@ console.log(JSON.stringify({{
         self.assertIn("禁止直接修改业务代码", out["blockWorktree"])
         self.assertIn("禁止直接修改业务代码", out["blockLegacyEdit"])
         self.assertIn("禁止直接修改业务代码", out["blockTraversal"])
+        self.assertIn("~/.herdr/worktrees/", out["blockWtHwfTmp"])
+        self.assertIn("~/.herdr/worktrees/", out["blockWtHomeTmp"])
+        self.assertIn("~/.herdr/worktrees/", out["blockWtSysTmp"])
+        self.assertIsNone(out["okWtHerdr"])
+        self.assertIsNone(out["okWtList"])
 
     def test_detects_silent_idle_stall_on_active_delivery_and_respects_exemptions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

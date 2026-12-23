@@ -15,6 +15,10 @@ const RECHECK_MS = 30_000;
 const SCRIPT = "python3 ~/.hwf/scripts/task-record.py";
 const INDEX_FILE = /(?:^|\/)\.hwf\/tmp\/INDEX\.md$/;
 const HWF_TMP_DIR = /(?:^|\/)\.hwf\/tmp\//;
+const HWF_TMP_ANY = /(?:^|\/)\.hwf\/tmp(?:\/|$)/;
+const SYS_TMP_ANY = /^(?:\/private)?\/tmp(?:\/|$)|^\$\{?TMPDIR\}?(?:\/|$)/;
+const GIT_VALUE_FLAGS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"]);
+const WORKTREE_VALUE_FLAGS = new Set(["-b", "-B", "--reason"]);
 const INDEX_WRITE = /(>>?\s*["']?[^\s"'|;&]*\.hwf\/tmp\/INDEX\.md)|(\b(sed\s+-i|tee|perl\s+-[a-z]*i)\b[^|;&]*\.hwf\/tmp\/INDEX\.md)/;
 const ISSUE_NOTE = /\bglab\s+issue\s+(note|comment)\b/;
 const ISSUE_NOTES_API = /\bglab\s+api\b[^|;&]*\/issues\/[^/\s]+\/notes(?![\/\w])/;
@@ -132,6 +136,52 @@ function isAllowedRecordSegment(seg) {
   return false;
 }
 
+function unsafeWorktreeAddReason(seg) {
+  const toks = tokenizeSimple(seg);
+  let i = 0;
+  while (i < toks.length && ENV_ASSIGN.test(toks[i])) i++;
+  if (i < toks.length && path.posix.basename(toks[i]).toLowerCase() === "env") {
+    i++;
+    while (i < toks.length && (ENV_ASSIGN.test(toks[i]) || toks[i].startsWith("-"))) i++;
+  }
+  if (i >= toks.length || path.posix.basename(toks[i]).toLowerCase() !== "git") return null;
+  i++;
+  while (i < toks.length && toks[i].startsWith("-")) {
+    i += GIT_VALUE_FLAGS.has(toks[i]) ? 2 : 1;
+  }
+  if (i + 1 >= toks.length || toks[i] !== "worktree" || toks[i + 1] !== "add") return null;
+  i += 2;
+  let target = "";
+  while (i < toks.length) {
+    const tok = toks[i];
+    if (tok === "-h" || tok === "--help") return null;
+    if (tok === "--") {
+      target = i + 1 < toks.length ? toks[i + 1] : "";
+      break;
+    }
+    if (WORKTREE_VALUE_FLAGS.has(tok)) {
+      i += 2;
+      continue;
+    }
+    if (tok.startsWith("-")) {
+      i++;
+      continue;
+    }
+    target = tok;
+    break;
+  }
+  if (!target) return null;
+  const raw = String(target).trim().replace(/^["']|["']$/g, "");
+  const norm = normalizePath(raw);
+  const sysTmp = normalizePath(os.tmpdir()).replace(/\/$/, "");
+  const inSysTmp = SYS_TMP_ANY.test(raw) || SYS_TMP_ANY.test(norm)
+    || norm === sysTmp || norm.startsWith(sysTmp + "/");
+  if (HWF_TMP_ANY.test(norm) || inSysTmp) {
+    return `禁止在 .hwf/tmp 或 /tmp 下创建 git worktree（目标：${raw}；会被清理强删或重启丢失）。跨仓或本仓 worktree 统一建在 ~/.herdr/worktrees/<仓库名>/<任务标识>-<用途>/。`;
+  }
+  return null;
+}
+
 // 返回拦截理由；不该拦返回 null。
 export function violation(toolName, input) {
   if (toolName === "bash") {
@@ -139,6 +189,8 @@ export function violation(toolName, input) {
     for (const seg of splitShellSegments(command)) {
       if (isAllowedRecordSegment(seg)) continue;
       if (INDEX_WRITE.test(seg)) return indexReason();
+      const wtErr = unsafeWorktreeAddReason(seg);
+      if (wtErr) return wtErr;
       if (ISSUE_NOTE.test(seg) || (ISSUE_NOTES_API.test(seg) && API_WRITE.test(seg))) return noteReason();
       if (BARE_WAIT.test(seg)) return WAIT_REASON;
       if (AGENT_PROMPT.test(seg) && seg.length > MAX_PROMPT_CHARS) return promptLengthReason(seg.length);

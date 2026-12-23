@@ -265,7 +265,7 @@ def bootstrap_repository(
 
     high_risk = list(dict.fromkeys([
         *(probe["high_risk_domains"]),
-        *(existing_manifest.get("high_risk_domains") or ()),
+        *(g for g in (existing_manifest.get("high_risk_domains") or ()) if VB.is_valid_glob(str(g))),
     ]))
     now_s = iso_local()
     new_manifest = {

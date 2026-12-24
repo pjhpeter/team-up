@@ -129,6 +129,69 @@ class SessionDiscoveryTests(unittest.TestCase):
             found = HR.discover_session(info, factory_dir=str(root / "factory"), use_lsof=False)
             self.assertEqual(found, (sid, str(fpath)))
 
+    def test_discover_pi_session_by_encoded_dir_and_custom_session_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 路径含点号（如 .herdr worktree），Pi 编码保留点号不替换为横杠
+            repo = root / ".herdr" / "worktrees" / "repo.v1"
+            repo.mkdir(parents=True)
+            real_repo = os.path.realpath(repo)
+            self.assertEqual(
+                HR.encode_pi_project_dir("/Users/demo/.herdr/worktrees/web-v1/feat.1"),
+                "--Users-demo-.herdr-worktrees-web-v1-feat.1--",
+            )
+            pi_root = root / "pi-agent"
+            sdir = pi_root / "sessions" / HR.encode_pi_project_dir(real_repo)
+            sdir.mkdir(parents=True)
+            sid1 = "01a2a703-4d41-72a1-a796-000000000001"
+            sid2 = "01a2a703-4d41-72a1-a796-000000000002"
+            f1 = sdir / f"2026-12-24T07-00-01-000Z_{sid1}.jsonl"
+            f2 = sdir / f"2026-12-24T07-00-02-000Z_{sid2}.jsonl"
+            touches = sdir / f"2026-12-24T07-00-02-000Z_{sid2}.jsonl.touches.json"
+            f1.write_text(json.dumps({"type": "session", "version": 3, "id": sid1, "cwd": real_repo}) + "\n", encoding="utf-8")
+            f2.write_text(json.dumps({"type": "session", "version": 3, "id": sid2, "cwd": real_repo}) + "\n", encoding="utf-8")
+            touches.write_text("{}", encoding="utf-8")
+            now = time.time()
+            os.utime(f1, (now - 10, now - 10))
+            os.utime(f2, (now, now))
+
+            info = {
+                "agent": "pi",
+                "cwd": str(repo),
+                "created_ms": int((now - 20) * 1000),
+                "labels": {"hwf.session": str(f1)},
+            }
+            self.assertEqual(HR.discover_session(info, pi_dir=str(pi_root), use_lsof=False), (str(f1), str(f1)))
+            self.assertEqual(
+                HR.discover_session(info, pi_dir=str(pi_root), use_lsof=False, ignore_label=True),
+                (str(f2), str(f2)),
+            )
+
+            # 通过 argv --session-dir 平铺目录存放多仓会话时，应按首行 cwd 精准隔离
+            flat = root / "flat-sess"
+            flat.mkdir()
+            other_repo = root / "other-repo"
+            other_repo.mkdir()
+            f_mine = flat / f"2026-12-24T08-00-01-000Z_{sid1}.jsonl"
+            f_other = flat / f"2026-12-24T08-00-02-000Z_{sid2}.jsonl"
+            f_mine.write_text(json.dumps({"type": "session", "version": 3, "id": sid1, "cwd": real_repo}) + "\n", encoding="utf-8")
+            f_other.write_text(json.dumps({"type": "session", "version": 3, "id": sid2, "cwd": os.path.realpath(other_repo)}) + "\n", encoding="utf-8")
+            os.utime(f_mine, (now - 2, now - 2))
+            os.utime(f_other, (now, now))
+            info_argv = {
+                "agent": "pi",
+                "cwd": str(repo),
+                "argv": ["pi", "--model", "jc-gpt/gpt-6.3-astra", "--session-dir", str(flat)],
+                "created_ms": int((now - 20) * 1000),
+                "labels": {},
+            }
+            self.assertEqual(HR.discover_session(info_argv, use_lsof=False), (str(f_mine), str(f_mine)))
+
+            # 环境变量 PI_CODING_AGENT_SESSION_DIR 同样支持平铺目录按 cwd 过滤
+            info_env = {"agent": "pi", "cwd": str(repo), "created_ms": int((now - 20) * 1000), "labels": {}}
+            with mock.patch.dict(os.environ, {"PI_CODING_AGENT_SESSION_DIR": str(flat)}):
+                self.assertEqual(HR.discover_session(info_env, use_lsof=False), (str(f_mine), str(f_mine)))
+
 
     def test_discover_session_ignore_label_finds_rotated_session(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

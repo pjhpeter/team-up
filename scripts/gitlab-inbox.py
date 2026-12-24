@@ -269,7 +269,7 @@ def _sess_size(ag) -> tuple[str, int]:
     sk, sv = _s(so, "kind"), _s(so, "value")
     sf = sv if (sv and (sk == "path" or (not sk and Path(sv).is_absolute()))) else (
         str(d[1]) if (
-            _s(ag, "agent").lower() in ("omp", "codex", "droid") and ag.get("cwd") and ag.get("created_ms")
+            _s(ag, "agent").lower() in ("omp", "codex", "droid", "pi") and ag.get("cwd") and ag.get("created_ms")
             and (d := HR.discover_session(ag, use_lsof=False)) and d[1] and Path(d[1]).is_absolute()
         ) else "")
     return (sf, _try(lambda: Path(sf).stat().st_size, -1)) if sf else ("", 0)

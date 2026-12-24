@@ -148,6 +148,45 @@ class SessionFileTest(SessionCase):
         self.assertEqual(found, str(path))
         self.assertEqual(SETTLE.last_reply(found), "## 结论")
 
+    def test_pi_session_lookup_custom_message_memory_skip_and_ledger_backfill(self) -> None:
+        sid = "01a2a703-4d41-72a1-a796-0bcbfc4b148c"
+        repo_dir = self.dir / "repo-pi"
+        repo_dir.mkdir()
+        real_repo = os.path.realpath(repo_dir)
+        pi_root = self.dir / "pi-agent"
+        enc = SETTLE.HR.encode_pi_project_dir(real_repo)
+        review_md = "## 给用户的摘要\n\n核对通过。\n\n## 完整内容\n\n常规评审通过\n是否需要升级架构师：否"
+        path = self.write(
+            f"pi-agent/sessions/{enc}/2026-12-24T08-00-00-000Z_{sid}.jsonl",
+            {"type": "session", "version": 3, "id": sid, "cwd": real_repo},
+            {"type": "message", "id": "u1", "timestamp": "2026-12-24T08:00:01.000Z",
+             "message": {"role": "user", "content": [{"type": "text", "text": "执行第 1 轮代码评审"}]}},
+            {"type": "message", "id": "a1", "timestamp": "2026-12-24T08:00:05.000Z",
+             "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "分析 diff"},
+                                                          {"type": "text", "text": review_md}]}},
+            {"type": "custom_message", "id": "m1", "customType": "shared-memory-write-check",
+             "content": "[记忆检查] 核对是否漏记长期经验", "display": True},
+            {"type": "message", "id": "a2", "timestamp": "2026-12-24T08:00:08.000Z",
+             "message": {"role": "assistant", "content": [{"type": "text", "text": "已写入记忆并提交推送。"}]}},
+        )
+        with patch.dict(os.environ, {"PI_CODING_AGENT_DIR": str(pi_root)}, clear=False):
+            os.environ.pop("PI_CODING_AGENT_SESSION_DIR", None)
+            self.assertEqual(SETTLE.session_file({"agent": "pi", "kind": "id", "value": sid}), str(path))
+            self.assertEqual(SETTLE.last_reply(str(path)), review_md)
+            reply, source = SETTLE.read_reply(
+                {"agent": "pi", "cwd": str(repo_dir), "agent_status": "done", "labels": {}},
+                "核对通过。\n常规评审通过\n是否需要升级架构师：否\n",
+            )
+            self.assertEqual(reply, review_md)
+            self.assertEqual(source, str(path))
+            resolved_sid = SETTLE.resolve_session_id({"agent": "pi", "pane_id": "t9"}, reply, source)
+            self.assertEqual(resolved_sid, str(path))
+
+        # PI_CODING_AGENT_SESSION_DIR 平铺目录按 id 查找
+        flat_path = self.write(f"pi-flat/2026-12-24T08-00-00-000Z_{sid}.jsonl", omp("## 平铺结论"))
+        with patch.dict(os.environ, {"PI_CODING_AGENT_SESSION_DIR": str(self.dir / "pi-flat")}):
+            self.assertEqual(SETTLE.session_file({"agent": "pi", "kind": "id", "value": sid}), str(flat_path))
+
 
 class OnScreenTest(unittest.TestCase):
     def test_matches_hard_wrapped_screen_without_markup(self) -> None:

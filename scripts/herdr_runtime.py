@@ -33,6 +33,7 @@ _SESSION_SPECS = {
     "droid": ("", "~/.factory", "sessions", ".jsonl", "*/{s}.jsonl", False, 25),
     "claude": ("CLAUDE_CONFIG_DIR", "~/.claude", "projects", ".jsonl", "*/{s}.jsonl", False, 15),
     "omp": ("OMP_AGENT_DIR", "~/.omp/agent", "sessions", ".jsonl", "*/*{s}*.jsonl", False, 15),
+    "pi": ("PI_CODING_AGENT_DIR", "~/.pi/agent", "sessions", ".jsonl", "*/*{s}*.jsonl", False, 15),
 }
 
 
@@ -60,6 +61,23 @@ def new_tab_id() -> str:
 
 def encode_project_dir(cwd: str) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(cwd) if cwd else "")
+
+def encode_pi_project_dir(cwd: str) -> str:
+    # 对齐 pi-coding-agent getDefaultSessionDirPath：保留点号，仅替换路径分隔符与冒号
+    cleaned = re.sub(r"[/\\:]", "-", (cwd or "").lstrip("/\\"))
+    return f"--{cleaned}--"
+
+def _pi_argv_session_dir(info: Mapping[str, Any]) -> str:
+    argv = info.get("argv")
+    if not isinstance(argv, Sequence) or isinstance(argv, (str, bytes)):
+        return ""
+    for i, a in enumerate(argv):
+        s = str(a)
+        if s == "--session-dir" and i + 1 < len(argv):
+            return os.path.expanduser(str(argv[i + 1]))
+        if s.startswith("--session-dir="):
+            return os.path.expanduser(s.split("=", 1)[1])
+    return ""
 
 
 def _jmap(raw: str) -> Mapping[str, Any] | None:
@@ -478,22 +496,28 @@ def _file_mtime(p: str) -> float:
 
 def candidate_session_files(
     info: Mapping[str, Any], *, agy_dir: Any = None, codex_dir: Any = None, factory_dir: Any = None,
-    claude_dir: Any = None, omp_dir: Any = None, use_lsof: bool = True, ignore_label: bool = False,
+    claude_dir: Any = None, omp_dir: Any = None, pi_dir: Any = None, use_lsof: bool = True, ignore_label: bool = False,
 ) -> list[tuple[str, str]]:
-    """表驱动 5 执行体会话反查：hwf.session 命中即短路跳过 lsof/rglob。"""
+    """表驱动 6 执行体会话反查：hwf.session 命中即短路跳过 lsof/rglob。"""
     labels = info.get("labels") if isinstance(info.get("labels"), Mapping) else {}
     if (kind := normalize_kind(info.get("agent") or labels.get("hwf.kind") or "")) not in _SESSION_SPECS:
         return []
-    ov = {"agy": agy_dir, "codex": codex_dir, "droid": factory_dir, "claude": claude_dir, "omp": omp_dir}
+    ov = {"agy": agy_dir, "codex": codex_dir, "droid": factory_dir, "claude": claude_dir, "omp": omp_dir, "pi": pi_dir}
     env_var, def_rel, subdir, suffix, id_glob, rec, limit = _SESSION_SPECS[kind]
     root = ov[kind] or (os.environ.get(env_var) if env_var else None) or os.path.expanduser(def_rel)
-    base_dir = os.path.join(root, subdir)
+    pi_sdir = ""
+    if kind == "pi" and not pi_dir:
+        pi_sdir = _pi_argv_session_dir(info) or (
+            os.path.expanduser(os.environ["PI_CODING_AGENT_SESSION_DIR"])
+            if os.environ.get("PI_CODING_AGENT_SESSION_DIR") else ""
+        )
+    base_dir = pi_sdir or os.path.join(root, subdir)
     cwds = {s for r in (info.get("foreground_cwd"), info.get("cwd")) if r and (s := str(r).strip())}
     cwds |= {os.path.realpath(c) for c in list(cwds)}
     c_ms = info.get("created_ms")
     floor_ts = (float(c_ms) / 1000.0 - 15.0) if isinstance(c_ms, (int, float)) and c_ms > 0 else 0.0
     seen, results = set(), []
-    sid_of = lambda p: p if kind == "omp" else (
+    sid_of = lambda p: p if kind in ("omp", "pi") else (
         m.group(1) if (kind == "codex" and (m := _CODEX_SID_RE.search(os.path.basename(p)))) else Path(p).stem
     )
 
@@ -509,9 +533,12 @@ def candidate_session_files(
         labels.get("hwf.session") or (asess.get("value") if isinstance(asess, Mapping) else "") or ""
     ).strip()
     if ex:
-        ms = [ex] if os.path.isfile(ex) else glob.glob(
-            os.path.join(base_dir, id_glob.format(s=glob.escape(ex))), recursive=rec,
-        )
+        if os.path.isfile(ex):
+            ms = [ex]
+        else:
+            esc = glob.escape(ex)
+            pats = [id_glob.format(s=esc), *([f"*{esc}*.jsonl"] if kind == "pi" and pi_sdir else ())]
+            ms = [m for pt in pats for m in glob.glob(os.path.join(base_dir, pt), recursive=rec)]
         if ms and add(ex, max(ms, key=_file_mtime)):
             return results
     fg = info.get("foreground") if isinstance(info.get("foreground"), Mapping) else {}
@@ -534,22 +561,29 @@ def candidate_session_files(
         raw_cands = glob.glob(os.path.join(base_dir, "**", "rollout-*.jsonl"), recursive=True)
     else:
         home = os.path.realpath(os.path.expanduser("~"))
-        enc = {encode_project_dir(c) for c in cwds} if kind != "omp" else {
-            v for c in cwds if (rc := os.path.realpath(c)) for v in (
-                rc.replace(os.sep, "-"),
-                (rc[len(home):].replace(os.sep, "-") or "-") if (rc == home or rc.startswith(home + os.sep)) else "",
-            ) if v
-        }
+        if kind == "pi":
+            enc = {encode_pi_project_dir(c) for c in cwds}
+        elif kind == "omp":
+            enc = {
+                v for c in cwds if (rc := os.path.realpath(c)) for v in (
+                    rc.replace(os.sep, "-"),
+                    (rc[len(home):].replace(os.sep, "-") or "-") if (rc == home or rc.startswith(home + os.sep)) else "",
+                ) if v
+            }
+        else:
+            enc = {encode_project_dir(c) for c in cwds}
         sdirs = [p for d in enc if os.path.isdir(p := os.path.join(base_dir, d))]
+        if kind == "pi" and pi_sdir and os.path.isdir(pi_sdir) and pi_sdir not in sdirs:
+            sdirs.append(pi_sdir)
         sdirs = sdirs or (glob.glob(os.path.join(base_dir, "*")) if kind == "droid" else [])
         raw_cands = [
             p for d in sdirs for p in glob.glob(os.path.join(d, "*.jsonl"))
-            if kind != "omp" or not os.path.basename(p).startswith(".")
+            if kind not in ("omp", "pi") or not os.path.basename(p).startswith(".")
         ]
     for p in sorted(raw_cands, key=_file_mtime, reverse=True)[:limit]:
         if floor_ts and _file_mtime(p) < floor_ts:
             break
-        if kind not in ("codex", "droid"):
+        if kind not in ("codex", "droid", "pi"):
             add(sid_of(p), p)
         else:
             try:
@@ -559,6 +593,8 @@ def candidate_session_files(
                 continue
             meta = obj.get("payload") if (kind == "codex" and obj) else obj
             if not isinstance(meta, Mapping):
+                if kind == "pi":
+                    add(sid_of(p), p)
                 continue
             pcwd = str(meta.get("cwd") or "")
             if cwds and pcwd and pcwd not in cwds and os.path.realpath(pcwd) not in cwds:
@@ -568,7 +604,10 @@ def candidate_session_files(
             ) if (kind == "codex" and floor_ts) else None
             if pts is not None and pts < floor_ts:
                 continue
-            add(str(meta.get("id") or meta.get("session_id") or "").strip() or sid_of(p), p)
+            sid = sid_of(p) if kind == "pi" else (
+                str(meta.get("id") or meta.get("session_id") or "").strip() or sid_of(p)
+            )
+            add(sid, p)
         if len(results) >= 5:
             break
     return results

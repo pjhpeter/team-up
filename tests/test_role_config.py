@@ -174,6 +174,11 @@ team:
     tool: pi
     model: sonnet
     thinking: low
+  pi-no-yolo:
+    tool: pi
+    model: sonnet
+    thinking: low
+    yolo: false
 services: {}
 """.strip() + "\n",
             )
@@ -252,6 +257,10 @@ services: {}
             )
             self.assertEqual(
                 p["pi-role"],
+                {"kind": "pi", "args": ["--model", "sonnet", "--thinking", "low", "--approve"]},
+            )
+            self.assertEqual(
+                p["pi-no-yolo"],
                 {"kind": "pi", "args": ["--model", "sonnet", "--thinking", "low"]},
             )
 

@@ -28,12 +28,19 @@ def session_file(session):
     if session.get("kind") == "path":
         return val if os.path.isfile(val) else None
     esc, ex = glob.escape(val), lambda k, d: os.environ.get(k) or os.path.expanduser(d)
+    ag = str(session.get("agent") or "")
+    if ag == "pi":
+        sdir = (os.path.expanduser(os.environ["PI_CODING_AGENT_SESSION_DIR"])
+                if os.environ.get("PI_CODING_AGENT_SESSION_DIR")
+                else os.path.join(ex("PI_CODING_AGENT_DIR", "~/.pi/agent"), "sessions"))
+        ms = [p for pt in (f"*{esc}*.jsonl", f"*/*{esc}*.jsonl") for p in glob.glob(os.path.join(sdir, pt))]
+        return max(ms, key=os.path.getmtime) if ms else None
     pat = {
         "agy": (ex("AGY_CONFIG_DIR", "~/.gemini/antigravity-cli"), "conversations", f"{esc}.db"),
         "claude": (ex("CLAUDE_CONFIG_DIR", "~/.claude"), "projects", "*", f"{esc}.jsonl"),
         "codex": (ex("CODEX_HOME", "~/.codex"), "sessions", "**", f"rollout-*-{esc}.jsonl"),
         "droid": (os.path.expanduser("~/.factory"), "sessions", "*", f"{esc}.jsonl"),
-    }.get(str(session.get("agent") or ""))
+    }.get(ag)
     ms = glob.glob(os.path.join(*pat), recursive=True) if pat else []
     return max(ms, key=os.path.getmtime) if ms else None
 
@@ -168,6 +175,13 @@ last_agy_reply = lambda path: _pick_main_assistant_reply(_extract_agy_tail(path)
 def record_entry(record):
     if record.get("isSidechain"):
         return None
+    # Pi 回合末记忆检查以顶层 custom_message 落盘，识别为合成 user 消息供主回复回溯跳过
+    if record.get("type") == "custom_message":
+        c = record.get("content")
+        text = (c if isinstance(c, str) else
+                "".join(str(b.get("text", "")) for b in c if isinstance(b, dict) and b.get("type") == "text")
+                if isinstance(c, list) else "")
+        return ("user", str(record.get("id") or ""), text) if MEMORY_CHECK_MARK in text else None
     msg, kinds = ((record.get("payload") or {}, {"output_text", "input_text", "text"})
                   if record.get("type") == "response_item" else (record.get("message") or {}, {"text"}))
     if not isinstance(msg, dict) or msg.get("role") not in ("assistant", "user"):
@@ -317,7 +331,7 @@ def resolve_session_id(info, reply, source):
         return ""
     if raw.endswith(".jsonl") and (m := re.search(r"rollout-[0-9T-]+-([0-9a-f-]{36})\.jsonl$", os.path.basename(raw))):
         return m.group(1)
-    if raw.endswith(".jsonl") and str(info.get("agent") or "").lower() == "omp":
+    if raw.endswith(".jsonl") and str(info.get("agent") or "").lower() in ("omp", "pi"):
         return raw
     return Path(raw).stem if raw.endswith((".db", ".jsonl")) else ""
 

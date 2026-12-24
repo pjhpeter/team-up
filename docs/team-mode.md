@@ -56,7 +56,7 @@ flowchart LR
 | `retrospect` 周期复盘（后台服务） | 周二/周五中午过程复盘、双向体检、记忆与验证沉淀有效性评估及 Jev 关卡演进 | `droid` + `gemini-4-carbon`，high |
 | `typesafe` Jev（后台服务） | 概率快筛、免打扰补判、红线语义预检 | `typesafe` + `jev-1.14.0` |
 
-**成员具体作业手册放在 `skills/`**（由 `install.sh` 链接到 `~/.agents/skills/` 和 `~/.claude/skills/`，单人模式也可直接复用）：
+**成员具体作业手册放在 `skills/`**（由 `install.sh` 链接到 `~/.agents/skills/`、`~/.claude/skills/` 和 `~/.codex/skills/`，供各工具含 Pi 单人/团队模式复用）：
 
 | skill | 适用角色 | 管什么 |
 | --- | --- | --- |
@@ -195,7 +195,7 @@ flowchart TD
 
 ## 怎么装与日常运行
 
-前提：安装好 **Herdr Desktop（`Herdr.app` + `herdr-app` + `herdr-core` / `hc`）**、`glab`（已登录）以及角色配置里用到的 Agent CLI（`agy` / `codex` / `omp` / `droid` / `claude`）。
+前提：安装好 **Herdr Desktop（`Herdr.app` + `herdr-app` + `herdr-core` / `hc`）**、`glab`（已登录）以及角色配置里用到的 Agent CLI（`agy` / `codex` / `omp` / `droid` / `claude` / `pi`）。
 
 ```sh
 # 1. 克隆到 ~/.hwf 并执行安装（链接 skill、安装 agy Hooks 与 omp 扩展、校验依赖）

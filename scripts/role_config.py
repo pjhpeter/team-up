@@ -41,7 +41,7 @@ _TEAM_FLAGS = {
     "omp": ("--model", "--thinking", None, ("--approval-mode", "yolo")),
     "claude": ("--model", "--effort", ("--autocompact", "{}"), ("--dangerously-skip-permissions",)),
     "droid": (None, None, None, ("--auto", "high")),
-    "pi": ("--model", "--thinking", None, ()),
+    "pi": ("--model", "--thinking", None, ("--approve",)),
 }
 _MODES = ("no_tools", "readonly", "retrospect")
 _OMP_ISO = ("--no-context-files", "--no-skills", "--no-rules", "--no-extensions", "--no-lsp")

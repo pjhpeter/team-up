@@ -20,7 +20,7 @@
 
 ## 快速安装与启动
 
-前提：本机已安装 Herdr Desktop（`Herdr.app`、`herdr-app`、`hc`）、已登录 `glab`，以及角色配置用到的 Agent CLI（`agy` / `codex` / `omp` / `droid`）。
+前提：本机已安装 Herdr Desktop（`Herdr.app`、`herdr-app`、`hc`）、已登录 `glab`，以及角色配置用到的 Agent CLI（`agy` / `codex` / `omp` / `droid` / `claude` / `pi`）。
 
 ```sh
 # 1. 克隆并安装（链接 skills、安装 agy 调度者 Hooks 与 omp 扩展、校验依赖）

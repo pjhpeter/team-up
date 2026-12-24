@@ -236,6 +236,100 @@ class VerifySynthTests(unittest.TestCase):
         self.assertEqual(res3["processed"], 0)
         self.assertEqual(model_calls, calls_before)  # 零额外 token 消耗
 
+    def test_synthesize_runs_against_fetched_latest_origin_main_in_isolated_worktree(self) -> None:
+        """主仓处于特性分支且有未提交脏改动，且远端 main 领先本地时，必须 fetch 最新 origin/main 并在隔离 worktree 执行。"""
+        with tempfile.TemporaryDirectory(prefix="hwf-synth-main-iso-") as tmp:
+            troot = Path(tmp)
+            bare = troot / "origin.git"
+            _git(troot, "init", "--bare", "-b", "main", str(bare))
+
+            # 上游克隆先推 v1
+            up = troot / "upstream"
+            _git(troot, "clone", str(bare), str(up))
+            _git(up, "config", "user.name", "Test")
+            _git(up, "config", "user.email", "test@example.com")
+            (up / "src").mkdir()
+            (up / "src" / "main_marker.txt").write_text("v1\n", encoding="utf-8")
+            _git(up, "add", ".")
+            _git(up, "commit", "-m", "v1")
+            _git(up, "push", "-u", "origin", "main")
+
+            # 本地开发仓 clone 后切到 feature 分支并留下未提交脏文件
+            local = troot / "local-repo"
+            _git(troot, "clone", str(bare), str(local))
+            _git(local, "config", "user.name", "Test")
+            _git(local, "config", "user.email", "test@example.com")
+            _git(local, "checkout", "-b", "feat/wip")
+            (local / "src" / "feature_only.txt").write_text("wip\n", encoding="utf-8")
+            (local / "dirty_untracked.txt").write_text("do not touch\n", encoding="utf-8")
+
+            # 此时远端 origin/main 推进到 v2（本地尚未 fetch！）
+            (up / "src" / "main_marker.txt").write_text("v2-latest-main\n", encoding="utf-8")
+            _git(up, "add", ".")
+            _git(up, "commit", "-m", "v2 on remote main")
+            _git(up, "push", "origin", "main")
+            latest_sha = subprocess.run(
+                ["git", "-C", str(up), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+
+            st_dir = troot / "state"
+            BOOT.bootstrap_repository(local, state_root=st_dir, skip_calibration=True)
+            bdir = VB.base_dir_for(local, state_root=st_dir)
+            rules_p = bdir / "rules.yaml"
+            rdoc = VB.load_yaml(rules_p, default={})
+            rdoc["pending_candidates"] = [
+                {
+                    "learning_id": "lrn-main-check",
+                    "kind": "test_bind_failed",
+                    "summary": "验证测试是否在最新 origin/main 执行",
+                    "test_cmd": "pytest old.py",
+                    "globs": ["src/**"],
+                }
+            ]
+            VB.dump_yaml(rules_p, rdoc)
+
+            observed_model_cwd: list[tuple[Path, str, bool]] = []
+            observed_test_cwd: list[tuple[Path, str]] = []
+
+            def fake_model(_prompt: str, cwd: Path):
+                marker = (cwd / "src" / "main_marker.txt").read_text(encoding="utf-8").strip()
+                has_feat = (cwd / "src" / "feature_only.txt").exists()
+                observed_model_cwd.append((cwd, marker, has_feat))
+                return json.dumps({
+                    "proposals": [{
+                        "learning_id": "lrn-main-check",
+                        "action": "fixed_test_cmd",
+                        "test_cmd": "pytest tests/test_v2.py",
+                        "globs": ["src/**"],
+                    }]
+                }), None, ""
+
+            def fake_run(_cmd: str, cwd: Path, _to: float):
+                marker = (cwd / "src" / "main_marker.txt").read_text(encoding="utf-8").strip()
+                observed_test_cwd.append((cwd, marker))
+                return 0, "ok", 0.2
+
+            res = VE.synthesize_pending_candidates(
+                local, state_root=st_dir, dry_run=True, fetch_origin=True, model_fn=fake_model, run_fn=fake_run,
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["fetched_origin"])
+            self.assertTrue(res["isolated_worktree"])
+            self.assertEqual(res["base_ref"], "origin/main")
+            self.assertEqual(res["base_sha"], latest_sha[:12])
+            # 模型和试跑看到的必须是远端最新 main（v2），且绝不能包含特性分支文件
+            self.assertEqual(observed_model_cwd[0][1], "v2-latest-main")
+            self.assertFalse(observed_model_cwd[0][2])
+            self.assertEqual(observed_test_cwd[0][1], "v2-latest-main")
+            self.assertNotEqual(observed_model_cwd[0][0].resolve(), local.resolve())
+            # 临时隔离 worktree 用完已销毁，且主仓分支与未提交脏文件毫发无伤
+            self.assertFalse(observed_model_cwd[0][0].exists())
+            cur_br = subprocess.run(
+                ["git", "-C", str(local), "branch", "--show-current"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            self.assertEqual(cur_br, "feat/wip")
+            self.assertTrue((local / "dirty_untracked.txt").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

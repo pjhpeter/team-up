@@ -24,11 +24,12 @@ HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
 STATE_DIR, PROTOCOL_SIZE_WARN_BYTES = HWF_HOME / "state", 20480
 DEFAULTS = dict(
     enabled=True, weekdays=[1, 4], hour=12, minute=0, catchup_max_hours=72,
-    default_lookback_days=3.5, max_lookback_days=14.0, tool="droid",
-    model="gemini-4-carbon", thinking="high", reasoning_effort="high",
+    default_lookback_days=3.5, max_lookback_days=14.0, tool="agy",
+    model="gemini-4-neon-high", thinking="high", reasoning_effort="high",
+    fallbacks=[{"tool": "codex", "model": "gpt-6.2-astra", "thinking": "high", "timeout_s": 600}],
     model_timeout_s=600, max_attempts_per_slot=3, retry_backoff_s=900,
     feishu_notify=True,
-    auto_evolve_gates=True, git_sync_gates=False,
+    auto_evolve_gates=True, auto_synth_verify=True, git_sync_gates=False,
 )
 BOUNCE_HINT_RE = re.compile(r"需修改|阻断|不通过|打回|退回|失败|违规|漏|critical|advisory", re.I)
 _B_TS_FAST = re.compile(rb'"timestamp":"([^"]+)"')
@@ -757,10 +758,10 @@ ANALYSIS_PROMPT_TEMPLATE = """你是研发交付体系的周期复盘架构师�
    - **验证沉淀有效性（`verify_bases.sedimentation`）**：沿着「任务沉淀产出 → 自动生效规则/回归单测 → 待拍板积压归因（`pending_by_kind`）→ 门禁真实拦截/演进规则命中与沉睡/7 日热修逃逸」四级漏斗核查实效。重点查清为什么自动化转化率低（例如评审 `验证沉淀：` 只写自然语言没附 `regex:` 堆满 `manual_guard_candidate`，或回归单测绑定试跑失败 `test_bind_failed`）、是否存在未校准门禁或全量测试超时降级盲区、以及生效规则是否长期 0 命中沉睡。
 
 硬性工具预算（必须严格遵守，防止超时）：
-- 整个会话**最多只允许调用 3 次 `Script`**（总文件读取不超过 10 个片段），必须在 3 分钟内收口输出最终 JSON！
-- 第 1 次 `Script`：只读当前目录 `digest-input.json` 与 `~/.agents/memory/team-up/MEMORY.md`（了解长期决策与人工把关红线）。禁止读取 `retrospect.py` 自身，禁止通读整个记忆库或状态大文件！
-- 第 2～3 次 `Script`（按需）：只针对 `digest-input.json` 暴露的 Top 异常或疑似过紧/冗余条款，用 `Grep` 定点定位行号，再用带 `offset`/`limit`（每次 ≤120 行）的 `Read` 抽查 `{hwf_home}/scripts/`、`{hwf_home}/PROTOCOL.md`、`{hwf_home}/protocol/` 或对应任务 `STATE.md` 关键段落，核实最新代码/规则是否仍有缺口或冗余。禁止从头到尾整本通读千行脚本！
-- 第 3 次 `Script` 结束后，**严禁再调用任何工具**，立即输出最终 JSON。
+- 整个会话**最多只允许调用 3 次只读查询**（总文件读取不超过 10 个片段），必须在 3 分钟内收口输出最终 JSON！
+- 第 1 轮只读查询：只读当前目录 `digest-input.json` 与 `~/.agents/memory/team-up/MEMORY.md`（了解长期决策与人工把关红线）。禁止读取 `retrospect.py` 自身，禁止通读整个记忆库或状态大文件！
+- 第 2～3 轮只读查询（按需）：只针对 `digest-input.json` 暴露的 Top 异常或疑似过紧/冗余条款，先搜索定位行号，再分片（每次 ≤120 行）抽查 `{hwf_home}/scripts/`、`{hwf_home}/PROTOCOL.md`、`{hwf_home}/protocol/` 或对应任务 `STATE.md` 关键段落，核实最新代码/规则是否仍有缺口或冗余。禁止从头到尾整本通读千行脚本！
+- 第 3 轮只读查询结束后，**严禁再调用任何工具**，立即输出最终 JSON。
 
 核查与去重铁律：
 1. 对照 `dedup_context.recent_hwf_commits_in_window` 与 `previous_review_item_titles`：本周期已提交修复且未再复发的旧问题，不要重复列入；用户已拍板保留的三道人工把关不要建议取消。
@@ -777,7 +778,7 @@ ANALYSIS_PROMPT_TEMPLATE = """你是研发交付体系的周期复盘架构师�
    - `tune_threshold`：当 `jev_gates.window_by_gate` 擦边 `near_miss_counts`、`high_friction_rules` 高豁免误伤或 `proactive_marks_in_window`（`wrong` 误报 / `should` 漏报）有明确量化证据时微调（单步 0.02～0.08）：`{{"op": "tune_threshold", "target": "thresholds"|"gate4_semantic_lint"|"gate5_media_guard"|"gate5_note_guard", "rule_id": "<阈值名或rule_id>", "new_threshold": 0.84, "reason": "大白话数据理由"}}`。
    - `add_rule`：仅当**跨全部仓库通用的低级工程缺陷**在 `delivery.review_test_bounce_samples` 或本周期任务记录中重复出现 ≥2 次（`evidence_count >= 2`）、且 `jev_gates.rules_30d` 尚未覆盖、且不在 `recent_retired_rule_ids` 内时新增（每轮最多 2 条，阈值 0.78～0.88，英文判定词必须精准区分正反例）。**严禁把单个业务仓特有的框架/文案/业务规则塞进全局 `jev-gates.json`**（这类应作为 `items` 建议写回对应业务仓 `AGENTS.md`）：`{{"op": "add_rule", "target": "gate4_semantic_lint"|"gate5_media_guard"|"gate5_note_guard", "rule_id": "snake_case_id", "threshold": 0.82, "evidence_count": 2, "title_zh": "...", "fix_hint_zh": "gate4必填", "error_zh": "gate5必填(可用{{prob:.0%}}/{{file_name}})", "instructions_en": "...", "true_en": "...", "false_en": "...", "reason": "具体哪2次跨仓通用的评审/验收踩坑"}}`。
    - `retire_rule`：仅对 `protected: false` 规则，且满足以下任一客观标准时淘汰：(a) `jev_gates.retirement_candidates` 已列出（满 30 天、评估 ≥30 次且 0 命中）；(b) 30 天评估 ≥10 次且豁免占比 ≥50%；(c) 上线满 14 天且已被确定性脚本完全替代（填 `"superseded_by_script": "scripts/xxx.py"`）：`{{"op": "retire_rule", "target": "gate4_semantic_lint"|..., "rule_id": "...", "superseded_by_script": "", "reason": "大白话淘汰依据"}}`。
-6. 严禁修改任何文件、严禁调用 TodoWrite；最终回复只输出一个合法 JSON 对象，不要包含任何额外解释文字。
+6. 严禁修改任何文件、严禁调用任务清单写入类工具；最终回复只输出一个合法 JSON 对象，不要包含任何额外解释文字。
 
 JSON 结构要求：
 {{
@@ -964,9 +965,11 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
         if vb.get("bases_count") else "尚无活跃验证基座数据"
     )
     tbls = (
-        (f"优化点（{len(items)}｜{e(csum)}）", ban, ["P", "环节", "问题", "建议", "拍板"], [
+        (f"优化点（{len(items)}｜{e(csum)}）", ban, ["P", "环节", "问题", "建议（含 L3 受控 MR 入口）", "拍板"], [
             [f"#{i}{tag(it['priority'])}", f"{tag(it['area'])} {e(it.get('category') or '修缺陷提效')}",
-             f"<b>{e(it['title'])}</b> {e(it['symptom_and_evidence'])}", e(it["action"]), btns(i)]
+             f"<b>{e(it['title'])}</b> {e(it['symptom_and_evidence'])}",
+             f"{e(it['action'])}<br><small><code>python3 ~/.hwf/scripts/self-improve.py propose --from-retrospect latest --item {i} --patch-file &lt;diff&gt; --push --create-mr</code></small>",
+             btns(i)]
             for i, it in enumerate(items, 1)
         ] or [["—", "—", "平稳", "", ""]]), ("Jev 关卡本轮自动演进记录", "", ["状态", "动作", "变更", "原因"], [
             *([tag("生效", "ok"), e(a.get("op")), e(a.get("summary")), e(a.get("reason") or "—")] for a in app),
@@ -1015,7 +1018,7 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
     ])
     dock = ('<button class="btn" id="bc">清空</button><button class="btn" id="bp">预览</button>'
             '<button class="btn primary" id="bo">复制待办指令给 Agent</button>')
-    ml = model_label or "droid (gemini-4-carbon, high)"
+    ml = model_label or "agy (gemini-4-neon-high, high)"
     return render_page(
         "Herdr 周期复盘", body, subtitle=f"{period} · {fmt_local(generated_at)} · {ml}",
         dock_html=dock, extra_css=_CSS, extra_js=_JS.replace("__PICK__", pjson.replace("</", "<\\/")),
@@ -1079,19 +1082,25 @@ class Retrospect:
     }
 
     def _model_label(self, cfg=None):
-        mc = cfg or self.effective_model_cfg()
+        mc = cfg or getattr(self, "_last_model_cfg", None) or self.effective_model_cfg()
         th = _s(mc.get("thinking") or mc.get("reasoning_effort"))
-        return f"{mc.get('tool') or 'droid'} ({mc.get('model') or ''}{', ' + th if th else ''})"
+        base = f"{mc.get('tool') or 'agy'} ({mc.get('model') or ''}{', ' + th if th else ''})"
+        atts = getattr(self, "_last_attempts", None) or ()
+        if len(atts) > 1 and atts[-1].get("ok"):
+            return f"{base} [已自动降级]"
+        return base
 
     def __init__(self, cfg, *, files=None, run=subprocess.run, now=time.time,
                  hwf_home=HWF_HOME):
         fls = files or Files()
         st = fls.load_state()
         [st.setdefault(k, d) for k, d in (
-            ("last_slot", ""), ("last_run_at", 0.0), ("attempts", {}), ("pending_notify", None))]
+            ("last_slot", ""), ("last_run_at", 0.0), ("attempts", {}),
+            ("pending_notify", None), ("alerted_slots", []))]
         self.__dict__.update(
             raw_config=cfg, _ov=dict(cfg.get("retrospect") or {}), files=fls, run=run, now=now,
             hwf_home=Path(hwf_home), cfg={}, state=st,
+            _last_model_cfg=None, _last_attempts=[],
             _thread=None, _lock=threading.Lock())
         self.cfg = self.effective_model_cfg()
 
@@ -1100,8 +1109,31 @@ class Retrospect:
             self._thread = threading.Thread(target=lambda: _try(self.tick), name="retrospect", daemon=True)
             self._thread.start()
 
+    def _queue_failure_alert(self, sid, err_text, attempts_count, max_attempts):
+        alerted = self.state.setdefault("alerted_slots", [])
+        if sid in alerted or not bool(self.cfg.get("feishu_notify", True)):
+            return
+        chain = RC.service_fallback_chain(
+            "retrospect", overrides=self._ov, defaults=DEFAULTS, hwf_home=self.hwf_home
+        )
+        chain_desc = " → ".join(f"{c.get('tool')}/{c.get('model')}" for c in chain) or "默认模型"
+        md = "\n".join([
+            f"**⚠️ 周期复盘执行失败告警（{sid}）**",
+            f"本周期复盘已重试 **{attempts_count}/{max_attempts}** 次仍失败，为避免像过去一样静默停摆，已触发自动告警：",
+            f"- 尝试链路：`{chain_desc}`",
+            f"- 最后错误：`{str(err_text)[:260]}`",
+            "- 排查建议：检查对应工具登录态/配额，或在 `~/.hwf/roles.local.yaml` 调整 `services.retrospect`（支持 `agy` / `codex` / `pi`）后手动补跑：`python3 ~/.hwf/scripts/retrospect.py run`",
+        ])
+        self.state["pending_notify"] = dict(
+            key=f"retro-fail-{sid}", feishu_done=False, feishu_md=md,
+        )
+        self._flush_notify()
+        alerted.append(sid)
+        self.state["alerted_slots"] = alerted[-20:]
+
     def tick(self):
         with self._lock:
+            self.cfg = self.effective_model_cfg()
             c, st = self.cfg, self.state
             if not c.get("enabled", True):
                 return None
@@ -1127,9 +1159,13 @@ class Retrospect:
                 res = self.execute_review(since, now, slot_id=sid, notify=True)
                 st.update(last_slot=sid, last_run_at=now)
                 atts.pop(sid, None)
+                if sid in (st.get("alerted_slots") or ()):
+                    st["alerted_slots"] = [x for x in st["alerted_slots"] if x != sid]
             except Exception as err:
                 att.update(count=cnt + 1, last_at=now, error=str(err)[:300])
-                att["count"] >= ma and log(f"retrospect {sid} failed {ma} times: {str(err)[:140]}")
+                if att["count"] >= ma:
+                    log(f"retrospect {sid} failed {ma} times: {str(err)[:140]}")
+                    self._queue_failure_alert(sid, err, att["count"], ma)
                 res = None
             self.files.save_state(st)
             return res
@@ -1158,9 +1194,14 @@ class Retrospect:
             def _sweep_verify_bases():
                 ve = load_script("verify-evolve.py", module_name="hwf_verify_evolve")
                 projs = self.raw_config.get("projects") if _isd(self.raw_config.get("projects")) else {}
+                do_synth = bool(c.get("auto_synth_verify", True))
                 for rstr in projs.values():
                     if rstr and Path(str(rstr)).is_dir():
                         _try(lambda rp=str(rstr): ve.evolve_repository(rp, state_root=f.dir))
+                        if do_synth:
+                            _try(lambda rp=str(rstr): ve.synthesize_pending_candidates(
+                                rp, state_root=f.dir, hwf_home=self.hwf_home, max_items=3,
+                            ))
                 return ve.summarize_all_bases(state_root=f.dir, known_repos=projs, since_ts=since_ts)
             if refreshed := _try(_sweep_verify_bases):
                 if _isd(refreshed.get("sedimentation")):
@@ -1186,6 +1227,8 @@ class Retrospect:
             until=dg["window"]["until"], headline=an["headline"],
             balance_check=an.get("balance_check") or {},
             effectiveness_check=an.get("effectiveness_check") or {},
+            model_used=self._model_label(),
+            fallback_used=bool(len(self._last_attempts) > 1 and self._last_attempts[-1].get("ok")),
             item_count=len(an["items"]),
             items=an["items"], gate_applied_count=len(evo.get("applied") or ()),
             gate_evolution=evo, report_path=str(rp), report_url=rurl))
@@ -1199,11 +1242,13 @@ class Retrospect:
 
     def ask_model(self, pp):
         mc = self.effective_model_cfg()
-        txt, _, err, diag = RC.run_headless(
+        txt, _, err, diag, used_cfg, attempts = RC.run_headless_with_fallback(
             "retrospect", prompt_file=pp, mode="retrospect", forbid_tools=False, cwd=self.files.cwd,
             overrides=mc, defaults=DEFAULTS, hwf_home=self.hwf_home,
             timeout_s=int(mc.get("model_timeout_s") or mc.get("timeout_s") or 600), run=self.run)
-        _req(not err and txt, f"{_s(mc.get('tool') or 'droid').lower()} 失败（{err or 'empty'}）：{diag}")
+        self._last_model_cfg = used_cfg or mc
+        self._last_attempts = attempts
+        _req(not err and txt, f"{_s((used_cfg or mc).get('tool') or 'agy').lower()} 失败（{err or 'empty'}）：{diag}")
         return txt
 
     def _flush_notify(self):

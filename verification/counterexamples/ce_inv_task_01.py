@@ -35,6 +35,7 @@ def reproduce() -> str:
         assert any("已在 release-10" in line for line in rendered)
 
         inbox = gi.Inbox.__new__(gi.Inbox)
+        inbox.host = "git.example.com"
         seen_commits: List[str] = []
 
         def fake_commit_in_branch(project_id: Any, commit: str, target_branch: str) -> bool:

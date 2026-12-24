@@ -21,7 +21,7 @@ HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
 ROLES_FILENAME, LOCAL_ROLES_FILENAME = "roles.yaml", "roles.local.yaml"
 _TOP_KEYS = frozenset({"default_profile", "team", "services"})
 TEAM_TOOLS = frozenset({"codex", "agy", "omp", "claude", "droid", "pi"})
-HEADLESS_TOOLS = frozenset({"omp", "droid", "codex", "agy", "claude"})
+HEADLESS_TOOLS = frozenset({"omp", "droid", "codex", "agy", "claude", "pi"})
 SERVICE_TOOLS = HEADLESS_TOOLS | frozenset({"typesafe"})
 THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max", "auto")
 DROID_FALLBACK_PATHS = (Path.home() / ".local/bin/droid",)
@@ -45,10 +45,16 @@ _TEAM_FLAGS = {
 }
 _MODES = ("no_tools", "readonly", "retrospect")
 _OMP_ISO = ("--no-context-files", "--no-skills", "--no-rules", "--no-extensions", "--no-lsp")
+_PI_ISO = ("--no-extensions", "--no-skills", "--no-context-files", "--no-mcp")
 _CL_RO = ("--tools", "Read,Grep,Glob,LS", "--permission-mode", "plan")
 _H_SPECS = {
     "omp": (("omp", "-p", "--model"), "--thinking", "{}", ("--no-session", "--mode", "json"), (
         ("--tools", "read", *_OMP_ISO), ("--tools", "read,grep,glob", *_OMP_ISO), ("--tools", "read,grep,glob"),
+    ), None, "--system-prompt", (), False),
+    "pi": (("pi", "-p", "--model"), "--thinking", "{}", ("--no-session", "--mode", "json"), (
+        ("--no-tools", *_PI_ISO),
+        ("--tools", "read,grep,find,ls", *_PI_ISO),
+        ("--tools", "read,grep,find,ls", "--no-extensions", "--no-skills", "--no-mcp"),
     ), None, "--system-prompt", (), False),
     "droid": (("droid", "exec", "-m"), "-r", "{}", (), (
         ("-o", "stream-json", "--only-tools", "Read", "--disable-builtin-skills"),
@@ -60,9 +66,11 @@ _H_SPECS = {
     "codex": (("codex", "exec", "-m"), "-c", "model_reasoning_effort={}", (
         "-s", "read-only", "--ephemeral", "--skip-git-repo-check",
     ), ((), (), ()), "-C", None, ("--json",), True),
-    "agy": (("agy", "-p", "--model"), "--effort", "{}", ("--mode", "plan"), (
+    # agy 的 -p/--print 接受紧跟其后的 prompt 作为参数值，必须放在所有选项末尾
+    "agy": (("agy", "--model"), "--effort", "{}", (), (
         ("--disable-slash-commands", "--output-format", "stream-json"),
-        ("--output-format", "text"), ("--output-format", "text"),
+        ("--mode", "plan", "--output-format", "text"),
+        ("--mode", "plan", "--output-format", "text"),
     ), None, None, (), True),
 }
 
@@ -155,7 +163,24 @@ def validate_roles_data(data: Any) -> dict[str, Any]:
                 (tv := _s(spec.get(tk))) and tv not in THINKING_LEVELS for tk in ("thinking", "reasoning_effort")
             )
             _req(not bad_th, f"{sec}.{name} thinking 非法")
-            clean[str(name)] = {**spec, "tool": tool}
+            entry = {**spec, "tool": tool}
+            if sec == "services" and spec.get("fallbacks") is not None:
+                fbs = spec.get("fallbacks")
+                _req(isinstance(fbs, list), f"services.{name}.fallbacks 必须是列表")
+                clean_fbs = []
+                for idx, fb in enumerate(fbs):
+                    _req(isinstance(fb, Mapping), f"services.{name}.fallbacks[{idx}] 必须是对象")
+                    _req((ft := _s(fb.get("tool")).lower()) in HEADLESS_TOOLS,
+                         f"services.{name}.fallbacks[{idx}] 的 tool={ft!r} 不支持")
+                    _req(bool(_s(fb.get("model"))), f"services.{name}.fallbacks[{idx}] 缺少必填字段 model")
+                    bad_fb_th = any(
+                        (tv := _s(fb.get(tk))) and tv not in THINKING_LEVELS
+                        for tk in ("thinking", "reasoning_effort")
+                    )
+                    _req(not bad_fb_th, f"services.{name}.fallbacks[{idx}] thinking 非法")
+                    clean_fbs.append({**fb, "tool": ft})
+                entry["fallbacks"] = clean_fbs
+            clean[str(name)] = entry
         out[sec] = clean
     dp = _s(data.get("default_profile")) or "scheduler"
     _req(not out["team"] or dp in out["team"], f"default_profile={dp!r} 不在 team 角色列表中")
@@ -351,7 +376,10 @@ def build_headless_command(
     ]
     if t == "droid" and mode == "retrospect" and prompt_file is not None:
         return [*cmd, "-f", str(prompt_file)]
-    return [*cmd, f"{system_prompt}\n\n{prompt}" if (system_prompt and merge_sys) else prompt]
+    final_prompt = f"{system_prompt}\n\n{prompt}" if (system_prompt and merge_sys) else prompt
+    if t == "agy":
+        return [*cmd, "-p", final_prompt]
+    return [*cmd, final_prompt]
 
 
 def _usage_tokens(u: Any) -> int:
@@ -469,7 +497,7 @@ def parse_headless_output(
     tool: str, stdout: str, *, mode: str = "no_tools", forbid_tools: bool = False,
 ) -> tuple[str | None, int, str | None]:
     t, raw = _s(tool).lower(), (stdout or "").strip()
-    if t == "omp":
+    if t in ("omp", "pi"):
         return _parse_omp_output(stdout, forbid_tools=forbid_tools)
     if t == "claude":
         if not raw:
@@ -491,11 +519,13 @@ def parse_headless_output(
     reply, usage = "", 0
     evs = _iter_jsonl(stdout if t == "codex" else raw, strict=forbid_tools)
     ctools = ("command_execution", "mcp_tool_call", "file_change", "web_search")
+    agy_safe_steps = frozenset({"", "user_input", "system_message", "agent_response", "thinking", "thought"})
     for ev in evs:
         if ev is None:
             return None, 0, "invalid_event"
         et = str(ev.get("type") or "")
-        if ev.get("is_error") or et in ("error", "turn.failed"):
+        ev_name = str(ev.get("event") or "")
+        if ev.get("is_error") or et in ("error", "turn.failed") or ev_name == "error":
             return None, 0, "interrupted_turn"
         if t == "codex":
             if et in ("item.started", "item.completed") and isinstance(it := ev.get("item"), dict):
@@ -505,6 +535,23 @@ def parse_headless_output(
                     reply = it["text"]
             elif et == "turn.completed":
                 usage = _usage_tokens(ev.get("usage")) or usage
+            continue
+        # agy 新版 stream-json 事件格式：event=init / step_update / result
+        if t == "agy" and ev_name:
+            if ev_name == "step_update" and isinstance(su := ev.get("step_update"), dict):
+                st_type = str(su.get("step_type") or "")
+                if forbid_tools and st_type not in agy_safe_steps:
+                    return None, 0, "tool_used"
+                usage = _usage_tokens(su.get("usage")) or usage
+            elif ev_name == "result" and isinstance(res := ev.get("result"), dict):
+                status = str(res.get("status") or "").upper()
+                if status and status != "SUCCESS":
+                    return None, 0, "interrupted_turn"
+                if forbid_tools and int(res.get("num_turns") or 1) > 1:
+                    return None, 0, "tool_used"
+                if isinstance(resp := res.get("response"), str):
+                    reply = resp
+                usage = _usage_tokens(res.get("usage")) or usage
             continue
         if forbid_tools and et in ("tool_call", "tool_use", "tool_result"):
             return None, 0, "tool_used"
@@ -525,16 +572,17 @@ def parse_headless_output(
     return (reply.strip(), usage, None) if reply.strip() else (None, usage, "empty_response")
 
 
-def run_headless(
-    service_name: str, *, prompt: str = "", prompt_file: Any = None, system_prompt: str = "",
-    mode: str = "no_tools", forbid_tools: bool | None = None, cwd: Any = None, overrides: Any = None,
-    defaults: Any = None, hwf_home: Any = None, timeout_s: float | None = None, run: Any = None,
+def _run_headless_single(
+    cfg: Mapping[str, Any], *, prompt: str = "", prompt_file: Any = None, system_prompt: str = "",
+    mode: str = "no_tools", forbid_tools: bool | None = None, cwd: Any = None,
+    timeout_s: float | None = None, run: Any = None,
 ) -> tuple[str | None, int, str | None, str]:
-    cfg = resolve_service_role(service_name, overrides=overrides, defaults=defaults, hwf_home=hwf_home)
-    tool, eff_to = _s(cfg.get("tool")) or "omp", float(cfg.get("timeout_s") or 120 if timeout_s is None else timeout_s)
+    tool = _s(cfg.get("tool")) or "omp"
+    eff_to = float(cfg.get("timeout_s") or 120 if timeout_s is None else timeout_s)
     cmd = build_headless_command(
-        tool, model=_s(cfg.get("model")), thinking=_s(cfg.get("thinking")), prompt=prompt, prompt_file=prompt_file,
-        system_prompt=system_prompt, mode=mode, cwd=cwd, extra_args=cfg.get("extra_args") or (),
+        tool, model=_s(cfg.get("model")), thinking=_s(cfg.get("thinking") or cfg.get("reasoning_effort")),
+        prompt=prompt, prompt_file=prompt_file, system_prompt=system_prompt, mode=mode, cwd=cwd,
+        extra_args=cfg.get("extra_args") or (),
     )
     try:
         proc = (subprocess.run if run is None else run)(
@@ -551,6 +599,88 @@ def run_headless(
     text, usage, err = parse_headless_output(tool, proc.stdout, mode=mode, forbid_tools=fb)
     diag = describe_headless_failure(tool, proc.stdout, proc.stderr, proc.returncode, err) if err else ""
     return text, usage, err, diag
+
+
+def service_fallback_chain(
+    service_name: str, *, overrides: Any = None, defaults: Any = None, hwf_home: Any = None,
+) -> list[dict[str, Any]]:
+    """返回外围服务的主配置及可选 fallbacks 降级链（去重、规范化字段）。"""
+    primary = resolve_service_role(service_name, overrides=overrides, defaults=defaults, hwf_home=hwf_home)
+    chain: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def _add(item: Mapping[str, Any]) -> None:
+        t = _s(item.get("tool")).lower()
+        m = _s(item.get("model"))
+        th = _s(item.get("thinking") or item.get("reasoning_effort"))
+        if not t or (t, m, th) in seen:
+            return
+        seen.add((t, m, th))
+        entry = {k: v for k, v in item.items() if k != "fallbacks"}
+        entry["tool"] = t
+        normalize_aliases(entry)
+        chain.append(entry)
+
+    _add(primary)
+    raw_fbs = primary.get("fallbacks")
+    if isinstance(raw_fbs, list):
+        for fb in raw_fbs:
+            if isinstance(fb, Mapping):
+                fb_item = {
+                    **({"timeout_s": primary["timeout_s"]} if primary.get("timeout_s") is not None else {}),
+                    **fb,
+                }
+                _add(fb_item)
+    return chain
+
+
+def run_headless_with_fallback(
+    service_name: str, *, prompt: str = "", prompt_file: Any = None, system_prompt: str = "",
+    mode: str = "no_tools", forbid_tools: bool | None = None, cwd: Any = None, overrides: Any = None,
+    defaults: Any = None, hwf_home: Any = None, timeout_s: float | None = None, run: Any = None,
+) -> tuple[str | None, int, str | None, str, dict[str, Any], list[dict[str, Any]]]:
+    """按主配置与 fallbacks 顺序尝试无头推理，遇到认证/超时/退出失败自动降级下一项。"""
+    chain = service_fallback_chain(service_name, overrides=overrides, defaults=defaults, hwf_home=hwf_home)
+    if not chain:
+        return None, 0, "exec_error", "empty service config", {}, []
+    attempts: list[dict[str, Any]] = []
+    last_err: str | None = None
+    last_diag = ""
+    last_cfg = chain[0]
+    for idx, cand in enumerate(chain):
+        eff_to = float(cand.get("timeout_s") or timeout_s or 120) if timeout_s is None else timeout_s
+        text, usage, err, diag = _run_headless_single(
+            cand, prompt=prompt, prompt_file=prompt_file, system_prompt=system_prompt,
+            mode=mode, forbid_tools=forbid_tools, cwd=cwd, timeout_s=eff_to, run=run,
+        )
+        attempts.append({
+            "index": idx,
+            "tool": cand.get("tool", ""),
+            "model": cand.get("model", ""),
+            "thinking": cand.get("thinking", ""),
+            "ok": not err and bool(text),
+            "error": err or ("" if text else "empty_response"),
+            "diag": diag[:180],
+        })
+        last_cfg, last_err, last_diag = cand, err, diag
+        if not err and text:
+            return text, usage, None, "", cand, attempts
+    summary_diag = " | ".join(
+        f"{a['tool']}/{a['model']}:{a['error']}({a['diag']})" for a in attempts
+    )[:400]
+    return None, 0, last_err or "empty_response", summary_diag or last_diag, last_cfg, attempts
+
+
+def run_headless(
+    service_name: str, *, prompt: str = "", prompt_file: Any = None, system_prompt: str = "",
+    mode: str = "no_tools", forbid_tools: bool | None = None, cwd: Any = None, overrides: Any = None,
+    defaults: Any = None, hwf_home: Any = None, timeout_s: float | None = None, run: Any = None,
+) -> tuple[str | None, int, str | None, str]:
+    cfg = resolve_service_role(service_name, overrides=overrides, defaults=defaults, hwf_home=hwf_home)
+    return _run_headless_single(
+        cfg, prompt=prompt, prompt_file=prompt_file, system_prompt=system_prompt,
+        mode=mode, forbid_tools=forbid_tools, cwd=cwd, timeout_s=timeout_s, run=run,
+    )
 
 
 def format_roles_table(hwf_home: Any = None) -> str:

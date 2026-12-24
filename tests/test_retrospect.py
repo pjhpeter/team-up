@@ -74,8 +74,10 @@ class RetrospectTests(unittest.TestCase):
                 "weekdays": [1, 4],  # Tue=1, Fri=4
                 "hour": 12,
                 "minute": 0,
-                "model": "gemini-4-carbon",
+                "tool": "agy",
+                "model": "gemini-4-neon-high",
                 "reasoning_effort": "high",
+                "fallbacks": [],
                 "max_attempts_per_slot": 3,
                 "retry_backoff_s": 600,
             },
@@ -110,10 +112,11 @@ class RetrospectTests(unittest.TestCase):
         def fake_run(cmd, **kwargs):
             calls.append(list(cmd))
             exe = Path(cmd[0]).name
-            if exe == "droid":
-                self.assertIn("exec", cmd)
-                self.assertIn("gemini-4-carbon", cmd)
+            if exe == "agy":
+                self.assertIn("--model", cmd)
+                self.assertIn("gemini-4-neon-high", cmd)
                 self.assertIn("high", cmd)
+                self.assertEqual(cmd[-2], "-p")
                 return subprocess.CompletedProcess(cmd, 0, stdout=f"```json\n{SAMPLE_MODEL_JSON}\n```", stderr="")
             if exe == "lark-cli":
                 feishu_sent.append(kwargs.get("input", ""))
@@ -129,10 +132,10 @@ class RetrospectTests(unittest.TestCase):
             hwf_home=self.root,
         )
 
-        # 1. Monday first tick only initializes watermark, does NOT invoke droid
+        # 1. Monday first tick only initializes watermark, does NOT invoke agy
         self.assertIsNone(retro.tick())
         self.assertEqual(retro.state["last_slot"], "2026-11-20-12:00")
-        self.assertEqual(len([c for c in calls if Path(c[0]).name == "droid"]), 0)
+        self.assertEqual(len([c for c in calls if Path(c[0]).name == "agy"]), 0)
 
         # 2. Laptop slept over Tue 12:00, woke up Tue 15:30 -> catches up once!
         now_box[0] = ts_of(2026, 11, 24, 15, 30)
@@ -156,17 +159,17 @@ class RetrospectTests(unittest.TestCase):
         self.assertIsNone(retro.tick())
         self.assertEqual(len(feishu_sent), 1)
 
-    def test_feishu_failure_retries_notify_without_rerunning_droid(self) -> None:
-        droid_runs = 0
+    def test_feishu_failure_retries_notify_without_rerunning_model(self) -> None:
+        model_runs = 0
         lark_ok = [False]
         self.files.feishu_state.write_text(json.dumps({"secretary": {"chat_id": "oc_sec_1"}}))
         self.files.save_state({"last_slot": "2026-11-20-12:00", "last_run_at": ts_of(2026, 11, 20, 12, 1)})
 
         def fake_run(cmd, **kwargs):
-            nonlocal droid_runs
+            nonlocal model_runs
             exe = Path(cmd[0]).name
-            if exe == "droid":
-                droid_runs += 1
+            if exe == "agy":
+                model_runs += 1
                 return subprocess.CompletedProcess(cmd, 0, stdout=SAMPLE_MODEL_JSON, stderr="")
             if exe == "lark-cli":
                 if not lark_ok[0]:
@@ -182,15 +185,76 @@ class RetrospectTests(unittest.TestCase):
             hwf_home=self.root,
         )
         retro.tick()
-        self.assertEqual(droid_runs, 1)
+        self.assertEqual(model_runs, 1)
         self.assertIsNotNone(retro.state["pending_notify"])
         self.assertFalse(retro.state["pending_notify"]["feishu_done"])
 
-        # Next tick retries Feishu only, without invoking droid a second time
+        # Next tick retries Feishu only, without invoking model a second time
         lark_ok[0] = True
         retro.tick()
-        self.assertEqual(droid_runs, 1)
+        self.assertEqual(model_runs, 1)
         self.assertIsNone(retro.state["pending_notify"])
+
+    def test_retrospect_fallback_and_exhausted_failure_alerts_feishu(self) -> None:
+        """主工具失败自动降级到备用工具；全部耗尽达到重试上限时强制发飞书告警（防静默停摆）。"""
+        self.files.feishu_state.write_text(json.dumps({"secretary": {"chat_id": "oc_sec_1"}}))
+        self.files.save_state({"last_slot": "2026-11-20-12:00", "last_run_at": ts_of(2026, 11, 20, 12, 1)})
+        cfg_fb = {
+            **self.cfg,
+            "retrospect": {
+                **self.cfg["retrospect"],
+                "tool": "agy",
+                "model": "gemini-4-neon-high",
+                "fallbacks": [{"tool": "pi", "model": "jc-gpt/gpt-6.3-astra", "thinking": "high"}],
+                "max_attempts_per_slot": 2,
+                "retry_backoff_s": 0,
+            },
+        }
+        feishu_msgs: list[str] = []
+        pi_ok = [True]
+
+        def fake_run(cmd, **kwargs):
+            exe = Path(cmd[0]).name
+            if exe == "agy":
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="auth failed")
+            if exe == "pi":
+                if pi_ok[0]:
+                    out = json.dumps({
+                        "type": "turn_end",
+                        "message": {"stopReason": "stop", "content": [{"type": "text", "text": SAMPLE_MODEL_JSON}]},
+                    })
+                    return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="pi quota exceeded")
+            if exe == "lark-cli":
+                feishu_msgs.append(kwargs.get("input", ""))
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"ok": true}', stderr="")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+        # 1) agy 失败自动降级到 pi 成功
+        retro = retro_mod.Retrospect(
+            cfg_fb, files=self.files, run=fake_run, now=lambda: ts_of(2026, 11, 24, 12, 5), hwf_home=self.root,
+        )
+        res = retro.tick()
+        self.assertIsNotNone(res)
+        self.assertIn("[已自动降级]", retro._model_label())
+        self.assertIn("pi (jc-gpt/gpt-6.3-astra, high)", retro._model_label())
+
+        # 2) 下一槽位全部模型都失败，满 max_attempts_per_slot 后强制发飞书告警（且同槽位去重）
+        pi_ok[0] = False
+        feishu_msgs.clear()
+        retro2 = retro_mod.Retrospect(
+            cfg_fb, files=self.files, run=fake_run, now=lambda: ts_of(2026, 11, 27, 12, 5), hwf_home=self.root,
+        )
+        self.assertIsNone(retro2.tick())  # attempt 1 -> no alert yet
+        self.assertEqual(len(feishu_msgs), 0)
+        self.assertIsNone(retro2.tick())  # attempt 2 (exhausted) -> alert!
+        self.assertEqual(len(feishu_msgs), 1)
+        self.assertIn("周期复盘执行失败告警", feishu_msgs[0])
+        self.assertIn("agy/gemini-4-neon-high", feishu_msgs[0])
+        self.assertIn("pi/jc-gpt/gpt-6.3-astra", feishu_msgs[0])
+        # 第 3 次 tick 不重复刷告警
+        self.assertIsNone(retro2.tick())
+        self.assertEqual(len(feishu_msgs), 1)
 
     def test_collect_digest_extracts_task_inbox_and_feishu_metrics(self) -> None:
         now = ts_of(2026, 11, 24, 12, 0)
@@ -316,7 +380,7 @@ class RetrospectTests(unittest.TestCase):
 
         def fake_run(cmd, **kwargs):
             exe = Path(cmd[0]).name
-            if exe == "droid":
+            if exe == "agy":
                 return subprocess.CompletedProcess(cmd, 0, stdout=model_payload, stderr="")
             if exe == "lark-cli":
                 feishu_msgs.append(kwargs.get("input", ""))

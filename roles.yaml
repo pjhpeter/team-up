@@ -2,7 +2,7 @@
 #
 # 个人本机覆盖（推荐日常试模型/换工具使用）：
 #   - 编辑不入库的 `~/.hwf/roles.local.yaml`，只需写你想覆盖的那几个角色，不会脏 git 或推到远端：
-#       * 换 tool（如 codex -> droid）时整条角色替换，不继承旧工具专属参数；
+#       * 换 tool（如 codex -> agy / pi）时整条角色替换，不继承旧工具专属参数；
 #       * 同 tool 或省略 tool 时逐字段覆盖（例如单改 thinking 或 model）。
 #   - 10 个交付成员与 4 个外围服务改完免重启自动热生效；改动 scheduler 后运行一次 `role_config.py sync`
 #     刷新不入库的 `herdr/config.local.yaml`（不会改动入库的 `herdr/config.yaml`）。
@@ -15,9 +15,10 @@
 #
 # 字段说明：
 #   tool: 执行工具
-#         - team 成员支持：codex / agy / omp / claude / droid / pi
-#         - services 后台推理支持：omp / droid / codex / agy / claude
+#         - team 成员支持：codex / agy / omp / claude / pi（兼容保留 droid）
+#         - services 后台推理支持：omp / agy / codex / pi / claude（兼容保留 droid）
 #         - services.typesafe 固定使用：typesafe
+#   fallbacks: 可选（仅 services），主工具/模型失败（认证失效/超时/退出）时按序降级的备选列表
 #   model: 模型标识（scheduler 留空表示跟随发起会话模型；其余角色必填）
 #   thinking: 思考强度（off / minimal / low / medium / high / xhigh / max / auto；留空用默认）
 #   auto_compact_tokens: 可选，自动压缩上下文词元阈值（如 codex / claude）
@@ -119,12 +120,29 @@ services:
     model: jc-gpt/gpt-6-luna
     thinking: medium
 
-  # 周期复盘（每周二/周五 12:00）：汇总过程数据与规则库自动演进
+  # 周期复盘（每周二/周五 12:00）：汇总过程数据与规则库自动演进（已弃用 droid，改用 agy 并自动降级 codex）
   retrospect:
-    tool: droid
-    model: gemini-4-carbon
+    tool: agy
+    model: gemini-4-neon-high
     thinking: high
     timeout_s: 600
+    fallbacks:
+      - tool: codex
+        model: gpt-6.2-astra
+        thinking: high
+        timeout_s: 600
+
+  # 验证沉淀受控合成器（只读提炼正则规则与修正回归单测命令，全量交由四道沙盒校验裁决）
+  verify_synth:
+    tool: agy
+    model: gemini-4-neon-medium
+    thinking: medium
+    timeout_s: 180
+    fallbacks:
+      - tool: codex
+        model: gpt-6.2-sol
+        thinking: medium
+        timeout_s: 180
 
   # TypeSafe Jev 概率决策模型（五道决策关卡）
   typesafe:

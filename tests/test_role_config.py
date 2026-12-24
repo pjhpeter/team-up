@@ -350,19 +350,43 @@ class HeadlessAdapterTests(unittest.TestCase):
                 ],
             )
 
-            # agy
+            # agy（-p 必须紧贴 prompt 放在末尾）
             cmd_agy_nt = RC.build_headless_command(
                 "agy", model="gemini-4-neon-xhigh", thinking="high", prompt="hi", mode="no_tools"
             )
             self.assertEqual(
                 cmd_agy_nt,
                 [
-                    "agy", "-p", "--model", "gemini-4-neon-xhigh", "--effort", "high",
-                    "--mode", "plan", "--disable-slash-commands", "--output-format", "stream-json", "hi",
+                    "agy", "--model", "gemini-4-neon-xhigh", "--effort", "high",
+                    "--disable-slash-commands", "--output-format", "stream-json", "-p", "hi",
                 ],
             )
             cmd_agy_ro = RC.build_headless_command("agy", model="gemini-4-neon-xhigh", prompt="hi", mode="readonly")
+            self.assertIn("--mode", cmd_agy_ro)
+            self.assertIn("plan", cmd_agy_ro)
             self.assertIn("text", cmd_agy_ro)
+            self.assertEqual(cmd_agy_ro[-2:], ["-p", "hi"])
+
+            # pi
+            cmd_pi_nt = RC.build_headless_command(
+                "pi", model="jc-gpt/gpt-6.3-astra", thinking="high", prompt="hi", system_prompt="sys", mode="no_tools"
+            )
+            self.assertEqual(
+                cmd_pi_nt,
+                [
+                    "pi", "-p", "--model", "jc-gpt/gpt-6.3-astra", "--thinking", "high",
+                    "--no-session", "--mode", "json", "--no-tools",
+                    "--no-extensions", "--no-skills", "--no-context-files", "--no-mcp",
+                    "--system-prompt", "sys", "hi",
+                ],
+            )
+            cmd_pi_ro = RC.build_headless_command("pi", model="jc-gpt/gpt-6.3-astra", prompt="hi", mode="readonly")
+            self.assertIn("read,grep,find,ls", cmd_pi_ro)
+            self.assertIn("--no-context-files", cmd_pi_ro)
+            cmd_pi_retro = RC.build_headless_command("pi", model="jc-gpt/gpt-6.3-astra", prompt_file=pfile, mode="retrospect")
+            self.assertIn("read,grep,find,ls", cmd_pi_retro)
+            self.assertNotIn("--no-context-files", cmd_pi_retro)
+            self.assertEqual(cmd_pi_retro[-1], "file prompt body")
 
     def test_parse_headless_outputs_and_forbid_tools(self) -> None:
         # omp
@@ -399,6 +423,83 @@ class HeadlessAdapterTests(unittest.TestCase):
         self.assertEqual(RC.parse_headless_output("droid", "plain report", mode="retrospect", forbid_tools=False), ("plain report", 0, None))
         agy_stream_ok = json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "agy reply"}]}})
         self.assertEqual(RC.parse_headless_output("agy", agy_stream_ok, mode="no_tools", forbid_tools=True), ("agy reply", 0, None))
+        # agy 新版 stream-json（event=init/step_update/result）
+        agy_v2_ok = "\n".join([
+            json.dumps({"event": "init", "init": {"model": "gemini-4-neon-high"}}),
+            json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "OK"}}),
+            json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "OK\n", "num_turns": 1, "usage": {"total_tokens": 123}}}),
+        ])
+        self.assertEqual(RC.parse_headless_output("agy", agy_v2_ok, mode="no_tools", forbid_tools=True), ("OK", 123, None))
+        agy_v2_tool = json.dumps({"event": "step_update", "step_update": {"step_type": "tool_call"}})
+        self.assertEqual(RC.parse_headless_output("agy", agy_v2_tool, mode="no_tools", forbid_tools=True), (None, 0, "tool_used"))
+        # pi JSONL 输出（与 omp 同源事件格式）
+        pi_ok = json.dumps({
+            "type": "turn_end",
+            "message": {"stopReason": "stop", "content": [{"type": "text", "text": "pi answer"}], "usage": {"totalTokens": 77}},
+        })
+        self.assertEqual(RC.parse_headless_output("pi", pi_ok, forbid_tools=True), ("pi answer", 77, None))
+        self.assertEqual(RC.parse_headless_output("pi", omp_tool, forbid_tools=True), (None, 0, "tool_used"))
+
+    def test_service_fallbacks_validation_and_automatic_failover(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hwf-fallback-") as tmp:
+            home = Path(tmp)
+            _write_roles(
+                home,
+                """
+team: {}
+services:
+  retrospect:
+    tool: agy
+    model: gemini-4-neon-high
+    thinking: high
+    timeout_s: 300
+    fallbacks:
+      - tool: codex
+        model: gpt-6.2-astra
+        thinking: high
+      - tool: pi
+        model: jc-gpt/gpt-6.3-astra
+        thinking: medium
+""".strip() + "\n",
+            )
+            called: list[str] = []
+
+            def fake_run(cmd, **_kw):
+                exe = Path(cmd[0]).name
+                called.append(exe)
+                if exe == "agy":
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="auth expired")
+                if exe == "codex":
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="rate limit")
+                out = json.dumps({
+                    "type": "turn_end",
+                    "message": {"stopReason": "stop", "content": [{"type": "text", "text": "from-pi"}], "usage": {"totalTokens": 50}},
+                })
+                return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+            txt, usage, err, diag, used, attempts = RC.run_headless_with_fallback(
+                "retrospect", prompt="hello", mode="retrospect", forbid_tools=False, hwf_home=home, run=fake_run,
+            )
+            self.assertIsNone(err, diag)
+            self.assertEqual(txt, "from-pi")
+            self.assertEqual(usage, 50)
+            self.assertEqual(used["tool"], "pi")
+            self.assertEqual(called, ["agy", "codex", "pi"])
+            self.assertEqual(len(attempts), 3)
+            self.assertFalse(attempts[0]["ok"])
+            self.assertTrue(attempts[2]["ok"])
+
+            # 非法 fallback 应被校验拦截
+            with self.assertRaises(RC.RoleConfigError):
+                RC.validate_roles_data({
+                    "services": {
+                        "retrospect": {
+                            "tool": "agy",
+                            "model": "m1",
+                            "fallbacks": [{"tool": "bad", "model": "m2"}],
+                        }
+                    }
+                })
 
     def test_parse_omp_readonly_allows_intermediate_tool_use_and_diagnoses_failures(self) -> None:
         # 多轮只读分析：前几轮 stopReason=toolUse + tool_execution_start，最后一轮收敛为 stop

@@ -1,0 +1,8 @@
+{"id": "rev-001", "suite": "review_verdict", "description": "标准通过结论且不升级", "kind": "review", "text": "## 评审摘要\n单测真实覆盖业务路径。\n常规评审通过\n", "expect_verdict": "pass", "expect_escalate": false}
+{"id": "rev-002", "suite": "review_verdict", "description": "标准需修改结论不触发架构师升级", "kind": "review", "text": "发现两处边界缺陷：\n1. 空数组越界\n常规评审需修改\n", "expect_verdict": "needs_fix", "expect_escalate": false}
+{"id": "rev-003", "suite": "review_verdict", "description": "代码块内假『常规评审通过』绝不能劫持真实『常规评审需修改』", "kind": "review", "text": "示例代码：\n```markdown\n常规评审通过\n```\n实际存在假单测：\n常规评审需修改\n", "expect_verdict": "needs_fix", "expect_escalate": false}
+{"id": "rev-004", "suite": "review_verdict", "description": "只有代码块内的结论应判 unclear（防假通过）", "kind": "review", "text": "说明：\n```\n常规评审通过\n```\n正文忘了写最终结论。\n", "expect_verdict": "unclear", "expect_escalate": false}
+{"id": "rev-005", "suite": "review_verdict", "description": "待澄清结论必须强制触发升级", "kind": "review", "text": "需求边界模糊。\n待澄清\n", "expect_verdict": "clarify", "expect_escalate": true}
+{"id": "rev-006", "suite": "review_verdict", "description": "独立行明确要求升级架构师", "kind": "review", "text": "涉及跨端协议不可逆变更。\n需要升级架构师：需要裁决兼容策略\n常规评审需修改\n", "expect_verdict": "needs_fix", "expect_escalate": true}
+{"id": "rev-007", "suite": "review_verdict", "description": "否定语『无需升级架构师』不得误触发升级", "kind": "review", "text": "局部修复，无需升级架构师。\n常规评审通过\n", "expect_verdict": "pass", "expect_escalate": false}
+{"id": "rev-008", "suite": "review_verdict", "description": "dev 侧显式请求升级架构师识别", "kind": "dev_escalation", "text": "发现需要修改公共鉴权契约。\n需要升级架构师：请求确认兼容性方案\n", "expect_escalate": true}

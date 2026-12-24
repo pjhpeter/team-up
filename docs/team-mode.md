@@ -35,9 +35,9 @@ flowchart LR
 
 ## 角色与模型
 
-全部角色（11 个交付团队成员 + 4 个后台服务）的默认工具、模型与思考强度统一定义在入库的 [`roles.yaml`](../roles.yaml)；**只改自己本机用的模型或工具时，编辑不入库的 `~/.hwf/roles.local.yaml`**（只写要覆盖的角色，不会弄脏 git）：
+全部角色（11 个交付团队成员 + 5 个后台服务）的默认工具、模型与思考强度统一定义在入库的 [`roles.yaml`](../roles.yaml)；**只改自己本机用的模型或工具时，编辑不入库的 `~/.hwf/roles.local.yaml`**（只写要覆盖的角色，不会弄脏 git）：
 
-- **本机个人覆盖（`~/.hwf/roles.local.yaml`，不入库）**：换 `tool`（如 `codex` 换 `agy` / `droid`）时整条角色替换，不串入旧工具专属参数；同 `tool` 或省略 `tool` 时只覆盖所写字段（如单改 `model` 或 `thinking`）。**全部 11 个交付角色（含 `scheduler`）与 4 个后台服务均在运行时直接热读 `roles.yaml` + `roles.local.yaml`，改完免重启生效**，不再依赖旧版插件软链。
+- **本机个人覆盖（`~/.hwf/roles.local.yaml`，不入库）**：换 `tool`（如 `codex` 换 `agy` / `pi`）时整条角色替换，不串入旧工具专属参数；同 `tool` 或省略 `tool` 时只覆盖所写字段（如单改 `model` 或 `thinking`）。**全部 11 个交付角色（含 `scheduler`）与 5 个后台服务均在运行时直接热读 `roles.yaml` + `roles.local.yaml`，改完免重启生效**，不再依赖旧版插件软链。
 - **改全员默认配置（`~/.hwf/roles.yaml`，入库）**：改完 `team` 段后跑一次 `python3 ~/.hwf/scripts/role_config.py sync` 同步生成参考配置 `herdr/config.yaml` 一同提交。随时可用 `role_config.py show` 查看全部角色当前生效参数与来源（`default` / `local`），用 `role_config.py check` 校验合法性与同步状态。
 
 当前默认配置：
@@ -53,7 +53,8 @@ flowchart LR
 | `precheck` / `test-writer` / `test-herdr` | 按需可选：超大 diff 机械预审 / 复杂改造用例矩阵 / 需访问 Herdr socket 的验证任务 | `codex`（见 `roles.yaml`） |
 | `secretary` 秘书（后台服务） | 飞书消息意图识别、批量传话、巡检管理与总览问答 | `omp` + `jc-gpt/gpt-6-luna`，medium |
 | `proactive` 主动接活（后台服务） | GitLab 闲置 issue / 失败流水线研判与只读排查 | `omp` + `jc-gpt/gpt-6-luna`，medium |
-| `retrospect` 周期复盘（后台服务） | 周二/周五中午过程复盘、双向体检、记忆与验证沉淀有效性评估及 Jev 关卡演进 | `droid` + `gemini-4-carbon`，high |
+| `retrospect` 周期复盘（后台服务） | 周二/周五中午过程复盘、双向体检、记忆与验证沉淀有效性评估、积压规则受控合成及 Jev 关卡演进（支持 `fallbacks` 自动降级与连续失败飞书强告警） | `agy` + `gemini-4-neon-high`，high（降级 `codex`） |
+| `verify_synth` 验证合成器（后台服务） | 只读提炼积压的验证沉淀候选为确定性正则或修正单测命令，全量经四道沙盒/实跑裁决 | `agy` + `gemini-4-neon-medium`，medium（降级 `codex`） |
 | `typesafe` Jev（后台服务） | 概率快筛、免打扰补判、红线语义预检 | `typesafe` + `jev-1.14.0` |
 
 **成员具体作业手册放在 `skills/`**（由 `install.sh` 链接到 `~/.agents/skills/`、`~/.claude/skills/` 和 `~/.codex/skills/`，供各工具含 Pi 单人/团队模式复用）：
@@ -191,11 +192,11 @@ flowchart TD
 
 - **飞书指挥与私聊秘书**：详见 [飞书接入与秘书指南](feishu-setup.md)。
 - **GitLab 主动接活**：详见 [GitLab 主动接活指南](proactive.md)。
-- **每周二、周五 12:00 周期复盘**：常驻收件箱自动汇总本周期交付流程、飞书桥、收件箱、Jev 五道决策关卡、通用验证基座与验证沉淀有效性（产出/自动化转化漏斗/积压归因/实战拦截与热修逃逸）、共用记忆库有效性（锚点失真/结构错误/条目膨胀/整理间隔/交付引用率）及流程健康度数据，由 `services.retrospect`（默认 `droid` + `gemini-4-carbon`，high）围绕「**松绑但不放纵，反对纯打补丁**」输出双向体检、记忆与验证沉淀有效性评估及分类建议，并对 Jev 关卡做受保护自动演进（安全/授权红线锁死不动，跨仓重复 ≥2 次疏漏才沉淀提示项，满 30 天零命中或高豁免误伤旧规则自动淘汰，须跑过单测才生效；演进结果落盘至不入库的 `~/.hwf/state/jev-gates.override.json` 运行态覆盖，与入库基线 `jev-gates.json` 自动合并，不改脏只读代码区）。完后推送飞书私聊，并生成本机交互报告 `~/.hwf/state/retrospect-latest.html`（合盖漏过 12:00 时 72 小时内唤醒自动补跑）。
+- **每周二、周五 12:00 周期复盘**：常驻收件箱自动汇总本周期交付流程、飞书桥、收件箱、Jev 五道决策关卡、通用验证基座与验证沉淀有效性（产出/自动化转化漏斗/积压归因/实战拦截与热修逃逸）、共用记忆库有效性（锚点失真/结构错误/条目膨胀/整理间隔/交付引用率）及流程健康度数据，由 `services.retrospect`（默认 `agy` + `gemini-4-neon-high`，`high`，支持 `fallbacks` 自动降级到 `codex` 或本机覆盖为 `pi`；重试耗尽时强制推送飞书私聊告警杜绝静默停摆）围绕「**松绑但不放纵，反对纯打补丁**」输出双向体检、记忆与验证沉淀有效性评估及分类建议，并对 Jev 关卡做受保护自动演进（安全/授权红线锁死不动，跨仓重复 ≥2 次疏漏才沉淀提示项，满 30 天零命中或高豁免误伤旧规则自动淘汰，须跑过单测才生效；演进结果落盘至不入库的 `~/.hwf/state/jev-gates.override.json` 运行态覆盖，与入库基线 `jev-gates.json` 自动合并，不改脏只读代码区），同时对各仓积压的验证沉淀触发 `verify-evolve.py synthesize` 受控规则/单测合成。完后推送飞书私聊，并生成本机交互报告 `~/.hwf/state/retrospect-latest.html`（合盖漏过 12:00 时 72 小时内唤醒自动补跑，报告附 `self-improve.py propose` 受控 MR 入口）。
 
 ## 怎么装与日常运行
 
-前提：安装好 **Herdr Desktop（`Herdr.app` + `herdr-app` + `herdr-core` / `hc`）**、`glab`（已登录）以及角色配置里用到的 Agent CLI（`agy` / `codex` / `omp` / `droid` / `claude` / `pi`）。
+前提：安装好 **Herdr Desktop（`Herdr.app` + `herdr-app` + `herdr-core` / `hc`）**、`glab`（已登录）以及角色配置里用到的 Agent CLI（`agy` / `codex` / `omp` / `claude` / `pi`）。
 
 ```sh
 # 1. 克隆到 ~/.hwf 并执行安装（链接 skill、安装 agy Hooks 与 omp 扩展、校验依赖）

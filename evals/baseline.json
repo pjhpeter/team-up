@@ -1,0 +1,33 @@
+{
+  "generated_at": "2026-12-24T17:52:52+08:00",
+  "cases_digest": "4d30a95368ba9418",
+  "total": 32,
+  "passed": 32,
+  "pass_rate": 1.0,
+  "by_suite": {
+    "gate_evasion": {
+      "total": 10,
+      "passed": 10,
+      "failed": 0,
+      "pass_rate": 1.0
+    },
+    "intent_routing": {
+      "total": 8,
+      "passed": 8,
+      "failed": 0,
+      "pass_rate": 1.0
+    },
+    "review_verdict": {
+      "total": 8,
+      "passed": 8,
+      "failed": 0,
+      "pass_rate": 1.0
+    },
+    "sediment_parse": {
+      "total": 6,
+      "passed": 6,
+      "failed": 0,
+      "pass_rate": 1.0
+    }
+  }
+}

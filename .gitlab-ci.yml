@@ -15,3 +15,5 @@ test:
         || pip install -q --retries 3 --default-timeout 60 -i https://mirrors.aliyun.com/pypi/simple pyyaml pillow \
         || pip install -q --retries 3 --default-timeout 60 -i https://pypi.tuna.tsinghua.edu.cn/simple pyyaml pillow
     - python3 -m unittest discover -s tests -p 'test_*.py'
+    - python3 verification/run_all.py
+    - python3 scripts/eval-harness.py run --compare evals/baseline.json

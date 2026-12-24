@@ -377,7 +377,7 @@ def _try_git_commit_and_push(hwf_home: Path, summaries: Sequence[str], run: Any 
         return {"committed": False, "reason": "index has pre-existing staged files"}
     msg = (
         "chore(jev-gates): 周期复盘自动演进关卡清单\n\n" + "\n".join(f"- {s}" for s in summaries)
-        + "\n\nCo-authored-by: factory-droid[bot] <138933559+factory-droid[bot]@users.noreply.github.com>"
+        + "\n\nCo-authored-by: team-up-retrospect[bot] <team-up-retrospect@users.noreply.github.com>"
     )
     if g("add", DEFAULT_GATES_FILENAME).returncode != 0 or (
         cr := g("commit", "-m", msg, "--", DEFAULT_GATES_FILENAME)

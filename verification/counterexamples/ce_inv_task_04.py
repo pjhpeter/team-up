@@ -20,6 +20,7 @@ def reproduce() -> str:
     with isolated_env():
         gi = load_script("gitlab-inbox.py")
         inbox = gi.Inbox.__new__(gi.Inbox)
+        inbox.host = "git.example.com"
 
         # Fake GitLab merged MR list containing ONLY an unrelated MR from issue #123
         fake_mrs = [

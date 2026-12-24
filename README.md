@@ -20,7 +20,7 @@
 
 ## 快速安装与启动
 
-前提：本机已安装 Herdr Desktop（`Herdr.app`、`herdr-app`、`hc`）、已登录 `glab`，以及角色配置用到的 Agent CLI（`agy` / `codex` / `omp` / `droid` / `claude` / `pi`）。
+前提：本机已安装 Herdr Desktop（`Herdr.app`、`herdr-app`、`hc`）、已登录 `glab`，以及角色配置用到的 Agent CLI（`agy` / `codex` / `omp` / `pi` / `claude`）。
 
 ```sh
 # 1. 克隆并安装（链接 skills、安装 agy 调度者 Hooks 与 omp 扩展、校验依赖）
@@ -56,7 +56,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 | `protocol/` | 两份底座手册：`communication.md`（通知模式、独立需求边界与收件箱行为）与 `worktrees.md`（worktree 生命周期与资料保全） |
 | `docs/` | 面向人阅读的完整使用与运维文档（团队模式、飞书接入与秘书、主动接活、桌面演进思路；`docs/refactor-v2/` 存放 v2 重构设计、基准与验证报告） |
 | `skills/` | 成员作业手册（`install.sh` 链接至 `~/.agents/skills/`、`~/.claude/skills/` 与 `~/.codex/skills/`）：`scoped-code-review`、`real-browser-acceptance`、`test-first-evidence`、`acceptance-test-cases` |
-| `roles.yaml` | **全部角色的团队默认配置源（入库）**：定义 11 个交付角色（`team`）与 4 个后台服务（`services`：`secretary` / `proactive` / `retrospect` / `typesafe`）。本机个人覆盖写在不入库的 `roles.local.yaml`，**全部角色与后台服务改完免重启热读生效** |
+| `roles.yaml` | **全部角色的团队默认配置源（入库）**：定义 11 个交付角色（`team`）与 5 个后台服务（`services`：`secretary` / `proactive` / `retrospect` / `verify_synth` / `typesafe`，支持 `fallbacks` 自动降级链）。本机个人覆盖写在不入库的 `roles.local.yaml`，**全部角色与后台服务改完免重启热读生效** |
 | `herdr/` | `herdr/config.yaml` 为 `role_config.py sync` 生成的团队默认配置参考（请勿手改）；如需将角色切为 `droid`，会自动托管对应 `droid-<role>.json` |
 | `scripts/herdr_runtime.py` | Herdr Desktop（`hc` + `herdr-app`）统一运行时底座：封装终端启停、标签、状态轮询、桌面布局编排与多工具会话文件反查 |
 | `scripts/hwf_core/` | Python 3.9+ 标准库零依赖共享正交底座（`io.py`、`proc.py`、`state_docs.py`、`html_page.py`、`cli.py`、`accounts.py`、`cdp.py`）：统一收口原子读写与文件锁、子进程/Git 探测、核心状态文档读写、单文件浅色 HTML 渲染、CLI 包装、测试账号多格式解析与本地 CDP 通信 |
@@ -64,9 +64,10 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 | `omp-extensions/` 与 `scripts/agy-scheduler-guard.py` | 调度者双工具硬守卫：`agy-scheduler-guard.py` 挂载至 `~/.gemini/config/hooks.json`（仅对 `delivery-scheduler-*` 生效），拦截手改 `INDEX.md`、直改业务代码/解冲突、在 `.hwf/tmp` 或 `/tmp` 下建 worktree、裸发评论、裸等待、超 2500 字派活、终端弹框、内置子代理代干活与静默躺平；`omp-extensions/` 兼容 `omp` 调度者 |
 | `gitlab-inbox.config.json` / `jev-gates.json` / `proactive-rules.md` | 收件箱共用配置、Jev 五道决策关卡与红线基线清单（运行时自动叠加不入库的 `state/jev-gates.override.json` 并按 mtime 热加载）、GitLab 主动接活规则 |
 | `templates/project/` | `init-project.py` 写入目标业务仓库的配置与说明模板 |
-| `tests/` | 全量单元测试与全历史 Bug 属性测试（`tests/property/`，共 1095 项，CI 每次推送自动运行） |
+| `tests/` | 全量单元测试与全历史 Bug 属性测试（`tests/property/`，CI 每次推送自动运行） |
+| `evals/` | 离线可回放「翻车评测集」（`evals/cases/*.jsonl` 与 `evals/baseline.json`），覆盖门禁反垃圾、评审结论防劫持、意图路由边界与验证沉淀解析，由 `scripts/eval-harness.py` 在 CI 与 L3 自改门禁自动防退化 |
 | `benchmarks/` | 16 项全隔离可复现性能基准套件（`benchmarks/bench_suite.py` 与基线 `baseline.json`，含输出 SHA-256 摘要校验） |
-| `verification/` | 36 条核心隐式不变量形式化验证套件与一键回归入口（`verification/run_all.py`） |
+| `verification/` | 36 条核心隐式不变量形式化验证套件与一键回归入口（`verification/run_all.py`，已接入 CI 硬门禁） |
 
 **本机私有文件（不入库）**：`state/`（运行状态、滚动日志、项目验证基座 `verify-bases/`、自动演进覆盖 `jev-gates.override.json`、自动更新状态 `auto-update.json` 与部署历史 `deploy-history.jsonl`）、`roles.local.yaml`（本机角色覆盖）、`herdr/config.local.yaml`、`gitlab-inbox.local.json`（项目路径、白名单与本机 `auto_update` 通道覆盖）、`feishu-bridge.local.json`（飞书应用与用户映射）。
 
@@ -77,7 +78,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 | 公共底座（`hwf_core/`） | `hwf_core/io.py`、`hwf_core/proc.py`、`hwf_core/state_docs.py`、`hwf_core/html_page.py`、`hwf_core/cli.py`、`hwf_core/accounts.py`、`hwf_core/cdp.py` |
 | 调度与成员编排 | `herdr_runtime.py`、`start-scheduler.py`、`find-scheduler.py`、`name-tab.py`、`reset-session.py`、`role_config.py`、`member-start.py`、`member-wait.py`、`member-settle.py`、`member-release.py`、`dev-review-loop.py`、`active_locks.py` |
 | 常驻服务与智能体 | `gitlab-inbox.py`、`gitlab_projects.py`、`feishu-bridge.py`、`secretary.py`、`secretary_agent.py`、`task_intent.py`、`proactive.py`、`retrospect.py`、`poll_backoff.py` |
-| 门禁、记录与收尾 | `task-record.py`、`verify_base.py`、`verify-bootstrap.py`、`repo-gate.py`、`verify-evolve.py`、`verify-sync.py`、`semantic-lint.py`、`jev_client.py`、`jev_gates.py`、`wait-pipeline.py`、`wrapup.py`、`clean-tmp.py`、`stop-test-services.py`、`init-project.py`、`update-runtime.py` |
+| 门禁、自进化与收尾 | `task-record.py`、`verify_base.py`、`verify-bootstrap.py`、`repo-gate.py`、`verify-evolve.py`（含 `synthesize` 受控合成层）、`verify-sync.py`、`eval-harness.py`、`self-improve.py`、`semantic-lint.py`、`jev_client.py`、`jev_gates.py`、`wait-pipeline.py`、`wrapup.py`、`clean-tmp.py`、`stop-test-services.py`、`init-project.py`、`update-runtime.py` |
 | 测试与证据上传 | `test-account.py`、`test-browser.py`、`test-electron.py`、`test-evidence.py`、`test-record.py`、`upload-media.py`、`upload-html.py`、`upload-snippet.py` |
 
 ## 常用能力一览
@@ -91,16 +92,19 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 - 收件箱每 10 分钟扫描全部非归档项目，对指派/`@` 本人或机器人且满 2 小时未处理的 issue（自动忽略 `备忘` 轻单）以及本人/机器人触发或合并的 `main` / `release-*` 失败流水线，先经 Jev 初筛再由 `services.proactive` 研判；命中 `auto` 后自动按需克隆仓库、只读排查并写回中文评论，同时由收件箱自动纳入评论跟踪（改代码仍严格等 `/go`，直接回复即可无需 `@机器人`）。
 - 报告与标注命令：`proactive.py report` / `mark` / `replay` / `tick`，详见 [GitLab 主动接活指南](docs/proactive.md)。
 
-### 3. 周期复盘（每周二、周五 12:00）
-- 由常驻收件箱自动触发（合盖休眠 72 小时内唤醒自动补跑），调用 `services.retrospect`（默认 `droid` + `gemini-4-carbon`，high）围绕「松绑但不放纵，反对纯打补丁」产出双向体检，并同步评估**共用记忆库有效性**（代码锚点失真、结构错误、条目膨胀、整理间隔与任务引用率）与**验证沉淀有效性**（沉淀产出、自动化转化漏斗、待拍板积压归因、门禁实战拦截与热修逃逸），同时对 Jev 关卡执行受保护自动演进（锁死安全/授权红线、淘汰长期零命中或高豁免旧项，须过单测才生效；结果落盘至不入库的 `~/.hwf/state/jev-gates.override.json`，不改脏只读代码区）。
-- 完后推送飞书私聊，并生成本机浅色单文件交互报告 `~/.hwf/state/retrospect-latest.html`。
+### 3. 周期复盘与受控自进化（每周二、周五 12:00）
+- 由常驻收件箱自动触发（合盖休眠 72 小时内唤醒自动补跑），调用 `services.retrospect`（默认 `agy` + `gemini-4-neon-high`，`high`，支持 `fallbacks` 自动降级至 `codex` 或本机覆盖为 `pi`；连续失败满重试上限时强制发飞书告警杜绝静默停摆）围绕「松绑但不放纵，反对纯打补丁」产出双向体检，并同步评估**共用记忆库有效性**（代码锚点失真、结构错误、条目膨胀、整理间隔与任务引用率）与**验证沉淀有效性**（沉淀产出、自动化转化漏斗、待拍板积压归因、门禁实战拦截与热修逃逸），同时对 Jev 关卡执行受保护自动演进（结果落盘至 `~/.hwf/state/jev-gates.override.json`）并对各仓积压的验证沉淀触发 `verify-evolve.py synthesize` 受控规则/测试合成（所有合成产物必须过四道沙盒或安全白名单实跑才生效）。
+- 完后推送飞书私聊，并生成本机浅色单文件交互报告 `~/.hwf/state/retrospect-latest.html`（附 L3 受控自改 MR 命令）。
 
-| 复盘与关卡常用命令 | 说明 |
+| 复盘、评测与受控自改常用命令 | 说明 |
 | --- | --- |
 | `open ~/.hwf/state/retrospect-latest.html` | 打开最近一期交互式复盘报告 |
 | `python3 ~/.hwf/scripts/jev_gates.py stats --days 3.5` | 查看 Jev 五道关卡近期命中与淘汰候选 |
 | `python3 ~/.hwf/scripts/retrospect.py run --days 3.5 --no-notify --open` | 手动跑一次并打开本地报告（不发通知） |
-| `python3 ~/.hwf/scripts/retrospect.py collect --days 3.5` | 仅采集过程数据做检查（不调模型） |
+| `python3 ~/.hwf/scripts/verify-evolve.py synthesize --repo ~/code/<仓库> --dry-run` | 预览/消化积压待拍板候选为经四道沙盒校验的确定性规则或单测 |
+| `python3 ~/.hwf/scripts/eval-harness.py run --compare ~/.hwf/evals/baseline.json` | 运行离线翻车评测集并拦截任何分类得分回退 |
+| `python3 ~/.hwf/scripts/self-improve.py heal-memory [--apply]` | 确定性追踪并修复共用记忆库中因文件重命名导致的失效代码锚点 |
+| `python3 ~/.hwf/scripts/self-improve.py propose --repo ~/code/team-up --from-retrospect latest --item 1 --patch-file <diff> --push --create-mr` | 在独立 worktree 实施受控自改、跑完单测+形式化验证+翻车评测集后创建待审 MR（绝不自动合并） |
 
 ## Herdr Desktop 日常管理速查
 
@@ -132,9 +136,10 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
    cd ~/code/team-up
    python3 scripts/role_config.py check
    python3 -m unittest discover -s tests -p "test_*.py"
-   # 可选：全隔离性能基准对比与形式化不变量检验（均不触碰 ~/.hwf/state）
-   python3 benchmarks/bench_suite.py --mode quick --compare benchmarks/baseline.json
    python3 verification/run_all.py
+   python3 scripts/eval-harness.py run --compare evals/baseline.json
+   # 可选：全隔离性能基准对比（不触碰 ~/.hwf/state）
+   python3 benchmarks/bench_suite.py --mode quick --compare benchmarks/baseline.json
    ```
 4. 推送 `origin` 与 `github` 并待 GitLab CI 通过后，其他机器与本机常驻的 `gitlab-inbox.py` 默认每 15 分钟会在后台自动拉取并原子更新 `~/.hwf`（自检失败自动秒回滚并拉黑该坏 SHA，避免反复试错；各台机器可在不入库的 `gitlab-inbox.local.json` 里配置 `"auto_update": {"channel": "tag"}` 仅追正式发布 tag，或 `"enabled": false` 改为纯手动）。如需立刻更新或手动回滚：
    ```sh

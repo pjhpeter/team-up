@@ -27,8 +27,10 @@ def reproduce() -> str:
 
         # Part 1: poll_user_items >100 todos watermark jump
         inbox = gi.Inbox.__new__(gi.Inbox)
+        inbox.host = "git.example.com"
         inbox.me = "bot"
         inbox.allowed = {"alice"}
+        inbox.ignored_actors = set()
         inbox.state = {
             "origins": {},
             "followed": {},

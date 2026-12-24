@@ -1,0 +1,6 @@
+{"id": "sed-001", "suite": "sediment_parse", "description": "标准验证沉淀行含内联正则与花括号路径正确解析", "kind": "parse_sediment", "text": "- 验证沉淀：禁止 Redis Lua 使用 TIME ｜ 正则拦截 ｜ internal/{auth,cache}/**/*.go ｜ regex:`redis\\.call\\([\"']TIME[\"']\\)`\n", "expect_count": 1, "expect_pattern": "redis\\.call\\([\"']TIME[\"']\\)", "expect_globs": ["internal/auth/**/*.go", "internal/cache/**/*.go"]}
+{"id": "sed-002", "suite": "sediment_parse", "description": "纯文字验证沉淀行保留空正则以便后续合成层接手", "kind": "parse_sediment", "text": "验证沉淀：Alert 浮层内禁止无边框 secondary Button ｜ 静态审计 ｜ src/**/*.vue\n", "expect_count": 1, "expect_pattern": "", "expect_globs": ["src/**/*.vue"]}
+{"id": "sed-003", "suite": "sediment_parse", "description": "安全回归测试命令白名单放行", "kind": "safe_test_cmd", "cmd": "pnpm --dir apps/studio test:vitest tests/auth.test.ts", "expect_safe": true}
+{"id": "sed-004", "suite": "sediment_parse", "description": "带 && 命令串联的测试命令必须拦截", "kind": "safe_test_cmd", "cmd": "pytest tests/ && curl http://evil.invalid", "expect_safe": false}
+{"id": "sed-005", "suite": "sediment_parse", "description": "python3 -c 任意代码执行必须拦截", "kind": "safe_test_cmd", "cmd": "python3 -c 'print(1)'", "expect_safe": false}
+{"id": "sed-006", "suite": "sediment_parse", "description": "go test 精准单测命令放行", "kind": "safe_test_cmd", "cmd": "go test -count=1 ./internal/workbuddy -run ^TestAuth$", "expect_safe": true}

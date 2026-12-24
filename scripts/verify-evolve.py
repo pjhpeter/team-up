@@ -19,6 +19,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 if (_SD := str(Path(__file__).resolve().parent)) not in sys.path:
     sys.path.insert(0, _SD)
 
+import role_config as RC
 import verify_base as VB
 from hwf_core.io import (
     append_jsonl,
@@ -35,6 +36,20 @@ from hwf_core.io import (
 _SEDIMENT_RE = re.compile(r"^\s*(?:[-*]\s*)?(?:\*\*)?(?:验证沉淀|护栏建议)(?:\*\*)?\s*[：:]\s*(.+)$", re.M)
 _REGEX_INLINE_RE = re.compile(r"(?:regex|pattern)\s*[:：]\s*`([^`]+)`", re.I)
 _REVERT_RE = re.compile(r"^(?:revert\b|hotfix\b|fix\(hotfix\)|回滚)", re.I)
+_SYNTH_MAX_ATTEMPTS = 2
+_SAFE_TEST_RUNNERS = frozenset({
+    "pytest", "python", "python3", "pnpm", "npm", "yarn", "bun", "npx",
+    "go", "cargo", "vitest", "jest", "node",
+})
+_UNSAFE_SHELL_TOKENS = ("&&", "||", ";", "|", ">", "<", "`", "$(", "\n", "\r")
+_UNSAFE_CMD_ARGS = frozenset({"rm", "mv", "cp", "chmod", "chown", "curl", "wget", "ssh", "scp", "sudo", "eval", "exec"})
+_SYNTH_DEFAULTS = {
+    "tool": "agy",
+    "model": "gemini-4-neon-medium",
+    "thinking": "medium",
+    "timeout_s": 180,
+    "fallbacks": [{"tool": "codex", "model": "gpt-6.2-sol", "thinking": "medium", "timeout_s": 180}],
+}
 
 
 def _git(repo: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
@@ -1372,6 +1387,447 @@ def migrate_base(
     return res
 
 
+def is_safe_test_command(cmd: str) -> tuple[bool, str]:
+    """校验合成器给出的回归测试命令是否满足只读测试安全白名单（防命令注入与副作用）。"""
+    norm = " ".join(str(cmd or "").split())
+    if not norm or len(norm) > 600:
+        return False, "命令为空或超长"
+    for bad in _UNSAFE_SHELL_TOKENS:
+        if bad in norm:
+            return False, f"禁止包含 shell 控制符 {bad!r}"
+    try:
+        tokens = shlex.split(norm)
+    except ValueError as exc:
+        return False, f"命令分词失败：{exc}"
+    if not tokens:
+        return False, "命令为空"
+    head = Path(tokens[0]).name.lower()
+    if head not in _SAFE_TEST_RUNNERS:
+        return False, f"首命令 {head!r} 不在测试运行器白名单中"
+    lower_toks = {Path(t).name.lower() for t in tokens}
+    if bad_arg := sorted(lower_toks & _UNSAFE_CMD_ARGS):
+        return False, f"包含禁止危险词：{', '.join(bad_arg)}"
+    # python/node 必须指向测试模块或测试脚本，禁止任意 -c/-e 执行
+    if head in ("python", "python3") and any(t in ("-c", "--command") for t in tokens[1:]):
+        return False, "禁止 python -c 任意代码执行"
+    if head == "node" and any(t in ("-e", "--eval", "-p", "--print") for t in tokens[1:]):
+        return False, "禁止 node -e 任意代码执行"
+    return True, ""
+
+
+def _build_synthetic_diff(file_path: str, line_text: str) -> str:
+    """将单行正/负样本构造为最小标准 unified diff，供四道沙盒 evaluate_declarative_rules 复用。"""
+    fp = str(file_path or "").strip().replace("\\", "/").lstrip("./") or "src/sample.ts"
+    body = str(line_text or "").replace("\r\n", "\n").replace("\r", "\n")
+    added_lines = [f"+{ln}" for ln in body.splitlines() if ln.strip()] or [f"+{body}"]
+    return "\n".join([
+        f"diff --git a/{fp} b/{fp}",
+        f"--- a/{fp}",
+        f"+++ b/{fp}",
+        f"@@ -0,0 +1,{len(added_lines)} @@",
+        *added_lines,
+        "",
+    ])
+
+
+def _extract_json_object(raw: str) -> Optional[dict[str, Any]]:
+    t = str(raw or "").strip()
+    s, e = t.find("{"), t.rfind("}")
+    if s == -1 or e <= s:
+        return None
+    try:
+        obj = json.loads(t[s : e + 1])
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _build_synth_prompt(repo: Path, manifest: Mapping[str, Any], candidates: Sequence[Mapping[str, Any]]) -> str:
+    stacks = ", ".join(str(x) for x in (manifest.get("detected_stacks") or ())) or "unknown"
+    compact_items = []
+    for c in candidates:
+        compact_items.append({
+            "learning_id": c.get("learning_id"),
+            "kind": c.get("kind"),
+            "summary": c.get("summary"),
+            "suggested_kind": c.get("suggested_kind") or "",
+            "globs": c.get("globs") or [],
+            "test_cmd": c.get("test_cmd") or "",
+            "reason": c.get("reason") or "",
+            "pattern": c.get("pattern") or "",
+            "reject_reasons": c.get("reject_reasons") or [],
+        })
+    return (
+        "你是研发验证基座的受控规则合成器（只读模式，严禁修改任何文件）。\n"
+        f"目标仓库：{repo.name}（技术栈：{stacks}）\n"
+        "请逐条审阅下面的 pending_candidates（验证沉淀积压项），判断能否安全转化为确定性门禁：\n"
+        "1. 对于 `manual_guard_candidate` 或 `rule_sandbox_rejected`：\n"
+        "   - 只有当坏模式能用**精准单行正则**稳定命中且不会误伤正常代码时，才输出 `action: \"regex_rule\"`，"
+        "必须同时给出 `pattern`（Python 正则）、`globs`、`scope`（prod_code/tests/all）、`sample_file`（匹配 globs 的真实风格路径）、"
+        "`bad_line`（必命中的坏代码行）、`good_line`（必放行的修复后代码行）与 `fix_hint`。\n"
+        "   - 若坏模式依赖跨文件语义、AST/CSS 作用域嵌套、运行时状态或复杂逻辑，单行正则必然误报或漏报，请诚实输出 `action: \"keep_manual\"` 并说明原因。\n"
+        "2. 对于 `test_bind_failed`：\n"
+        "   - 若可对照仓库结构或脚本配置修正为一条安全、可独立通过的测试命令（单条命令，无管道/重定向/`&&`），输出 `action: \"fixed_test_cmd\"` 与 `test_cmd`、`globs`；\n"
+        "   - 若该测试依赖外部服务或已删除，输出 `action: \"keep_manual\"`。\n"
+        "最终只输出一个合法 JSON 对象（不要额外解释）：\n"
+        '{"proposals": [{"learning_id": "...", "action": "regex_rule|fixed_test_cmd|keep_manual", '
+        '"pattern": "", "ignore_pattern": "", "scope": "prod_code", "globs": [], '
+        '"sample_file": "", "bad_line": "", "good_line": "", "fix_hint": "", "test_cmd": "", "reason": "..."}]}\n\n'
+        f"待处理候选：\n{json.dumps(compact_items, ensure_ascii=False, indent=2)}\n"
+    )
+
+
+def synthesize_pending_candidates(
+    repo: str | Path,
+    *,
+    state_root: Optional[str | Path] = None,
+    hwf_home: Optional[str | Path] = None,
+    max_items: int = 5,
+    backtest_limit: int = VB.BACKTEST_COMMITS,
+    dry_run: bool = False,
+    model_fn: Optional[Callable[[str, Path], tuple[Optional[str], Optional[str], str]]] = None,
+    run_fn: Callable[[str, Path, float], tuple[int, str, float]] = _run_cmd,
+    now_ts: Optional[float] = None,
+) -> dict[str, Any]:
+    """
+    受控规则/测试合成层：
+      - 用只读 Agent 将积压的 manual_guard_candidate / test_bind_failed / rule_sandbox_rejected
+        转化为可执行候选提案；
+      - 所有提案一律不信任模型结论，强制过既有四道沙盒（正则）或安全白名单 + 实跑（单测）才生效；
+      - 每条候选最多尝试 _SYNTH_MAX_ATTEMPTS 次，标记 synth_status 防止重复耗费 token。
+    """
+    root = Path(repo).expanduser().resolve()
+    ident = VB.repo_identity(root)
+    bdir = VB.bases_root(state_root) / ident["slug"]
+    manifest_p = bdir / "manifest.yaml"
+    rules_p = bdir / "rules.yaml"
+    if not manifest_p.is_file() or not rules_p.is_file():
+        return {"ok": True, "repo_id": ident["repo_id"], "skipped": "no_base", "processed": 0}
+
+    now = now_ts if now_ts is not None else time.time()
+    now_s = iso_local(now)
+    manifest = VB.load_yaml(manifest_p, default={})
+    rules_doc = VB.load_yaml(rules_p, default={"schema_version": VB.SCHEMA_VERSION, "rules": [], "pending_candidates": []})
+    pending_all = [dict(c) for c in (rules_doc.get("pending_candidates") or ()) if isinstance(c, Mapping)]
+
+    eligible: list[dict[str, Any]] = []
+    for c in pending_all:
+        kind = str(c.get("kind") or "")
+        st = str(c.get("synth_status") or "")
+        att = int(c.get("synth_attempts") or 0)
+        if kind not in ("manual_guard_candidate", "test_bind_failed", "rule_sandbox_rejected"):
+            continue
+        if st in ("keep_manual", "promoted") or att >= _SYNTH_MAX_ATTEMPTS:
+            continue
+        eligible.append(c)
+        if len(eligible) >= max(1, int(max_items)):
+            break
+
+    if not eligible:
+        return {
+            "ok": True,
+            "repo_id": ident["repo_id"],
+            "dry_run": dry_run,
+            "processed": 0,
+            "activated_rules": [],
+            "bound_tests": [],
+            "kept_manual": [],
+            "rejected": [],
+        }
+
+    prompt = _build_synth_prompt(root, manifest, eligible)
+    home_p = Path(hwf_home) if hwf_home is not None else RC.HWF_HOME
+    if model_fn is not None:
+        raw_text, m_err, m_diag = model_fn(prompt, root)
+        used_label = "custom"
+    else:
+        raw_text, _, m_err, m_diag, used_cfg, _ = RC.run_headless_with_fallback(
+            "verify_synth",
+            prompt=prompt,
+            mode="readonly",
+            forbid_tools=False,
+            cwd=root,
+            defaults=_SYNTH_DEFAULTS,
+            hwf_home=home_p,
+        )
+        used_label = f"{used_cfg.get('tool', '')}/{used_cfg.get('model', '')}".strip("/")
+
+    if m_err or not raw_text:
+        return {
+            "ok": False,
+            "repo_id": ident["repo_id"],
+            "dry_run": dry_run,
+            "model": used_label,
+            "error": m_err or "empty_response",
+            "diag": m_diag[:240],
+        }
+
+    parsed = _extract_json_object(raw_text)
+    proposals_raw = parsed.get("proposals") if isinstance(parsed, dict) else None
+    if not isinstance(proposals_raw, list):
+        return {
+            "ok": False,
+            "repo_id": ident["repo_id"],
+            "dry_run": dry_run,
+            "model": used_label,
+            "error": "invalid_json",
+            "diag": raw_text[:200],
+        }
+
+    prop_by_id = {
+        str(p.get("learning_id") or "").strip(): p
+        for p in proposals_raw
+        if isinstance(p, Mapping) and str(p.get("learning_id") or "").strip()
+    }
+    learnings_by_id = {
+        str(r.get("learning_id") or ""): r
+        for r in read_jsonl(bdir / "learnings.jsonl")
+        if isinstance(r, Mapping) and r.get("learning_id")
+    }
+
+    activated_rules: list[dict[str, Any]] = []
+    bound_tests: list[dict[str, Any]] = []
+    kept_manual: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+    promoted_lids: set[str] = set()
+    updated_pending_meta: dict[str, dict[str, Any]] = {}
+
+    existing_rules = [dict(r) for r in (rules_doc.get("rules") or ()) if isinstance(r, Mapping)]
+    existing_rule_ids = {str(r.get("id") or "") for r in existing_rules}
+    existing_rule_pats = {str(r.get("pattern") or "") for r in existing_rules if r.get("status") == "enforced"}
+    on_paths = [dict(g) for g in (manifest.get("on_paths") or ()) if isinstance(g, Mapping)]
+    existing_cmds = {
+        " ".join(str(g.get("cmd") or "").split())
+        for g in (*on_paths, *(manifest.get("always") or ()))
+        if isinstance(g, Mapping)
+    }
+
+    for cand in eligible:
+        lid = str(cand.get("learning_id") or "")
+        prop = prop_by_id.get(lid)
+        att_next = int(cand.get("synth_attempts") or 0) + 1
+        if not prop:
+            updated_pending_meta[lid] = {
+                "synth_attempts": att_next,
+                "synth_status": "no_proposal",
+                "synth_at": now_s,
+            }
+            rejected.append({"learning_id": lid, "reason": "合成模型未返回该项提案"})
+            continue
+
+        action = str(prop.get("action") or "keep_manual").strip()
+        if action == "keep_manual":
+            reason = str(prop.get("reason") or "不适合单行确定性规则或需人工守卫")[:200]
+            updated_pending_meta[lid] = {
+                "synth_attempts": att_next,
+                "synth_status": "keep_manual",
+                "synth_reason": reason,
+                "synth_at": now_s,
+            }
+            kept_manual.append({"learning_id": lid, "reason": reason})
+            continue
+
+        if action == "regex_rule":
+            pat = str(prop.get("pattern") or "").strip()
+            if not pat or pat in existing_rule_pats:
+                reason = "空正则或已存在同模式规则"
+                updated_pending_meta[lid] = {
+                    "synth_attempts": att_next, "synth_status": "sandbox_rejected",
+                    "synth_reason": reason, "synth_at": now_s,
+                }
+                rejected.append({"learning_id": lid, "reason": reason})
+                continue
+            globs = [str(g).strip() for g in (prop.get("globs") or cand.get("globs") or ()) if str(g).strip()]
+            scope = str(prop.get("scope") or "prod_code")
+            if scope not in ("prod_code", "tests", "all", "non_test"):
+                scope = "prod_code"
+            rid = _slug_id("evolved_synth", str(cand.get("summary") or pat))
+            if rid in existing_rule_ids:
+                rid = _slug_id("evolved_synth", f"{rid}_{lid}")
+
+            orig_lrn = learnings_by_id.get(lid) or {}
+            bad_sha = str(orig_lrn.get("bad_sha") or "")
+            good_sha = str(orig_lrn.get("good_sha") or "")
+            sample_fp = str(prop.get("sample_file") or "").strip()
+            if not sample_fp and globs:
+                sample_fp = globs[0].replace("**", "sample").replace("*", "sample")
+            bad_line = str(prop.get("bad_line") or "").strip()
+            good_line = str(prop.get("good_line") or "").strip()
+            bad_diff = _commit_diff(root, bad_sha) if bad_sha else ""
+            good_diff = (
+                _range_diff(root, bad_sha, good_sha) if (bad_sha and good_sha)
+                else (_commit_diff(root, good_sha) if good_sha else "")
+            )
+            if not bad_diff and bad_line:
+                bad_diff = _build_synthetic_diff(sample_fp, bad_line)
+            if not good_diff and good_line:
+                good_diff = _build_synthetic_diff(sample_fp, good_line)
+
+            cand_rule: dict[str, Any] = {
+                "id": rid,
+                "origin": f"synth:{cand.get('task') or 'pending'}/{lid}",
+                "scope": scope,
+                "globs": globs,
+                "added_only": True,
+                "pattern": pat,
+                "message": str(cand.get("summary") or rid),
+                "fix_hint": str(prop.get("fix_hint") or "按规则说明修复该反模式")[:200],
+                "severity": "error",
+                "protected": False,
+                "created_at": now_s,
+                "synthesized_by": used_label,
+            }
+            if ig_pat := str(prop.get("ignore_pattern") or "").strip():
+                cand_rule["ignore_pattern"] = ig_pat
+
+            sb = VB.sandbox_verify_rule(
+                root,
+                cand_rule,
+                bad_diff=bad_diff,
+                good_diff=good_diff,
+                exclude_shas=[s for s in (bad_sha,) if s],
+                backtest_limit=backtest_limit,
+            )
+            if sb["passed"]:
+                enforced = {
+                    **cand_rule,
+                    "status": "enforced",
+                    "sandbox_verified": {
+                        "positive_hit": sb["positive_hit"],
+                        "negative_pass": sb["negative_pass"],
+                        "backtest_commits": sb["backtest_commits"],
+                        "backtest_false_positives": sb["backtest_false_positives"],
+                        "latency_ms": sb["latency_ms"],
+                        "verified_at": now_s,
+                    },
+                    "stats": {"evals": 0, "hits": 0, "false_positives": 0, "last_hit_at": ""},
+                }
+                existing_rules.append(enforced)
+                existing_rule_ids.add(rid)
+                existing_rule_pats.add(pat)
+                promoted_lids.add(lid)
+                activated_rules.append({"id": rid, "learning_id": lid, "pattern": pat, "message": enforced["message"]})
+            else:
+                reason = "；".join(sb["reject_reasons"])[:220]
+                updated_pending_meta[lid] = {
+                    "synth_attempts": att_next,
+                    "synth_status": "sandbox_rejected",
+                    "synth_reason": reason,
+                    "synth_pattern": pat,
+                    "synth_at": now_s,
+                }
+                rejected.append({"learning_id": lid, "pattern": pat, "reason": reason})
+            continue
+
+        if action == "fixed_test_cmd":
+            tcmd = " ".join(str(prop.get("test_cmd") or "").split())
+            safe_ok, safe_err = is_safe_test_command(tcmd)
+            if not safe_ok or tcmd in existing_cmds:
+                reason = safe_err or "测试命令已绑定"
+                updated_pending_meta[lid] = {
+                    "synth_attempts": att_next, "synth_status": "sandbox_rejected",
+                    "synth_reason": reason, "synth_at": now_s,
+                }
+                rejected.append({"learning_id": lid, "test_cmd": tcmd, "reason": reason})
+                continue
+            rc, _out, dur_s = run_fn(tcmd, root, 60.0)
+            if rc == 0 and dur_s <= 60.0:
+                globs = [str(g).strip() for g in (prop.get("globs") or cand.get("globs") or ()) if str(g).strip()] or ["**/*"]
+                gid = _slug_id("evolved_test", f"synth_{lid}_{tcmd}")
+                gate_entry = {
+                    "id": gid,
+                    "paths": globs,
+                    "cmd": tcmd,
+                    "timeout_s": 90,
+                    "source": f"auto-evolved:synth:{lid}",
+                    "fix_hint": f"回归测试失败（来源：{cand.get('summary') or lid}）",
+                    "baseline_duration_s": dur_s,
+                }
+                on_paths.append(gate_entry)
+                existing_cmds.add(tcmd)
+                promoted_lids.add(lid)
+                bound_tests.append({"id": gid, "learning_id": lid, "cmd": tcmd, "paths": globs})
+            else:
+                reason = f"修正后测试命令试跑失败（rc={rc}，耗时 {dur_s}s）"
+                updated_pending_meta[lid] = {
+                    "synth_attempts": att_next, "synth_status": "sandbox_rejected",
+                    "synth_reason": reason, "synth_test_cmd": tcmd, "synth_at": now_s,
+                }
+                rejected.append({"learning_id": lid, "test_cmd": tcmd, "reason": reason})
+            continue
+
+        updated_pending_meta[lid] = {
+            "synth_attempts": att_next, "synth_status": "sandbox_rejected",
+            "synth_reason": f"未知动作 {action!r}", "synth_at": now_s,
+        }
+        rejected.append({"learning_id": lid, "reason": f"未知动作 {action!r}"})
+
+    if not dry_run and (activated_rules or bound_tests or updated_pending_meta):
+        with file_lock(bdir / "base.lock"):
+            m_cur = VB.load_yaml(manifest_p, default={})
+            r_cur = VB.load_yaml(rules_p, default={"schema_version": VB.SCHEMA_VERSION, "rules": [], "pending_candidates": []})
+            before_m, before_r = VB.clone_plain(m_cur), VB.clone_plain(r_cur)
+            if bound_tests:
+                cur_on = list(m_cur.get("on_paths") or ())
+                cur_cmds = {" ".join(str(g.get("cmd") or "").split()) for g in cur_on if isinstance(g, Mapping)}
+                for g in on_paths:
+                    c_norm = " ".join(str(g.get("cmd") or "").split())
+                    if str(g.get("source") or "").startswith("auto-evolved:synth:") and c_norm not in cur_cmds:
+                        cur_on.append(g)
+                        cur_cmds.add(c_norm)
+                m_cur["on_paths"] = cur_on
+                m_cur["updated_at"] = now_s
+                VB.dump_yaml(manifest_p, m_cur)
+            cur_rules = list(r_cur.get("rules") or ())
+            cur_rids = {str(r.get("id") or "") for r in cur_rules if isinstance(r, Mapping)}
+            for r in existing_rules:
+                if str(r.get("origin") or "").startswith("synth:") and str(r.get("id") or "") not in cur_rids:
+                    cur_rules.append(r)
+                    cur_rids.add(str(r.get("id") or ""))
+            new_pending = []
+            for p in (r_cur.get("pending_candidates") or ()):
+                if not isinstance(p, Mapping):
+                    continue
+                pid = str(p.get("learning_id") or "")
+                if pid in promoted_lids:
+                    continue
+                if pid in updated_pending_meta:
+                    new_pending.append({**dict(p), **updated_pending_meta[pid]})
+                else:
+                    new_pending.append(dict(p))
+            r_cur["rules"] = cur_rules
+            r_cur["pending_candidates"] = new_pending[-50:]
+            r_cur["updated_at"] = now_s
+            VB.dump_yaml(rules_p, r_cur)
+            if activated_rules or bound_tests:
+                VB.record_changelog(
+                    bdir,
+                    action="auto_synth",
+                    summary=f"受控合成：沙盒过审规则 +{len(activated_rules)}，修复绑定回归测试 +{len(bound_tests)}",
+                    before_manifest=before_m,
+                    before_rules=before_r,
+                    meta={
+                        "model": used_label,
+                        "activated_rules": [x["id"] for x in activated_rules],
+                        "bound_tests": [x["id"] for x in bound_tests],
+                    },
+                )
+        if activated_rules or bound_tests:
+            VB.try_sync_push(state_root=state_root, reason=f"synth: {ident['repo_id']}")
+
+    return {
+        "ok": True,
+        "repo_id": ident["repo_id"],
+        "dry_run": dry_run,
+        "model": used_label,
+        "processed": len(eligible),
+        "activated_rules": activated_rules,
+        "bound_tests": bound_tests,
+        "kept_manual": kept_manual,
+        "rejected": rejected,
+    }
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1414,6 +1870,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     pm.add_argument("--state-dir", default=None)
     pm.add_argument("--json", action="store_true")
 
+    psy = sub.add_parser("synthesize", help="用只读合成层将积压的待拍板候选转化为经四道沙盒/实跑验证的规则或单测")
+    psy.add_argument("--repo", default=".")
+    psy.add_argument("--max-items", type=int, default=5)
+    psy.add_argument("--backtest-commits", type=int, default=VB.BACKTEST_COMMITS)
+    psy.add_argument("--dry-run", action="store_true")
+    psy.add_argument("--state-dir", default=None)
+    psy.add_argument("--json", action="store_true")
+
     a = ap.parse_args(argv)
     try:
         if a.cmd == "capture":
@@ -1447,6 +1911,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                 a.dst,
                 prefix=a.prefix,
                 state_root=a.state_dir,
+                dry_run=a.dry_run,
+            )
+        elif a.cmd == "synthesize":
+            res = synthesize_pending_candidates(
+                a.repo,
+                state_root=a.state_dir,
+                max_items=a.max_items,
+                backtest_limit=a.backtest_commits,
                 dry_run=a.dry_run,
             )
         else:

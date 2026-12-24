@@ -5,120 +5,63 @@ description: 在真实浏览器或 Electron 窗口按验收点做端到端自动
 
 # 真实浏览器验收
 
-用真实浏览器（或 Electron 桌面窗口）、真实后端，按用户能做的操作逐条走验收点，优先保存本轮实际操作的过程录屏（无法录屏或静态细节看不清时用截图补足）并给出结论；测完把自己启动的服务、浏览器会话和桌面客户端关干净。看起来对、单元测试过了、jsdom 跑通了，都不能代替这一步。
+## 目标与完成标准
 
-先确定这一轮是哪种：
+在真实浏览器或独立 Electron 客户端、连接真实后端，按用户确认的验收清单逐条完成端到端实测，交付可回放的过程录屏（`.mp4`，必要时截图补足）和准确结论，并在回报前把本轮启动的本地服务、录屏、浏览器空间与测试客户端清理干净。单测和 jsdom 不能代替这一步。
 
-- **本地验收**（仅涉及桌面原生能力、会污染测试环境公共库或无可用测试环境等客观条件时）：在本 issue 的 worktree 新启动专属服务来测。
-- **部署后验收**（直上测试环境合并冒烟、测试环境冒烟、debug 模式）：直接测已部署的测试环境地址，**不启动**本地 Web 服务或开发版 Electron，也不关闭远端服务。涉及主进程、preload、安装更新等桌面原生能力时，用包含本次改动、连接测试环境的测试客户端，记录测试包版本、构建 SHA、来源和连接环境。网页通过不能代替桌面原生验收。
+先明确本轮模式：
+- **部署后验收**（测试环境冒烟、直上测试环境、debug 部署后）：直接测已部署测试地址，**不启动**本地 Web/开发版 Electron，也**不关闭**远端服务；开测前核实部署版本包含本次提交 SHA（前后端都改时分别核对，只凭「已合并」不算）。涉桌面原生能力时用含本次改动的测试客户端并记录版本/SHA/来源。
+- **本地验收**（仅限桌面原生能力、会污染公共测试库或无可用测试环境等客观条件）：在本 issue worktree 新启专属隔离服务（不复用他人或旧 issue 服务，无法保证 origin 隔离即报阻塞）。仅涉主进程/preload/安装更新或需求明确要求时才启 Electron。
 
-## 步骤
+## 不可妥协的安全与隔离红线
 
-### 1. 读已有经验与固定证据目录
+1. **证据目录与大包禁令**：团队任务所有录屏、截图、报告和日志一律写入 `<主仓库>/.hwf/tmp/<任务标识>/testing/<轮次>/`（非团队写 `<仓库根目录>/.tmp/testing/<轮次>/`）；**严禁**在仓库或 worktree 根目录新建 `testing/`、`evidence/`、`test/` 或修改 `.gitignore` 遮盖。拆检 `.asar`/`.dmg`/`.pkg`/`.app` 一律解压到 `/tmp/hwf-inspect-<编号>/`，提取摘要后在本轮清理时删除。
+2. **绝不碰用户浏览器与生产会话**：网页验收按全局「浏览器与 Electron 测试铁律」（`~/.agents/rules/topics/04-tool-usage.md`）复用当前运行的默认 Ego Lite 并建独立 `TaskSpace`；**严禁**手动多开、重启或关闭 `ego lite.app` 主进程，**严禁**调用 `Network.clearBrowserCookies`/`clearBrowserCache` 或清一级根域/生产域名（`look-ai.cn`/`lookfashion.ai`/`git.bootingai.net`/`admin.lookai.cc`）Cookie。需要换号或未登录态时按 `references/troubleshooting.md` 做单测试站清理。
+3. **测试账号自动登录与脱敏**：使用分配测试账号通过 `test-browser.py` / `test-electron.py oauth-handoff` 自动脱敏登录，不在未尝试自动登录前直接停在登录页叫用户手登，也不以「自动化输入过密码」要求轮换测试号密码。录屏在登录后开启（验登录页本身时不录凭据文件），日志与报告绝不打印明文密码。确需人工接管（真人验证/硬件鉴权/自动登录排障仍败）时，窗口就绪即刻交接。
+4. **站点与走查范围匹配改动**：读 `docs/agents/herdr-project.yaml` 的 `smoke` 配置——`default: false` 的站点（如海外站）未点名且未改该站独有逻辑时不测、不查其账号席位，报告注明「<名称>未验（默认不验）」。局部显隐/文案/单行样式微调只验默认桌面视口（≥1200px）目标展示与入口，不硬造大批量假列表或多视口全套重测；新增页面/弹窗、改滚动/响应式或改请求链路时，覆盖视觉对齐、对应视口/操作链路并核查零未捕获控制台/页面报错与零白屏。
+5. **证据真实性**：已录有效 `.mp4` 必交（严禁弃用退回纯截图）；界面/文案回改后受影响条目必须基于改后代码重录 `.mp4`；历史失败轮次保留不覆盖。仅外部沙盒固有受限（一次性卡/风控/三方限流）按 `~/.hwf/PROTOCOL.md` 红线 6 与门槛 3 降级闭环并如实披露，不发 `todo` 反复索要真卡。
 
-- 开测前读本任务的 `<任务目录>/test/howto.md`（登录、入口、造数、坑），以及项目的 `<主仓库>/.hwf/test-data.md`（可复用测试数据；主仓库是 `git rev-parse --git-common-dir` 的上一级）。文件不存在就在收尾时新建。
-- **证据目录固定前缀与大包禁令**：本轮全部本地录屏、截图、报告和终端日志，在团队流程中一律写入 `<主仓库>/.hwf/tmp/<任务标识>/testing/<轮次>/`（绝对路径）；非团队单次测试写 `<仓库根目录>/.tmp/testing/<轮次>/`。派活若写了相对路径（如 `testing/xxx`），必须解析到 `<主仓库>/.hwf/tmp/<任务标识>/testing/xxx`，**严禁**在仓库根目录或 worktree 根目录直接新建 `testing/`、`evidence/`、`test/` 等顶层目录，也严禁修改仓库 `.gitignore` 遮盖放错位置的测试产物。证据目录只保留文本报告、JSON/哈希摘要、截图与压缩 `.mp4` 录屏；需要拆检 `app.asar`、`.dmg`、`.pkg`、`.app` 或流水线大归档包时，一律解压到 `/tmp/hwf-inspect-<编号>/`，提取摘要后在本轮清理步骤立即删除 `/tmp/hwf-inspect-<编号>/`。
+## 核心工具与协议契约
 
-### 2. 启动专属服务（仅本地验收）
+先读 `<任务目录>/test/howto.md` 与 `<主仓库>/.hwf/test-data.md` 复用已有登录/造数经验（收尾同步沉淀有效经验，不记密码/token，不破坏共用数据）。
 
-- 以本 issue 的 worktree 为 cwd 新启动服务，不复用本 worktree 先前 issue、其他成员、用户或任何已在运行的服务。
-- 先查端口归属，被别人占用就按仓库规则另选空闲端口（若仓库开发版 Electron 或本地网关要求固定端口如 `3001`，核实该端口空闲后直接启动，被他人占用时才报阻塞，不复用、不停止对方服务）。记录端口、origin、进程标识、启动时间。无法保证 origin 隔离就报阻塞。
-- 确需在别处启动，记录 PID，收尾按 PID 关闭。
-- 只有涉及主进程、preload、安装更新、其他原生能力或需求明确要求时才启动 Electron；需要本地 Electron 验收时直接在本 issue worktree 用 `~/.hwf/scripts/test-electron.py launch` 启动独立客户端（自动分配空闲 CDP 端口、独立 `--user-data-dir` 与 OAuth 链接隔离文件，开发版按 worktree 端口隔离不抢 3001），优先通过 Playwright `connectOverCDP` / `_electron` 驱动界面并读取控制台与网络，仅在原生菜单栏、系统弹窗等无法通过 DOM/CDP 触达的系统交互时配合 `Computer Use`；除非需求本身验收安装包/自动更新，否则不索要签名安装包，也不为启动本地服务请示用户。网页和 Electron 都涉及时分别覆盖、分别列结果。
+- **网页打开与自动登录**：
+  ```bash
+  HWF_TEST_ACCOUNT=<账号> python3 ~/.hwf/scripts/test-browser.py <worktree> --url <被测地址> --mode ego --space-name <空间名> [--clear-origin] --out <本轮证据目录>
+  ```
+- **Electron 隔离启动与 OAuth 回调**（自动分配空闲 CDP 端口与独立 profile，优先 Playwright `connectOverCDP` / `_electron` 驱动，仅原生菜单/系统弹窗配合 Computer Use）：
+  ```bash
+  python3 ~/.hwf/scripts/test-electron.py launch --cwd <worktree>/apps/studio --out <证据目录> -- pnpm run start:develop
+  # 打包包用 --app /path/to/LOOK.app；外部浏览器 OAuth 回调配合 test-electron.py oauth-handoff
+  ```
+- **过程录屏（`.mp4`，统一用 `test-record.py`，禁手写 `.mov`）**：按验收编号成段录制（如 `ac1-<场景>.mp4` 或相邻连贯流 `ac1-ac3-<场景>.mp4`，单段建议 ≤3 分钟 / 20 MB），覆盖「操作前 → 关键操作 → 可观测结果」，`stop` 自动校验可解码：
+  ```bash
+  # 网页（ego）或 Electron（cdp，系统原生弹窗用 --mode window）
+  python3 ~/.hwf/scripts/test-record.py start --mode ego --space-id <spaceId> --out <证据目录>/ac1-<场景>.mp4
+  python3 ~/.hwf/scripts/test-record.py start --mode cdp --cdp-port <cdp_port> --out <证据目录>/ac1-<场景>.mp4
+  python3 ~/.hwf/scripts/test-record.py stop --out <证据目录>/ac1-<场景>.mp4
+  ```
+- **上传媒体附件**（自动校验 SHA-256，禁手拼 `/<组>/<项目>/uploads/...` 旧路径）：
+  ```bash
+  python3 ~/.hwf/scripts/upload-media.py create --repo <主仓库路径> --file <证据目录>/ac1-<场景>.mp4 --alt "AC1 <场景说明>"
+  ```
+- **每轮清理（回报前必做，退出码 0 贴原文进报告）**：
+  ```bash
+  python3 ~/.hwf/scripts/stop-test-services.py <本 issue worktree> --port <本轮用过的端口>
+  python3 ~/.hwf/scripts/test-electron.py stop --out <证据目录>   # 若启动了 Electron
+  ```
+  同时确认所有 `test-record.py` 已 `stop`、结束自建 `TaskSpace`（`task.finish`）、删除 `/tmp/hwf-inspect-<编号>/`（如有）；不关用户窗口与别人服务。
 
-部署后验收改为：核对测试环境实际部署的版本包含本次代码（MR、源 SHA、部署 SHA、成功的部署作业）；前后端都改时分别核对。只凭「已合并」不能开测。
+> 遇特殊故障（单测试站清登录态防并发冲突、`Fetch.enable` 防自锁、Retina 视口缩帧、`Video file is empty` / Swift 120s 编码超时、外部沙盒降级细则）时，按需查阅 `references/troubleshooting.md`。
 
-### 3. 预检（不超过 10 分钟）
+## 交付与对账表契约（含脚本解析标记）
 
-报告开头逐项写结论和耗时：
-
-1. 被测版本与派活一致：本地验收核对 HEAD 和专属服务；部署后验收核对部署或客户端版本。读取 `docs/agents/herdr-project.yaml` 的 `smoke`：默认只测 `default` 不为 `false` 的站点（如国内测试站）；`default: false` 的站点（如国际/海外站）仅在用户明确要求或本次改动专门涉及该站点独有配置/分支逻辑时才测，未触发时**不检查该站点账号席位、不因缺该站点账号报阻塞**，报告注明「<名称>未验（默认不验）」。
-2. 按当前全局「浏览器与 Electron 测试铁律」（`~/.agents/rules/topics/04-tool-usage.md`）按被测对象（网页浏览器或 Electron 桌面窗口）选择对应工具。使用本轮独立的测试环境与分配的账号打开被测页面或独立客户端窗口，确认能实际操作，且能通过 `~/.hwf/scripts/test-record.py` 录制过程视频并解码回放。
-3. 页面正常渲染；账号能登录，权限和积分够；真实用户操作能走到功能入口；依赖接口已部署，没有未部署或鉴权错误。
-4. 逐条列出每个验收点需要的前置状态和造法。
-
-**自己解决的问题**：浏览器空间、登录、遮罩和弹窗、端口占用、找页面入口、造测试数据。先查 howto 里的已知做法，再换办法；同一问题最多换 2 种办法，仍失败才标阻塞，并报告每种办法和现场。
-
-- **本机测试账号自动登录与脱敏入口**：按派活分配的测试账号，网页验收通过 `HWF_TEST_ACCOUNT=<账号> python3 ~/.hwf/scripts/test-browser.py <worktree> --url <被测地址> --mode ego --space-name <空间名> [--clear-origin] --out <本轮证据目录>` 自动读取环境变量、本机凭据文件（`~/.agents/secrets/look-ai-test-accounts.md`，同时兼容 Markdown 表格与列表/键值格式）或 macOS 钥匙串（`hwf-test-account`）完成脱敏登录；Electron 桌面端涉及外部浏览器 OAuth 登录时，配合 `test-electron.py launch` 的 `--oauth-url-file` 与 `HWF_TEST_ACCOUNT=<账号> python3 ~/.hwf/scripts/test-electron.py oauth-handoff --out <本轮证据目录> --space-name <空间名> --clear-origin` 在隔离 Ego Lite 空间完成脱敏登录回调（全程不碰用户 Chrome）。涉及套餐或计费状态（如免费号、试用期、已付费）时，通过 `test-account.py pool` / `claim --require-tag` / `tag` 核对并记录套餐标签。录屏在登录进入目标界面后再开启（验收登录页本身时只录登录窗口，绝不打开或录制凭据文件，报告和日志不打印明文密码）。测试专用账号在自动化验收中输入密码属于正常自理操作：**严禁**未经自动登录尝试就直接停在登录页叫用户手动登录，也**严禁**在测试后以“自动化输入过密码”为由要求用户轮换测试账号密码；仅当无可用测试账号、触发无法自助收码的真人专属验证/硬件鉴权，或自动登录排障后仍失败时，才报「登录窗口已就绪」交用户接手。
-- **人工登录即刻交接**：确需用户代登录时，只要浏览器已就绪可接管，立刻告知窗口信息并暂停自动操作等用户「已登录」，不为了其他收尾动作拖延交接。
-- **Ego `Fetch.enable` 防自锁**：基线就绪前只开被动 `Network.enable`，开启 `Fetch.enable` 期间改用短 `page.evaluate` + 短等待轮询，禁止调长阻塞 `page.waitForFunction` 堵死 `page.events()` 导致普通请求挂起超时。
-- **Ego Lite 复用默认实例与测试站点单站清理（换号 / 未登录通用）**：一律通过默认 `ego-browser` CLI 复用当前运行的默认 ego lite，并在其中新建本轮 `TaskSpace`；按全局规则 `~/.agents/rules/topics/04-tool-usage.md`，**严禁**手动启动、多开、重启或关闭 `ego lite.app` 进程（禁止 `open -n`/`open -a`、`Contents/MacOS/ego lite`、`--user-data-dir`、`--ego-server-name`、`--startup-ego-browser-service`，以及打开 `chrome://profile-picker/` 新建个人资料），也不向用户索要空白浏览器资料或 `profileId`。打开非生产测试站点（本地专属端口或 `smoke` 测试域名，如 `develop.bootingai.net`、`app.develop.lookai.app`）时，若自动带入已有登录态，而本轮需要切换分配账号或验收未登录/匿名状态，按两步自行清理：
-  1. **核对同站点并发**：本地专属端口按 `origin` 天然隔离可直接清理；共享测试域名先查 `listTaskSpaces()` 中其他活跃空间的标签页 URL（团队任务同时查 `python3 ~/.hwf/scripts/test-account.py list` 是否有其他在途任务正持有同站点账号），确认没有其他任务正在使用同一测试域名。若同一测试域名正被其他在途任务使用，报并发占用等待，不清对方会话。
-  2. **仅清当前测试站点登录态**：在该测试页执行 `localStorage.clear(); sessionStorage.clear()`，调用 `Storage.clearDataForOrigin`（`origin` 仅传当前测试站，`storageTypes: "cookies,local_storage"`），并用 `Network.getAllCookies` 过滤出 `domain`（去前导点后）等于当前测试站 hostname 或其专属测试子域（如 `develop.bootingai.net`、`app.develop.lookai.app`、`develop.lookai.app`）的 Cookie 逐条 `Network.deleteCookies`，刷新后即处于未登录态，按本轮需要保持匿名验收或登录本轮账号。**严禁**调用 `Network.clearBrowserCookies`、`Network.clearBrowserCache` 或无 `browserContextId` 的 `Storage.clearCookies`，严禁删除一级根域、生产域名（如 `look-ai.cn`、`lookfashion.ai`）或其他子域（如 `git.bootingai.net`、`admin.lookai.cc`）的 Cookie。
-
-**直接停下回报的问题**：代码缺陷；账号、积分、权限不足；后端未部署或接口报未部署；测试工具本身不可用。**例外（外部沙盒固有受限）**：若延伸任务继承了关联前置单已证实的第三方沙盒限制，或预检/首轮实测确认某分支因外部沙盒固有机制（如一次性测试卡、绑卡阶段风控拦截、三方验证码/额度限流等）无法重复触发，按 `~/.hwf/PROTOCOL.md` 红线 6 与门槛 3 自动切入降级闭环（真实接口契约核对 + 定向单测模拟响应 + 报告如实披露未覆盖生产分支；涉及前端界面交互时挂载同版本已审组件夹具补录 `.mp4` 并注明模拟边界），不得发 `todo` 向用户重复索要新沙盒窗口或真卡。
-
-预检第 1–3 项处理后仍不成立，或所有验收点都造不出条件：不跑验收点，按第 6 步清理，以「阻塞」结尾，附对应预检项、报错原文、现场录屏或截图、已试过的办法。只有部分验收点造不出条件，就逐点标阻塞，其余继续；正式测试中某点造条件连续失败 2 次，同样跳到下一点。预检失败不等于免测，真实运行取证门禁仍未满足。
-
-### 4. 逐点验收与过程录屏
-
-- 记录开录前后的 innerWidth 和首帧尺寸。若 Retina 采样导致 CSS 视口缩小，在同一 Ego 受管页用 Page.captureScreenshot 取正确帧，按首张正确帧重新编码并校验。首帧或视口异常的片段不能作为布局证据。
-- 同一轮设置视口、取帧并操作。录短提示时用短轮询让出取帧时间，回看出现和消失过程。若 stop 报 Video file is empty，检查录屏旁 .<视频文件名>.recording/ 内的 manifest.jsonl 与 worker.log。当前 Swift 编码超时为 120 秒，约 90 秒、4 FPS 也曾超时。保留原帧和毫秒时间戳，用原编码工具重编并验解码，保住关键短状态。长静态片段可从 1–2 FPS 起录。
-
-- 按用户确认的编号验收清单（或按需启用的已评审用例）执行，不按实现结果临时降低通过标准。
-- 用真实用户导航到达功能，真实请求连接真实后端，不用模拟接口；后端改动按接口验收，存在页面操作链路时一并覆盖。遵守仓库 `AGENTS.md` 的环境、端口、登录、取证要求，不抢同一个登录会话。
-- **按验收标准编号成段保存过程录屏（`.mp4`）**：按已确认验收标准编号组织录制与文件命名（如 `ac1-<场景>.mp4`、`ac2-<场景>.mp4`；同一连贯操作流顺手覆盖相邻多条标准时命名为 `ac1-ac3-<场景>.mp4`，单段控制在 3 分钟、20 MB 以内）。每段必须完整覆盖对应验收条目的「**操作前状态 → 关键操作 → 可观测结果**」，把同一条冒烟或连续页面切换录在一段完整视频内，不按每次点击切成几秒一段的零碎片段；失败或受阻也保留现场。统一使用 `~/.hwf/scripts/test-record.py`，禁止手写裸 `.mov` 录屏脚本，只录本轮被测页面或独立客户端窗口，不录桌面、其他窗口或输入密码/令牌的过程：
-  - **网页（`ego-browser`）**：
-    ```bash
-    python3 ~/.hwf/scripts/test-record.py start --mode ego --space-id <spaceId> --out <证据目录>/ac1-<场景>.mp4
-    # 照常执行 ego-browser nodejs 页面操作与断言（走官方截图采样，不使 @ref 引用失效；handOff 人工接管期间自动暂停抓帧）
-    python3 ~/.hwf/scripts/test-record.py stop --out <证据目录>/ac1-<场景>.mp4
-    ```
-  - **Electron 桌面窗口（优先 CDP 无遮挡录屏，系统原生弹窗/菜单时改用 `--mode window`）**：
-    ```bash
-    # 1. 启动隔离客户端（自动分配 CDP 端口、独立 profile 与 OAuth 链接隔离文件）
-    python3 ~/.hwf/scripts/test-electron.py launch --cwd <worktree>/apps/studio --out <证据目录> -- pnpm run start:develop
-    # 或启动打包测试包：python3 ~/.hwf/scripts/test-electron.py launch --app /path/to/LOOK.app --out <证据目录>
-    # 2. 开启 CDP 无遮挡录屏（无 macOS 窗口共享绿条遮挡红叉，切后台也能录全流程）
-    python3 ~/.hwf/scripts/test-record.py start --mode cdp --cdp-port <cdp_port> --out <证据目录>/ac1-<场景>.mp4
-    # 3. 用 Playwright chromium.connectOverCDP('http://127.0.0.1:<cdp_port>') 驱动页面与断言；
-    #    需验收外部 OAuth 登录时配合 test-electron.py oauth-handoff 在独立 Ego Lite 空间完成回调；
-    #    仅原生菜单/系统弹窗按需使用 Computer Use + --mode window 录屏
-    python3 ~/.hwf/scripts/test-record.py stop --out <证据目录>/ac1-<场景>.mp4
-    ```
-  `stop` 自动校验视频可解码回放、时长与尺寸；逐条记录每个验收标准在对应录屏中的起止时间段（如 `00:04–00:18`）和「通过 / 失败 / 阻塞」结论。
-- **已录 `.mp4` 必交与截图补足边界**：凡已录制有效 `.mp4` 的验收点，必须上传并在报告中交付该视频，**严禁弃用已录视频退回只交静态截图**。录屏已清楚覆盖的验证点无需重复逐点截图；仅当客观无法录屏、录屏不可回放、小字号文案或像素间距在视频中看不清（均须说明具体原因），或任务明确要求截图时，用同轮关键步骤与结果的截图补足。
-- **界面或文案回改后必须重录**：凡测试回改或用户中途要求修改了界面布局、按钮位置、样式或可见文案，受影响验收条目的改前录屏仅作历史记录保留，**不得充当通过证据**；必须基于改后代码重新录制最新交互画面（只补改后静态截图不能替代改后录屏；若涉及一次性绑卡/扣款等外部副作用无法在测试环境重跑全链路，在真实浏览器挂载同版本已审真实组件夹具补录完整交互过程并如实注明模拟边界）。
-- **按改动大小定走查深度**：
-  - **纯局部显隐、文案或单行样式微调**（未改动滚动容器、响应式断点规则、接口契约或按钮确认链路）：在默认桌面视口（≥1200px）打开真实目标页面/弹窗，确认目标内容已按要求显示或隐藏、无异常空行/错位、相邻操作按钮正常展示即可（通常 1 段短录屏，静态文案细节可附 1 张截图）；**不额外注入大批量虚构数据（如 20 条假列表）跑多视口滚动矩阵，也不逐个重测未改动的确认弹窗或退出链路**。
-  - **新增页面/弹窗、修改滚动容器或响应式布局、改动交互请求链路**：有设计稿核对颜色、字体、字号、间距、圆角、层级、文案（宽高依内容和容器判断，不照抄固定数值）；无设计稿核对对齐、间距、换行、溢出，无重叠、错位、截断、异常空白，并按受影响范围验证对应视口、滚动与操作链路。对核心交互页面额外做 1–2 分钟轻量探索巡检（快速切换/反复开关/边界输入），硬卡零未捕获控制台/页面报错、零白屏与零非法常驻弹窗 DOM。偏差退回开发修复后复测；若抓到绕过单测和评审的真机逃逸 Bug，在报告附 1 行 `验证沉淀：<漏网现象> ｜ <路径测试/不变量> ｜ <受影响路径 glob>` 供验证基座自动迭代。
-
-### 5. 上传录屏与证据链接
-
-用统一媒体上传脚本把本轮交付的 `.mp4` 录屏（及必要的补充截图）上传为 GitLab 项目附件，脚本自动回读核验 SHA-256（拒绝裸 `.mov`）：
-
-```bash
-python3 ~/.hwf/scripts/upload-media.py create --repo <主仓库路径> --file <证据目录>/ac1-<场景>.mp4 --alt "AC1 <场景说明>"
-```
-
-- **统一对账表样式（固定 3 列、第 3 列 `<br>` 纵排）**：无论是 Herdr 团队测试报告还是单次对外 GitLab 评论，均按已确认验收标准逐行输出**固定 3 列**「验收标准对账表」（**严禁**将「序号」「附件直链」「截图」或「核验摘要」拆成第 4 列，避免超长链接撑出横向滚动条并挤扁播放器）：
+- **统一固定 3 列「验收标准对账表」**（`gitlab-inbox.py` 依赖该标题，严禁拆第 4 列撑坏播放器；每段视频/补图用 `<br>` 独占一行且不包反引号，`web_url` 裸链前后留空格）：
   ```markdown
   | 验收标准 | 结果 | 过程录屏与时间段 / 验证证据 |
   | --- | --- | --- |
   | 1. <验收项描述> | 通过 | <1–2 句实测说明（含环境/SHA 或免录原因）><br>主流程 00:00-00:19：<br>![<说明>](/uploads/<secret>/<file>.mp4)<br>直链： https://<host>/-/project/<数字项目ID>/uploads/<secret>/<file>.mp4 |
   ```
-  - 第 1 列放「编号 + 验收项」，第 2 列放简短结论（`通过` / `失败` / `阻塞` 等），第 3 列集中放实测说明、时间段、脚本原样返回的 `markdown`（不能放进反引号或代码块，且每段视频/补充截图必须用 `<br>` 独占一行吃满列宽）与 `web_url` 裸直链（前后留空格，供飞书端点击打开；**严禁手拼 `/<组>/<项目>/uploads/...` 旧路径，新版 GitLab 会 404**）；同一验收项有多段录屏或补充截图时，继续用 `<br>` 在第 3 列纵向顺延。
-- **Herdr 团队任务**：`test` 只调用 `upload-media.py create` 静默上传附件换取链接，**不在 GitLab issue/MR 发评论或改状态**，在测试报告中输出上述固定 3 列对账表供调度者逐项 `check` 后原样放进完成评论折叠区外。
-- **单次非团队任务**：直接对外回报时，在 GitLab 评论折叠区外附上上述固定 3 列对账表，标注环境与 SHA，回读确认链接可访问。
-- 保留旧轮次的失败录屏/截图和记录，不覆盖、不改绿；本地路径或只附本地报告不算交付，无访问或上传能力即报阻塞。
-
-### 6. 每轮清理（回报前必做）
-
-1. 关闭本轮启动的服务和全部后台进程，退出码 0 才算完成，输出原文贴进报告：
-
-   ```bash
-   python3 ~/.hwf/scripts/stop-test-services.py <本 issue worktree> --port <本轮用过的端口>
-   ```
-
-   脚本按「cwd 在 worktree 内且在监听端口」认领整棵服务进程树（含 `pnpm exec` 包装进程），不碰 Agent 和其他 worktree。只关 pane 或按 Ctrl-C 不够；omp 命名服务另用 `write proc://<名称>/kill` 清掉记录。部署后验收不启动本地服务，只清理本机浏览器、测试客户端和辅助进程，不关闭远端服务。
-2. 确认本轮所有 `test-record.py start` 都已执行 `stop` 收尾，结束自己创建的 `TaskSpace`（`task.finish`），通过 `python3 ~/.hwf/scripts/test-electron.py stop --out <证据目录>` 关闭本轮启动的 Electron 客户端与临时资料目录并记录清理结果；**不关用户窗口，不重启或关闭 `ego lite.app` 主进程，不清共用资料**。
-3. 若本轮创建了拆包检验临时目录 `/tmp/hwf-inspect-<编号>/`，删除它并在报告里确认；不上传含登录凭据的文件，也不在 `.hwf/tmp/` 残留解包目录。
-4. 只关本 issue 的进程，不关别人的服务。
-
-### 7. 补经验
-
-收尾前把已确认有效的登录方式、入口、造数方式（含可复用 ID）、坑与解法补进 `howto.md`，失效的直接改，不写流水账。可长期复用的数据补进 `test-data.md`：按环境、账号写类型、ID、查找方式、自检办法、来源任务、最后确认日期。造数前先查清单并自检，能复用就复用。不记密码和 token，不破坏或删除清单里的数据，必须改动就测完恢复。
-
-## 报告内容
-
-预检结论与耗时；命令、环境、被测版本（HEAD 或部署 SHA、客户端版本）；验收条目逐条的结果、已上传录屏的 `markdown`/`web_url` 与时间段（及必要的补充截图链接与补图原因）；日志与报告路径；启动和关闭动作、端口回读结果、残留进程；录屏收尾、`TaskSpace` 结束（及桌面客户端关闭）确认。全部通过才写通过。
+- **Herdr 团队任务**：`test` 只静默调 `upload-media.py` 换取链接，不在 GitLab 发评论或改状态，在报告中交付上述 3 列对账表供调度者放进完成评论折叠区外。单次非团队任务直接附上并回读确认链接可访问。
+- **报告核心要素**：被测版本（HEAD 或部署 SHA / 客户端版本）、环境与命令、预检结论（不成立或无条件则及时清理并报阻塞，附原因、已试办法与现场）、3 列对账表与时间段、日志路径、服务/录屏/空间清理确认；若抓到绕过单测和评审的真机逃逸 Bug，附 1 行供验证基座自动沉淀：
+  `验证沉淀：<漏网现象> ｜ <路径测试/不变量> ｜ <受影响路径 glob>`

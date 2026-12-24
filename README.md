@@ -102,6 +102,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 | `python3 ~/.hwf/scripts/jev_gates.py stats --days 3.5` | 查看 Jev 五道关卡近期命中与淘汰候选 |
 | `python3 ~/.hwf/scripts/retrospect.py run --days 3.5 --no-notify --open` | 手动跑一次并打开本地报告（不发通知） |
 | `python3 ~/.hwf/scripts/verify-evolve.py synthesize --repo ~/code/<仓库> --dry-run` | 预览/消化积压待拍板候选为经四道沙盒校验的确定性规则或单测 |
+| `python3 ~/.hwf/scripts/verify-evolve.py resolve --repo <仓库或slug> --id <learning_id> --decision dismiss` | 人工拍板清理或归档待拍板验证沉淀（复盘 HTML 报告支持逐条点选一键生成命令） |
 | `python3 ~/.hwf/scripts/eval-harness.py run --compare ~/.hwf/evals/baseline.json` | 运行离线翻车评测集并拦截任何分类得分回退 |
 | `python3 ~/.hwf/scripts/self-improve.py heal-memory [--apply]` | 确定性追踪并修复共用记忆库中因文件重命名导致的失效代码锚点 |
 | `python3 ~/.hwf/scripts/self-improve.py propose --repo ~/code/team-up --from-retrospect latest --item 1 --patch-file <diff> --push --create-mr` | 在独立 worktree 实施受控自改、跑完单测+形式化验证+翻车评测集后创建待审 MR（绝不自动合并） |

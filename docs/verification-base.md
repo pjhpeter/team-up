@@ -42,11 +42,14 @@ python3 ~/.hwf/scripts/repo-gate.py --repo <worktree> --base origin/main --task 
 # 3. 登记某条演进规则的误报/豁免（累计 >= 2 次自动退场）
 python3 ~/.hwf/scripts/repo-gate.py --repo <仓库> --record-override <rule_id> --reason "误报说明"
 
-# 4. 采集任务教训、执行自动迭代与受控合成积压候选（wrapup.py 与 retrospect.py 会自动调用）
+# 4. 采集任务教训、执行自动迭代、受控合成与人工拍板清理（wrapup.py 与 retrospect.py 会自动调用）
 python3 ~/.hwf/scripts/verify-evolve.py capture --repo <仓库> --task <任务标识>
 python3 ~/.hwf/scripts/verify-evolve.py evolve --repo <仓库>
 python3 ~/.hwf/scripts/verify-evolve.py synthesize --repo <仓库> --dry-run
 python3 ~/.hwf/scripts/verify-evolve.py synthesize --repo <仓库> --max-items 5
+# 拍板忽略或已转业务仓单测后从 pending_candidates 归档清理（可 rollback，自动同步共享仓）
+python3 ~/.hwf/scripts/verify-evolve.py resolve --repo <仓库或slug> --id <learning_id> --decision dismiss --reason "理由"
+python3 ~/.hwf/scripts/verify-evolve.py resolve --repo <仓库或slug> --id <learning_id> --decision promoted_to_repo_test --reason "已补单测"
 
 # 5. 查看单仓或全部仓库信任度看板 / 一键回滚基座版本
 python3 ~/.hwf/scripts/verify-evolve.py status [--repo <仓库>]

@@ -1022,6 +1022,7 @@ class RetrospectTests(unittest.TestCase):
                 },
                 "repos": [{
                     "repo_id": "git.example/group/app-a",
+                    "slug": "git.example__group__app-a",
                     "detected_stacks": ["node", "typescript"],
                     "always_count": 2,
                     "on_paths_count": 4,
@@ -1029,13 +1030,31 @@ class RetrospectTests(unittest.TestCase):
                     "first_try_runs": 4,
                     "first_pass_rate": 0.5,
                     "baseline_debt_total": 0,
-                    "pending_candidates": [{}, {}, {}],
+                    "pending_candidates": [
+                        {
+                            "learning_id": "lrn-km-1",
+                            "kind": "manual_guard_candidate",
+                            "summary": "跨组件 AST 嵌套约束",
+                            "globs": ["src/**/*.vue"],
+                            "synth_status": "keep_manual",
+                            "synth_reason": "需 AST 分析，单行正则无法表达",
+                        },
+                        {
+                            "learning_id": "lrn-act-1",
+                            "kind": "rule_sandbox_rejected",
+                            "summary": "禁用遗留调试参数",
+                            "globs": ["scripts/**"],
+                            "reject_reasons": ["历史回放误报 1 处"],
+                        },
+                    ],
                     "hotfix_7d": {"hotfix_count": 0},
                     "sedimentation": {
                         "learnings_total": 6,
                         "learnings_in_window": 4,
                         "bound_evolved_tests": 1,
-                        "pending_total": 3,
+                        "pending_total": 2,
+                        "pending_actionable_total": 1,
+                        "pending_keep_manual_total": 1,
                         "automation_conversion_rate": 0.4,
                         "gate_blocks_in_window": 5,
                         "evolved_test_catches_in_window": 2,
@@ -1070,6 +1089,13 @@ class RetrospectTests(unittest.TestCase):
         self.assertIn("记忆与验证沉淀 · 有效性体检", html_doc)
         self.assertIn("共用记忆库有效性看板", html_doc)
         self.assertIn("通用验证基座与验证沉淀有效性看板", html_doc)
+        self.assertIn("待拍板验证沉淀明细（共 2 项：未决 1 · 需人工/AST 1）", html_doc)
+        self.assertIn("lrn-act-1", html_doc)
+        self.assertIn("lrn-km-1", html_doc)
+        self.assertLess(html_doc.index("lrn-act-1"), html_doc.index("lrn-km-1"))
+        self.assertIn("忽略清理", html_doc)
+        self.assertIn("补单测", html_doc)
+        self.assertIn("verify-evolve.py resolve", html_doc)
         self.assertIn("转化率 40%", html_doc)
         self.assertIn("src/old.ts", html_doc)
         self.assertNotIn("prefers-color-scheme", html_doc.lower())
@@ -1080,6 +1106,8 @@ class RetrospectTests(unittest.TestCase):
         self.assertIn("**验证沉淀有效性：**", md)
         self.assertIn("**记忆有效性：**", md)
         self.assertIn("自动化转化 40%", md)
+        self.assertIn("未决 1 / 需人工·AST 1", md)
+        self.assertIn("lrn-act-1", md)
         self.assertIn("失真 2", md)
 
 

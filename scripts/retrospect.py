@@ -844,7 +844,13 @@ def parse_analysis_json(raw):
 _CSS = ".w{background:#fffbeb;border:1px solid #d97706;padding:8px}.pb.on{background:var(--pr);color:#fff}"
 _JS = (
     'const D=__PICK__,K="hwf-r-"+D.p;let P=hwfUI.loadState(K,{});'
-    'const mk=()=>D.i.filter(x=>P[x.i]&&P[x.i]!=="skip").map(x=>`- #${x.i} ${x.t}`).join("\\n");'
+    'const mk=()=>{const ls=[];'
+    '(D.i||[]).forEach(x=>{if(P[x.i]&&P[x.i]!=="skip")ls.push(`- #${x.i} [${P[x.i]}] ${x.t}`);});'
+    '(D.v||[]).forEach(x=>{const a=P[x.k];if(a==="dismiss")'
+    'ls.push(`python3 ~/.hwf/scripts/verify-evolve.py resolve --repo ${x.sl} --id ${x.id} --decision dismiss --reason "复盘拍板忽略"`);'
+    'else if(a==="test")'
+    'ls.push(`- [补业务仓单测/守卫] ${x.r} ${x.id}：${x.s}（完成后执行：python3 ~/.hwf/scripts/verify-evolve.py resolve --repo ${x.sl} --id ${x.id} --decision promoted_to_repo_test）`);});'
+    'return ls.join("\\n");};'
     'const sy=()=>{document.querySelectorAll(".pb").forEach('
     'b=>b.classList.toggle("on",b.dataset.act===P[b.dataset.idx]));pa.value=mk();};'
     'document.addEventListener("click",e=>{const b=e.target.closest(".pb");if(b){'
@@ -886,7 +892,6 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
     bc = analysis.get("balance_check") if _isd(analysis.get("balance_check")) else {}
     eff = analysis.get("effectiveness_check") if _isd(analysis.get("effectiveness_check")) else {}
     period = f"{win['since_label']} ~ {win['until_label']}"
-    pjson = _jd({"p": period, "i": [{"i": i, "t": it["title"]} for i, it in enumerate(items, 1)]})
     cg = lambda t, ps: f"<h2>{t}</h2><div class='card-grid'>" + "".join(
         f"<div class='card'><b>{e(k)}</b><div>{e(v)}</div></div>" for k, v in ps
     ) + "</div>"
@@ -896,6 +901,8 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
            if cc["新增规则"] > 0 and cc["松绑减负"] == 0 else "")
     btns = lambda i: "".join(f"<button class='pb' data-idx='{i}' data-act='{a}'>{l}</button>"
                              for a, l in (("do", "做"), ("adjust", "调"), ("skip", "跳")))
+    pbtns = lambda k: "".join(f"<button class='pb' data-idx='{k}' data-act='{a}'>{l}</button>"
+                              for a, l in (("test", "补单测"), ("dismiss", "忽略清理")))
     fbl, inbl, hyg = fb["log_summary"], inb["log_summary"], dlv["hygiene"]
     hfn = len(wfs.get("high_friction_rules") or ())
     vb = digest.get("verify_bases") if _isd(digest.get("verify_bases")) else {}
@@ -906,6 +913,50 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
     vb_conv = _pct(vbs.get("automation_conversion_rate"))
     pbk = vbs.get("pending_by_kind") if _isd(vbs.get("pending_by_kind")) else {}
     pbk_s = "、".join(f"{k}:{v}" for k, v in sorted(pbk.items())) if pbk else "无积压"
+    pend_items = []
+    for r in vbrepos:
+        rid_full = str(r.get("repo_id") or r.get("slug") or "")
+        short_r = "/".join(rid_full.split("/")[-2:]) if "/" in rid_full else rid_full
+        slug_r = str(r.get("slug") or rid_full)
+        for cand in (r.get("pending_candidates") or ()):
+            if not _isd(cand) or not (lid := str(cand.get("learning_id") or "").strip()):
+                continue
+            st_s = str(cand.get("synth_status") or "")
+            is_km = st_s == "keep_manual"
+            rsn = (
+                _s(cand.get("synth_reason"))
+                or _s(cand.get("reason"))
+                or "；".join(str(x) for x in (cand.get("reject_reasons") or ()))
+                or _s(cand.get("suggested_kind"))
+                or "待人工拍板"
+            )
+            glbs = ", ".join(str(g) for g in (cand.get("globs") or ())[:3])
+            pend_items.append(dict(
+                is_km=is_km, repo=short_r, slug=slug_r, lid=lid,
+                kind=str(cand.get("kind") or ""), status_label=("已研判·需人工/AST" if is_km else "未决待拍板"),
+                summary=_s(cand.get("summary") or cand.get("test_cmd") or lid),
+                globs=glbs, reason=rsn[:220],
+            ))
+    # 未决项排在前面，已研判 keep_manual 排在后面，方便先拍板真正卡住的项
+    pend_items.sort(key=lambda x: (1 if x["is_km"] else 0, x["repo"], x["lid"]))
+    pend_actionable_n = sum(1 for x in pend_items if not x["is_km"])
+    pend_km_n = sum(1 for x in pend_items if x["is_km"])
+    pjson = _jd({
+        "p": period,
+        "i": [{"i": i, "t": it["title"]} for i, it in enumerate(items, 1)],
+        "v": [{"k": f"v{idx}", "id": x["lid"], "sl": x["slug"], "r": x["repo"], "s": x["summary"][:80]}
+              for idx, x in enumerate(pend_items, 1)],
+    })
+    pend_rows = [
+        [
+            f"{e(x['repo'])}<br><small><code>{e(x['lid'])}</code></small>",
+            tag(x["status_label"], "ok" if x["is_km"] else "warn") + f"<br><small>{e(x['kind'])}</small>",
+            f"<b>{e(x['summary'])}</b>" + (f"<br><small>路径：{e(x['globs'])}</small>" if x["globs"] else ""),
+            e(x["reason"]),
+            pbtns(f"v{idx}"),
+        ]
+        for idx, x in enumerate(pend_items, 1)
+    ] or [["—", "—", "无待拍板验证沉淀", "—", ""]]
     vb_rows = [
         [
             e(r.get("repo_id")),
@@ -979,6 +1030,9 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
         (f"通用验证基座与验证沉淀有效性看板（覆盖 {vb.get('bases_count', 0)} 仓 · 转化率 {vb_conv} · 首轮通过率 {vb_fp}）",
          sed_warn_box,
          ["项目", "技术栈", "基座与演进资产", "沉淀转化漏斗", "实战拦截成效", "旧债 / 沉睡 / 热修"], vb_rows),
+        (f"待拍板验证沉淀明细（共 {len(pend_items)} 项：未决 {pend_actionable_n} · 需人工/AST {pend_km_n}）",
+         "",
+         ["项目 / ID", "状态 / 类型", "沉淀内容与路径", "合成器研判 / 拦截原因", "拍板"], pend_rows),
         (f"共用记忆库有效性看板（{mh.get('total_projects', 0)} 库 {mh.get('total_entries', 0)} 条 · 锚点覆盖 {mh_anc} · 失真 {mh.get('broken_anchors_count', 0)} · 引用率 {mh_ref}）",
          mh_warn_box,
          ["项目", "规模", "代码锚点", "活性与陈旧", "状态"], mh_rows),
@@ -1035,11 +1089,38 @@ def format_feishu_markdown(digest, analysis, report_path, *, gate_evolution=None
     vbs = vb.get("sedimentation") if _isd(vb.get("sedimentation")) else {}
     vb_conv = (f"{vbs['automation_conversion_rate'] * 100:.0f}%"
                if vbs.get("automation_conversion_rate") is not None else "—")
+    act_pends = []
+    km_cnt = 0
+    for r in (vb.get("repos") or ()):
+        if not _isd(r):
+            continue
+        rid_full = str(r.get("repo_id") or r.get("slug") or "")
+        short_r = "/".join(rid_full.split("/")[-2:]) if "/" in rid_full else rid_full
+        for c in (r.get("pending_candidates") or ()):
+            if not _isd(c) or not _s(c.get("learning_id")):
+                continue
+            if str(c.get("synth_status") or "") == "keep_manual":
+                km_cnt += 1
+            else:
+                act_pends.append(f"`{short_r}` `{c.get('learning_id')}`：{_s(c.get('summary') or c.get('test_cmd'))[:60]}")
+    pend_total_n = int(vb.get("total_pending_candidates") or vbs.get("pending_total") or 0)
+    pend_act_n = int(vbs.get("pending_actionable_total") if vbs.get("pending_actionable_total") is not None else len(act_pends))
+    pend_km_n = int(vbs.get("pending_keep_manual_total") if vbs.get("pending_keep_manual_total") is not None else km_cnt)
+    pend_detail_s = (
+        f"待拍板 {pend_total_n}（未决 {pend_act_n} / 需人工·AST {pend_km_n}）"
+        if (pend_act_n or pend_km_n) else f"待拍板 {pend_total_n}"
+    )
+    act_preview = (
+        "\n" + "\n".join(f"  - 未决：{x}" for x in act_pends[:3])
+        + (f"\n  - 其余 {len(act_pends) - 3} 项及全部明细见下方 HTML 报告一键拍板" if len(act_pends) > 3 else "")
+        if act_pends else ""
+    )
     vb_line = (
         f"\n**验证沉淀有效性：** 已覆盖 {vb.get('bases_count', 0)} 仓 · 自动化转化 {vb_conv}"
         f"（演进规则 {vb.get('total_enforced_evolved_rules', 0)} + 绑测 {vbs.get('bound_evolved_tests_total', 0)} · "
-        f"待拍板 {vb.get('total_pending_candidates', 0)}）· 窗内门禁拦 {vbs.get('gate_blocks_in_window', 0)} 次 · "
+        f"{pend_detail_s}）· 窗内门禁拦 {vbs.get('gate_blocks_in_window', 0)} 次 · "
         f"存量旧债 {vb.get('total_baseline_debt', 0)}"
+        + act_preview
         + (f"\n- 研判：{eff['sedimentation']}" if eff.get("sedimentation") else "")
         if vb.get("bases_count") or eff.get("sedimentation") else ""
     )

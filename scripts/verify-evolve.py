@@ -815,6 +815,9 @@ def _summarize_base_dir(bdir: Path, *, repo_path: Optional[Path] = None, since_t
     tasks_with_learnings_win = sorted({str(x.get("task") or "") for x in win_learnings if str(x.get("task") or "").strip()})
 
     all_pending = [c for c in (rules_doc.get("pending_candidates") or ()) if isinstance(c, Mapping)]
+    all_resolved = [c for c in (rules_doc.get("resolved_candidates") or ()) if isinstance(c, Mapping)]
+    pending_keep_manual = [c for c in all_pending if str(c.get("synth_status") or "") == "keep_manual"]
+    pending_actionable = [c for c in all_pending if str(c.get("synth_status") or "") != "keep_manual"]
     pending_by_kind = Counter(str(c.get("kind") or "unknown") for c in all_pending)
     automated_assets = len(enforced) + len(evolved_test_ids)
     conv_denom = automated_assets + len(all_pending)
@@ -848,7 +851,10 @@ def _summarize_base_dir(bdir: Path, *, repo_path: Optional[Path] = None, since_t
         "first_pass_rate": round(first_pass / len(first_runs), 3) if first_runs else None,
         "enforced_evolved_rules": len(enforced),
         "retired_evolved_rules": len(retired),
-        "pending_candidates": list(all_pending)[-10:],
+        "pending_candidates": list(all_pending)[-30:],
+        "pending_actionable_count": len(pending_actionable),
+        "pending_keep_manual_count": len(pending_keep_manual),
+        "resolved_candidates_count": len(all_resolved),
         "evolved_hits_total": total_hits,
         "evolved_false_positives_total": total_fp,
         "false_positive_rate": round(total_fp / max(1, total_hits + total_fp), 3) if (total_hits + total_fp) else 0.0,
@@ -870,6 +876,9 @@ def _summarize_base_dir(bdir: Path, *, repo_path: Optional[Path] = None, since_t
             "zero_hit_enforced_rules": zero_hit_enforced,
             "evolved_evals_total": total_evals,
             "pending_total": len(all_pending),
+            "pending_actionable_total": len(pending_actionable),
+            "pending_keep_manual_total": len(pending_keep_manual),
+            "resolved_total": len(all_resolved),
             "pending_by_kind": dict(pending_by_kind),
             "automation_conversion_rate": conversion_rate,
             "gate_blocks_in_window": gate_blocks,
@@ -943,6 +952,9 @@ def summarize_all_bases(
     enforced_total = sum(x["enforced_evolved_rules"] for x in per_repo)
     retired_total = sum(x["retired_evolved_rules"] for x in per_repo)
     pending_total = sum(int((x.get("sedimentation") or {}).get("pending_total") or 0) for x in per_repo)
+    pending_actionable_total = sum(int((x.get("sedimentation") or {}).get("pending_actionable_total") or 0) for x in per_repo)
+    pending_keep_manual_total = sum(int((x.get("sedimentation") or {}).get("pending_keep_manual_total") or 0) for x in per_repo)
+    resolved_total = sum(int((x.get("sedimentation") or {}).get("resolved_total") or 0) for x in per_repo)
     auto_assets_total = enforced_total + bound_tests_total
     conv_denom = auto_assets_total + pending_total
     conv_rate = round(auto_assets_total / conv_denom, 3) if conv_denom else None
@@ -961,9 +973,12 @@ def summarize_all_bases(
     sed_warnings: list[str] = []
     if uncalibrated_repos:
         sed_warnings.append(f"{len(uncalibrated_repos)} 仓存在未实跑校准门禁（{'、'.join(uncalibrated_repos[:3])}）")
-    if pending_total >= 5 and conv_rate is not None and conv_rate < 0.5:
+    if pending_actionable_total >= 5 and conv_rate is not None and conv_rate < 0.5:
         top_kind = "、".join(f"{k}={v}" for k, v in pending_kind_counts.most_common(3))
-        sed_warnings.append(f"验证沉淀自动化转化率偏低（{conv_rate * 100:.0f}%，待拍板积压 {pending_total} 项：{top_kind}）")
+        sed_warnings.append(
+            f"验证沉淀自动化转化率偏低（{conv_rate * 100:.0f}%，未决待拍板 {pending_actionable_total} 项"
+            f" / 需人工·AST {pending_keep_manual_total} 项：{top_kind}）"
+        )
     if enforced_total > 0 and zero_hit_enforced_total == enforced_total and evolved_rule_evals_total >= 10:
         sed_warnings.append(f"已生效的 {enforced_total} 条演进规则全部 0 命中（累计评估 {evolved_rule_evals_total} 次）")
     if gate_runs_win >= 5 and gate_env_err_win / max(1, gate_runs_win) >= 0.2:
@@ -990,6 +1005,9 @@ def summarize_all_bases(
             "enforced_evolved_rules_total": enforced_total,
             "retired_evolved_rules_total": retired_total,
             "pending_total": pending_total,
+            "pending_actionable_total": pending_actionable_total,
+            "pending_keep_manual_total": pending_keep_manual_total,
+            "resolved_total": resolved_total,
             "pending_by_kind": dict(pending_kind_counts),
             "automation_conversion_rate": conv_rate,
             "gate_runs_in_window": gate_runs_win,
@@ -1977,6 +1995,109 @@ def synthesize_pending_candidates(
     }
 
 
+_RESOLVE_DECISIONS = frozenset({"dismiss", "promoted_to_repo_test", "keep_manual"})
+
+
+def resolve_pending_candidates(
+    repo_spec: str | Path,
+    learning_ids: Sequence[str],
+    *,
+    decision: str = "dismiss",
+    reason: str = "",
+    state_root: Optional[str | Path] = None,
+    now_ts: Optional[float] = None,
+) -> dict[str, Any]:
+    """人工拍板处置待拍板验证沉淀：dismiss（忽略归档）、promoted_to_repo_test（已转业务仓单测/守卫归档）或 keep_manual（保留并标记）。"""
+    dec = str(decision or "dismiss").strip()
+    if dec not in _RESOLVE_DECISIONS:
+        raise ValueError(f"不支持的决策类型 {dec!r}，可选：{', '.join(sorted(_RESOLVE_DECISIONS))}")
+    targets = [str(x).strip() for x in learning_ids if str(x).strip()]
+    if not targets:
+        raise ValueError("必须至少提供一个 --id <learning_id>")
+
+    info = resolve_base_spec(repo_spec, state_root=state_root, allow_create=False)
+    bdir = Path(info["base_dir"])
+    rules_p = bdir / "rules.yaml"
+    manifest_p = bdir / "manifest.yaml"
+    now = now_ts if now_ts is not None else time.time()
+    now_s = iso_local(now)
+    target_set = set(targets)
+
+    resolved_items: list[dict[str, Any]] = []
+    marked_items: list[dict[str, Any]] = []
+    found_ids: set[str] = set()
+
+    with file_lock(bdir / "base.lock"):
+        manifest = VB.load_yaml(manifest_p, default={})
+        rules_doc = VB.load_yaml(
+            rules_p,
+            default={"schema_version": VB.SCHEMA_VERSION, "rules": [], "pending_candidates": [], "resolved_candidates": []},
+        )
+        before_m, before_r = VB.clone_plain(manifest), VB.clone_plain(rules_doc)
+        pending = [dict(c) for c in (rules_doc.get("pending_candidates") or ()) if isinstance(c, Mapping)]
+        resolved_hist = [dict(c) for c in (rules_doc.get("resolved_candidates") or ()) if isinstance(c, Mapping)]
+
+        kept_pending: list[dict[str, Any]] = []
+        for item in pending:
+            lid = str(item.get("learning_id") or "").strip()
+            if lid not in target_set:
+                kept_pending.append(item)
+                continue
+            found_ids.add(lid)
+            if dec == "keep_manual":
+                updated = {
+                    **item,
+                    "synth_status": "keep_manual",
+                    "synth_reason": reason or item.get("synth_reason") or "人工确认保留为业务仓守卫/单测项",
+                    "resolved_at": now_s,
+                }
+                kept_pending.append(updated)
+                marked_items.append({"learning_id": lid, "decision": dec, "summary": item.get("summary") or ""})
+            else:
+                archived = {
+                    **item,
+                    "decision": dec,
+                    "resolved_reason": reason or ("人工拍板忽略" if dec == "dismiss" else "已转为业务仓单测/守卫"),
+                    "resolved_at": now_s,
+                }
+                resolved_hist.append(archived)
+                resolved_items.append({"learning_id": lid, "decision": dec, "summary": item.get("summary") or ""})
+
+        mutated = bool(resolved_items or marked_items)
+        if mutated:
+            rules_doc["pending_candidates"] = kept_pending[-50:]
+            rules_doc["resolved_candidates"] = resolved_hist[-100:]
+            rules_doc["updated_at"] = now_s
+            VB.dump_yaml(rules_p, rules_doc)
+            VB.record_changelog(
+                bdir,
+                action="resolve_pending",
+                summary=f"人工拍板处置待拍板项（{dec}）：{len(resolved_items) + len(marked_items)} 项",
+                before_manifest=before_m,
+                before_rules=before_r,
+                meta={
+                    "decision": dec,
+                    "reason": reason,
+                    "learning_ids": sorted(found_ids),
+                },
+            )
+
+    if mutated:
+        VB.try_sync_push(state_root=state_root, reason=f"resolve({dec}): {info['repo_id']}")
+
+    not_found = [x for x in targets if x not in found_ids]
+    return {
+        "ok": True,
+        "repo_id": info["repo_id"],
+        "slug": info["slug"],
+        "decision": dec,
+        "resolved": resolved_items,
+        "marked": marked_items,
+        "not_found": not_found,
+        "remaining_pending": len(kept_pending),
+    }
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -2029,6 +2150,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     psy.add_argument("--state-dir", default=None)
     psy.add_argument("--json", action="store_true")
 
+    pres = sub.add_parser("resolve", aliases=["dismiss"], help="人工拍板清理或归档待拍板验证沉淀候选（可回滚、自动同步共享仓）")
+    pres.add_argument("--repo", required=True, help="仓库路径 / slug / repo_id / 唯一仓名")
+    pres.add_argument("--id", dest="learning_ids", action="append", required=True, help="待处置的 learning_id（可重复传多个）")
+    pres.add_argument("--decision", choices=sorted(_RESOLVE_DECISIONS), default="dismiss")
+    pres.add_argument("--reason", default="")
+    pres.add_argument("--state-dir", default=None)
+    pres.add_argument("--json", action="store_true")
+
     a = ap.parse_args(argv)
     try:
         if a.cmd == "capture":
@@ -2077,6 +2206,14 @@ def main(argv: Optional[list[str]] = None) -> int:
                 backtest_limit=a.backtest_commits,
                 dry_run=a.dry_run,
                 fetch_origin=not a.no_fetch,
+            )
+        elif a.cmd in ("resolve", "dismiss"):
+            res = resolve_pending_candidates(
+                a.repo,
+                a.learning_ids,
+                decision=("dismiss" if a.cmd == "dismiss" and a.decision == "dismiss" else a.decision),
+                reason=a.reason,
+                state_root=a.state_dir,
             )
         else:
             res = VB.rollback_base(a.repo, steps=a.steps, state_root=a.state_dir)

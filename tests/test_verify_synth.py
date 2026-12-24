@@ -330,6 +330,57 @@ class VerifySynthTests(unittest.TestCase):
             self.assertEqual(cur_br, "feat/wip")
             self.assertTrue((local / "dirty_untracked.txt").is_file())
 
+    def test_resolve_pending_candidates_archives_and_splits_actionable_vs_keep_manual(self) -> None:
+        """resolve 支持 dismiss / promoted_to_repo_test / keep_manual，支持回滚，且 keep_manual 不误报低转化率。"""
+        rules_p = self.bdir / "rules.yaml"
+        rdoc = VB.load_yaml(rules_p, default={})
+        rdoc["pending_candidates"] = [
+            {"learning_id": "lrn-a1", "kind": "rule_sandbox_rejected", "summary": "正则误报待拍板"},
+            {"learning_id": "lrn-a2", "kind": "manual_guard_candidate", "summary": "跨文件 AST 约束", "synth_status": "keep_manual"},
+            {"learning_id": "lrn-a3", "kind": "manual_guard_candidate", "summary": "已补单测项"},
+            {"learning_id": "lrn-a4", "kind": "manual_guard_candidate", "summary": "待标 keep_manual"},
+            {"learning_id": "lrn-a5", "kind": "manual_guard_candidate", "summary": "另一条 keep_manual", "synth_status": "keep_manual"},
+            {"learning_id": "lrn-a6", "kind": "manual_guard_candidate", "summary": "第三条 keep_manual", "synth_status": "keep_manual"},
+        ]
+        VB.dump_yaml(rules_p, rdoc)
+
+        # 初始状态：actionable=3 (a1,a3,a4)，keep_manual=3 (a2,a5,a6) -> actionable<5 不误报低转化率
+        s0 = VE.summarize_all_bases(state_root=self.state_dir)
+        self.assertEqual(s0["sedimentation"]["pending_total"], 6)
+        self.assertEqual(s0["sedimentation"]["pending_actionable_total"], 3)
+        self.assertEqual(s0["sedimentation"]["pending_keep_manual_total"], 3)
+        self.assertFalse(any("自动化转化率偏低" in w for w in s0["sedimentation"]["warnings"]))
+
+        # 1) dismiss lrn-a1
+        r1 = VE.resolve_pending_candidates(
+            self.repo, ["lrn-a1", "lrn-missing"], decision="dismiss", reason="误报已忽略", state_root=self.state_dir,
+        )
+        self.assertEqual(len(r1["resolved"]), 1)
+        self.assertEqual(r1["not_found"], ["lrn-missing"])
+        self.assertEqual(r1["remaining_pending"], 5)
+
+        # 2) promoted_to_repo_test lrn-a3，keep_manual lrn-a4
+        r2 = VE.resolve_pending_candidates(
+            self.repo, ["lrn-a3"], decision="promoted_to_repo_test", reason="已补 vitest", state_root=self.state_dir,
+        )
+        self.assertEqual(len(r2["resolved"]), 1)
+        r3 = VE.resolve_pending_candidates(
+            self.repo, ["lrn-a4"], decision="keep_manual", reason="需 AST 审计", state_root=self.state_dir,
+        )
+        self.assertEqual(len(r3["marked"]), 1)
+
+        s1 = VE.summarize_all_bases(state_root=self.state_dir)
+        self.assertEqual(s1["sedimentation"]["pending_total"], 4)
+        self.assertEqual(s1["sedimentation"]["pending_actionable_total"], 0)
+        self.assertEqual(s1["sedimentation"]["pending_keep_manual_total"], 4)
+        self.assertEqual(s1["sedimentation"]["resolved_total"], 2)
+
+        # 3) 可一键回滚上一笔 resolve 操作
+        rb = VB.rollback_base(self.repo, steps=1, state_root=self.state_dir)
+        self.assertTrue(rb["ok"])
+        s2 = VE.summarize_all_bases(state_root=self.state_dir)
+        self.assertEqual(s2["sedimentation"]["pending_actionable_total"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

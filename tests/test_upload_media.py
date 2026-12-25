@@ -143,13 +143,14 @@ class UploadMediaTest(unittest.TestCase):
                     },
                 })
 
-        uploader_cred = UM.MediaUploader(Path("/repo"), run=fake, jev=FakeMediaJev(blank=0.05, cred=0.91))
+        iso_state = self.tmp / "jev-state"
+        uploader_cred = UM.MediaUploader(Path("/repo"), run=fake, jev=FakeMediaJev(blank=0.05, cred=0.91), state_dir=iso_state)
         with self.assertRaises(UM.MediaUploadError) as ctx_cred:
             uploader_cred.create(png, alt="登录页面截图", max_mb=10.0)
         self.assertEqual(ctx_cred.exception.stage, "evidence_guard")
         self.assertIn("明文密码或密钥", str(ctx_cred.exception))
 
-        uploader_blank = UM.MediaUploader(Path("/repo"), run=fake, jev=FakeMediaJev(blank=0.95, cred=0.01))
+        uploader_blank = UM.MediaUploader(Path("/repo"), run=fake, jev=FakeMediaJev(blank=0.95, cred=0.01), state_dir=iso_state)
         with self.assertRaises(UM.MediaUploadError) as ctx_blank:
             uploader_blank.create(png, alt="首页正常渲染", max_mb=10.0)
         self.assertEqual(ctx_blank.exception.stage, "evidence_guard")

@@ -266,6 +266,13 @@ def heal_memory_anchors(
         )
         if not repo_dir.is_dir():
             continue
+        main_tree: set[str] = set()
+        if (repo_dir / ".git").exists():
+            for ref in ("origin/main", "origin/master", "main", "master"):
+                tr = _run(["git", "ls-tree", "-r", "--name-only", ref], cwd=repo_dir, timeout_s=15.0, runner=runner)
+                if tr.returncode == 0 and tr.stdout.strip():
+                    main_tree = {ln.strip() for ln in tr.stdout.splitlines() if ln.strip()}
+                    break
         for md in sorted(pdir.glob("*.md")):
             if md.name == "MEMORY.md":
                 continue
@@ -275,7 +282,8 @@ def heal_memory_anchors(
                 continue
             reps: dict[str, str] = {}
             for anc in anchors:
-                if (repo_dir / anc).exists():
+                norm_a = anc.replace("\\", "/").lstrip("./")
+                if (repo_dir / anc).exists() or norm_a in main_tree:
                     continue
                 moved = _find_moved_anchor(repo_dir, anc, runner)
                 if moved:

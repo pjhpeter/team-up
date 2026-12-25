@@ -100,8 +100,107 @@ def _repo_matches_clean_sha(repo: Path, target_sha: str) -> bool:
     return st.returncode == 0 and not st.stdout.strip()
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_ZERO_TEST_RE = re.compile(
+    r"no\s+test\s+files?\s+found|collected\s+0\s+items|ran\s+0\s+tests|\[\s*no\s+test\s+files\s*\]|0\s+test\s+files",
+    re.I,
+)
+_TEST_COUNT_RE = re.compile(
+    r"(?:\b(\d+)\s+passed\b|\bRan\s+(\d+)\s+tests?\b|\b(\d+)\s+passing\b|\btests?\s*:\s*(\d+)\s+passed\b)",
+    re.I,
+)
+_ERR_LINE_RE = re.compile(
+    r"(?:^|\s)(?:FAIL\b|ERROR\b|Error:|TypeError:|ReferenceError:|AssertionError|SyntaxError:|"
+    r"Failed\s+to\s+resolve|Cannot\s+find|ERR_[A-Z_]+|等待超时|panic:|---\s+FAIL:|E\s+assert)",
+    re.I,
+)
+
+
+def _extract_test_diagnostics(output: str, *, cwd: Optional[Path] = None) -> dict[str, Any]:
+    """提取回归测试试跑的脱敏诊断摘要（首条有效报错、执行用例数、零用例假绿识别）。"""
+    clean = _ANSI_RE.sub("", str(output or "")).replace("\r\n", "\n").replace("\r", "\n")
+    if cwd is not None:
+        for base_s in (str(cwd), str(cwd.resolve())):
+            if base_s and len(base_s) > 4:
+                clean = clean.replace(base_s, "<worktree>")
+    lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
+
+    test_count: Optional[int] = None
+    for m in _TEST_COUNT_RE.finditer(clean):
+        for g in m.groups():
+            if g is not None:
+                test_count = int(g)
+                break
+        if test_count is not None:
+            break
+
+    zero_tests = bool(_ZERO_TEST_RE.search(clean)) or (test_count == 0)
+
+    first_err = ""
+    for ln in lines:
+        if ln.startswith(("[WARN]", "[ELIFECYCLE]", "$ ", "> ")):
+            continue
+        if _ERR_LINE_RE.search(ln):
+            first_err = ln[:180]
+            break
+    if not first_err:
+        for ln in reversed(lines):
+            if not ln.startswith(("[ELIFECYCLE]", "⎯", "---")):
+                first_err = ln[:180]
+                break
+
+    return {
+        "zero_tests": zero_tests,
+        "test_count": test_count,
+        "first_error": first_err,
+        "cwd_label": "<worktree>" if cwd is not None else "",
+    }
+
+
+def _workspace_packages_need_build(wt: Path) -> bool:
+    """检查 pnpm workspace 中 packages/* 是否有声明 build 脚本但 dist/build 入口尚未生成的共享包。"""
+    if not (wt / "pnpm-workspace.yaml").is_file():
+        return False
+    pkgs_dir = wt / "packages"
+    if not pkgs_dir.is_dir():
+        return False
+
+    def _entry_paths(val: Any) -> list[str]:
+        out: list[str] = []
+        if isinstance(val, str):
+            out.append(val)
+        elif isinstance(val, Mapping):
+            for v in val.values():
+                out.extend(_entry_paths(v))
+        return out
+
+    for pj in sorted(pkgs_dir.glob("*/package.json")):
+        try:
+            data = json.loads(pj.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, Mapping):
+            continue
+        scripts = data.get("scripts") if isinstance(data.get("scripts"), Mapping) else {}
+        if not scripts.get("build"):
+            continue
+        pdir = pj.parent
+        entries = [
+            *_entry_paths(data.get("main")),
+            *_entry_paths(data.get("module")),
+            *_entry_paths(data.get("exports")),
+        ]
+        for rel in entries:
+            norm = rel.strip().lstrip("./")
+            if not norm or "*" in norm:
+                continue
+            if norm.startswith(("dist/", "build/", "lib/")) and not (pdir / norm).exists():
+                return True
+    return False
+
+
 def _prepare_worktree_deps(main_repo: Path, wt: Path) -> dict[str, Any]:
-    """按需为隔离 origin/main worktree 准备依赖，避免 pnpm workspace 软链串回主仓旧分支代码。"""
+    """按需为隔离 origin/main worktree 准备依赖与 workspace 共享包产物，避免 pnpm workspace 软链串回主仓旧分支。"""
     # 1) pnpm 仓库：优先用本机共享 store 离线秒建 node_modules（APFS clonefile，workspace 软链精准指向本 wt）
     if (wt / "pnpm-lock.yaml").is_file() and not (wt / "node_modules").exists():
         env = VB.build_command_env(wt)
@@ -112,7 +211,19 @@ def _prepare_worktree_deps(main_repo: Path, wt: Path) -> dict[str, Any]:
             try:
                 r = subprocess.run(flags, cwd=str(wt), env=env, capture_output=True, text=True, timeout=120, check=False)
                 if r.returncode == 0:
-                    return {"ready": True, "method": " ".join(flags[:3])}
+                    built_pkgs = False
+                    if _workspace_packages_need_build(wt):
+                        br = subprocess.run(
+                            ["pnpm", "--filter", "./packages/*", "run", "--if-present", "build"],
+                            cwd=str(wt),
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=120,
+                            check=False,
+                        )
+                        built_pkgs = br.returncode == 0
+                    return {"ready": True, "method": " ".join(flags[:3]), "workspace_packages_built": built_pkgs}
             except (OSError, subprocess.TimeoutExpired):
                 break
     # 2) 非 workspace 单包 Node 项目：安全只读软链根 node_modules
@@ -544,7 +655,8 @@ def evolve_repository(
                 tcmd = " ".join(str(lrn.get("test_cmd") or "").split())
                 if tcmd and tcmd not in existing_cmds:
                     rc, out, dur_s = _run_in_main(tcmd)
-                    if rc == 0 and dur_s <= 60.0:
+                    tdiag = _extract_test_diagnostics(out, cwd=eval_root)
+                    if rc == 0 and dur_s <= 60.0 and not tdiag["zero_tests"]:
                         globs = list(lrn.get("globs") or ()) or [f"{d}/**" for d in (lrn.get("prod_dirs") or ()) if d] or ["**/*"]
                         gid = _slug_id("evolved_test", f"{lrn.get('task') or ''}_{tcmd}")
                         gate_entry = {
@@ -560,14 +672,19 @@ def evolve_repository(
                         existing_cmds.add(tcmd)
                         bound_tests.append(gate_entry)
                         processed_ids.add(lid)
-                    elif rc != 0:
+                    elif rc != 0 or tdiag["zero_tests"]:
                         if lid not in existing_pending_ids:
+                            err_hint = f"：{tdiag['first_error']}" if tdiag["first_error"] else ""
+                            fail_kind = "未执行任何用例" if (rc == 0 and tdiag["zero_tests"]) else f"rc={rc}，耗时 {dur_s}s"
                             pending_list.append({
                                 "learning_id": lid,
                                 "kind": "test_bind_failed",
                                 "summary": lrn.get("summary") or tcmd,
                                 "test_cmd": tcmd,
-                                "reason": f"回归命令试跑失败（rc={rc}，耗时 {dur_s}s）",
+                                "reason": f"回归命令试跑失败（{fail_kind}）{err_hint}"[:260],
+                                "test_error_excerpt": tdiag["first_error"],
+                                "test_cwd": tdiag["cwd_label"],
+                                **({"test_count_hint": tdiag["test_count"]} if tdiag["test_count"] is not None else {}),
                                 "at": now_s,
                             })
                             existing_pending_ids.add(lid)
@@ -1602,9 +1719,20 @@ def is_safe_test_command(cmd: str) -> tuple[bool, str]:
     head = Path(tokens[0]).name.lower()
     if head not in _SAFE_TEST_RUNNERS:
         return False, f"首命令 {head!r} 不在测试运行器白名单中"
-    lower_toks = {Path(t).name.lower() for t in tokens}
+    # 允许 `pnpm [--dir/--filter ...] exec <安全测试运行器>`，其余场景继续禁 exec
+    pnpm_safe_exec_idx = -1
+    if head == "pnpm":
+        for idx, tok in enumerate(tokens[1:], 1):
+            if tok.lower() == "exec":
+                next_bin = Path(tokens[idx + 1]).name.lower() if idx + 1 < len(tokens) else ""
+                if next_bin in _SAFE_TEST_RUNNERS:
+                    pnpm_safe_exec_idx = idx
+                break
+    lower_toks = {Path(t).name.lower() for idx, t in enumerate(tokens) if idx != pnpm_safe_exec_idx}
     if bad_arg := sorted(lower_toks & _UNSAFE_CMD_ARGS):
         return False, f"包含禁止危险词：{', '.join(bad_arg)}"
+    if any(t.lower() in ("--passwithnotests", "--pass-with-no-tests") for t in tokens[1:]):
+        return False, "禁止 --passWithNoTests（零用例不得记为通过）"
     # python/node 必须指向测试模块或测试脚本，禁止任意 -c/-e 执行
     if head in ("python", "python3") and any(t in ("-c", "--command") for t in tokens[1:]):
         return False, "禁止 python -c 任意代码执行"
@@ -2082,8 +2210,9 @@ def synthesize_pending_candidates(
                     if base_meta.get("isolated_worktree") and not deps_done and run_fn is _run_cmd:
                         _prepare_worktree_deps(root, eval_root)
                         deps_done = True
-                    rc, _out, dur_s = run_fn(tcmd, eval_root, 60.0)
-                    if rc == 0 and dur_s <= 60.0:
+                    rc, test_out, dur_s = run_fn(tcmd, eval_root, 60.0)
+                    tdiag = _extract_test_diagnostics(test_out, cwd=eval_root)
+                    if rc == 0 and dur_s <= 60.0 and not tdiag["zero_tests"]:
                         globs = [str(g).strip() for g in (prop.get("globs") or cand.get("globs") or ()) if str(g).strip()] or ["**/*"]
                         gid = _slug_id("evolved_test", f"synth_{lid}_{tcmd}")
                         gate_entry = {
@@ -2100,12 +2229,27 @@ def synthesize_pending_candidates(
                         promoted_lids.add(lid)
                         bound_tests.append({"id": gid, "learning_id": lid, "cmd": tcmd, "paths": globs})
                     else:
-                        reason = f"修正后测试命令试跑失败（rc={rc}，耗时 {dur_s}s）"
-                        updated_pending_meta[lid] = {
-                            "synth_attempts": att_next, "synth_status": "sandbox_rejected",
-                            "synth_reason": reason, "synth_test_cmd": tcmd, "synth_at": now_s,
+                        fail_kind = "未执行任何用例" if (rc == 0 and tdiag["zero_tests"]) else f"rc={rc}，耗时 {dur_s}s"
+                        err_hint = f"：{tdiag['first_error']}" if tdiag["first_error"] else ""
+                        reason = f"修正后测试命令试跑失败（{fail_kind}）{err_hint}"[:260]
+                        meta_fail: dict[str, Any] = {
+                            "synth_attempts": att_next,
+                            "synth_status": "sandbox_rejected",
+                            "synth_reason": reason,
+                            "synth_test_cmd": tcmd,
+                            "test_error_excerpt": tdiag["first_error"],
+                            "test_cwd": tdiag["cwd_label"],
+                            "synth_at": now_s,
                         }
-                        rejected.append({"learning_id": lid, "test_cmd": tcmd, "reason": reason})
+                        if tdiag["test_count"] is not None:
+                            meta_fail["test_count_hint"] = tdiag["test_count"]
+                        updated_pending_meta[lid] = meta_fail
+                        rejected.append({
+                            "learning_id": lid,
+                            "test_cmd": tcmd,
+                            "reason": reason,
+                            "test_error_excerpt": tdiag["first_error"],
+                        })
                     continue
 
                 updated_pending_meta[lid] = {

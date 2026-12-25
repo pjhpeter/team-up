@@ -87,7 +87,7 @@
 | `test-herdr` | `gpt-6.2-sol (low)` | 需访问 Herdr socket 的验证任务 | 仅涉及 Herdr 自身工具/工作流改动时使用 |
 
 ### 自主编排的 5 条工程直觉
-1. **简单 2 棒、常规 3 棒**：简单单按门槛 1 走 `dev → 独立 test`（超界补 `code-review`）；常规单走 `arch → 确认验收卡 → dev → 独立 code-review → 独立 test`。
+1. **按需选路径**：执行顺序以第二节四道硬门槛为准（简单单走极简短路径，常规单过完整闭环）。
 2. **按需加厚**：做法多样且返工代价大或命中不可逆风险时，主动先走 `arch-lite` 出方案 → `arch` 审方案 → 用户确认再开工。
 3. **回改单趟闭环**：同轮打回问题一次打包交 `dev` 沿调用链修齐并补测，不拆成多趟接力。
 4. **防死循环主动收敛**：`dev` 与 `code-review` 来回 **2 轮**不收敛时，技术分歧交 `arch` 定死，有代价的产品取舍打包问用户。
@@ -107,6 +107,6 @@
 - **派活、自动闭环与收稿（禁裸 `hc wait` / `hc send --wait`，单条 prompt ≤2500 字，禁终端弹 `ask_question` 或私开内置子代理）**：
   - **常规开发+评审闭环**：`dev-review-loop.py`（后台挂起：`agy` 用 `WaitMsBeforeAsync: 500, IsDaemon: false`，`omp` 用 `bash async: true`），可与单步评审自由切换。连打回 2 轮或触发升级即熔断退出 `3`，凭 `--arch-ruling <裁定文件>`（核验 `role-ledger` 含 `arch`）或 `--user-ruling <评论链接>` 解锁；阻塞/鉴权退出 `5` 交用户。
   - **单步派活与回收**：`member-start.py <role> --task <任务> --cwd <目录>`（长上下文写 `.hwf/tmp/<任务>/dispatch-<角色>.md` 传路径，只写目标、范围、验收与交付路径）→ 同轮必挂 `member-wait.py <成员> --repo <主仓库> --task <任务>`（后台挂起；退出 `3` 续挂、`4` 换会话重派、`5` 报阻塞）→ `member-settle.py <成员> <落盘路径>` 收稿（校验 `finished: yes` 且非 `screen`；终端回复收至 `*-terminal.md`，撞名先恢复原会话）→ `member-release.py --issue <编号> --all-idle` 释放空闲成员。
-- **测试、验证基座与收尾**：领/还测试号 `test-account.py claim/release`；等部署 `wait-pipeline.py`；桌面端启停与 OAuth 接力 `test-electron.py`；验证基座建标/硬门禁/自进化 `verify-bootstrap.py` / `repo-gate.py` / `verify-evolve.py`；红线预检 `semantic-lint.py`；传/验录屏 `upload-media.py create/check`；版本与凭证校验 `task-record.py release-check`；停服 `stop-test-services.py` → `wrapup.py` 整项收尾（仅用户明说关单加 `--close-request`，子单处置见门槛 4）。
+- **测试、门禁与收尾脚本**（各阶段要求见门槛 2–4）：`test-account.py`、`wait-pipeline.py`、`test-electron.py`、`verify-bootstrap.py`、`repo-gate.py`、`verify-evolve.py`、`semantic-lint.py`、`upload-media.py`、`task-record.py release-check`、`stop-test-services.py`、`wrapup.py`（仅用户明说关单加 `--close-request`）。
 - **记忆沉淀**：收到用户纠正、通用偏好、关键拍板或有跨会话价值的避坑根因时，按 `~/.agents/rules/topics/11-memory.md` 写入 `~/.agents/memory/<项目>/`，并用 `python3 ~/.agents/memory/memory-sync.py -m "<说明>"` 体检推送。
 - **终态/阻塞止步**：需要用户介入或整项交卷时，先完成 GitLab 评论回读与 `STATE.md` 更新再停下。进行中且 `待用户事项：无` 时，严禁零活跃成员、零后台等待静默结束回合。

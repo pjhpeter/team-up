@@ -1122,6 +1122,50 @@ class RetrospectTests(unittest.TestCase):
         self.assertNotIn("lrn-act-1", md)
         self.assertIn("失真 2", md)
 
+        # 有在线 HTML 链接时，飞书消息极简 4 行直出链接，不再刷长文
+        md_short = retro_mod.format_feishu_markdown(
+            digest, parsed, self.root / "r.html", report_url="https://example.test/r/retro.html"
+        )
+        self.assertEqual(len(md_short.splitlines()), 4)
+        self.assertIn("https://example.test/r/retro.html", md_short)
+        self.assertIn("按仓补测提案 1 仓", md_short)
+        self.assertNotIn("松绑但不放纵体检", md_short)
+        self.assertNotIn("记忆有效性", md_short)
+
+    def test_extract_real_bounce_lines_excludes_passed_reviews_and_splits_env_limited(self) -> None:
+        """评审通过结论、无阻断项、已修复总结与环境受限说明不得混入真实打回样本。"""
+        pass_review = (
+            "# 复审报告\n"
+            "- **结论**：审查通过，无阻断项、无越界改动、无不可逆风险，可直接放行。\n"
+            "- 阻断 / 高风险：无\n"
+            "- 上一轮提出的 4 项阻断/高风险问题均已准确落地，全部通过，未发现新增回归。\n"
+            "3. `00519ddab5c5` — `fix(studio): 修复画布图片同址重试与失败回执清理`\n"
+        )
+        b_pass, e_pass = retro_mod._extract_real_bounce_lines(pass_review, top="reviews", fn="review-final.md")
+        self.assertEqual(b_pass, [])
+        self.assertEqual(e_pass, [])
+
+        reject_review = (
+            "# 评审报告\n"
+            "- **结论**：需修改\n"
+            "- 阻断项 B1：上传占位符切换时提前释放了预览纹理，导致画布白屏\n"
+            "- 阻断 / 高风险：无（其余模块）\n"
+        )
+        b_rej, _ = retro_mod._extract_real_bounce_lines(reject_review, top="reviews", fn="review-r1.md")
+        self.assertEqual(len(b_rej), 2)
+        self.assertTrue(any("提前释放了预览纹理" in x for x in b_rej))
+
+        test_report = (
+            "| 1. 高清放大等六类工具正常生成 | 部分通过（环境受限说明见右） | 真实后端实测通过 |\n"
+            "| 2. 拆图审核失败卡按钮交互 | 通过（拦截复现） | 稳定构造失败卡 |\n"
+            "- 发现回归失败：导出 PNG 时透明度通道丢失\n"
+        )
+        b_tst, e_tst = retro_mod._extract_real_bounce_lines(test_report, top="testing", fn="report.md")
+        self.assertEqual(len(e_tst), 1)
+        self.assertIn("环境受限", e_tst[0])
+        self.assertEqual(len(b_tst), 1)
+        self.assertIn("透明度通道丢失", b_tst[0])
+
 
 if __name__ == "__main__":
     unittest.main()

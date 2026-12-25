@@ -73,7 +73,7 @@ def _extract_keyframe(video, out_png):
 
 
 def inspect_media_with_jev(file, alt, jev, *, hwf_home=JG.HWF_HOME, state_dir=None):
-    if jev is None or not (rules := JG.active_rules("gate5_media_guard", hwf_home)):
+    if jev is None or not (rules := JG.active_rules("gate5_media_guard", hwf_home, state_dir=state_dir)):
         return
     rules.sort(key=lambda r: (not bool(r.get("protected")), str(r.get("rule_id"))))
     ext = file.suffix.lower()
@@ -108,8 +108,10 @@ def inspect_media_with_jev(file, alt, jev, *, hwf_home=JG.HWF_HOME, state_dir=No
 
 class MediaUploader:
     def __init__(self, repo=None, run=subprocess.run, *, jev=None, host=None, project_api=None,
-                 project=None, numeric_project_id=None):
-        self.run, self._pid, self.jev = run, numeric_project_id, (jev if jev is not None else JC.default_client())
+                 project=None, numeric_project_id=None, state_dir=None):
+        self.run, self._pid, self.jev, self._state_dir = (
+            run, numeric_project_id, (jev if jev is not None else JC.default_client()), state_dir
+        )
         if host and project_api:
             self.host, self.project, self.project_api = host, project or "", project_api
             return
@@ -146,7 +148,7 @@ class MediaUploader:
     def create(self, file, alt, max_mb):
         res_p = file.expanduser().resolve()
         digest = sha256(validate_local_media(res_p, max_mb=max_mb))
-        inspect_media_with_jev(res_p, alt=alt, jev=self.jev)
+        inspect_media_with_jev(res_p, alt=alt, jev=self.jev, state_dir=self._state_dir)
         with tempfile.TemporaryDirectory(prefix="hwf-upload-") as tmp:
             tgt = Path(tmp) / res_p.name if any(c in str(res_p) for c in (",", ";", "\n")) else res_p
             if tgt != res_p:

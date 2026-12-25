@@ -494,6 +494,74 @@ class VerifySynthTests(unittest.TestCase):
         self.assertEqual([x["learning_id"] for x in r_all["resolved"]], ["lrn-legacy-km"])
         self.assertEqual(VE.summarize_all_bases(state_root=self.state_dir)["sedimentation"]["test_gap_total"], 0)
 
+    def test_safe_test_command_allows_pnpm_exec_vitest_blocks_pass_with_no_tests_and_extracts_diagnostics(self) -> None:
+        """允许 pnpm exec vitest，拒绝 --passWithNoTests 与危险 exec；试跑提取脱敏首条报错并拦截零用例假绿。"""
+        ok, reason = VE.is_safe_test_command(
+            "pnpm --dir apps/studio exec vitest run --config vitest.config.mts tests/foo.test.ts"
+        )
+        self.assertTrue(ok, reason)
+        ok_bad_exec, _ = VE.is_safe_test_command("pnpm --dir apps/studio exec rm -rf /tmp/x")
+        self.assertFalse(ok_bad_exec)
+        ok_zero_flag, _ = VE.is_safe_test_command("pnpm --dir apps/studio run test:vitest --passWithNoTests")
+        self.assertFalse(ok_zero_flag)
+
+        # _workspace_packages_need_build 准确识别缺失 dist 产物的共享包
+        (self.repo / "pnpm-workspace.yaml").write_text("packages:\n  - packages/*\n", encoding="utf-8")
+        pkg_dir = self.repo / "packages" / "metrics"
+        pkg_dir.mkdir(parents=True)
+        (pkg_dir / "package.json").write_text(
+            json.dumps({"name": "@acme/metrics", "main": "./dist/index.js", "scripts": {"build": "tsup"}}),
+            encoding="utf-8",
+        )
+        self.assertTrue(VE._workspace_packages_need_build(self.repo))
+        (pkg_dir / "dist").mkdir()
+        (pkg_dir / "dist" / "index.js").write_text("export {};\n", encoding="utf-8")
+        self.assertFalse(VE._workspace_packages_need_build(self.repo))
+
+        # 脱敏报错抽取与零用例拦截
+        diag_err = VE._extract_test_diagnostics(
+            f"\x1b[31mFAIL\x1b[0m {self.repo}/tests/a.test.ts\n"
+            f"Error: Failed to resolve entry for package \"@acme/metrics\"\n",
+            cwd=self.repo,
+        )
+        self.assertFalse(diag_err["zero_tests"])
+        self.assertNotIn(str(self.repo), diag_err["first_error"])
+        self.assertIn("FAIL", diag_err["first_error"])
+
+        diag_zero = VE._extract_test_diagnostics("No test files found, exiting with code 0", cwd=self.repo)
+        self.assertTrue(diag_zero["zero_tests"])
+
+        # synthesize 中遇到零用例假绿不得绑定，失败时保留脱敏报错摘要
+        rules_p = self.bdir / "rules.yaml"
+        rdoc = VB.load_yaml(rules_p, default={})
+        rdoc["pending_candidates"] = [
+            {"learning_id": "lrn-zero", "kind": "test_bind_failed", "summary": "零用例测试命令"},
+            {"learning_id": "lrn-fail-diag", "kind": "test_bind_failed", "summary": "真实报错命令"},
+        ]
+        VB.dump_yaml(rules_p, rdoc)
+
+        def fake_model(_prompt: str, _cwd: Path):
+            return json.dumps({
+                "proposals": [
+                    {"learning_id": "lrn-zero", "action": "fixed_test_cmd", "test_cmd": "pytest tests/empty.py", "globs": ["src/**"]},
+                    {"learning_id": "lrn-fail-diag", "action": "fixed_test_cmd", "test_cmd": "pytest tests/broken.py", "globs": ["src/**"]},
+                ]
+            }), None, ""
+
+        def fake_run(cmd: str, _cwd: Path, _to: float):
+            if "empty.py" in cmd:
+                return 0, "collected 0 items", 0.2
+            return 1, "Error: Failed to resolve entry for package \"@acme/metrics\"\n[ELIFECYCLE] Command failed", 0.4
+
+        res = VE.synthesize_pending_candidates(
+            self.repo, state_root=self.state_dir, dry_run=False, model_fn=fake_model, run_fn=fake_run,
+        )
+        self.assertEqual(len(res["bound_tests"]), 0)
+        self.assertEqual(len(res["rejected"]), 2)
+        after = {p["learning_id"]: p for p in VB.load_yaml(rules_p, default={})["pending_candidates"]}
+        self.assertIn("未执行任何用例", after["lrn-zero"]["synth_reason"])
+        self.assertIn("Failed to resolve entry", after["lrn-fail-diag"]["test_error_excerpt"])
+
 
 if __name__ == "__main__":
     unittest.main()

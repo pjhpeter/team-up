@@ -32,6 +32,23 @@ DEFAULTS = dict(
     auto_evolve_gates=True, auto_synth_verify=True, git_sync_gates=False,
 )
 BOUNCE_HINT_RE = re.compile(r"需修改|阻断|不通过|打回|退回|失败|违规|漏|critical|advisory", re.I)
+_REVIEW_REJECT_VERDICT_RE = re.compile(
+    r"(?:^|\n)\s*(?:[-*]\s*)?(?:\*\*)?(?:结论|评审结论|审查结论)(?:\*\*)?\s*[：:]\s*[^\n]*(?:需修改|不通过|打回|退回|驳回|阻断|needs[_\s-]?fix|reject)",
+    re.I,
+)
+_REVIEW_PASS_VERDICT_RE = re.compile(
+    r"(?:^|\n)\s*(?:[-*]\s*)?(?:\*\*)?(?:结论|评审结论|审查结论)(?:\*\*)?\s*[：:]\s*[^\n]*(?:通过|放行|approved|pass)",
+    re.I,
+)
+_BOUNCE_FALSE_POSITIVE_RE = re.compile(
+    r"无阻断|阻断\s*[/／]\s*高风险\s*[：:]\s*无|未发现.{0,10}(?:阻断|遗漏|回归|问题)|"
+    r"(?:审查|结论|复审|全部|用例|均|已)\s*(?:已)?通过|可直接放行|无回归|无越界|"
+    r"已(?:全部|准确)?(?:关闭|落地|修复|解决)|全绿|全通|"
+    r"前置造数|单测真实有效|独立复跑验证|仅在缺失字段时|"
+    r"^[|│].{0,160}\|\s*(?:部分)?通过",
+    re.I,
+)
+_ENV_LIMITED_RE = re.compile(r"环境受限|沙盒上限|外部环境限制", re.I)
 _B_TS_FAST = re.compile(rb'"timestamp":"([^"]+)"')
 _B_TS_GEN = re.compile(rb'"timestamp"\s*:\s*"([^"]+)"')
 _B_HC_RE = re.compile(rb"hc\s+send\s+(?:--\S+\s+)*\S+\s+(['\"])(.*?)\1", re.S)
@@ -127,8 +144,51 @@ def due_slots(now_ts, weekdays, hour, minute):
     return (slot_id_for(ms[0]), ms[0].timestamp()), (slot_id_for(ms[1]), ms[1].timestamp())
 
 
+def _extract_real_bounce_lines(text, *, top, fn):
+    """仅抽取存在真实未解决问题的打回/失败行，排除复审通过、无阻断项、已修复总结及环境受限说明。"""
+    if not text:
+        return [], []
+    # 评审文档整体结论已明确通过且无打回结论时，整篇跳过不计入打回样本
+    if top == "reviews":
+        has_reject = bool(_REVIEW_REJECT_VERDICT_RE.search(text))
+        has_pass = bool(_REVIEW_PASS_VERDICT_RE.search(text)) or (
+            ("结论通过" in text or "审查通过" in text or "可直接放行" in text or "全部通过，未发现" in text)
+            and not has_reject
+        )
+        if has_pass and not has_reject:
+            return [], []
+
+    bounces, env_limited = [], []
+    seen = set()
+    for ln in text.splitlines():
+        s = ln.strip()
+        if len(s) < 6 or s.startswith("<!--"):
+            continue
+        if top == "testing" and _ENV_LIMITED_RE.search(s):
+            norm_e = re.sub(r"\s+", " ", s)[:120]
+            if norm_e not in seen:
+                seen.add(norm_e)
+                env_limited.append(s[:200])
+            continue
+        if not BOUNCE_HINT_RE.search(s):
+            continue
+        if _BOUNCE_FALSE_POSITIVE_RE.search(s):
+            continue
+        # 跳过纯 commit 标题列表行（如 "3. `abc123` — `fix(...): 修复...失败...`"）
+        if re.match(r"^(?:[-*]|\d+\.)\s*`[0-9a-f]{7,40}`", s):
+            continue
+        norm_b = re.sub(r"\s+", " ", s)[:120]
+        if norm_b in seen:
+            continue
+        seen.add(norm_b)
+        bounces.append(s[:200])
+        if len(bounces) >= 2:
+            break
+    return bounces, env_limited[:2]
+
+
 def _collect_task_dir(td, since, now):
-    hrs, trs, bnc, hi, lo, mx, rev, dev = set(), set(), [], now + 60.0, float("inf"), -1.0, 0, 0
+    hrs, trs, bnc, envl, seen_bnc, hi, lo, mx, rev, dev = set(), set(), [], [], set(), now + 60.0, float("inf"), -1.0, 0, 0
     for rt, ds, fs in os.walk(td):
         ds[:] = [d for d in ds if not d.startswith(".")]
         rel = () if rt == str(td) else Path(rt).relative_to(td).parts
@@ -142,10 +202,16 @@ def _collect_task_dir(td, since, now):
             if top in ("reviews", "testing"):
                 rev += top == "reviews"
                 top == "testing" and trs.add(rel[1] if len(rel) >= 2 else fn)
-                fn.lower().endswith(".md") and len(bnc) < 4 and bnc.extend([
-                    f"{td.name}/{top}/{fn}: {s[:200]}" for ln in _rtxt(Path(rt, fn)).splitlines()
-                    if len(s := ln.strip()) >= 6 and not s.startswith("<!--") and BOUNCE_HINT_RE.search(s)
-                ][:2])
+                if fn.lower().endswith(".md") and (len(bnc) < 4 or len(envl) < 2):
+                    rb, re_lim = _extract_real_bounce_lines(_rtxt(Path(rt, fn)), top=top, fn=fn)
+                    for item in rb:
+                        key = re.sub(r"\s+", " ", item)[:100]
+                        if key not in seen_bnc and len(bnc) < 4:
+                            seen_bnc.add(key)
+                            bnc.append(f"{td.name}/{top}/{fn}: {item}")
+                    for item in re_lim:
+                        if len(envl) < 2:
+                            envl.append(f"{td.name}/{top}/{fn}: {item}")
     if mx < 0:
         return None
     sf = td / "STATE.md"
@@ -164,6 +230,7 @@ def _collect_task_dir(td, since, now):
         stage=ti.get("当前阶段", ""), waiting_user=ti.get("待用户事项", ""),
         notes_in_window=sum(nbk.values()), notes_by_kind=dict(nbk), reviews_touched=rev,
         testing_rounds_touched=len(trs), dev_artifacts_touched=dev, bounce_samples=bnc[:4],
+        env_limited_samples=envl[:2],
     )
 
 
@@ -376,6 +443,7 @@ def _collect_memory_health(mem_root, projs, tasks, since_ts, now_ts, *, run=subp
     global_stems = {f.stem for f in gdir.glob("*.md") if f.name != "MEMORY.md"} if gdir.is_dir() else set()
 
     struct_errs, broken_ancs, broken_wikis, near_limits, proj_rows = [], [], [], [], []
+    repo_main_trees = {}
     all_entry_stems = set()
     total_entries = total_bytes = bloat_cnt = stale_cnt = non_global_entries = non_global_anchored = 0
 
@@ -449,8 +517,19 @@ def _collect_memory_health(mem_root, projs, tasks, since_ts, now_ts, *, run=subp
             if anchors:
                 p_anc_cov += 1
                 if repo_dir:
+                    if repo_dir not in repo_main_trees:
+                        tree_set = set()
+                        if (repo_dir / ".git").exists():
+                            for ref in ("origin/main", "origin/master", "main", "master"):
+                                tr = _run(run, ["git", "-C", str(repo_dir), "ls-tree", "-r", "--name-only", ref], 10)
+                                if tr and tr.returncode == 0 and tr.stdout.strip():
+                                    tree_set = {ln.strip() for ln in tr.stdout.splitlines() if ln.strip()}
+                                    break
+                        repo_main_trees[repo_dir] = tree_set
+                    mtree = repo_main_trees[repo_dir]
                     for anc in anchors:
-                        if not (repo_dir / anc).exists():
+                        norm_a = anc.replace("\\", "/").lstrip("./")
+                        if not (repo_dir / anc).exists() and norm_a not in mtree:
                             p_anc_bad += 1
                             broken_ancs.append(f"{pname}/{fn} -> {anc}（{repo_dir.name}）")
             age_d = (now_ts - mt) / 86400.0 if mt > 0 else 0.0
@@ -722,6 +801,7 @@ def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
                          duplicate_idle_same_role={k: v for k, v in ir.items() if v >= 2},
                          worktree_count=len(wts), worktree_samples=wts[:20], omp_sessions_dir=str(omp)),
             review_test_bounce_samples=[l for t in tasks for l in (t.get("bounce_samples") or ())][:15],
+            env_limited_test_samples=[l for t in tasks for l in (t.get("env_limited_samples") or ())][:10],
             gitlab_issues_checked=_collect_gitlab_issues(
                 str(cfg.get("host") or "git.bootingai.net"), projs,
                 set(cfg.get("allowed_users") or ()), by_p, since_ts, now_ts, run)),
@@ -1163,6 +1243,21 @@ def format_feishu_markdown(digest, analysis, report_path, *, gate_evolution=None
                if vbs.get("automation_conversion_rate") is not None else "—")
     gap_bundles = _extract_test_gap_bundles(vb)
     gap_total_n = sum(b["count"] for b in gap_bundles)
+    # 已有在线 HTML 报告直链时，飞书只发极简 4 行摘要，避免长篇文字刷屏
+    if report_url:
+        stats = [f"优化点 {len(items)} 项"]
+        if app:
+            stats.append(f"Jev 自动演进 {len(app)} 项")
+        if gap_bundles:
+            stats.append(f"按仓补测提案 {len(gap_bundles)} 仓（{gap_total_n} 处）")
+        if wfw:
+            stats.append(f"提醒 {len(wfw)} 项")
+        return "\n".join([
+            f"**周期复盘（{win['since_label']} ~ {win['until_label']}）**",
+            analysis["headline"],
+            f"- {' · '.join(stats)}",
+            f"报告：{report_url}",
+        ])
     auto_arch_n = int(vbs.get("auto_archived_total") or 0)
     unproc_n = int(vbs.get("pending_actionable_total") or 0)
     pend_parts = [f"自动归档 {auto_arch_n}"]
@@ -1203,7 +1298,7 @@ def format_feishu_markdown(digest, analysis, report_path, *, gate_evolution=None
         f"**周期复盘（{win['since_label']} ~ {win['until_label']}）**", analysis["headline"], "",
         *([f"共 **{len(items)}** 项：", *(
             f"{i}. **[{it['priority']} · {it['area']} · {it.get('category') or '修缺陷提效'}] "
-            f"{it['title']}**（{it['effort']}）\n   - {it['symptom_and_evidence']}\n   - {it['action']}"
+            f"{it['title']}**（{it['effort']}）"
             for i, it in enumerate(items, 1)
         )] if items else ["本周期平稳。"]),
         *(["\n**松绑但不放纵体检：**",
@@ -1216,7 +1311,7 @@ def format_feishu_markdown(digest, analysis, report_path, *, gate_evolution=None
         *([vb_line] if vb_line else []),
         *([mh_line] if mh_line else []),
         *([f"\n**流程健康度提醒：** {'；'.join(wfw)}"] if wfw else []),
-        *([f"\n报告：{report_url}", f"\n备份：{report_path}"] if report_url else [f"\n报告：{report_path}"]),
+        f"\n报告：{report_path}",
     ])
 
 

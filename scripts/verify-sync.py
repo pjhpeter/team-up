@@ -384,24 +384,52 @@ def _merge_rules_docs(remote_doc: Mapping[str, Any], local_doc: Mapping[str, Any
             if isinstance(r, Mapping):
                 _ingest_rule(r)
 
+    res_by_key: dict[str, dict[str, Any]] = {}
+    res_order: list[str] = []
+    for src in (remote_doc, local_doc):
+        for r in src.get("resolved_candidates") or ():
+            if not isinstance(r, Mapping):
+                continue
+            key = str(r.get("learning_id") or "") or f"{r.get('decision', '')}:{r.get('summary', '')}"
+            if key not in res_by_key:
+                res_order.append(key)
+                res_by_key[key] = VB.clone_plain(dict(r))
+            elif _ts_key(r.get("resolved_at")) >= _ts_key(res_by_key[key].get("resolved_at")):
+                res_by_key[key] = VB.clone_plain(dict(r))
+
+    # 任一端已归档出队的 learning_id 不再复活到 pending_candidates
+    resolved_ids = {str(v.get("learning_id") or "") for v in res_by_key.values() if v.get("learning_id")}
+
     cand_by_key: dict[str, dict[str, Any]] = {}
     cand_order: list[str] = []
     for src in (remote_doc, local_doc):
         for c in src.get("pending_candidates") or ():
             if not isinstance(c, Mapping):
                 continue
-            key = str(c.get("learning_id") or "") or f"{c.get('kind', '')}:{c.get('summary', '')}"
+            lid = str(c.get("learning_id") or "")
+            if lid and lid in resolved_ids:
+                continue
+            key = lid or f"{c.get('kind', '')}:{c.get('summary', '')}"
             if key not in cand_by_key:
                 cand_order.append(key)
-            cand_by_key[key] = VB.clone_plain(dict(c))
+                cand_by_key[key] = VB.clone_plain(dict(c))
+            else:
+                cur = cand_by_key[key]
+                new_score = (int(c.get("synth_attempts") or 0), _ts_key(c.get("synth_at") or c.get("at")))
+                cur_score = (int(cur.get("synth_attempts") or 0), _ts_key(cur.get("synth_at") or cur.get("at")))
+                if new_score >= cur_score:
+                    cand_by_key[key] = VB.clone_plain(dict(c))
 
     u_times = [t for t in (str(remote_doc.get("updated_at") or ""), str(local_doc.get("updated_at") or "")) if t]
-    return {
+    merged_doc: dict[str, Any] = {
         "schema_version": VB.SCHEMA_VERSION,
         "rules": [by_id[k] for k in order],
         "pending_candidates": [cand_by_key[k] for k in cand_order[-100:]],
         "updated_at": max(u_times, key=_ts_key) if u_times else iso_local(),
     }
+    if res_order:
+        merged_doc["resolved_candidates"] = [res_by_key[k] for k in res_order[-200:]]
+    return merged_doc
 
 
 def _merge_baselines_docs(remote_doc: Mapping[str, Any], local_doc: Mapping[str, Any]) -> dict[str, Any]:

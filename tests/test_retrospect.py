@@ -1013,12 +1013,16 @@ class RetrospectTests(unittest.TestCase):
                     "learnings_in_window": 4,
                     "bound_evolved_tests_total": 1,
                     "enforced_evolved_rules_total": 1,
-                    "pending_total": 3,
-                    "pending_by_kind": {"manual_guard_candidate": 2, "test_bind_failed": 1},
+                    "pending_total": 2,
+                    "pending_actionable_total": 1,
+                    "pending_keep_manual_total": 1,
+                    "test_gap_total": 1,
+                    "auto_archived_total": 4,
+                    "pending_by_kind": {"manual_guard_candidate": 1, "rule_sandbox_rejected": 1},
                     "automation_conversion_rate": 0.4,
                     "gate_blocks_in_window": 5,
                     "evolved_test_catches_in_window": 2,
-                    "warnings": ["验证沉淀自动化转化率偏低（40%，待拍板积压 3 项）"],
+                    "warnings": ["验证沉淀自动化转化率偏低（40%，待拍板积压 2 项）"],
                 },
                 "repos": [{
                     "repo_id": "git.example/group/app-a",
@@ -1032,12 +1036,13 @@ class RetrospectTests(unittest.TestCase):
                     "baseline_debt_total": 0,
                     "pending_candidates": [
                         {
-                            "learning_id": "lrn-km-1",
+                            "learning_id": "lrn-gap-1",
                             "kind": "manual_guard_candidate",
                             "summary": "跨组件 AST 嵌套约束",
+                            "plain_impact": "页面切换主题时局部组件样式可能失效",
                             "globs": ["src/**/*.vue"],
-                            "synth_status": "keep_manual",
-                            "synth_reason": "需 AST 分析，单行正则无法表达",
+                            "synth_status": "needs_repo_test",
+                            "synth_reason": "主干尚无针对跨组件主题嵌套的回归单测",
                         },
                         {
                             "learning_id": "lrn-act-1",
@@ -1055,6 +1060,8 @@ class RetrospectTests(unittest.TestCase):
                         "pending_total": 2,
                         "pending_actionable_total": 1,
                         "pending_keep_manual_total": 1,
+                        "test_gap_total": 1,
+                        "auto_archived_total": 4,
                         "automation_conversion_rate": 0.4,
                         "gate_blocks_in_window": 5,
                         "evolved_test_catches_in_window": 2,
@@ -1089,13 +1096,15 @@ class RetrospectTests(unittest.TestCase):
         self.assertIn("记忆与验证沉淀 · 有效性体检", html_doc)
         self.assertIn("共用记忆库有效性看板", html_doc)
         self.assertIn("通用验证基座与验证沉淀有效性看板", html_doc)
-        self.assertIn("待拍板验证沉淀明细（共 2 项：未决 1 · 需人工/AST 1）", html_doc)
-        self.assertIn("lrn-act-1", html_doc)
-        self.assertIn("lrn-km-1", html_doc)
-        self.assertLess(html_doc.index("lrn-act-1"), html_doc.index("lrn-km-1"))
-        self.assertIn("忽略清理", html_doc)
-        self.assertIn("补单测", html_doc)
+        self.assertIn("按仓库打包 · 缺失回归单测提案（共 1 仓 1 处，无需逐条核代码）", html_doc)
+        self.assertIn("页面切换主题时局部组件样式可能失效", html_doc)
+        self.assertIn("派 Agent 补测", html_doc)
+        self.assertIn("暂不处理", html_doc)
+        self.assertIn("展开技术备查明细", html_doc)
         self.assertIn("verify-evolve.py resolve", html_doc)
+        # 绝不再向用户展示逐条代码级忽略清理拍板表
+        self.assertNotIn("忽略清理", html_doc)
+        self.assertNotIn("待拍板验证沉淀明细", html_doc)
         self.assertIn("转化率 40%", html_doc)
         self.assertIn("src/old.ts", html_doc)
         self.assertNotIn("prefers-color-scheme", html_doc.lower())
@@ -1106,8 +1115,11 @@ class RetrospectTests(unittest.TestCase):
         self.assertIn("**验证沉淀有效性：**", md)
         self.assertIn("**记忆有效性：**", md)
         self.assertIn("自动化转化 40%", md)
-        self.assertIn("未决 1 / 需人工·AST 1", md)
-        self.assertIn("lrn-act-1", md)
+        self.assertIn("自动归档 4", md)
+        self.assertIn("缺失单测 1", md)
+        self.assertIn("group/app-a", md)
+        self.assertIn("页面切换主题时局部组件样式可能失效", md)
+        self.assertNotIn("lrn-act-1", md)
         self.assertIn("失真 2", md)
 
 

@@ -381,6 +381,119 @@ class VerifySynthTests(unittest.TestCase):
         s2 = VE.summarize_all_bases(state_root=self.state_dir)
         self.assertEqual(s2["sedimentation"]["pending_actionable_total"], 1)
 
+    def test_synthesize_auto_archives_covered_and_obsolete_and_bundles_test_gaps(self) -> None:
+        """合成器核查主干后自动归档已覆盖/过时项（硬校验证据文件），聚合真缺口并支持分批、重核旧 keep_manual 与一键 all_gaps 销账。"""
+        # 在主干放一个真实测试文件作为证据
+        tests_dir = self.repo / "tests"
+        tests_dir.mkdir(exist_ok=True)
+        (tests_dir / "service.test.ts").write_text("expect(run()).toBe('safe');\n", encoding="utf-8")
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-m", "test: add service regression test")
+
+        # 预先绑定一条测试命令，验证重复命令自动归档而非误拒
+        manifest_p = self.bdir / "manifest.yaml"
+        mdoc = VB.load_yaml(manifest_p, default={})
+        mdoc["on_paths"] = [{"id": "existing_t1", "paths": ["src/**"], "cmd": "pytest tests/existing.py -q"}]
+        VB.dump_yaml(manifest_p, mdoc)
+
+        rules_p = self.bdir / "rules.yaml"
+        rdoc = VB.load_yaml(rules_p, default={})
+        rdoc["pending_candidates"] = [
+            {"learning_id": "lrn-cov-ok", "kind": "manual_guard_candidate", "summary": "service 回归已有单测"},
+            {"learning_id": "lrn-cov-fake", "kind": "manual_guard_candidate", "summary": "模型编造不存在的证据文件"},
+            {"learning_id": "lrn-obs", "kind": "manual_guard_candidate", "summary": "旧接口已删除的评审提示"},
+            {"learning_id": "lrn-dup-cmd", "kind": "manual_guard_candidate", "summary": "指向已绑定测试命令的条目"},
+            {
+                "learning_id": "lrn-legacy-km",
+                "kind": "manual_guard_candidate",
+                "summary": "历史 keep_manual 项（重核后确认为真缺口）",
+                "synth_status": "keep_manual",
+                "synth_attempts": 1,
+            },
+        ]
+        VB.dump_yaml(rules_p, rdoc)
+
+        batch_calls: list[int] = []
+
+        def fake_model(prompt: str, _cwd: Path):
+            batch_calls.append(len(prompt))
+            proposals = []
+            if "lrn-cov-ok" in prompt:
+                proposals.append({
+                    "learning_id": "lrn-cov-ok",
+                    "action": "already_covered",
+                    "evidence_files": ["tests/service.test.ts"],
+                    "reason": "主干 tests/service.test.ts 已覆盖该回归",
+                })
+            if "lrn-cov-fake" in prompt:
+                proposals.append({
+                    "learning_id": "lrn-cov-fake",
+                    "action": "already_covered",
+                    "evidence_files": ["tests/nonexistent.test.ts", "../escape.txt"],
+                    "reason": "幻觉证据文件",
+                })
+            if "lrn-obs" in prompt:
+                proposals.append({
+                    "learning_id": "lrn-obs",
+                    "action": "obsolete_or_low_value",
+                    "reason": "对应旧模块已从主干删除，无复发风险",
+                })
+            if "lrn-dup-cmd" in prompt:
+                proposals.append({
+                    "learning_id": "lrn-dup-cmd",
+                    "action": "fixed_test_cmd",
+                    "test_cmd": "pytest tests/existing.py -q",
+                    "globs": ["src/**"],
+                })
+            if "lrn-legacy-km" in prompt:
+                proposals.append({
+                    "learning_id": "lrn-legacy-km",
+                    "action": "needs_repo_test",
+                    "plain_impact": "断网重连后列表可能一直停在加载失败态",
+                    "suggested_test": "在 service.test.ts 补断网重试用例",
+                    "reason": "主干测试未覆盖断网恢复路径",
+                })
+            return json.dumps({"proposals": proposals}, ensure_ascii=False), None, ""
+
+        res = VE.synthesize_pending_candidates(
+            self.repo,
+            state_root=self.state_dir,
+            max_items=10,
+            batch_size=2,
+            recheck_manual=True,
+            model_fn=fake_model,
+        )
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(len(batch_calls), 3)  # 5 条按 batch_size=2 分 3 批处理
+        self.assertEqual(res["processed"], 5)
+        self.assertEqual(len(res["auto_archived"]), 3)
+        self.assertEqual({x["learning_id"] for x in res["auto_archived"]}, {"lrn-cov-ok", "lrn-obs", "lrn-dup-cmd"})
+        self.assertEqual(len(res["test_gaps"]), 1)
+        self.assertEqual(res["test_gaps"][0]["learning_id"], "lrn-legacy-km")
+        self.assertEqual(res["test_gaps"][0]["plain_impact"], "断网重连后列表可能一直停在加载失败态")
+        # 幻觉证据文件必须被拦截，不得归档
+        self.assertEqual([x["learning_id"] for x in res["rejected"]], ["lrn-cov-fake"])
+
+        # 汇总看板按仓库打包 test_gap_repos 并统计 auto_archived_total
+        summary = VE.summarize_all_bases(state_root=self.state_dir)
+        sed = summary["sedimentation"]
+        self.assertEqual(sed["auto_archived_total"], 3)
+        self.assertEqual(sed["test_gap_total"], 1)
+        self.assertEqual(len(sed["test_gap_repos"]), 1)
+        self.assertEqual(sed["test_gap_repos"][0]["learning_ids"], ["lrn-legacy-km"])
+        self.assertEqual(sed["test_gap_repos"][0]["plain_highlights"], ["断网重连后列表可能一直停在加载失败态"])
+
+        # 一键 all_gaps 销账
+        r_all = VE.resolve_pending_candidates(
+            self.repo,
+            decision="promoted_to_repo_test",
+            reason="业务仓 Agent 已补单测",
+            all_gaps=True,
+            state_root=self.state_dir,
+        )
+        self.assertEqual([x["learning_id"] for x in r_all["resolved"]], ["lrn-legacy-km"])
+        self.assertEqual(VE.summarize_all_bases(state_root=self.state_dir)["sedimentation"]["test_gap_total"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

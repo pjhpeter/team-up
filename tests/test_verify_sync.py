@@ -331,6 +331,39 @@ class TestVerifySync(unittest.TestCase):
         self.assertTrue((gh_b / "manifest.yaml").is_file())
         self.assertFalse(any("github.com__" in f for f in _remote_files(bare)))
 
+    def test_merge_rules_docs_preserves_resolved_candidates_and_prevents_pending_resurrection(self) -> None:
+        """任一端归档出队的 learning_id 合并后不得在 pending_candidates 复活，且保留 resolved_candidates。"""
+        remote_doc = {
+            "rules": [],
+            "pending_candidates": [
+                {"learning_id": "lrn-1", "summary": "a", "synth_attempts": 0},
+                {"learning_id": "lrn-2", "summary": "b", "synth_attempts": 1, "synth_at": "2026-12-25T10:00:00+08:00"},
+            ],
+            "resolved_candidates": [
+                {"learning_id": "lrn-0", "decision": "auto_already_covered", "resolved_at": "2026-12-24T10:00:00+08:00"},
+            ],
+            "updated_at": "2026-12-25T10:00:00+08:00",
+        }
+        local_doc = {
+            "rules": [],
+            "pending_candidates": [
+                {"learning_id": "lrn-2", "summary": "b", "synth_attempts": 0},
+                {"learning_id": "lrn-3", "summary": "c"},
+            ],
+            "resolved_candidates": [
+                {"learning_id": "lrn-1", "decision": "auto_already_covered", "resolved_at": "2026-12-25T11:00:00+08:00"},
+            ],
+            "updated_at": "2026-12-25T11:00:00+08:00",
+        }
+        merged = SYNC._merge_rules_docs(remote_doc, local_doc)
+        pending_ids = [c["learning_id"] for c in merged["pending_candidates"]]
+        resolved_ids = [c["learning_id"] for c in merged["resolved_candidates"]]
+        self.assertEqual(pending_ids, ["lrn-2", "lrn-3"])
+        self.assertEqual(set(resolved_ids), {"lrn-0", "lrn-1"})
+        # 同一 pending 保留 synth_attempts 更高的版本
+        lrn2 = next(c for c in merged["pending_candidates"] if c["learning_id"] == "lrn-2")
+        self.assertEqual(lrn2["synth_attempts"], 1)
+
     def test_offline_remote_failure_never_blocks_repo_gate_and_unconfigured_is_noop(self) -> None:
         """未配置同步仓时零副作用；已配置但断网/远端不可达时静默记错，绝不阻塞 repo-gate。"""
         st_unconf = self.root / "unconf"

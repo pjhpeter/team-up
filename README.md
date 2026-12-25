@@ -98,7 +98,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 - 报告与标注命令：`proactive.py report` / `mark` / `replay` / `tick`，详见 [GitLab 主动接活指南](docs/proactive.md)。
 
 ### 3. 周期复盘与受控自进化（每周二、周五 12:00）
-- 由常驻收件箱自动触发（合盖休眠 72 小时内唤醒自动补跑），调用 `services.retrospect`（默认 `agy` + `gemini-4-neon-high`，`high`，支持 `fallbacks` 自动降级至 `codex` 或本机覆盖为 `pi`；连续失败满重试上限时强制发飞书告警杜绝静默停摆）围绕「松绑但不放纵，反对纯打补丁」产出双向体检，并同步评估**共用记忆库有效性**（代码锚点失真、结构错误、条目膨胀、整理间隔与任务引用率）与**验证沉淀有效性**（沉淀产出、自动化转化漏斗、待拍板积压归因、门禁实战拦截与热修逃逸），同时对 Jev 关卡执行受保护自动演进（结果落盘至 `~/.hwf/state/jev-gates.override.json`）并对各仓积压的验证沉淀触发 `verify-evolve.py synthesize` 受控规则/测试合成（所有合成产物必须过四道沙盒或安全白名单实跑才生效）。
+- 由常驻收件箱自动触发（合盖休眠 72 小时内唤醒自动补跑），调用 `services.retrospect`（默认 `agy` + `gemini-4-neon-high`，`high`，支持 `fallbacks` 自动降级至 `codex` 或本机覆盖为 `pi`；连续失败满重试上限时强制发飞书告警杜绝静默停摆）围绕「松绑但不放纵，反对纯打补丁」产出双向体检，并同步评估**共用记忆库有效性**（代码锚点失真、结构错误、条目膨胀、整理间隔与任务引用率）与**验证沉淀有效性**（沉淀产出、自动化转化漏斗、主干核实自动归档、缺失单测缺口、门禁实战拦截与热修逃逸），同时对 Jev 关卡执行受保护自动演进（结果落盘至 `~/.hwf/state/jev-gates.override.json`），并在分析前先对各仓触发 `verify-evolve.py synthesize` 受控核查合成（查最新 `origin/main` 代码与测试，自动生效过审规则、绑定单测并归档已覆盖/过时项，仅将确认真缺单测的按仓库打包成 1 条高层提案，绝不把逐条代码细节甩给用户拍板）。
 - 完后推送飞书私聊，并生成本机浅色单文件交互报告 `~/.hwf/state/retrospect-latest.html`（附 L3 受控自改 MR 命令）。
 
 | 复盘、评测与受控自改常用命令 | 说明 |
@@ -106,8 +106,8 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 | `open ~/.hwf/state/retrospect-latest.html` | 打开最近一期交互式复盘报告 |
 | `python3 ~/.hwf/scripts/jev_gates.py stats --days 3.5` | 查看 Jev 五道关卡近期命中与淘汰候选 |
 | `python3 ~/.hwf/scripts/retrospect.py run --days 3.5 --no-notify --open` | 手动跑一次并打开本地报告（不发通知） |
-| `python3 ~/.hwf/scripts/verify-evolve.py synthesize --repo ~/code/<仓库> --dry-run` | 预览/消化积压待拍板候选为经四道沙盒校验的确定性规则或单测 |
-| `python3 ~/.hwf/scripts/verify-evolve.py resolve --repo <仓库或slug> --id <learning_id> --decision dismiss` | 人工拍板清理或归档待拍板验证沉淀（复盘 HTML 报告支持逐条点选一键生成命令） |
+| `python3 ~/.hwf/scripts/verify-evolve.py synthesize --repo ~/code/<仓库> --dry-run` | 预览/消化验证沉淀：核查最新主干测试覆盖，自动生效规则、绑定单测或归档已覆盖项 |
+| `python3 ~/.hwf/scripts/verify-evolve.py resolve --repo <仓库或slug> --all-gaps --decision promoted_to_repo_test` | 业务仓 Agent 核实或补齐缺失单测后一键归档销账（可回滚、自动同步共享仓） |
 | `python3 ~/.hwf/scripts/eval-harness.py run --compare ~/.hwf/evals/baseline.json` | 运行离线翻车评测集并拦截任何分类得分回退 |
 | `python3 ~/.hwf/scripts/self-improve.py heal-memory [--apply]` | 确定性追踪并修复共用记忆库中因文件重命名导致的失效代码锚点 |
 | `python3 ~/.hwf/scripts/self-improve.py propose --repo ~/code/team-up --from-retrospect latest --item 1 --patch-file <diff> --push --create-mr` | 在独立 worktree 实施受控自改、跑完单测+形式化验证+翻车评测集后创建待审 MR（绝不自动合并） |

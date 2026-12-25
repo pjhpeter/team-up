@@ -10,7 +10,7 @@
 1. **一进门自动建基座（`verify-bootstrap.py`）**：任意仓库第一次进入交付（或 `init-project.py --apply`、或 `repo-gate.py` 首次运行），自动扫描语言、构建/CI/lint/测试/已有 guard 脚本与高危目录，在干净基准分支上实跑定标，自动生成一套即开即用的确定性验证基座。支持 **Monorepo 子包自动探测**：解析 `pnpm-workspace.yaml` 与 `package.json` `workspaces`，自动跳过已被根目录 `turbo` / `pnpm -r` 代理的通用脚本，把各子包独有的 lint/守卫/设计审计/不变量/单测与深层高危目录探测为按子包路径隔离的 `on_paths` 门禁（改 A 应用不触发 B 应用检查）。
 2. **老项目零阵痛（单向棘轮 Ratchet）**：基线分支原本就报错的检查项自动拍摄 `baselines.json` 快照冻结存量旧债（不卡死当前需求，旧债进除草清单），本次 diff 新增任何同类问题零容忍秒拦；顺手消债时自动收紧基线。
 3. **全路径统一硬拦截（`repo-gate.py`）**：常规、`dev-review-loop`、极简与 `debug` 全路径跑同一套 `always` 快检 + 命中 `on_paths` 重检 + 通用/演进反垃圾规则；退出码 `2` 秒打回 `dev` 自修（不耗评审预算），退出码 `1` 为环境/工具故障不死循环；终版 SHA 凭证由 `task-record.py release-check` 与 `delivery-done` 硬核验。
-4. **后续工作自动迭代与受控合成（`verify-evolve.py`）**：任务收尾（`wrapup.py`）自动采集评审 `验证沉淀` 行、打回返修 diff、`test-evidence` 回归命令与真机逃逸线索；`evolve` 与 `synthesize` 默认先自动 `git fetch` 刷新 `origin/main` 并在临时隔离 detached worktree 中读取最新主分支代码、跑四道沙盒与试跑回归单测（pnpm 仓库使用共享 store 离线重建独立 `node_modules` 防 workspace 软链串回主仓旧分支，用完自动销毁，绝不触碰主仓分支与未提交改动）。新规则必须过 **4 道沙盒校验**（正样本必拦 + 负样本必放 + 近 30 次正常 `main` 提交 0 误伤 + 耗时 < 2 秒）才自动生效，未通过防误伤校验或纯文字描述的候选进入 `pending_candidates` 后，由周期复盘（或手动 `verify-evolve.py synthesize`）经只读合成层（`services.verify_synth`）提炼为精准正则或安全白名单内的修正回归单测，再强制过同一套四道沙盒/实跑裁决（不适合正则的标 `keep_manual` 防重复消耗额度）；连续误报 ≥ 2 次或满 30 天零命中自动退场；跨 ≥ 2 个项目复现的通用模式提议升格进内置规则包。每周二/五周期复盘（`retrospect.py`）同步输出全仓**验证沉淀有效性漏斗**（采集产出 → 自动化转化率 → 待拍板归因 → 门禁真实拦截/演进回归建功/沉睡规则/7 日热修逃逸）。
+4. **后续工作自动迭代与受控核查合成（`verify-evolve.py`）**：任务收尾（`wrapup.py`）自动采集评审 `验证沉淀` 行、打回返修 diff、`test-evidence` 回归命令与真机逃逸线索；`evolve` 与 `synthesize` 默认先自动 `git fetch` 刷新 `origin/main` 并在临时隔离 detached worktree 中读取最新主分支代码、跑四道沙盒与试跑回归单测（pnpm 仓库使用共享 store 离线重建独立 `node_modules` 防 workspace 软链串回主仓旧分支，用完自动销毁，绝不触碰主仓分支与未提交改动）。新规则必须过 **4 道沙盒校验**（正样本必拦 + 负样本必放 + 近 30 次正常 `main` 提交 0 误伤 + 耗时 < 2 秒）才自动生效；其余候选进入 `pending_candidates` 后，由周期复盘在分析前（或手动 `verify-evolve.py synthesize`）经只读核查合成层（`services.verify_synth`）分批自动闭环：① 能转精准正则的过四道沙盒生效；② 主干已有专项回归测试的经安全白名单 + 实跑自动绑定到 `on_paths`；③ 经查阅主干代码/测试确认已被既有单测覆盖（外层硬校验证据文件真实存在）或已过时的，自动归档出队至 `resolved_candidates`（可回滚）；④ 仅对确认单行正则拦不住且主干**确实尚缺单测**的真缺口标为 `needs_repo_test` 并附大白话业务影响，在周期复盘中**按仓库打包成 1 条高层提案**（一键派该仓 Agent 核实补测，不再让不懂底层代码的人逐条审代码明细）。连续误报 ≥ 2 次或满 30 天零命中自动退场；跨 ≥ 2 个项目复现的通用模式提议升格进内置规则包。每周二/五周期复盘（`retrospect.py`）同步输出全仓**验证沉淀有效性漏斗**（采集产出 → 自动化转化率与自动归档 → 缺失单测缺口 → 门禁真实拦截/演进回归建功/沉睡规则/7 日热修逃逸）。
 
 ## 存储与多机共享架构（零入侵业务仓，严禁共享到 GitHub）
 
@@ -77,14 +77,14 @@ python3 ~/.hwf/scripts/repo-gate.py --repo <worktree> --base origin/main --task 
 # 3. 登记某条演进规则的误报/豁免（累计 >= 2 次自动退场）
 python3 ~/.hwf/scripts/repo-gate.py --repo <仓库> --record-override <rule_id> --reason "误报说明"
 
-# 4. 采集任务教训、执行自动迭代、受控合成与人工拍板清理（wrapup.py 与 retrospect.py 会自动调用）
+# 4. 采集任务教训、执行自动迭代、主干核查合成与归档销账（wrapup.py 与 retrospect.py 会自动调用）
 python3 ~/.hwf/scripts/verify-evolve.py capture --repo <仓库> --task <任务标识>
 python3 ~/.hwf/scripts/verify-evolve.py evolve --repo <仓库>
 python3 ~/.hwf/scripts/verify-evolve.py synthesize --repo <仓库> --dry-run
-python3 ~/.hwf/scripts/verify-evolve.py synthesize --repo <仓库> --max-items 5
-# 拍板忽略或已转业务仓单测后从 pending_candidates 归档清理（可 rollback，自动同步共享仓）
-python3 ~/.hwf/scripts/verify-evolve.py resolve --repo <仓库或slug> --id <learning_id> --decision dismiss --reason "理由"
+python3 ~/.hwf/scripts/verify-evolve.py synthesize --repo <仓库> --max-items 12 [--recheck-manual]
+# 业务仓 Agent 补测完成或确认无需保留后归档清理（支持 --all-gaps 一键清该仓缺口，可 rollback）
 python3 ~/.hwf/scripts/verify-evolve.py resolve --repo <仓库或slug> --id <learning_id> --decision promoted_to_repo_test --reason "已补单测"
+python3 ~/.hwf/scripts/verify-evolve.py resolve --repo <仓库或slug> --all-gaps --decision promoted_to_repo_test --reason "本仓缺失单测已统一补齐"
 
 # 5. 查看单仓或全部仓库信任度看板 / 一键回滚基座版本
 python3 ~/.hwf/scripts/verify-evolve.py status [--repo <仓库>]

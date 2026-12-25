@@ -755,7 +755,7 @@ ANALYSIS_PROMPT_TEMPLATE = """你是研发交付体系的周期复盘架构师�
 3. **反打补丁审查（禁止叠床架屋）**：每次想建议「新增规则/新增校验/加硬锁」前，先自问能不能通过**修脚本 Bug、删提示词歧义、合并既有规则、或写回单个业务仓 `AGENTS.md`** 根治。能用修 Bug 或做减法解决的，绝不往上再叠一层全局规则；确需新增全局规则或硬锁（`category: "新增规则"`），必须在 `action` 中写清为何不能靠修 Bug/归业务仓解决、正常路径如何自动清零/放行、以及退场条件。
 4. **记忆与验证沉淀有效性必审（拒绝「只写不用 / 只积不转」）**：
    - **记忆有效性（`memory_health`）**：逐项核对代码锚点失真（`broken_anchors_samples`）、结构错误（`structural_errors_samples`）、逼近/超过条目上限的项目（`near_limit_projects`）、距上次 `dream` 整理天数（`days_since_last_dream`）、30 天陈旧易变条目（`stale_30d_count`）、锚点覆盖率（`anchor_coverage_rate`）及本周期任务实际引用率（`memory_reference_rate`）。明确指出哪些失效/臃肿记忆应立即清理或跑 `memory-dream`，哪些反复踩坑的硬约束不应停留在文字记忆里而应升格进验证基座硬门禁。
-   - **验证沉淀有效性（`verify_bases.sedimentation`）**：沿着「任务沉淀产出 → 自动生效规则/回归单测 → 待拍板积压归因（`pending_by_kind`）→ 门禁真实拦截/演进规则命中与沉睡/7 日热修逃逸」四级漏斗核查实效。重点查清为什么自动化转化率低（例如评审 `验证沉淀：` 只写自然语言没附 `regex:` 堆满 `manual_guard_candidate`，或回归单测绑定试跑失败 `test_bind_failed`）、是否存在未校准门禁或全量测试超时降级盲区、以及生效规则是否长期 0 命中沉睡。
+   - **验证沉淀有效性（`verify_bases.sedimentation`）**：沿着「任务沉淀产出 → 自动生效规则/回归单测/主干核实自动归档（`auto_archived_total`）→ 经核实的缺失单测缺口（`test_gap_repos`）→ 门禁真实拦截/演进规则命中与沉睡/7 日热修逃逸」四级漏斗核查实效。重点查清自动化转化率、是否存在未校准门禁或全量测试超时降级盲区、以及生效规则是否长期 0 命中沉睡。**重要人机分工**：业务仓代码全由 Agent 编写，**严禁在建议里要求用户逐条核对代码级验证沉淀或人工判断单测细节**；若 `test_gap_repos` 存在真缺口，只需按仓库汇总成一句大白话业务影响提醒用户是否派 Agent 补测即可。
 
 硬性工具预算（必须严格遵守，防止超时）：
 - 整个会话**最多只允许调用 3 次只读查询**（总文件读取不超过 10 个片段），必须在 3 分钟内收口输出最终 JSON！
@@ -841,15 +841,21 @@ def parse_analysis_json(raw):
     }
 
 
-_CSS = ".w{background:#fffbeb;border:1px solid #d97706;padding:8px}.pb.on{background:var(--pr);color:#fff}"
+_CSS = (
+    ".w{background:#fffbeb;border:1px solid #d97706;padding:8px}"
+    ".pb.on{background:var(--pr);color:#fff}"
+    ".gap-det{margin-top:6px;font-size:12px;color:var(--mu)}"
+    ".gap-det summary{cursor:pointer}"
+)
 _JS = (
     'const D=__PICK__,K="hwf-r-"+D.p;let P=hwfUI.loadState(K,{});'
     'const mk=()=>{const ls=[];'
     '(D.i||[]).forEach(x=>{if(P[x.i]&&P[x.i]!=="skip")ls.push(`- #${x.i} [${P[x.i]}] ${x.t}`);});'
-    '(D.v||[]).forEach(x=>{const a=P[x.k];if(a==="dismiss")'
-    'ls.push(`python3 ~/.hwf/scripts/verify-evolve.py resolve --repo ${x.sl} --id ${x.id} --decision dismiss --reason "复盘拍板忽略"`);'
-    'else if(a==="test")'
-    'ls.push(`- [补业务仓单测/守卫] ${x.r} ${x.id}：${x.s}（完成后执行：python3 ~/.hwf/scripts/verify-evolve.py resolve --repo ${x.sl} --id ${x.id} --decision promoted_to_repo_test）`);});'
+    '(D.g||[]).forEach(x=>{const a=P[x.k];if(a==="do"){'
+    'const idFlags=(x.ids||[]).map(id=>`--id ${id}`).join(" ");'
+    'const resCmd=idFlags?`python3 ~/.hwf/scripts/verify-evolve.py resolve --repo ${x.sl} ${idFlags} --decision promoted_to_repo_test --reason "已核实/补齐回归单测"`'
+    ':`python3 ~/.hwf/scripts/verify-evolve.py resolve --repo ${x.sl} --all-gaps --decision promoted_to_repo_test --reason "已核实/补齐回归单测"`;'
+    'ls.push(`- [按仓补齐缺失回归单测] ${x.r}（共 ${x.n} 处）：请核查最新 origin/main 代码与测试覆盖，对确实缺失的回归点补齐单测（参考：${(x.ids||[]).join("、")}）；完成后归档：${resCmd}`);}});'
     'return ls.join("\\n");};'
     'const sy=()=>{document.querySelectorAll(".pb").forEach('
     'b=>b.classList.toggle("on",b.dataset.act===P[b.dataset.idx]));pa.value=mk();};'
@@ -858,6 +864,66 @@ _JS = (
     'bc.onclick=()=>{P={};hwfUI.saveState(K,P);sy();};bp.onclick=()=>hwfUI.togglePreview("pw");'
     'bo.onclick=()=>hwfUI.copyText(mk()||"无","已复制");sy();'
 )
+_GAP_STATUSES = frozenset({"needs_repo_test", "keep_manual"})
+
+
+def _extract_test_gap_bundles(vb):
+    """按仓库聚合经合成器确认缺失回归单测的真缺口（供报告高层拍板与飞书摘要共用，不甩逐条代码核对给人）。"""
+    vbs = vb.get("sedimentation") if _isd(vb.get("sedimentation")) else {}
+    raw_bundles = vbs.get("test_gap_repos") if isinstance(vbs.get("test_gap_repos"), list) else None
+    bundles = []
+    if raw_bundles:
+        for b in raw_bundles:
+            if not _isd(b) or int(b.get("count") or 0) <= 0:
+                continue
+            rid = str(b.get("repo_id") or b.get("slug") or "")
+            short_r = str(b.get("short_repo") or ("/".join(rid.split("/")[-2:]) if "/" in rid else rid))
+            bundles.append({
+                "repo_id": rid,
+                "short_repo": short_r,
+                "slug": str(b.get("slug") or rid),
+                "count": int(b.get("count") or 0),
+                "learning_ids": [str(x) for x in (b.get("learning_ids") or ()) if str(x).strip()],
+                "plain_highlights": [str(x) for x in (b.get("plain_highlights") or ()) if str(x).strip()],
+                "items": [dict(it) for it in (b.get("items") or ()) if _isd(it)],
+            })
+        return bundles
+    for r in (vb.get("repos") or ()):
+        if not _isd(r):
+            continue
+        rid = str(r.get("repo_id") or r.get("slug") or "")
+        short_r = "/".join(rid.split("/")[-2:]) if "/" in rid else rid
+        slug_r = str(r.get("slug") or rid)
+        gaps = [
+            c for c in (r.get("pending_candidates") or ())
+            if _isd(c) and str(c.get("learning_id") or "").strip() and str(c.get("synth_status") or "") in _GAP_STATUSES
+        ]
+        if not gaps:
+            continue
+        bundles.append({
+            "repo_id": rid,
+            "short_repo": short_r,
+            "slug": slug_r,
+            "count": len(gaps),
+            "learning_ids": [str(c.get("learning_id") or "") for c in gaps],
+            "plain_highlights": [
+                _s(c.get("plain_impact") or c.get("summary") or c.get("learning_id"))[:120]
+                for c in gaps[:4]
+            ],
+            "items": [
+                {
+                    "learning_id": str(c.get("learning_id") or ""),
+                    "summary": _s(c.get("summary") or c.get("test_cmd") or c.get("learning_id")),
+                    "plain_impact": _s(c.get("plain_impact")),
+                    "suggested_test": _s(c.get("suggested_test")),
+                    "globs": list(c.get("globs") or ()),
+                    "reason": _s(c.get("synth_reason") or c.get("reason")),
+                }
+                for c in gaps
+            ],
+        })
+    bundles.sort(key=lambda b: (-b["count"], b["short_repo"]))
+    return bundles
 
 
 def _retro_svg(fs, is_, ds, js):
@@ -901,8 +967,8 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
            if cc["新增规则"] > 0 and cc["松绑减负"] == 0 else "")
     btns = lambda i: "".join(f"<button class='pb' data-idx='{i}' data-act='{a}'>{l}</button>"
                              for a, l in (("do", "做"), ("adjust", "调"), ("skip", "跳")))
-    pbtns = lambda k: "".join(f"<button class='pb' data-idx='{k}' data-act='{a}'>{l}</button>"
-                              for a, l in (("test", "补单测"), ("dismiss", "忽略清理")))
+    gbtns = lambda k: "".join(f"<button class='pb' data-idx='{k}' data-act='{a}'>{l}</button>"
+                              for a, l in (("do", "派 Agent 补测"), ("skip", "暂不处理")))
     fbl, inbl, hyg = fb["log_summary"], inb["log_summary"], dlv["hygiene"]
     hfn = len(wfs.get("high_friction_rules") or ())
     vb = digest.get("verify_bases") if _isd(digest.get("verify_bases")) else {}
@@ -913,50 +979,54 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
     vb_conv = _pct(vbs.get("automation_conversion_rate"))
     pbk = vbs.get("pending_by_kind") if _isd(vbs.get("pending_by_kind")) else {}
     pbk_s = "、".join(f"{k}:{v}" for k, v in sorted(pbk.items())) if pbk else "无积压"
-    pend_items = []
-    for r in vbrepos:
-        rid_full = str(r.get("repo_id") or r.get("slug") or "")
-        short_r = "/".join(rid_full.split("/")[-2:]) if "/" in rid_full else rid_full
-        slug_r = str(r.get("slug") or rid_full)
-        for cand in (r.get("pending_candidates") or ()):
-            if not _isd(cand) or not (lid := str(cand.get("learning_id") or "").strip()):
-                continue
-            st_s = str(cand.get("synth_status") or "")
-            is_km = st_s == "keep_manual"
-            rsn = (
-                _s(cand.get("synth_reason"))
-                or _s(cand.get("reason"))
-                or "；".join(str(x) for x in (cand.get("reject_reasons") or ()))
-                or _s(cand.get("suggested_kind"))
-                or "待人工拍板"
-            )
-            glbs = ", ".join(str(g) for g in (cand.get("globs") or ())[:3])
-            pend_items.append(dict(
-                is_km=is_km, repo=short_r, slug=slug_r, lid=lid,
-                kind=str(cand.get("kind") or ""), status_label=("已研判·需人工/AST" if is_km else "未决待拍板"),
-                summary=_s(cand.get("summary") or cand.get("test_cmd") or lid),
-                globs=glbs, reason=rsn[:220],
-            ))
-    # 未决项排在前面，已研判 keep_manual 排在后面，方便先拍板真正卡住的项
-    pend_items.sort(key=lambda x: (1 if x["is_km"] else 0, x["repo"], x["lid"]))
-    pend_actionable_n = sum(1 for x in pend_items if not x["is_km"])
-    pend_km_n = sum(1 for x in pend_items if x["is_km"])
+    gap_bundles = _extract_test_gap_bundles(vb)
+    gap_total_n = sum(b["count"] for b in gap_bundles)
+    unproc_n = int(
+        vbs.get("pending_actionable_total")
+        if vbs.get("pending_actionable_total") is not None
+        else sum(
+            1 for r in vbrepos if _isd(r)
+            for c in (r.get("pending_candidates") or ())
+            if _isd(c) and str(c.get("learning_id") or "").strip() and str(c.get("synth_status") or "") not in _GAP_STATUSES
+        )
+    )
+    auto_arch_n = int(vbs.get("auto_archived_total") or 0)
     pjson = _jd({
         "p": period,
         "i": [{"i": i, "t": it["title"]} for i, it in enumerate(items, 1)],
-        "v": [{"k": f"v{idx}", "id": x["lid"], "sl": x["slug"], "r": x["repo"], "s": x["summary"][:80]}
-              for idx, x in enumerate(pend_items, 1)],
+        "g": [
+            {"k": f"g{idx}", "sl": b["slug"], "r": b["short_repo"], "n": b["count"], "ids": b["learning_ids"]}
+            for idx, b in enumerate(gap_bundles, 1)
+        ],
     })
-    pend_rows = [
-        [
-            f"{e(x['repo'])}<br><small><code>{e(x['lid'])}</code></small>",
-            tag(x["status_label"], "ok" if x["is_km"] else "warn") + f"<br><small>{e(x['kind'])}</small>",
-            f"<b>{e(x['summary'])}</b>" + (f"<br><small>路径：{e(x['globs'])}</small>" if x["globs"] else ""),
-            e(x["reason"]),
-            pbtns(f"v{idx}"),
-        ]
-        for idx, x in enumerate(pend_items, 1)
-    ] or [["—", "—", "无待拍板验证沉淀", "—", ""]]
+    gap_rows = []
+    for idx, b in enumerate(gap_bundles, 1):
+        hl_lines = "".join(f"<li>{e(h)}</li>" for h in b["plain_highlights"][:4])
+        more_s = f"<li>… 等共 {b['count']} 处</li>" if b["count"] > 4 else ""
+        tech_lines = "".join(
+            f"<li><code>{e(it.get('learning_id'))}</code>：{e(it.get('summary'))}"
+            + (f"（路径：{e(', '.join(it.get('globs') or ()))}）" if it.get("globs") else "")
+            + (f" — {e(it.get('reason'))}" if it.get("reason") else "")
+            + "</li>"
+            for it in b["items"]
+        )
+        tech_fold = (
+            f"<details class='gap-det'><summary>展开技术备查明细（共 {b['count']} 条，供接单 Agent 查阅，无需人工核对）</summary>"
+            f"<ul>{tech_lines}</ul></details>"
+        ) if tech_lines else ""
+        gap_cnt = b["count"]
+        gap_rows.append([
+            f"<b>{e(b['short_repo'])}</b><br>{tag(f'缺 {gap_cnt} 处单测', 'warn')}",
+            f"<div>合成器核查主干后确认以下回归点尚缺单测覆盖，是否派该仓 Agent 统一核实并补齐？</div>"
+            f"<ul style='margin:6px 0 0 18px'>{hl_lines}{more_s}</ul>{tech_fold}",
+            gbtns(f"g{idx}"),
+        ])
+    if not gap_rows:
+        empty_msg = (
+            f"全部验证沉淀已由合成器自动核查消化（累计自动归档 {auto_arch_n} 项），当前无缺失回归单测缺口。"
+            + (f" 另有 {unproc_n} 项正在后台排队消化中。" if unproc_n else "")
+        )
+        gap_rows = [["—", tag("无需拍板", "ok") + " " + e(empty_msg), ""]]
     vb_rows = [
         [
             e(r.get("repo_id")),
@@ -965,7 +1035,7 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
             f"演进规则 {r.get('enforced_evolved_rules', 0)} · 绑测 {rs.get('bound_evolved_tests', 0)}",
             f"采集 {rs.get('learnings_total', 0)}（窗内 {rs.get('learnings_in_window', 0)}）→ "
             f"转化 {_pct(rs.get('automation_conversion_rate'))} · "
-            f"积压 {rs.get('pending_total', len(r.get('pending_candidates') or ()))}",
+            f"自动归档 {rs.get('auto_archived_total', 0)} · 缺口 {rs.get('test_gap_total', rs.get('pending_keep_manual_total', 0))}",
             (f"{_pct(r.get('first_pass_rate'))} ({r.get('first_try_runs', 0)}次) · 拦{rs.get('gate_blocks_in_window', 0)}"
              f" · 演进拦{rs.get('evolved_test_catches_in_window', 0)}/{rs.get('evolved_rule_hits_in_window', 0)}"
              if r.get("first_pass_rate") is not None else f"拦{rs.get('gate_blocks_in_window', 0)} · 旧债{r.get('baseline_debt_total', 0)}"),
@@ -1012,7 +1082,9 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
     eff_sed_fb = (
         f"采集 {vbs.get('learnings_total', 0)} 条（窗内 {vbs.get('learnings_in_window', 0)}），"
         f"自动化转化率 {vb_conv}（生效规则 {vbs.get('enforced_evolved_rules_total', 0)} + 绑测 {vbs.get('bound_evolved_tests_total', 0)}，"
-        f"待拍板 {vbs.get('pending_total', 0)}：{pbk_s}），窗内门禁拦截 {vbs.get('gate_blocks_in_window', 0)} 次"
+        f"自动归档 {auto_arch_n} · 缺失单测缺口 {gap_total_n}"
+        + (f" · 排队消化 {unproc_n}" if unproc_n else "")
+        + f"），窗内门禁拦截 {vbs.get('gate_blocks_in_window', 0)} 次"
         if vb.get("bases_count") else "尚无活跃验证基座数据"
     )
     tbls = (
@@ -1030,9 +1102,9 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
         (f"通用验证基座与验证沉淀有效性看板（覆盖 {vb.get('bases_count', 0)} 仓 · 转化率 {vb_conv} · 首轮通过率 {vb_fp}）",
          sed_warn_box,
          ["项目", "技术栈", "基座与演进资产", "沉淀转化漏斗", "实战拦截成效", "旧债 / 沉睡 / 热修"], vb_rows),
-        (f"待拍板验证沉淀明细（共 {len(pend_items)} 项：未决 {pend_actionable_n} · 需人工/AST {pend_km_n}）",
+        (f"按仓库打包 · 缺失回归单测提案（共 {len(gap_bundles)} 仓 {gap_total_n} 处，无需逐条核代码）",
          "",
-         ["项目 / ID", "状态 / 类型", "沉淀内容与路径", "合成器研判 / 拦截原因", "拍板"], pend_rows),
+         ["仓库", "缺失单测摘要（大白话影响）", "拍板"], gap_rows),
         (f"共用记忆库有效性看板（{mh.get('total_projects', 0)} 库 {mh.get('total_entries', 0)} 条 · 锚点覆盖 {mh_anc} · 失真 {mh.get('broken_anchors_count', 0)} · 引用率 {mh_ref}）",
          mh_warn_box,
          ["项目", "规模", "代码锚点", "活性与陈旧", "状态"], mh_rows),
@@ -1089,38 +1161,30 @@ def format_feishu_markdown(digest, analysis, report_path, *, gate_evolution=None
     vbs = vb.get("sedimentation") if _isd(vb.get("sedimentation")) else {}
     vb_conv = (f"{vbs['automation_conversion_rate'] * 100:.0f}%"
                if vbs.get("automation_conversion_rate") is not None else "—")
-    act_pends = []
-    km_cnt = 0
-    for r in (vb.get("repos") or ()):
-        if not _isd(r):
-            continue
-        rid_full = str(r.get("repo_id") or r.get("slug") or "")
-        short_r = "/".join(rid_full.split("/")[-2:]) if "/" in rid_full else rid_full
-        for c in (r.get("pending_candidates") or ()):
-            if not _isd(c) or not _s(c.get("learning_id")):
-                continue
-            if str(c.get("synth_status") or "") == "keep_manual":
-                km_cnt += 1
-            else:
-                act_pends.append(f"`{short_r}` `{c.get('learning_id')}`：{_s(c.get('summary') or c.get('test_cmd'))[:60]}")
-    pend_total_n = int(vb.get("total_pending_candidates") or vbs.get("pending_total") or 0)
-    pend_act_n = int(vbs.get("pending_actionable_total") if vbs.get("pending_actionable_total") is not None else len(act_pends))
-    pend_km_n = int(vbs.get("pending_keep_manual_total") if vbs.get("pending_keep_manual_total") is not None else km_cnt)
-    pend_detail_s = (
-        f"待拍板 {pend_total_n}（未决 {pend_act_n} / 需人工·AST {pend_km_n}）"
-        if (pend_act_n or pend_km_n) else f"待拍板 {pend_total_n}"
-    )
-    act_preview = (
-        "\n" + "\n".join(f"  - 未决：{x}" for x in act_pends[:3])
-        + (f"\n  - 其余 {len(act_pends) - 3} 项及全部明细见下方 HTML 报告一键拍板" if len(act_pends) > 3 else "")
-        if act_pends else ""
+    gap_bundles = _extract_test_gap_bundles(vb)
+    gap_total_n = sum(b["count"] for b in gap_bundles)
+    auto_arch_n = int(vbs.get("auto_archived_total") or 0)
+    unproc_n = int(vbs.get("pending_actionable_total") or 0)
+    pend_parts = [f"自动归档 {auto_arch_n}"]
+    if gap_total_n:
+        pend_parts.append(f"缺失单测 {gap_total_n}")
+    if unproc_n:
+        pend_parts.append(f"排队消化 {unproc_n}")
+    pend_detail_s = " · ".join(pend_parts)
+    gap_preview = (
+        "\n" + "\n".join(
+            f"  - 补测提案：`{b['short_repo']}`（{b['count']} 处缺口：{'；'.join(b['plain_highlights'][:2])}，详见报告一键派 Agent）"
+            for b in gap_bundles[:3]
+        )
+        + (f"\n  - 其余 {len(gap_bundles) - 3} 个仓库见下方报告" if len(gap_bundles) > 3 else "")
+        if gap_bundles else ""
     )
     vb_line = (
         f"\n**验证沉淀有效性：** 已覆盖 {vb.get('bases_count', 0)} 仓 · 自动化转化 {vb_conv}"
         f"（演进规则 {vb.get('total_enforced_evolved_rules', 0)} + 绑测 {vbs.get('bound_evolved_tests_total', 0)} · "
         f"{pend_detail_s}）· 窗内门禁拦 {vbs.get('gate_blocks_in_window', 0)} 次 · "
         f"存量旧债 {vb.get('total_baseline_debt', 0)}"
-        + act_preview
+        + gap_preview
         + (f"\n- 研判：{eff['sedimentation']}" if eff.get("sedimentation") else "")
         if vb.get("bases_count") or eff.get("sedimentation") else ""
     )
@@ -1254,23 +1318,8 @@ class Retrospect:
     def execute_review(self, since_ts, now_ts, *, slot_id="", notify=True,
                        apply_gates=None, verify_gates_fn=None):
         f, c = self.files, self.cfg
-        dg = collect_digest(self.raw_config, f, since_ts, now_ts, run=self.run, hwf_home=self.hwf_home)
-        f.cwd.mkdir(parents=True, exist_ok=True)
-        (f.cwd / "digest-input.json").write_text(json.dumps(dg, ensure_ascii=False, indent=2))
-        pp = f.cwd / "prompt.txt"
-        pp.write_text(ANALYSIS_PROMPT_TEMPLATE.format(
-            since_label=dg["window"]["since_label"],
-            until_label=dg["window"]["until_label"], hwf_home=self.hwf_home))
-        an = parse_analysis_json(self.ask_model(pp))
         do_e = bool(c.get("auto_evolve_gates", True)) if apply_gates is None else apply_gates
-        evo = (JG.apply_gate_updates(
-            an["gate_updates"], dg["jev_gates"], hwf_home=self.hwf_home, state_dir=f.dir,
-            now_ts=now_ts, verify_fn=verify_gates_fn,
-            auto_git_sync=bool(notify and c.get("git_sync_gates", False)), git_runner=self.run,
-        ) if do_e and an.get("gate_updates") else {
-            "applied": [], "rejected": [], "verified": True, "git": {"committed": False}})
-        if evo.get("applied"):
-            dg["jev_gates"] = JG.summarize_gate_telemetry(f.dir, self.hwf_home, since_ts, now_ts)
+        # 先自动演进与主干核查合成，让复盘分析模型与最终报告看到最新已消化的沉淀状态
         if do_e:
             def _sweep_verify_bases():
                 ve = load_script("verify-evolve.py", module_name="hwf_verify_evolve")
@@ -1281,18 +1330,25 @@ class Retrospect:
                         _try(lambda rp=str(rstr): ve.evolve_repository(rp, state_root=f.dir))
                         if do_synth:
                             _try(lambda rp=str(rstr): ve.synthesize_pending_candidates(
-                                rp, state_root=f.dir, hwf_home=self.hwf_home, max_items=3,
+                                rp, state_root=f.dir, hwf_home=self.hwf_home, max_items=12,
                             ))
-                return ve.summarize_all_bases(state_root=f.dir, known_repos=projs, since_ts=since_ts)
-            if refreshed := _try(_sweep_verify_bases):
-                if _isd(refreshed.get("sedimentation")):
-                    act_cnt = int((dg.get("delivery") or {}).get("active_tasks_count") or 0)
-                    refreshed["sedimentation"]["active_tasks_in_window"] = act_cnt
-                    refreshed["sedimentation"]["task_sedimentation_rate"] = (
-                        round(min(act_cnt, int(refreshed["sedimentation"].get("tasks_with_learnings_in_window") or 0)) / act_cnt, 3)
-                        if act_cnt else None
-                    )
-                dg["verify_bases"] = refreshed
+            _try(_sweep_verify_bases)
+        dg = collect_digest(self.raw_config, f, since_ts, now_ts, run=self.run, hwf_home=self.hwf_home)
+        f.cwd.mkdir(parents=True, exist_ok=True)
+        (f.cwd / "digest-input.json").write_text(json.dumps(dg, ensure_ascii=False, indent=2))
+        pp = f.cwd / "prompt.txt"
+        pp.write_text(ANALYSIS_PROMPT_TEMPLATE.format(
+            since_label=dg["window"]["since_label"],
+            until_label=dg["window"]["until_label"], hwf_home=self.hwf_home))
+        an = parse_analysis_json(self.ask_model(pp))
+        evo = (JG.apply_gate_updates(
+            an["gate_updates"], dg["jev_gates"], hwf_home=self.hwf_home, state_dir=f.dir,
+            now_ts=now_ts, verify_fn=verify_gates_fn,
+            auto_git_sync=bool(notify and c.get("git_sync_gates", False)), git_runner=self.run,
+        ) if do_e and an.get("gate_updates") else {
+            "applied": [], "rejected": [], "verified": True, "git": {"committed": False}})
+        if evo.get("applied"):
+            dg["jev_gates"] = JG.summarize_gate_telemetry(f.dir, self.hwf_home, since_ts, now_ts)
         f.reports_dir.mkdir(parents=True, exist_ok=True)
         st = datetime.fromtimestamp(now_ts).strftime("%Y-%m-%d-%H%M")
         rp = f.reports_dir / f"retrospect-{st}.html"

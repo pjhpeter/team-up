@@ -566,6 +566,151 @@ class LayoutDocFallbackTests(unittest.TestCase):
             HR.rename_tab("tb-hwf-1", "#1 调度 测试", env={"HC_SESSION": "hwf-verify"})
             mock_upsert.assert_not_called()
 
+    def test_upsert_layout_pane_inserts_updates_prunes_and_preserves_parent_first(self) -> None:
+        state = {
+            "version": 5,
+            "value": {
+                "spaces": [
+                    {
+                        "id": "sp-team",
+                        "name": "Team Up 调度",
+                        "folder": "/repo/app-a",
+                        "tabs": [
+                            {
+                                "id": "tb-hwf-74",
+                                "name": "#74 调度 示例任务",
+                                "root": {
+                                    "id": "tb-hwf-74",
+                                    "type": "row",
+                                    "children": [
+                                        {"id": "adopt:p:t_sched", "type": "block", "content": {"terminal": "t_sched"}},
+                                        {"id": "adopt:p:t_dead", "type": "block", "title": "i74-old", "content": {"terminal": "t_dead"}},
+                                    ],
+                                },
+                            }
+                        ],
+                    }
+                ]
+            },
+        }
+        set_calls = 0
+
+        def fake_rpc(method: str, params: dict, **_kw: object) -> dict:
+            nonlocal set_calls
+            if method == "doc.get":
+                return {"value": json.loads(json.dumps(state["value"])), "version": state["version"]}
+            if method == "doc.set":
+                set_calls += 1
+                self.assertEqual(params["version"], state["version"])
+                state["value"] = json.loads(json.dumps(params["value"]))
+                state["version"] += 1
+                return {"version": state["version"]}
+            raise AssertionError(f"unexpected rpc: {method}")
+
+        with (
+            mock.patch.object(HR, "hc_rpc", side_effect=fake_rpc),
+            mock.patch.object(HR, "list_terminals", return_value=[{"address": "t_sched"}, {"address": "t_dev"}]),
+        ):
+            # 1) 新增子成员节点，保持调度者在 index 0，并顺手清理已退出子成员 t_dead
+            self.assertTrue(HR.upsert_layout_pane("t_dev", "i74-dev", parent_terminal_id="t_sched", tab_id="tb-hwf-74"))
+            children = state["value"]["spaces"][0]["tabs"][0]["root"]["children"]
+            self.assertEqual([c["content"]["terminal"] for c in children], ["t_sched", "t_dev"])
+            self.assertNotIn("title", children[0])
+            self.assertEqual(children[1]["title"], "i74-dev")
+            self.assertEqual(set_calls, 1)
+
+            # 2) 同名幂等更新不再触发 doc.set
+            self.assertTrue(HR.upsert_layout_pane("t_dev", "i74-dev", parent_terminal_id="t_sched", tab_id="tb-hwf-74"))
+            self.assertEqual(set_calls, 1)
+
+            # 3) 改名原地更新，不重复追加节点
+            self.assertTrue(HR.upsert_layout_pane("t_dev", "i74-dev-2", parent_terminal_id="t_sched", tab_id="tb-hwf-74"))
+            children = state["value"]["spaces"][0]["tabs"][0]["root"]["children"]
+            self.assertEqual(len(children), 2)
+            self.assertEqual(children[1]["title"], "i74-dev-2")
+            self.assertEqual(set_calls, 2)
+
+            # 4) 重命名调度者标签页时保留在途子成员节点
+            HR.upsert_layout_tab("tb-hwf-74", "#74 调度 新标题", terminal_id="t_sched", space_id="sp-team")
+            tab = state["value"]["spaces"][0]["tabs"][0]
+            self.assertEqual(tab["name"], "#74 调度 新标题")
+            self.assertEqual([c["content"]["terminal"] for c in tab["root"]["children"]], ["t_sched", "t_dev"])
+
+    def test_upsert_layout_pane_creates_missing_parent_tab_and_remove_cleans_up(self) -> None:
+        state = {"version": 1, "value": {"spaces": [{"id": "sp-team", "name": "Team", "folder": "/repo", "tabs": []}]}}
+
+        def fake_rpc(method: str, params: dict, **_kw: object) -> dict:
+            if method == "doc.get":
+                return {"value": json.loads(json.dumps(state["value"])), "version": state["version"]}
+            if method == "doc.set":
+                state["value"] = json.loads(json.dumps(params["value"]))
+                state["version"] += 1
+                return {"version": state["version"]}
+            raise AssertionError(f"unexpected rpc: {method}")
+
+        with (
+            mock.patch.object(HR, "hc_rpc", side_effect=fake_rpc),
+            mock.patch.object(HR, "list_terminals", return_value=[{"address": "t_sched"}, {"address": "t_mem"}]),
+        ):
+            self.assertTrue(
+                HR.upsert_layout_pane(
+                    "t_mem", "i88-arch", parent_terminal_id="t_sched",
+                    tab_id="tb-hwf-88", space_id="sp-team", tab_label="#88 调度 补建",
+                )
+            )
+            tabs = state["value"]["spaces"][0]["tabs"]
+            self.assertEqual(len(tabs), 1)
+            self.assertEqual(tabs[0]["name"], "#88 调度 补建")
+            self.assertEqual([c["content"]["terminal"] for c in tabs[0]["root"]["children"]], ["t_sched", "t_mem"])
+            self.assertEqual(tabs[0]["root"]["children"][1]["title"], "i88-arch")
+
+            # 移除子成员后，调度者 tab 保留
+            self.assertTrue(HR.remove_layout_terminal("t_mem"))
+            self.assertEqual([c["content"]["terminal"] for c in state["value"]["spaces"][0]["tabs"][0]["root"]["children"]], ["t_sched"])
+
+            # 移除最后一个终端后，空的 tb-hwf-* tab 一并清理
+            self.assertTrue(HR.remove_layout_terminal("t_sched"))
+            self.assertEqual(state["value"]["spaces"][0]["tabs"], [])
+
+    def test_sync_pane_title_and_close_terminal_respect_herdr_app_and_isolated_session(self) -> None:
+        # 1) Herdr Desktop 在线或隔离会话时，不写 doc "herdr-app"
+        with (
+            mock.patch.object(HR, "_app_ipc_available", return_value=True),
+            mock.patch.object(HR, "upsert_layout_pane") as mock_upsert,
+        ):
+            self.assertFalse(HR.sync_pane_title("t_mem", "i74-dev", parent_terminal_id="t_sched", env={"PATH": "/bin"}))
+            mock_upsert.assert_not_called()
+
+        with mock.patch.object(HR, "upsert_layout_pane") as mock_upsert:
+            self.assertFalse(
+                HR.sync_pane_title("t_mem", "i74-dev", parent_terminal_id="t_sched", env={"HC_SESSION": "hwf-verify"})
+            )
+            mock_upsert.assert_not_called()
+
+        # 2) 无 Herdr Desktop（Alma / 纯 CLI）时写入子成员名称，且 close_terminal 联动清理
+        with (
+            mock.patch.object(HR, "_app_ipc_available", return_value=False),
+            mock.patch.object(HR, "upsert_layout_pane", return_value=True) as mock_upsert,
+        ):
+            self.assertTrue(HR.sync_pane_title("t_mem", "i74-dev", parent_terminal_id="t_sched", env={"PATH": "/bin"}))
+            mock_upsert.assert_called_once()
+
+        with (
+            mock.patch.object(HR, "hc_json", side_effect=[{"address": "t_mem"}, {}]),
+            mock.patch.object(HR, "_app_ipc_available", return_value=False),
+            mock.patch.object(HR, "remove_layout_terminal") as mock_rm,
+        ):
+            HR.close_terminal("i74-dev", env={"PATH": "/bin"})
+            mock_rm.assert_called_once_with("t_mem", binary=None, env={"PATH": "/bin"})
+
+        with (
+            mock.patch.object(HR, "hc_json", side_effect=[{"address": "t_mem"}, {}]),
+            mock.patch.object(HR, "_app_ipc_available", return_value=True),
+            mock.patch.object(HR, "remove_layout_terminal") as mock_rm,
+        ):
+            HR.close_terminal("t_mem", env={"PATH": "/bin"})
+            mock_rm.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

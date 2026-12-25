@@ -407,21 +407,33 @@ def wait_until_ready(
             raise HerdrRuntimeError(f"terminal {target} timeout after {timeout_s:.0f}s (status={st})")
         time.sleep(poll_s)
 
-def close_terminal(target: str, *, remove: bool = True, wait_s: float = 5.0, timeout: int = 20, **kw: Any) -> None:
+def close_terminal(
+    target: str, *, remove: bool = True, wait_s: float = 5.0, timeout: int = 20,
+    app_binary: Any = None, env: Any = None, **kw: Any,
+) -> None:
+    addr = str(target or "").strip()
     try:
-        hc_json("kill", "--json", target, timeout=timeout, **kw)
+        killed = hc_json("kill", "--json", target, timeout=timeout, env=env, **kw)
+        addr = str(killed.get("address") or "").strip() or addr
     except HerdrRuntimeError as exc:
         if not is_not_found_error(exc) and "already finished" not in str(exc).lower():
             raise
     deadline = time.monotonic() + max(0.5, wait_s) if remove else 0.0
     while remove and time.monotonic() < deadline:
         try:
-            hc_json("rm", "--json", target, timeout=timeout, **kw)
-            return
+            hc_json("rm", "--json", target, timeout=timeout, env=env, **kw)
+            break
         except HerdrRuntimeError as exc:
             if is_not_found_error(exc) or not any(k in str(exc).lower() for k in ("still live", "running")):
-                return
+                break
             time.sleep(0.2)
+    if remove and addr and not _desktop_ipc_disabled(env) and not _app_ipc_available(binary=app_binary, env=env):
+        try:
+            remove_layout_terminal(
+                addr, binary=kw.get("binary"), env=env, **({k: kw[k] for k in ("runner",) if k in kw}),
+            )
+        except (HerdrRuntimeError, OSError, subprocess.SubprocessError):
+            pass
 
 def _desktop_ipc_disabled(env: Any = None) -> bool:
     src = _env(env)
@@ -436,21 +448,129 @@ def _app_run(sub_args: Sequence[str], *, binary: Any = None, timeout: int = 3, e
     except (OSError, subprocess.SubprocessError) as exc:
         return None, str(exc)
 
+def _app_ipc_available(*, binary: Any = None, timeout: int = 3, env: Any = None, **kw: Any) -> bool:
+    res, _ = _app_run(["ls"], binary=binary, timeout=timeout, env=env, **kw)
+    return res is not None and res.returncode == 0
+
 def _space_display_name(space: Mapping[str, Any]) -> str:
     if name := str(space.get("name") or "").strip():
         return name
     return os.path.basename(str(space.get("folder") or "").rstrip("/\\"))
 
+def _layout_block_terminal(node: Any) -> str:
+    content = node.get("content") if isinstance(node, Mapping) else None
+    return str(content.get("terminal") or "").strip() if isinstance(content, Mapping) else ""
+
 def _layout_node_terminals(node: Any) -> list[str]:
     if not isinstance(node, Mapping):
         return []
-    out: list[str] = []
-    content = node.get("content")
-    if isinstance(content, Mapping) and content.get("terminal"):
-        out.append(str(content["terminal"]))
+    out = [t] if (t := _layout_block_terminal(node)) else []
     for child in node.get("children") or ():
         out.extend(_layout_node_terminals(child))
     return out
+
+def _layout_find_block(node: Any, terminal_id: str) -> dict[str, Any] | None:
+    if not isinstance(node, dict):
+        return None
+    if _layout_block_terminal(node) == terminal_id:
+        return node
+    for child in node.get("children") or ():
+        if found := _layout_find_block(child, terminal_id):
+            return found
+    return None
+
+def _layout_drop_blocks(node: Any, should_drop: Any) -> bool:
+    if not isinstance(node, dict) or not isinstance(children := node.get("children"), list):
+        return False
+    changed, kept = False, []
+    for child in children:
+        if isinstance(child, dict) and should_drop(child):
+            changed = True
+            continue
+        if _layout_drop_blocks(child, should_drop):
+            changed = True
+        kept.append(child)
+    if changed:
+        node["children"] = kept
+    return changed
+
+def _is_hwf_child_block(node: Mapping[str, Any]) -> bool:
+    return (
+        str(node.get("id") or "").startswith("adopt:p:")
+        and bool(str(node.get("title") or "").strip())
+        and bool(_layout_block_terminal(node))
+    )
+
+def _has_pruneable_layout_entries(
+    spaces: Sequence[Mapping[str, Any]], *, keep_tab_id: str = "", keep_terms: Sequence[str] = (),
+) -> bool:
+    keep = set(keep_terms)
+    for sp in spaces:
+        for t in sp.get("tabs") or ():
+            t_id = str(t.get("id") or "")
+            if t_id.startswith("tb-hwf-") and t_id != keep_tab_id:
+                return True
+            root = t.get("root")
+            stack = [root] if isinstance(root, Mapping) else []
+            while stack:
+                cur = stack.pop()
+                if _is_hwf_child_block(cur) and _layout_block_terminal(cur) not in keep:
+                    return True
+                for ch in cur.get("children") or ():
+                    if isinstance(ch, Mapping):
+                        stack.append(ch)
+    return False
+
+def _prune_stale_layout_entries(
+    spaces: list[dict[str, Any]], addrs: set[str], *, keep_tab_id: str = "", keep_terms: Sequence[str] = (),
+) -> bool:
+    if not addrs:
+        return False
+    changed, keep = False, set(keep_terms)
+    for sp in spaces:
+        kept_tabs: list[dict[str, Any]] = []
+        for t in sp["tabs"]:
+            t_id = str(t.get("id") or "")
+            if _layout_drop_blocks(
+                t.get("root"),
+                lambda node: _is_hwf_child_block(node) and (bt := _layout_block_terminal(node)) not in addrs and bt not in keep,
+            ):
+                changed = True
+            t_terms = _layout_node_terminals(t.get("root"))
+            if t_id.startswith("tb-hwf-") and t_id != keep_tab_id and (
+                not t_terms or all(a not in addrs and a not in keep for a in t_terms)
+            ):
+                changed = True
+                continue
+            kept_tabs.append(t)
+        sp["tabs"] = kept_tabs
+    return changed
+
+def _edit_layout_doc(
+    mutate: Any, *, binary: Any = None, timeout: int = 5, env: Any = None, **kw: Any,
+) -> Any:
+    """带 version CAS 重试地修改 herdr-core 共享布局文档 `herdr-app`。"""
+    for attempt in range(5):
+        res = hc_rpc("doc.get", {"name": LAYOUT_DOC_NAME}, binary=binary, timeout=timeout, env=env, **kw)
+        version = int(res.get("version") or 0)
+        raw_val = res.get("value")
+        doc: dict[str, Any] = json.loads(json.dumps(raw_val)) if isinstance(raw_val, Mapping) else {}
+        spaces: list[dict[str, Any]] = [
+            {**s, "tabs": [t for t in (s.get("tabs") or ()) if isinstance(t, dict)]}
+            for s in (doc.get("spaces") or ()) if isinstance(s, dict)
+        ]
+        doc["spaces"] = spaces
+        changed, result = mutate(spaces)
+        if not changed:
+            return result
+        try:
+            hc_rpc("doc.set", {"name": LAYOUT_DOC_NAME, "value": doc, "version": version},
+                   binary=binary, timeout=timeout, env=env, **kw)
+            return result
+        except HerdrRuntimeError as exc:
+            if attempt >= 4 or (exc.kind != "conflict" and "conflict" not in str(exc).lower()):
+                raise
+    return None
 
 def layout_doc_get(*, binary: Any = None, timeout: int = 5, env: Any = None, **kw: Any) -> dict[str, Any] | None:
     """直读 herdr-core 共享布局文档 `herdr-app`，兼容仅使用 Alma、未装 Herdr Desktop 的环境。"""
@@ -507,17 +627,7 @@ def upsert_layout_tab(
             pass
         return known_addrs
 
-    for attempt in range(5):
-        res = hc_rpc("doc.get", {"name": LAYOUT_DOC_NAME}, binary=binary, timeout=timeout, env=env, **kw)
-        version = int(res.get("version") or 0)
-        raw_val = res.get("value")
-        doc: dict[str, Any] = dict(raw_val) if isinstance(raw_val, Mapping) else {}
-        spaces: list[dict[str, Any]] = [
-            {**s, "tabs": [dict(t) for t in (s.get("tabs") or ()) if isinstance(t, Mapping)]}
-            for s in (doc.get("spaces") or ()) if isinstance(s, Mapping)
-        ]
-        doc["spaces"] = spaces
-
+    def _mutate(spaces: list[dict[str, Any]]) -> tuple[bool, str]:
         changed, found_space_name = False, ""
         matched_tab: dict[str, Any] | None = None
         for sp in spaces:
@@ -545,7 +655,7 @@ def upsert_layout_tab(
                 changed = True
         else:
             if not (term_id and sp_id):
-                return ""
+                return False, ""
             target_sp = next((sp for sp in spaces if str(sp.get("id") or "") == sp_id), None)
             if target_sp is None:
                 _resolve_missing(need_cwd=True)
@@ -566,34 +676,184 @@ def upsert_layout_tab(
             })
             found_space_name, changed = _space_display_name(target_sp), True
 
-        # 顺手清理已彻底移除的旧 tb-hwf-* 空壳标签，防止无 Herdr Desktop 清理时文档无限膨胀
-        if prune_stale_hwf and any(
-            str(t.get("id") or "").startswith("tb-hwf-") and str(t.get("id") or "") != tid
-            for sp in spaces for t in sp["tabs"]
-        ):
-            addrs = _load_known_addrs()
-            if addrs:
-                for sp in spaces:
-                    kept = []
-                    for t in sp["tabs"]:
-                        t_id = str(t.get("id") or "")
-                        t_terms = _layout_node_terminals(t.get("root"))
-                        if t_id.startswith("tb-hwf-") and t_id != tid and t_terms and all(a not in addrs for a in t_terms):
-                            changed = True
-                            continue
-                        kept.append(t)
-                    sp["tabs"] = kept
+        # 顺手清理已彻底移除的旧 tb-hwf-* 空壳标签与失效子成员节点，防止无 Herdr Desktop 清理时文档无限膨胀
+        keep_terms = [term_id] if term_id else []
+        if prune_stale_hwf and _has_pruneable_layout_entries(spaces, keep_tab_id=tid, keep_terms=keep_terms):
+            if _prune_stale_layout_entries(spaces, _load_known_addrs(), keep_tab_id=tid, keep_terms=keep_terms):
+                changed = True
+        return changed, found_space_name
 
-        if not changed:
-            return found_space_name
+    return str(_edit_layout_doc(_mutate, binary=binary, timeout=timeout, env=env, **kw) or "")
+
+def upsert_layout_pane(
+    terminal_id: str, title: str, *, parent_terminal_id: str = "", tab_id: str = "",
+    space_id: str = "", tab_label: str = "", cwd: str = "", prune_stale_hwf: bool = True,
+    binary: Any = None, timeout: int = 5, env: Any = None, **kw: Any,
+) -> bool:
+    """在 herdr-core 布局文档 `herdr-app` 中为子成员写入/更新展示名（`node.title`），兼容 Alma 侧边栏显示。"""
+    tid, clean_title = terminal_id.strip(), title.strip()
+    parent_id, want_tab, sp_id, want_tlabel, term_cwd = (
+        parent_terminal_id.strip(), tab_id.strip(), space_id.strip(), tab_label.strip(), cwd.strip(),
+    )
+    if not (tid and clean_title) or (parent_id and tid == parent_id):
+        return False
+    resolved_parent = False
+    known_addrs: set[str] | None = None
+
+    def _resolve_parent(*, need_cwd: bool = False) -> None:
+        nonlocal want_tab, sp_id, want_tlabel, term_cwd, resolved_parent
+        if resolved_parent or not parent_id or (want_tab and sp_id and (not need_cwd or term_cwd)):
+            return
+        resolved_parent = True
         try:
-            hc_rpc("doc.set", {"name": LAYOUT_DOC_NAME, "value": doc, "version": version},
-                   binary=binary, timeout=timeout, env=env, **kw)
-            return found_space_name
-        except HerdrRuntimeError as exc:
-            if attempt >= 4 or (exc.kind != "conflict" and "conflict" not in str(exc).lower()):
-                raise
-    return ""
+            info = get_terminal(parent_id, binary=binary, timeout=timeout, env=env, **kw)
+        except (HerdrRuntimeError, OSError, subprocess.SubprocessError):
+            return
+        if isinstance(info, Mapping):
+            want_tab = want_tab or str(info.get("tab_id") or "").strip()
+            sp_id = sp_id or str(info.get("space_id") or "").strip()
+            want_tlabel = want_tlabel or str(info.get("tab_label") or "").strip()
+            term_cwd = term_cwd or str(info.get("cwd") or "").strip()
+
+    def _load_known_addrs() -> set[str]:
+        nonlocal known_addrs
+        if known_addrs is not None:
+            return known_addrs
+        known_addrs = set()
+        try:
+            items = list_terminals(all_states=True, detailed=False, binary=binary, timeout=timeout, env=env, **kw)
+            addrs = {str(t.get("address") or "").strip() for t in items if t.get("address")}
+            if addrs and tid in addrs:
+                known_addrs = addrs
+        except (HerdrRuntimeError, OSError, subprocess.SubprocessError):
+            pass
+        return known_addrs
+
+    def _find_tab(spaces: list[dict[str, Any]]) -> dict[str, Any] | None:
+        if parent_id:
+            for sp in spaces:
+                for tab in sp["tabs"]:
+                    if parent_id in _layout_node_terminals(tab.get("root")):
+                        return tab
+        if want_tab:
+            for sp in spaces:
+                for tab in sp["tabs"]:
+                    if str(tab.get("id") or "") == want_tab:
+                        return tab
+        for sp in spaces:
+            for tab in sp["tabs"]:
+                if tid in _layout_node_terminals(tab.get("root")):
+                    return tab
+        return None
+
+    def _mutate(spaces: list[dict[str, Any]]) -> tuple[bool, bool]:
+        changed = False
+        matched_tab = _find_tab(spaces)
+        if matched_tab is None:
+            _resolve_parent()
+            matched_tab = _find_tab(spaces)
+        if matched_tab is None:
+            if not (parent_id and want_tab and sp_id):
+                return False, False
+            target_sp = next((sp for sp in spaces if str(sp.get("id") or "") == sp_id), None)
+            if target_sp is None:
+                _resolve_parent(need_cwd=True)
+                target_sp = {"id": sp_id, "folder": term_cwd, "name": "", "tabs": []}
+                spaces.append(target_sp)
+            matched_tab = {
+                "id": want_tab,
+                "name": want_tlabel,
+                "root": {
+                    "id": want_tab,
+                    "type": "row",
+                    "children": [{"id": f"adopt:p:{parent_id}", "type": "block", "content": {"terminal": parent_id}}],
+                },
+            }
+            target_sp["tabs"].append(matched_tab)
+            changed = True
+
+        for sp in spaces:
+            for tab in sp["tabs"]:
+                if tab is not matched_tab and _layout_drop_blocks(
+                    tab.get("root"), lambda node: _is_hwf_child_block(node) and _layout_block_terminal(node) == tid,
+                ):
+                    changed = True
+
+        existing = _layout_find_block(matched_tab.get("root"), tid)
+        if existing is not None:
+            if str(existing.get("title") or "") != clean_title:
+                existing["title"] = clean_title
+                changed = True
+        else:
+            child_block = {"id": f"adopt:p:{tid}", "type": "block", "title": clean_title, "content": {"terminal": tid}}
+            root = matched_tab.get("root")
+            if isinstance(root, dict) and isinstance(root.get("children"), list):
+                root["children"].append(child_block)
+            elif isinstance(root, dict):
+                matched_tab["root"] = {
+                    "id": str(matched_tab.get("id") or want_tab), "type": "row", "children": [root, child_block],
+                }
+            else:
+                matched_tab["root"] = {
+                    "id": str(matched_tab.get("id") or want_tab), "type": "row", "children": [child_block],
+                }
+            changed = True
+
+        keep_terms = [x for x in (tid, parent_id) if x]
+        mt_id = str(matched_tab.get("id") or "")
+        if prune_stale_hwf and _has_pruneable_layout_entries(spaces, keep_tab_id=mt_id, keep_terms=keep_terms):
+            if _prune_stale_layout_entries(spaces, _load_known_addrs(), keep_tab_id=mt_id, keep_terms=keep_terms):
+                changed = True
+        return changed, True
+
+    return bool(_edit_layout_doc(_mutate, binary=binary, timeout=timeout, env=env, **kw))
+
+def remove_layout_terminal(
+    terminal_id: str, *, binary: Any = None, timeout: int = 5, env: Any = None, **kw: Any,
+) -> bool:
+    """从 herdr-core 布局文档 `herdr-app` 移除已关闭终端的节点（若 tb-hwf-* 标签页变空则一并清理）。"""
+    tid = terminal_id.strip()
+    if not tid:
+        return False
+
+    def _mutate(spaces: list[dict[str, Any]]) -> tuple[bool, bool]:
+        changed = False
+        for sp in spaces:
+            kept_tabs: list[dict[str, Any]] = []
+            for tab in sp["tabs"]:
+                t_id = str(tab.get("id") or "")
+                root = tab.get("root")
+                if _layout_drop_blocks(root, lambda node: _layout_block_terminal(node) == tid):
+                    changed = True
+                elif t_id.startswith("tb-hwf-") and isinstance(root, dict) and _layout_block_terminal(root) == tid:
+                    changed = True
+                    continue
+                if t_id.startswith("tb-hwf-") and not _layout_node_terminals(tab.get("root")):
+                    changed = True
+                    continue
+                kept_tabs.append(tab)
+            sp["tabs"] = kept_tabs
+        return changed, changed
+
+    return bool(_edit_layout_doc(_mutate, binary=binary, timeout=timeout, env=env, **kw))
+
+def sync_pane_title(
+    terminal_id: str, title: str, *, parent_terminal_id: str = "", tab_id: str = "",
+    space_id: str = "", tab_label: str = "", cwd: str = "",
+    binary: Any = None, app_binary: Any = None, env: Any = None,
+) -> bool:
+    """在未运行 Herdr Desktop（如 Alma 客户端）时，把子成员显示名同步到 `doc "herdr-app"`。"""
+    if not (terminal_id.strip() and title.strip()) or _desktop_ipc_disabled(env):
+        return False
+    if _app_ipc_available(binary=app_binary, env=env):
+        return False
+    try:
+        return upsert_layout_pane(
+            terminal_id, title, parent_terminal_id=parent_terminal_id, tab_id=tab_id,
+            space_id=space_id, tab_label=tab_label, cwd=cwd, binary=binary, env=env,
+        )
+    except (HerdrRuntimeError, OSError, subprocess.SubprocessError):
+        return False
 
 def app_ls(
     *, binary: Any = None, hc_binary: Any = None, timeout: int = 3, env: Any = None, **kw: Any,

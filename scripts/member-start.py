@@ -164,7 +164,18 @@ def running_args_match(member, args):
     return any(any(av[i : i + len(want)] == want for i in range(len(av) - len(want) + 1)) for av in cands)
 
 
-def _start_member(name, sched, prof_name, prof, cwd, label, issue, repo):
+def _sync_member_title(pane_id, name, sched, tab_label=""):
+    HR.sync_pane_title(
+        str(pane_id),
+        str(name),
+        parent_terminal_id=str(sched["pane_id"]),
+        tab_id=str(sched.get("tab_id") or ""),
+        space_id=str(sched.get("space_id") or (sched.get("labels") or {}).get("herdr.space") or ""),
+        tab_label=str(tab_label or ""),
+    )
+
+
+def _start_member(name, sched, prof_name, prof, cwd, label, issue, repo, tab_label=""):
     _req(NAME_RE.fullmatch(name), f"登记名不合法：{name}")
     labels = {"hwf.role": prof_name, "hwf.issue": issue.lstrip("#") if issue.startswith("#") else "new",
               "hwf.scheduler": str(sched["name"]), "hwf.kind": str(prof["kind"]), "hwf.title": label,
@@ -174,6 +185,7 @@ def _start_member(name, sched, prof_name, prof, cwd, label, issue, repo):
         no_notify=True, outlive_parent=True, labels=labels, terminal_env=HR.team_terminal_env(),
     )
     _req(tid := str(created.get("address") or ""), f"启动 {name} 失败")
+    _sync_member_title(tid, name, sched, tab_label)
     try:
         return HR.wait_until_ready(tid, timeout_s=START_TIMEOUT_S, kind=str(prof["kind"]))
     except HR.HerdrRuntimeError:
@@ -218,14 +230,15 @@ def claim(profile_name, task, cwd, exclude, keep_session, model_override=None, a
         if (member["_same_cwd"] and keep_session and name == old
                 and member.get("agent") == prof["kind"] and running_args_match(member, prof["args"])):
             HR.set_labels(old_p, {"hwf.title": label, "hwf.issue": issue.lstrip("#") if issue.startswith("#") else "new"})
+            _sync_member_title(old_p, name, sched, tlabel)
             action, agent = "kept", member
         else:
             HR.close_terminal(old_p)
             pp.append(old_p)
-            action, agent = "restarted", _start_member(name, sched, profile_name, prof, cwd, label, issue, repo)
+            action, agent = "restarted", _start_member(name, sched, profile_name, prof, cwd, label, issue, repo, tlabel)
     else:
         name, action = free_name(None), "created"
-        agent = _start_member(name, sched, profile_name, prof, cwd, label, issue, repo)
+        agent = _start_member(name, sched, profile_name, prof, cwd, label, issue, repo, tlabel)
     pane = {"pane_id": str(agent["pane_id"]), "tab_id": str(agent.get("tab_id") or sched.get("tab_id") or "")}
     pgs = [(base, pane["pane_id"], idles[1:])] if (len(idles) > 1 and member is not None) else []
     by_r = {}

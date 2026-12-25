@@ -21,7 +21,7 @@
 
 ## 快速安装与启动
 
-前提：本机已安装 `herdr-core` / `hc`（搭配 Herdr Desktop 或 Alma 桌面端均可；未装 `herdr-app` 时标签页命名与空间读取自动走 `herdr-core` 原生布局文档 `doc.get`/`doc.set`）、已登录 `glab`，以及角色配置用到的 Agent CLI（`agy` / `codex` / `omp` / `pi` / `claude`）。
+前提：本机已安装 `herdr-core` / `hc`（搭配 Herdr Desktop 或 Alma 桌面端均可；未运行 `herdr-app` 时标签页命名、子成员显示名同步与空间读取自动走 `herdr-core` 原生布局文档 `doc.get`/`doc.set`）、已登录 `glab`，以及角色配置用到的 Agent CLI（`agy` / `codex` / `omp` / `pi` / `claude`）。
 
 ```sh
 # 1. 克隆并安装（链接 skills、安装 agy 调度者 Hooks 与 omp 扩展、校验依赖）
@@ -63,7 +63,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 | `skills/` | 成员作业手册（`install.sh` 链接至 `~/.agents/skills/`、`~/.claude/skills/` 与 `~/.codex/skills/`）：`scoped-code-review`、`real-browser-acceptance`、`test-first-evidence`、`acceptance-test-cases` |
 | `roles.yaml` | **全部角色的团队默认配置源（入库）**：定义 11 个交付角色（`team`）与 5 个后台服务（`services`：`secretary` / `proactive` / `retrospect` / `verify_synth` / `typesafe`，支持 `fallbacks` 自动降级链）。本机个人覆盖写在不入库的 `roles.local.yaml`，**全部角色与后台服务改完免重启热读生效** |
 | `herdr/` | `herdr/config.yaml` 为 `role_config.py sync` 生成的团队默认配置参考（请勿手改）；如需将角色切为 `droid`，会自动托管对应 `droid-<role>.json` |
-| `scripts/herdr_runtime.py` | `herdr-core`（`hc`）统一运行时底座：封装终端启停、标签、状态轮询、布局文档读写（优先 `herdr-app`，未安装时自动回退至 `hc` 原生 `doc.get`/`doc.set` 兼容 Alma）与多工具会话文件反查 |
+| `scripts/herdr_runtime.py` | `herdr-core`（`hc`）统一运行时底座：封装终端启停、标签、状态轮询、布局文档读写（优先 `herdr-app`，未运行时自动回退至 `hc` 原生 `doc.get`/`doc.set` 同步标签页与子成员显示名并随关闭自动清理，兼容 Alma）与多工具会话文件反查 |
 | `scripts/hwf_core/` | Python 3.9+ 标准库零依赖共享正交底座（`io.py`、`proc.py`、`state_docs.py`、`html_page.py`、`cli.py`、`accounts.py`、`cdp.py`）：统一收口原子读写与文件锁、子进程/Git 探测、核心状态文档读写、单文件浅色 HTML 渲染、CLI 包装、测试账号多格式解析与本地 CDP 通信 |
 | `scripts/` | 全部核心自动化脚本（详见下节分类速查） |
 | `omp-extensions/` 与 `scripts/agy-scheduler-guard.py` | 调度者双工具硬守卫：`agy-scheduler-guard.py` 挂载至 `~/.gemini/config/hooks.json`（仅对 `delivery-scheduler-*` 生效），拦截手改 `INDEX.md`、直改业务代码/解冲突、在 `.hwf/tmp` 或 `/tmp` 下建 worktree、裸发评论、裸等待、超 2500 字派活、终端弹框、内置子代理代干活与静默躺平；`omp-extensions/` 兼容 `omp` 调度者 |

@@ -70,6 +70,7 @@ class FakeHerdr:
         self.started: list[dict] = []
         self.closed: list[str] = []
         self.label_updates: list[tuple[str, dict[str, str]]] = []
+        self.layout_titles: list[dict[str, str]] = []
         self.argv: dict[str, list[str]] = {}
         self.cwd: dict[str, str] = {}
         self.default_cwd = ""
@@ -139,6 +140,15 @@ class FakeHerdr:
             if a["pane_id"] == target:
                 a["labels"] = dict(a.get("labels") or {}) | dict(labels)
 
+    def sync_pane_title(self, terminal_id: str, title: str, **kw: object) -> bool:
+        self.layout_titles.append({
+            "terminal_id": str(terminal_id),
+            "title": str(title),
+            "parent_terminal_id": str(kw.get("parent_terminal_id") or ""),
+            "tab_id": str(kw.get("tab_id") or ""),
+        })
+        return True
+
     def patch_ms(self) -> ExitStack:
         stack = ExitStack()
         stack.enter_context(patch.object(MS.HR, "list_agents", self.list_agents))
@@ -149,6 +159,7 @@ class FakeHerdr:
         stack.enter_context(patch.object(MS.HR, "wait_until_ready", self.wait_until_ready))
         stack.enter_context(patch.object(MS.HR, "close_terminal", self.close_terminal))
         stack.enter_context(patch.object(MS.HR, "set_labels", self.set_labels))
+        stack.enter_context(patch.object(MS.HR, "sync_pane_title", self.sync_pane_title))
         return stack
 
 
@@ -260,6 +271,10 @@ class ClaimTest(Case):
         self.assertEqual(start["labels"]["hwf.issue"], "453")
         self.assertEqual(start["labels"]["hwf.scheduler"], SCHED["name"])
         self.assertEqual(start["labels"]["hwf.title"], "dev-gpt-6.1-sol-#453核查")
+        self.assertEqual(
+            fake.layout_titles,
+            [{"terminal_id": out["pane_id"], "title": "i453-dev", "parent_terminal_id": "w1:pS", "tab_id": "w1:t1"}],
+        )
 
     def test_excluded_member_counts_as_busy(self) -> None:
         fake = FakeHerdr([SCHED, agent("i453-arch", "w1:pT", parent="w1:pS")])
@@ -288,6 +303,10 @@ class ClaimTest(Case):
         self.assertEqual(self.run_claim(fake, keep_session=True)["action"], "kept")
         self.assertFalse(fake.started)
         self.assertTrue(fake.label_updates)
+        self.assertEqual(
+            fake.layout_titles,
+            [{"terminal_id": "w1:pT", "title": "i453-arch", "parent_terminal_id": "w1:pS", "tab_id": "w1:t1"}],
+        )
 
         fake = FakeHerdr([SCHED, agent("i453-arch", "w1:pT", parent="w1:pS")])  # 跑的是 sol：必须重启
         self.assertEqual(self.run_claim(fake, keep_session=True)["action"], "restarted")

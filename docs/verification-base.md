@@ -29,6 +29,41 @@
   - **新机接入**：内网 GitLab 克隆的机器跑 `install.sh` 会自动探测同组 `verify-bases.git` 并接入（GitHub 克隆自动跳过），也可手动执行一次 `verify-sync.py init <gitlab-url>`。
 - **仓库契约层（可选只读兼容，非默认）**：若个别业务仓已有 `<repo>/.team-up/verify.yaml` 或 `<repo>/docs/agents/herdr-project.yaml` 的 `quality_gates`，运行时仍自动与托管层合并求并集；日常多机共享直接走内网独立共享仓，无需入侵业务仓。
 
+## 从零搭建远程验证护栏共享仓（多机 / 团队共享）
+
+单机使用时无需任何额外配置，首次跑交付会自动在 `~/.hwf/state/verify-bases/` 生成并维护本机验证基座。如果你有多台电脑，或希望团队共享所有项目沉淀下来的验证护栏与自动演进规则，按下面 4 步即可搭好远程共享仓（全程零入侵业务仓库）：
+
+1. **在内网私有 GitLab 创建一个空白私有/内部仓库**
+   - 推荐放在与内网 `team-up` 仓库相同的 GitLab 群组下，命名为 `verify-bases`（例如 `git@<gitlab-host>:<group>/verify-bases.git`）——同群组命名可让后续新电脑在跑 `install.sh` 时零配置自动探测接入。
+   - **严禁建在 GitHub**：`verify-sync.py` 会对 `github.com`、其子域名以及名为 `github` 的远端执行硬拦截，防止内网项目结构与规则泄露。
+2. **在首台电脑绑定并完成首次同步**
+   ```sh
+   python3 ~/.hwf/scripts/verify-sync.py init git@<gitlab-host>:<group>/verify-bases.git
+   # 若本机同时开发多个内网 GitLab 域名下的项目，可追加 --host 指定额外白名单域名：
+   # python3 ~/.hwf/scripts/verify-sync.py init git@<gitlab-host>:<group>/verify-bases.git --host git2.internal.example
+   ```
+   脚本会自动初始化 `~/.hwf/state/verify-bases/` 为独立 Git 仓、生成白名单 `.gitignore`（默认全忽略，仅放行白名单域名项目的 5 个便携文件）、剥离本机路径并推送到远端。
+3. **检查共享范围是否符合预期**
+   ```sh
+   python3 ~/.hwf/scripts/verify-sync.py status
+   ```
+   确认 `shared_repos` 仅包含内网 GitLab 业务仓，本机跑过的 GitHub 或纯本地仓库落在 `skipped_local_repos` 中不会被上传。
+4. **其他电脑 / 团队成员接入**
+   - **同群组自动接入**：只要内网克隆了 `team-up` 到 `~/.hwf` 且共享仓位于同群组 `verify-bases.git`，运行 `sh ~/.hwf/install.sh` 会自动调用 `verify-sync.py auto-init` 完成绑定与首次拉取。
+   - **手动或配置文件接入**：若共享仓不在同群组，在新电脑跑一次第 2 步的 `verify-sync.py init <url>` 即可；也可在 `~/.hwf/gitlab-inbox.local.json` 中显式配置（不入库）：
+     ```json
+     {
+       "verify_bases_sync": {
+         "enabled": true,
+         "remote": "git@<gitlab-host>:<group>/verify-bases.git",
+         "interval_seconds": 900
+       }
+     }
+     ```
+     - 如某台机器不想后台自动拉推，将 `"enabled"` 设为 `false` 即可关闭（仍可手动跑 `pull`/`push`）。
+
+接好后无需人工干预：建基座、自动演进、规则豁免或棘轮收紧时自动带锁推送，`gitlab-inbox.py` 每 15 分钟在后台同步，`repo-gate.py` 执行前 5 分钟冷却轻拉，多机并发改同一项目自动做字段级语义合并零冲突。
+
 ## 常用命令速查
 
 ```sh

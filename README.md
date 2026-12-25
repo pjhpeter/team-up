@@ -15,7 +15,8 @@
 | [Herdr 团队模式详解](docs/team-mode.md) | 完整架构与运行指南：角色与模型、四道交卷硬门槛、大任务拆单、10 标签体系、自动清脑与收尾清理 |
 | [飞书接入与秘书指南](docs/feishu-setup.md) | 飞书自然语言提需求、工具化智能秘书（半小时巡检 / 空转快检 / 暂停巡检 / 临时静音）、接入步骤与排障 |
 | [GitLab 主动接活指南](docs/proactive.md) | 无人触发时跨全量非归档项目的只读排查（`auto` 档）、交互报告、标注与规则回归验证 |
-| [通用验证基座与自动迭代](docs/verification-base.md) | 面向任意项目的自动建验证基座（含 Monorepo 子包探测）、单向棘轮、确定性硬门禁（`repo-gate.py`）、四道沙盒自进化、跨仓迁移（`migrate`）与内网共享同步指南 |
+| [通用验证基座与远程护栏同步](docs/verification-base.md) | 面向任意项目的自动建验证护栏（含 Monorepo 子包探测）、单向棘轮、确定性硬门禁（`repo-gate.py`）、四道沙盒自进化、跨仓迁移（`migrate`）与**内网私有远程共享仓从零搭建指南** |
+| [共用记忆系统接入指南](docs/memory-setup.md) | 为所有交付 Agent 接入跨会话长期记忆库（`~/.agents/memory/`），包含从零搭建私有记忆仓、自动化会话静默保护、复盘健康度体检与失效代码锚点自愈 |
 | [多桌面客户端演进思路](docs/desktop-ideas.md) | 不依赖 Herdr，在 Claude Code 桌面版 / Codex App 中复用同套交付规矩的架构思路（未实现） |
 
 ## 快速安装与启动
@@ -48,13 +49,17 @@ python3 ~/.hwf/scripts/feishu-bridge.py
 python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task "<issue 链接或具体需求>"
 ```
 
+**推荐的可选配套（让这套体系越用越稳、多机共享）**：
+- **搭建远程验证护栏共享仓**：默认每台机器本地自动为接入仓库建确定性验证基座；若希望多机/团队共享所有仓库沉淀的验证护栏与演进规则，在内网 GitLab 建一个私有空仓并运行一次 `python3 ~/.hwf/scripts/verify-sync.py init <gitlab-url>` 即可，详见 [通用验证基座与远程护栏同步](docs/verification-base.md)。
+- **接入共用记忆系统**：想让所有交付 Agent 共享用户偏好、历史踩坑与架构取舍并在复盘里自动体检/修锚点，可将私有记忆仓克隆至 `~/.agents/memory/`（支持从公开框架仓 `https://github.com/pjhpeter/memory` 初始化），详见 [共用记忆系统接入指南](docs/memory-setup.md)。
+
 ## 仓库结构
 
 | 位置 | 作用 |
 | --- | --- |
 | `PROTOCOL.md` | 唯一核心交付协议：入口摸底分流、六条铁律红线、四道交卷硬门槛、角色菜单与运行底座速查 |
 | `protocol/` | 两份底座手册：`communication.md`（通知模式、独立需求边界与收件箱行为）与 `worktrees.md`（worktree 生命周期与资料保全） |
-| `docs/` | 面向人阅读的完整使用与运维文档（团队模式、飞书接入与秘书、主动接活、桌面演进思路；`docs/refactor-v2/` 存放 v2 重构设计、基准与验证报告） |
+| `docs/` | 面向人阅读的完整使用与运维文档（团队模式、飞书接入与秘书、主动接活、通用验证基座与远程护栏、共用记忆系统接入、桌面演进思路；`docs/refactor-v2/` 存放 v2 重构设计、基准与验证报告） |
 | `skills/` | 成员作业手册（`install.sh` 链接至 `~/.agents/skills/`、`~/.claude/skills/` 与 `~/.codex/skills/`）：`scoped-code-review`、`real-browser-acceptance`、`test-first-evidence`、`acceptance-test-cases` |
 | `roles.yaml` | **全部角色的团队默认配置源（入库）**：定义 11 个交付角色（`team`）与 5 个后台服务（`services`：`secretary` / `proactive` / `retrospect` / `verify_synth` / `typesafe`，支持 `fallbacks` 自动降级链）。本机个人覆盖写在不入库的 `roles.local.yaml`，**全部角色与后台服务改完免重启热读生效** |
 | `herdr/` | `herdr/config.yaml` 为 `role_config.py sync` 生成的团队默认配置参考（请勿手改）；如需将角色切为 `droid`，会自动托管对应 `droid-<role>.json` |
@@ -106,6 +111,23 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 | `python3 ~/.hwf/scripts/eval-harness.py run --compare ~/.hwf/evals/baseline.json` | 运行离线翻车评测集并拦截任何分类得分回退 |
 | `python3 ~/.hwf/scripts/self-improve.py heal-memory [--apply]` | 确定性追踪并修复共用记忆库中因文件重命名导致的失效代码锚点 |
 | `python3 ~/.hwf/scripts/self-improve.py propose --repo ~/code/team-up --from-retrospect latest --item 1 --patch-file <diff> --push --create-mr` | 在独立 worktree 实施受控自改、跑完单测+形式化验证+翻车评测集后创建待审 MR（绝不自动合并） |
+
+### 4. 通用验证护栏与远程共享仓（本机自动建，远程同步可选）
+- **零配置自动护栏**：任意业务仓库首次跑 `init-project.py --apply` 或交付门禁 `repo-gate.py` 时，`verify-bootstrap.py` 会自动扫描语言、CI、构建/lint/测试与 Monorepo 子包，在基线分支实跑定标，生成确定性验证基座并存放在 `~/.hwf/state/verify-bases/`（零污染业务仓）；老仓历史旧债套单向棘轮冻结只拦新增，后续评审打回、真机漏网与热修教训经四道沙盒校验自动沉淀为新规则。
+- **搭建远程共享仓（多机/团队共享护栏）**：在内网私有 GitLab 建一个空白仓库（如与 `team-up` 同组的 `verify-bases.git`，**严禁建在 GitHub**，`verify-sync.py` 域名与远端名双重硬拦截），执行一次绑定即可全自动双向语义合并同步（零冲突，本机路径与 GitHub/本地项目自动过滤不上传）；同群组命名时其他机器跑 `install.sh` 还会自动探测接入：
+  ```sh
+  python3 ~/.hwf/scripts/verify-sync.py init git@<gitlab-host>:<group>/verify-bases.git
+  python3 ~/.hwf/scripts/verify-sync.py status
+  ```
+- 完整搭建步骤、四道沙盒原理与迁移/回滚命令见 [通用验证基座与远程护栏同步](docs/verification-base.md)。
+
+### 5. 接入共用记忆系统（可选）
+- **多 Agent 共享长期记忆**：将跨项目偏好（`_global/`）与单仓避坑经验（`<项目>/`）以纯文本 Markdown 托管在私有 Git 仓 `~/.agents/memory/`（支持环境变量 `AGENTS_MEMORY_ROOT` 自定义路径），所有交付成员与日常对话共享同一份记忆。
+- **与 `team-up` 无缝联动**：
+  - 调度者、交付子代理与后台服务启动时自动注入 `AGENTS_MEMORY_QUIET=1`，照常读取记忆索引但免受对话防漏记钩子打断；
+  - 周二/周五周期复盘自动评估记忆库结构、失效代码锚点、体积膨胀、整理间隔与任务引用率；
+  - 业务仓重构改名后，可运行 `python3 ~/.hwf/scripts/self-improve.py heal-memory --apply` 确定性修复失效代码锚点。
+- **快速上手**：可基于公开框架仓 `https://github.com/pjhpeter/memory` 推送到你自己的**私有** Git 仓库后克隆至 `~/.agents/memory` 并执行 `sh ~/.agents/memory/install.sh`（不接记忆库时 `team-up` 照常运行）。完整搭建与各 Agent 挂接步骤见 [共用记忆系统接入指南](docs/memory-setup.md)。
 
 ## Herdr Desktop 日常管理速查
 

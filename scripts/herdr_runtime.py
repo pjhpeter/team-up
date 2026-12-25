@@ -22,6 +22,14 @@ KNOWN_AGENT_KINDS = frozenset({"agy", "codex", "claude", "droid", "omp", "pi"})
 SHELL_NAMES = frozenset({"sh", "zsh", "bash", "fish", "dash", "ksh", "nu", "pwsh", "powershell"})
 _REAL_RUN = subprocess.run
 _CODEX_SID_RE = re.compile(r"rollout-[0-9T-]+-([0-9a-f-]{36})\.jsonl$")
+_AGY_OVERLAY_FOOTER_RE = re.compile(
+    r"(?:"
+    r"(?:^|[·•|]\s*)esc\s+(?:close|cancel|back|exit|dismiss)\b"
+    r"|\bpress\s+(?:enter/)?esc\s+to\s+(?:close|cancel|dismiss|exit|go\s+back)\b"
+    r"|(?:^|\bor\s+)esc\s+to\s+(?:close|dismiss)\b"
+    r")",
+    re.IGNORECASE,
+)
 _KIND_ALIASES = {
     "antigravity": "agy", "antigravity-cli": "agy", "agy": "agy",
     "claude-code": "claude", "claude": "claude", "codex-cli": "codex", "codex": "codex",
@@ -339,15 +347,124 @@ def read_screen(target: str, *, lines: int = 60, visible_only: bool = False, **k
     return str(hc_json("read", "--json", "--lines", cnt, target, **kw).get("text") or "")
 
 
+def has_dismissible_agy_overlay(screen_text: str) -> bool:
+    """判断 agy 可见屏底是否停在可按 Esc 关闭的弹层（如 /usage 的 Models & Quota）。"""
+    lines = [ln.strip() for ln in (screen_text or "").splitlines() if ln.strip()]
+    if not lines or any("? for shortcuts" in ln for ln in lines[-2:]):
+        return False
+    return any(_AGY_OVERLAY_FOOTER_RE.search(ln) for ln in lines[-3:])
+
+
+def dismiss_agy_overlay(
+    target: str, *, info: Mapping[str, Any] | None = None, max_presses: int = 2,
+    sleep_fn: Any = time.sleep, timeout: int = 10, **kw: Any,
+) -> dict[str, Any]:
+    """发消息前清理 agy 底部可关闭弹层，避免 idle 态吞输入；working/blocked 与非 agy 窗格绝不按 Esc。"""
+    term = dict(info) if isinstance(info, Mapping) else None
+    if term is None:
+        try:
+            term = get_terminal(target, timeout=timeout, **kw)
+        except HerdrRuntimeError as exc:
+            if is_not_found_error(exc):
+                raise
+            return {"had_overlay": False, "cleared": True, "presses": 0, "info": None}
+    if term.get("state") == "finished" or term.get("agent_status") in ("working", "blocked"):
+        return {"had_overlay": False, "cleared": True, "presses": 0, "info": term}
+    kind = str(term.get("agent") or "").strip().lower()
+    if kind and kind != "agy":
+        return {"had_overlay": False, "cleared": True, "presses": 0, "info": term}
+    try:
+        screen = read_screen(target, lines=0, visible_only=True, timeout=timeout, **kw)
+    except HerdrRuntimeError:
+        return {"had_overlay": False, "cleared": True, "presses": 0, "info": term}
+    if not has_dismissible_agy_overlay(screen):
+        return {"had_overlay": False, "cleared": True, "presses": 0, "info": term}
+    presses = 0
+    for idx in range(max(1, int(max_presses))):
+        if idx > 0:
+            try:
+                cur = get_terminal(target, timeout=timeout, **kw)
+                if cur.get("state") == "finished" or cur.get("agent_status") in ("working", "blocked"):
+                    return {"had_overlay": True, "cleared": False, "presses": presses, "info": cur}
+            except HerdrRuntimeError:
+                pass
+        hc_json("keys", "--json", target, "esc", timeout=max(timeout, 15), **kw)
+        presses += 1
+        sleep_fn(0.3)
+        try:
+            screen = read_screen(target, lines=0, visible_only=True, timeout=timeout, **kw)
+        except HerdrRuntimeError:
+            return {"had_overlay": True, "cleared": False, "presses": presses, "info": term}
+        if not has_dismissible_agy_overlay(screen):
+            return {"had_overlay": True, "cleared": True, "presses": presses, "info": term}
+    return {"had_overlay": True, "cleared": False, "presses": presses, "info": term}
+
+
+def _send_accepted(
+    res: Mapping[str, Any], target: str, *, timeout: int = 10, **kw: Any,
+) -> tuple[bool, dict[str, Any] | None]:
+    """核验 hc send --json 是否已触发会话启动；started 为 False 时回读一次状态防慢启动误判。"""
+    if res.get("started") is not False:
+        return True, None
+    pre_status = str(res.get("status") or "").strip().lower()
+    if pre_status == "working":
+        return True, None
+    try:
+        post = get_terminal(target, timeout=timeout, **kw)
+    except HerdrRuntimeError:
+        return False, None
+    post_status = str(post.get("agent_status") or "").strip().lower()
+    sent_turn, post_turn = res.get("turn"), post.get("turn")
+    if (
+        post_status == "working"
+        or (isinstance(sent_turn, int) and isinstance(post_turn, int) and post_turn > sent_turn)
+        or (post_status == "blocked" and pre_status != "blocked")
+    ):
+        return True, post
+    return False, post
+
+
 def send_text(
     target: str, text: str, *, force: bool = False, wait: bool = False,
-    timeout: int = 60, if_status: Any = None, **kw: Any,
+    timeout: int = 60, if_status: Any = None, clear_overlay: bool = True,
+    verify_started: bool | None = None, sleep_fn: Any = time.sleep, **kw: Any,
 ) -> dict[str, Any]:
+    if clear_overlay and not force:
+        ov = dismiss_agy_overlay(target, sleep_fn=sleep_fn, **kw)
+        if ov["had_overlay"] and not ov["cleared"]:
+            raise HerdrRuntimeError(
+                f"hc send aborted: {target} remained in dismissible agy overlay after {ov['presses']} esc",
+                returncode=1, kind="overlay_blocked",
+            )
     args = [
         "send", "--json", *(["--force"] if force else []), *(["--if", if_status] if if_status else []),
         *(["--wait", "--timeout", str(timeout)] if wait else []), target, text,
     ]
-    return hc_json(*args, timeout=(max(timeout + 15, 60) if wait else max(timeout, 30)), **kw)
+    send_timeout = max(timeout + 15, 60) if wait else max(timeout, 30)
+    res = hc_json(*args, timeout=send_timeout, **kw)
+    should_verify = (
+        bool(verify_started) if verify_started is not None
+        else (not force and not str(text or "").lstrip().startswith("/"))
+    )
+    if not should_verify:
+        return res
+    accepted, post = _send_accepted(res, target, **kw)
+    if accepted:
+        return res
+    # 竞态窗口兜底：发前瞬间恰好弹出可关弹层（或预检短暂读屏失败）时，清弹层后补发一次再复核
+    if clear_overlay and not force:
+        ov2 = dismiss_agy_overlay(target, info=post, sleep_fn=sleep_fn, **kw)
+        if ov2["had_overlay"] and ov2["cleared"]:
+            res2 = hc_json(*args, timeout=send_timeout, **kw)
+            ok2, post = _send_accepted(res2, target, **kw)
+            if ok2:
+                return res2
+            res = res2
+    st = (post.get("agent_status") if isinstance(post, Mapping) else None) or res.get("status") or "unknown"
+    raise HerdrRuntimeError(
+        f"hc send to {target} did not start session (status={st}, started=false)",
+        returncode=1, kind="not_started",
+    )
 
 
 def set_labels(target: str, labels: Mapping[str, str], *, timeout: int = 15, **kw: Any) -> dict[str, Any]:

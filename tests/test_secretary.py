@@ -2967,6 +2967,39 @@ class SecretaryTest(unittest.TestCase):
         # 同一 escalated_at 不重复告警
         self.assertEqual(self.sec.check_idle_stalls(force=True), [])
 
+    def test_nudge_dismisses_agy_overlay_and_rejects_not_started(self) -> None:
+        overlay = "└ Models & Quota\n  ↑/↓ Scroll · esc Close\n  accept-edits · Gemini Neon · medium\n"
+        normal = ">\n? for shortcuts   accept-edits · Gemini Neon · medium\n"
+        self.w.pane_screens["w1:p1"] = overlay
+        keys_sent: list[list[str]] = []
+        started = [True]
+        orig = self.w.__call__
+
+        def run(cmd, **kw):
+            if cmd[:2] == ["hc", "get"]:
+                return ok({"address": cmd[-1], "state": "live", "status": {"app": "antigravity", "state": "idle"}, "turn": 3})
+            if cmd[:2] == ["hc", "keys"]:
+                keys_sent.append(list(cmd))
+                self.w.pane_screens["w1:p1"] = normal
+                return ok({"ok": True})
+            if cmd[:2] == ["hc", "send"]:
+                self.w.nudges.append((cmd[-2], cmd[-1]))
+                return ok({"started": started[0], "status": "idle", "turn": 3})
+            return orig(cmd, **kw)
+
+        self.b.run = run
+        iss = self.state["secretary"]["issues"][URL7]
+        self.assertTrue(self.sec._nudge(iss, "w1:p1", self.now - 1800, self.now))
+        self.assertEqual(len(keys_sent), 1)
+        self.assertEqual(keys_sent[0][-1], "esc")
+        self.assertEqual(iss.get("stall_nudged_at"), self.now)
+
+        # started=false 时不得记已催办
+        iss.pop("stall_nudged_at", None)
+        started[0] = False
+        self.assertFalse(self.sec._nudge(iss, "w1:p1", self.now - 1800, self.now + 60))
+        self.assertNotIn("stall_nudged_at", iss)
+
 
 if __name__ == "__main__":
     unittest.main()

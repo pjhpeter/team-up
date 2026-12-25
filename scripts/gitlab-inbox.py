@@ -1069,8 +1069,12 @@ class Inbox:
                             _guard(lambda r=prepo, u=pu, m=msg: self.deliver(r, u, m, DELIVER),
                                    f"escalate-parent {cref}")
                 continue
-            r = self._exec(["hc", "send", "--json", pn, SCHED_AUTO_RESUME_PROMPT])
-            if r.returncode == 0:
+            try:
+                HR.send_text(pn, SCHED_AUTO_RESUME_PROMPT, timeout=CMD_TIMEOUT_S, runner=self.run, sleep_fn=self.sleep)
+                send_err = ""
+            except HR.HerdrRuntimeError as exc:
+                send_err = str(exc)
+            if not send_err:
                 rec.update(
                     auto_resumes=[*recent, now], last_resume_digest=digest, last_resume_at=now,
                     reason=err_reason, task=tk, url=url, name=nm,
@@ -1083,7 +1087,7 @@ class Inbox:
                 log(f"auto-resumed scheduler {nm} ({pn}, task={tk or '-'}) "
                     f"attempt {len(recent) + 1}/{SCHED_AUTO_RESUME_MAX} reason={err_reason}")
             else:
-                sfail = f"{err_reason}；自动发「{SCHED_AUTO_RESUME_PROMPT}」失败：{(r.stderr or r.stdout).strip()[:120]}"
+                sfail = f"{err_reason}；自动发「{SCHED_AUTO_RESUME_PROMPT}」失败：{send_err.strip()[:120]}"
                 if rec.get("escalated_digest") != digest:
                     rec.update(
                         auto_resumes=recent, escalated_at=now, escalated_digest=digest,
@@ -1208,8 +1212,10 @@ class Inbox:
         return model, thk, ""
 
     def prompt(self, pane: str, text: str, *, count_turn=True) -> bool:
-        if (res := self._exec(["hc", "send", "--json", pane, text + NOTIFY_REMINDER])).returncode != 0:
-            return _log_ret(f"prompt {pane}: {res.stderr.strip()}", False)
+        try:
+            HR.send_text(pane, text + NOTIFY_REMINDER, timeout=CMD_TIMEOUT_S, runner=self.run, sleep_fn=self.sleep)
+        except HR.HerdrRuntimeError as exc:
+            return _log_ret(f"prompt {pane}: {exc}", False)
         count_turn and (_touch_sess(self, pane, inc=True), save_state(self.state))
         return True
 

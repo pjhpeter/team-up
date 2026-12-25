@@ -64,6 +64,12 @@ class World:
                 return subprocess.CompletedProcess(cmd, 1, "", "pane unavailable")
             self.hc_sends.append((cmd[-2], cmd[-1]))
             return ok({"sent": True})
+        if cmd[:2] == ["hc", "get"]:
+            return ok({"address": cmd[-1], "name": None, "state": "live", "status": {"state": "idle"}, "labels": {}})
+        if cmd[:2] == ["hc", "read"]:
+            return ok({"complete": True, "how": "screen", "text": ""})
+        if cmd[:2] == ["hc", "keys"]:
+            return ok({"ok": True})
         if cmd[0] == "lark-cli":
             return self.lark(cmd, input, cwd)
         if cmd[0] == "omp":

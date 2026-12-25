@@ -8077,6 +8077,148 @@ class RepoSwitchSingleSchedulerTests(unittest.TestCase):
         self.assertEqual([p[0] for p in rec["prompts"]], ["t-new"])
 
 
+class AgyOverlayAndSendVerificationTests(unittest.TestCase):
+    """回归 #78：agy 停在 /usage（Models & Quota）弹层或发后 started=false 时，先清弹层、未启动绝不标已转交。"""
+
+    OVERLAY_SCREEN = (
+        "────────────────────────────────────────\n"
+        ">\n"
+        "────────────────────────────────────────\n"
+        "└ Models & Quota\n"
+        "  ↑/↓ Scroll · pgup/pgdown Page · esc Close\n"
+        "                    accept-edits · Gemini Neon · medium\n"
+    )
+    NORMAL_SCREEN = (
+        "────────────────────────────────────────\n"
+        ">\n"
+        "────────────────────────────────────────\n"
+        "? for shortcuts     accept-edits · Gemini Neon · medium\n"
+    )
+
+    def test_poll_origin_dismisses_agy_overlay_before_forwarding_close_note(self) -> None:
+        state = {"origins": {URL: {
+            "project": "frontend/web-v1", "project_id": 10, "iid": 7,
+            "repo": REPO, "initiator": "pengjh", "last_note_id": 5, "mode": INBOX.DELIVER,
+        }}}
+        world = FakeWorld([], notes=[note(6, body="已合并，关闭")])
+        world.agent_status = "idle"
+        world.screen = self.OVERLAY_SCREEN
+        orig_call = world.__call__
+
+        def run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+            if argv[:2] == ["hc", "get"]:
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    json.dumps({"address": argv[-1], "state": "live", "status": {"app": "antigravity", "state": "idle"}, "turn": 9}),
+                    "",
+                )
+            if argv[:2] == ["hc", "keys"]:
+                world.keys.append(argv[argv.index(argv[-1]):])
+                world.screen = self.NORMAL_SCREEN
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True}), "")
+            if argv[:2] == ["hc", "send"]:
+                pos = [a for a in argv[2:] if not a.startswith("-")]
+                world.prompt_panes.append(pos[0])
+                world.prompts.append(pos[1])
+                return subprocess.CompletedProcess(argv, 0, json.dumps({"started": True, "status": "idle", "turn": 9}), "")
+            return orig_call(argv, **kw)
+
+        make(run, state).poll_origins()  # type: ignore[arg-type]
+        self.assertEqual(world.keys, [["esc"]])
+        self.assertEqual(len(world.prompts), 1)
+        self.assertIn("已合并，关闭", world.prompts[0])
+        self.assertIn(6, state["forwarded"])
+        self.assertEqual(state["origins"][URL]["last_note_id"], 6)
+        self.assertTrue(any("已转交目标 issue" in body for body in world.comments))
+
+    def test_poll_origin_does_not_mark_forwarded_when_send_not_started_and_retries_next_poll(self) -> None:
+        state = {"origins": {URL: {
+            "project": "frontend/web-v1", "project_id": 10, "iid": 7,
+            "repo": REPO, "initiator": "pengjh", "last_note_id": 5, "mode": INBOX.DELIVER,
+        }}}
+        world = FakeWorld([], notes=[note(6, body="已合并，关闭")])
+        world.agent_status = "idle"
+        world.screen = self.NORMAL_SCREEN
+        started_flag = [False]
+        orig_call = world.__call__
+
+        def run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+            if argv[:2] == ["hc", "get"]:
+                return subprocess.CompletedProcess(
+                    argv, 0,
+                    json.dumps({"address": argv[-1], "state": "live", "status": {"app": "antigravity", "state": "idle"}, "turn": 9}),
+                    "",
+                )
+            if argv[:2] == ["hc", "send"]:
+                pos = [a for a in argv[2:] if not a.startswith("-")]
+                world.prompt_panes.append(pos[0])
+                world.prompts.append(pos[1])
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps({"started": started_flag[0], "status": "idle", "turn": 9}), ""
+                )
+            return orig_call(argv, **kw)
+
+        inbox = make(run, state)  # type: ignore[arg-type]
+        # 第 1 轮：hc send 退出码 0 但 started=false（消息被吞）-> 不记 forwarded、不推进 last_note_id、不回假已转交
+        inbox.poll_origins()
+        self.assertNotIn(6, state.get("forwarded", []))
+        self.assertEqual(state["origins"][URL]["last_note_id"], 5)
+        self.assertTrue(state["origins"][URL].get("note_retry"))
+        self.assertEqual(world.comments, [])
+
+        # 第 2 轮：窗格恢复正常，started=true -> 自动重试送达并标为已转发
+        started_flag[0] = True
+        inbox.poll_origins()
+        self.assertIn(6, state["forwarded"])
+        self.assertEqual(state["origins"][URL]["last_note_id"], 6)
+        self.assertFalse(state["origins"][URL].get("note_retry"))
+        self.assertTrue(any("已转交目标 issue" in body for body in world.comments))
+
+    def test_recover_errored_schedulers_escalates_when_resume_prompt_not_started(self) -> None:
+        err_screen = (
+            "⚠ There was a network issue connecting to the server, please try again.\n"
+            "Error ID: 11111111-2222-3333-4444-555555555555-1\n"
+            "────────────────────────────────────────\n"
+            ">\n"
+            "? for shortcuts\n"
+        )
+        now_t = 1_000_000.0
+
+        def run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["hc", "ls"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"terminals": [{
+                    "pane_id": "t9er", "name": "delivery-scheduler-err", "state": "live",
+                    "agent": "agy", "agent_status": "idle", "cwd": REPO,
+                }]}), "")
+            if cmd[:2] == ["hc", "get"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0,
+                    json.dumps({
+                        "address": "t9er", "name": "delivery-scheduler-err", "state": "live",
+                        "status": {"app": "antigravity", "state": "idle"}, "turn": 2, "cwd": REPO,
+                    }),
+                    "",
+                )
+            if cmd[:2] == ["hc", "read"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"text": err_screen}), "")
+            if cmd[:2] == ["hc", "send"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"started": False, "status": "idle", "turn": 2}), "")
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+        state: dict[str, Any] = {
+            "origins": {URL: {"project": "frontend/web-v1", "project_id": 10, "iid": 7, "repo": REPO}},
+            "scheduler_sessions": {"t9er": {"name": "delivery-scheduler-err", "repo": REPO, "task": "frontend-web-v1-7", "url": URL}},
+        }
+        inbox = make(run, state)  # type: ignore[arg-type]
+        inbox.now = lambda: now_t  # type: ignore[method-assign]
+        resumed = inbox.recover_errored_schedulers()
+        self.assertEqual(resumed, [])
+        rec = state["scheduler_recoveries"]["t9er"]
+        self.assertIn("did not start session", rec["reason"])
+        self.assertTrue(rec.get("escalated_at"))
+
+
+
 
 
 

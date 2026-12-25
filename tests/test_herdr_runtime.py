@@ -712,5 +712,185 @@ class LayoutDocFallbackTests(unittest.TestCase):
             mock_rm.assert_not_called()
 
 
+class SendTextOverlayAndVerifyTests(unittest.TestCase):
+    OVERLAY_SCREEN = (
+        "────────────────────────────────────────────────────────\n"
+        ">\n"
+        "────────────────────────────────────────────────────────\n"
+        "└ Models & Quota\n"
+        "  Weekly Limit Remaining 92%\n"
+        "  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close\n"
+        "                                         accept-edits · Gemini Neon · medium\n"
+    )
+    NORMAL_SCREEN = (
+        "刚才提到 esc Close 弹层的问题。\n"
+        "────────────────────────────────────────────────────────\n"
+        ">\n"
+        "────────────────────────────────────────────────────────\n"
+        "? for shortcuts                          accept-edits · Gemini Neon · medium\n"
+    )
+
+    def test_has_dismissible_agy_overlay_distinguishes_modals_from_normal_prompt(self) -> None:
+        self.assertTrue(HR.has_dismissible_agy_overlay(self.OVERLAY_SCREEN))
+        self.assertTrue(HR.has_dismissible_agy_overlay("Select model\n↑/↓ Move · enter Confirm · esc Cancel\n"))
+        self.assertTrue(HR.has_dismissible_agy_overlay("Notice\nPress Enter/Esc to dismiss\n"))
+        self.assertTrue(HR.has_dismissible_agy_overlay("Error\nPress Enter to retry or Esc to close.\n"))
+        # 正常主输入态带 ? for shortcuts，即使聊天正文里提到 esc Close 也绝不误判
+        self.assertFalse(HR.has_dismissible_agy_overlay(self.NORMAL_SCREEN))
+        # 运行中 Thinking 取消提示不得误判为可关弹层
+        self.assertFalse(HR.has_dismissible_agy_overlay("Thinking... (Enter/Esc to cancel)\n"))
+        self.assertFalse(HR.has_dismissible_agy_overlay(""))
+
+    def test_send_text_dismisses_agy_overlay_before_sending_and_verifies_started(self) -> None:
+        calls: list[list[str]] = []
+        screens = [self.OVERLAY_SCREEN, self.NORMAL_SCREEN]
+
+        def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            calls.append(list(cmd))
+            if cmd[:2] == ["hc", "get"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0,
+                    json.dumps({"address": "t2px", "state": "live", "status": {"app": "antigravity", "state": "idle"}, "turn": 9}),
+                    "",
+                )
+            if cmd[:2] == ["hc", "read"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"text": screens.pop(0)}), "")
+            if cmd[:2] == ["hc", "keys"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True}), "")
+            if cmd[:2] == ["hc", "send"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"started": True, "status": "idle", "turn": 9}), "")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        res = HR.send_text("t2px", "已合并，关闭", runner=fake_run, sleep_fn=lambda _s: None)
+        self.assertEqual(res["started"], True)
+        self.assertEqual([c[:2] for c in calls], [["hc", "get"], ["hc", "read"], ["hc", "keys"], ["hc", "read"], ["hc", "send"]])
+        self.assertEqual(calls[2][-2:], ["t2px", "esc"])
+
+    def test_send_text_aborts_without_sending_when_overlay_cannot_be_cleared(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            calls.append(list(cmd))
+            if cmd[:2] == ["hc", "get"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0,
+                    json.dumps({"address": "t2px", "state": "live", "status": {"app": "antigravity", "state": "idle"}}),
+                    "",
+                )
+            if cmd[:2] == ["hc", "read"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"text": self.OVERLAY_SCREEN}), "")
+            if cmd[:2] == ["hc", "keys"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True}), "")
+            raise AssertionError(f"must not call hc send when overlay stuck: {cmd}")
+
+        with self.assertRaises(HR.HerdrRuntimeError) as ctx:
+            HR.send_text("t2px", "已合并，关闭", runner=fake_run, sleep_fn=lambda _s: None)
+        self.assertEqual(ctx.exception.kind, "overlay_blocked")
+        self.assertEqual(sum(1 for c in calls if c[:2] == ["hc", "keys"]), 2)
+        self.assertFalse(any(c[:2] == ["hc", "send"] for c in calls))
+
+    def test_dismiss_overlay_never_presses_esc_on_working_blocked_or_non_agy_panes(self) -> None:
+        for case in (
+            {"address": "t1", "state": "live", "status": {"app": "antigravity", "state": "working"}},
+            {"address": "t2", "state": "live", "status": {"app": "antigravity", "state": "blocked"}},
+            {"address": "t3", "state": "live", "status": {"app": "codex", "state": "idle"}},
+        ):
+            calls: list[list[str]] = []
+
+            def fake_run(cmd: list[str], _c=case, **_kw: object) -> subprocess.CompletedProcess[str]:
+                calls.append(list(cmd))
+                if cmd[:2] == ["hc", "get"]:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(_c), "")
+                if cmd[:2] == ["hc", "send"]:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"started": True, "status": _c["status"]["state"], "turn": 1}), "")
+                raise AssertionError(f"unexpected cmd for {_c['address']}: {cmd}")
+
+            HR.send_text(case["address"], "hello", runner=fake_run, sleep_fn=lambda _s: None)
+            self.assertEqual([c[:2] for c in calls], [["hc", "get"], ["hc", "send"]])
+
+    def test_send_text_raises_not_started_and_recovers_on_race_overlay_or_late_turn(self) -> None:
+        # 1) 发后 started=false 且回读仍 idle、无弹层 -> 抛 not_started，绝不静默放行
+        def swallowed_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["hc", "get"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"address": "t2px", "state": "live", "status": {"app": "antigravity", "state": "idle"}, "turn": 9}), ""
+                )
+            if cmd[:2] == ["hc", "read"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"text": self.NORMAL_SCREEN}), "")
+            if cmd[:2] == ["hc", "send"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"started": False, "status": "idle", "turn": 9}), "")
+            raise AssertionError(cmd)
+
+        with self.assertRaises(HR.HerdrRuntimeError) as ctx:
+            HR.send_text("t2px", "hello", runner=swallowed_run, sleep_fn=lambda _s: None)
+        self.assertEqual(ctx.exception.kind, "not_started")
+
+        # 2) 发后 started=false 但回读已切 working 或 turn 推进 -> 判定慢启动成功并放行
+        get_seq = iter([
+            {"address": "t2px", "state": "live", "status": {"app": "antigravity", "state": "idle"}, "turn": 9},
+            {"address": "t2px", "state": "live", "status": {"app": "antigravity", "state": "done"}, "turn": 10},
+        ])
+
+        def late_turn_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["hc", "get"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(next(get_seq)), "")
+            if cmd[:2] == ["hc", "read"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"text": self.NORMAL_SCREEN}), "")
+            if cmd[:2] == ["hc", "send"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"started": False, "status": "idle", "turn": 9}), "")
+            raise AssertionError(cmd)
+
+        res_late = HR.send_text("t2px", "hello", runner=late_turn_run, sleep_fn=lambda _s: None)
+        self.assertEqual(res_late["turn"], 9)
+
+        # 3) 竞态窗口：预检读屏时正常，发送瞬间弹层出现导致 started=false -> 兜底清弹层后补发一次成功
+        race_screens = iter([self.NORMAL_SCREEN, self.OVERLAY_SCREEN, self.NORMAL_SCREEN])
+        race_sends = iter([
+            {"started": False, "status": "idle", "turn": 9},
+            {"started": True, "status": "idle", "turn": 9},
+        ])
+        race_keys: list[list[str]] = []
+
+        def race_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["hc", "get"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"address": "t2px", "state": "live", "status": {"app": "antigravity", "state": "idle"}, "turn": 9}), ""
+                )
+            if cmd[:2] == ["hc", "read"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"text": next(race_screens)}), "")
+            if cmd[:2] == ["hc", "keys"]:
+                race_keys.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True}), "")
+            if cmd[:2] == ["hc", "send"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(next(race_sends)), "")
+            raise AssertionError(cmd)
+
+        res_race = HR.send_text("t2px", "已合并，关闭", runner=race_run, sleep_fn=lambda _s: None)
+        self.assertEqual(res_race["started"], True)
+        self.assertEqual(len(race_keys), 1)
+
+        # 4) 斜杠命令（如 /clear）与未上报状态（started=null）不被误拦，且仍享清弹层保护
+        slash_screens = iter([self.OVERLAY_SCREEN, self.NORMAL_SCREEN])
+        slash_keys: list[list[str]] = []
+
+        def slash_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["hc", "get"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"address": "t2px", "state": "live", "status": {"app": "antigravity", "state": "idle"}, "turn": 9}), ""
+                )
+            if cmd[:2] == ["hc", "read"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"text": next(slash_screens)}), "")
+            if cmd[:2] == ["hc", "keys"]:
+                slash_keys.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True}), "")
+            if cmd[:2] == ["hc", "send"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"started": False, "status": "idle", "turn": 9}), "")
+            raise AssertionError(cmd)
+
+        res_slash = HR.send_text("t2px", "/clear", runner=slash_run, sleep_fn=lambda _s: None)
+        self.assertEqual(res_slash["started"], False)
+        self.assertEqual(len(slash_keys), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

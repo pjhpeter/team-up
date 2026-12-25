@@ -788,7 +788,7 @@ class Secretary:
               "请按 STATE.md 推进；等用户请打「状态:等你处理」并记 todo；已完成请收尾。"
               "本条仅为提醒，不构成任何开工、合并或上线授权。")
         try:
-            self.bridge.sh(["hc", "send", "--json", pane, tx])
+            _HR.send_text(pane, tx, runner=self.bridge.run, sleep_fn=self.bridge.sleep)
         except Exception as err:
             return bool(self._log(f"secretary nudge to {pane} for {ref} failed: {str(err)[:200]}")) and False
         iss["stall_nudged_at"] = now
@@ -1345,7 +1345,7 @@ class Secretary:
             "若此前尚未回复则无需在 GitLab 回复。本条仅作撤回通知，不构成任何新指令。"
         )
         try:
-            self.bridge.sh(["hc", "send", "--json", pane, tx])
+            _HR.send_text(pane, tx, runner=self.bridge.run, sleep_fn=self.bridge.sleep)
             return True
         except Exception as err:
             self._log(f"secretary recall notify to {pane} for {ref} failed: {str(err)[:200]}")

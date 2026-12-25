@@ -229,6 +229,200 @@ class WaitPipelineTest(unittest.TestCase):
             self.assertEqual(rc_plain, 0)
             self.assertFalse(WP.AL.active_loops_dir(state_dir_plain).exists())
 
+    def test_short_sha_never_passed_raw_to_api_and_matches_by_prefix(self) -> None:
+        full_sha = "11223344556677889900aabbccddeeff00112233"
+        seen_paths: list[str] = []
+
+        def fake_run(cmd, **_kw):
+            path = cmd[-1]
+            seen_paths.append(path)
+            if "/pipelines?" in path:
+                return _ok([
+                    {"id": 910, "status": "running", "ref": "develop", "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "web_url": "https://git.example.com/p/910"},
+                    {"id": 911, "status": "success", "ref": "refs/merge-requests/51/head", "sha": full_sha, "web_url": "https://git.example.com/p/911"},
+                ])
+            raise AssertionError(f"unexpected api call: {path}")
+
+        code, info = WP.wait_for_pipeline(
+            "git.example.com",
+            "group/project",
+            ref="ci/sample-integration",
+            sha="11223344",
+            run=fake_run,
+            sleep_fn=lambda _: None,
+            now_fn=lambda: 0.0,
+            retry_delays=(),
+            log_fn=None,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(info["pipeline_id"], 911)
+        self.assertEqual(info["sha"], full_sha)
+        self.assertEqual(len(seen_paths), 1)
+        self.assertNotIn("sha=", seen_paths[0])
+        self.assertIn("per_page=20", seen_paths[0])
+
+    def test_short_sha_expands_locally_from_real_git_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
+            (repo / "a.txt").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+            full_sha = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            short_sha = full_sha[:8].upper()
+
+            seen_paths: list[str] = []
+
+            def fake_run(cmd, **kw):
+                if cmd[0] == "git":
+                    return subprocess.run(cmd, **kw)
+                seen_paths.append(cmd[-1])
+                return _ok([{"id": 501, "status": "success", "ref": "develop", "sha": full_sha, "web_url": "https://git.example.com/p/501"}])
+
+            code, info = WP.wait_for_pipeline(
+                "git.example.com",
+                "group/project",
+                ref="develop",
+                sha=short_sha,
+                repo=str(repo),
+                run=fake_run,
+                sleep_fn=lambda _: None,
+                now_fn=lambda: 0.0,
+                retry_delays=(),
+                log_fn=None,
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(info["pipeline_id"], 501)
+            self.assertEqual(len(seen_paths), 1)
+            self.assertIn(f"sha={full_sha}", seen_paths[0])
+
+    def test_short_sha_falls_back_to_gitlab_commits_api_when_outside_recent_page(self) -> None:
+        full_sha = "11223344556677889900aabbccddeeff00112233"
+        seen_paths: list[str] = []
+
+        def fake_run(cmd, **_kw):
+            path = cmd[-1]
+            seen_paths.append(path)
+            if "/repository/commits/11223344" in path:
+                return _ok({"id": full_sha, "short_id": "11223344"})
+            if f"sha={full_sha}" in path:
+                return _ok([{"id": 912, "status": "success", "ref": "refs/merge-requests/51/head", "sha": full_sha, "web_url": "https://git.example.com/p/912"}])
+            # 首次最近 20 条里没有这条较老的提交
+            return _ok([{"id": 920, "status": "success", "ref": "develop", "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}])
+
+        code, info = WP.wait_for_pipeline(
+            "git.example.com",
+            "group/project",
+            sha="11223344",
+            run=fake_run,
+            sleep_fn=lambda _: None,
+            now_fn=lambda: 0.0,
+            retry_delays=(),
+            log_fn=None,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(info["pipeline_id"], 912)
+        self.assertTrue(any("/repository/commits/11223344" in p for p in seen_paths))
+        self.assertTrue(any(f"sha={full_sha}" in p for p in seen_paths))
+
+    def test_create_timeout_stops_early_and_reports_other_ref_hint_without_false_positive(self) -> None:
+        full_sha = "abcdef0123456789abcdef0123456789abcdef01"
+        now = [0.0]
+        logs: list[str] = []
+
+        def fake_sleep(sec: float) -> None:
+            now[0] += sec
+
+        def fake_run(cmd, **_kw):
+            path = cmd[-1]
+            if "ref=refs%2Fmerge-requests%2F30%2Fhead" in path:
+                return _ok([])
+            if f"sha={full_sha}" in path and "ref=" not in path:
+                return _ok([{"id": 930, "status": "success", "ref": "main", "sha": full_sha, "web_url": "https://git.example.com/p/930"}])
+            return _ok([])
+
+        code, info = WP.wait_for_pipeline(
+            "git.example.com",
+            "group/project",
+            ref="refs/merge-requests/30/head",
+            sha=full_sha,
+            interval_s=15.0,
+            timeout_s=1800.0,
+            create_timeout_s=45.0,
+            run=fake_run,
+            sleep_fn=fake_sleep,
+            now_fn=lambda: now[0],
+            retry_delays=(),
+            log_fn=logs.append,
+        )
+        # 绝不跨 ref 假阳返回 0，而是在 45s create_timeout 迅速返回 3 并给出诊断提示
+        self.assertEqual(code, 3)
+        self.assertEqual(info["status"], "timeout")
+        self.assertEqual(info["reason"], "pipeline not created")
+        self.assertEqual(info["elapsed_s"], 45.0)
+        self.assertEqual(info["other_ref_pipelines"][0]["id"], 930)
+        self.assertEqual(info["other_ref_pipelines"][0]["ref"], "main")
+        self.assertIn("#930", info["hint"])
+        self.assertTrue(any("sha=abcdef012345" in line for line in logs))
+
+    def test_create_timeout_zero_falls_back_to_full_timeout(self) -> None:
+        now = [0.0]
+
+        def fake_sleep(sec: float) -> None:
+            now[0] += sec
+
+        code, info = WP.wait_for_pipeline(
+            "git.example.com",
+            "group/project",
+            ref="develop",
+            interval_s=15.0,
+            timeout_s=90.0,
+            create_timeout_s=0.0,
+            run=lambda cmd, **_kw: _ok([]),
+            sleep_fn=fake_sleep,
+            now_fn=lambda: now[0],
+            retry_delays=(),
+            log_fn=None,
+        )
+        self.assertEqual(code, 3)
+        self.assertEqual(info["elapsed_s"], 90.0)
+
+    def test_short_sha_commits_404_is_non_fatal_and_continues_until_create_timeout(self) -> None:
+        now = [0.0]
+        commit_calls = [0]
+
+        def fake_sleep(sec: float) -> None:
+            now[0] += sec
+
+        def fake_run(cmd, **_kw):
+            path = cmd[-1]
+            if "/repository/commits/" in path:
+                commit_calls[0] += 1
+                return _err("glab: 404 Commit Not Found")
+            return _ok([])
+
+        code, info = WP.wait_for_pipeline(
+            "git.example.com",
+            "group/project",
+            sha="deadbeef",
+            interval_s=15.0,
+            timeout_s=1800.0,
+            create_timeout_s=30.0,
+            run=fake_run,
+            sleep_fn=fake_sleep,
+            now_fn=lambda: now[0],
+            retry_delays=(),
+            log_fn=None,
+        )
+        self.assertEqual(code, 3)
+        self.assertEqual(info["reason"], "pipeline not created")
+        self.assertEqual(info["elapsed_s"], 30.0)
+        self.assertEqual(commit_calls[0], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

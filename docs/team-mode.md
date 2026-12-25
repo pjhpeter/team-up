@@ -11,7 +11,7 @@
 
 **为什么这样做**：跨模型独立把关能拦住单模型盲点；每个 issue 独立会话、用完即清，上下文保持干净；常规/复杂需求的开头验收清单与全部需求的结尾合 `main` 由你本人亲自拍板，局部简单单进入极简模式免确认自动推进，中间机械守门交给脚本与 Hook 兜底。
 
-**运行底座**：本流程原生运行在 **Herdr Desktop（`Herdr.app` + `herdr-app` + `herdr-core` / `hc`）** 上：
+**运行底座**：本流程原生运行在 **`herdr-core` / `hc` + 桌面客户端（Herdr Desktop 或 Alma）** 上（未装 `herdr-app` 时，空间发现与标签页改名自动回退走 `herdr-core` 原生 `doc.get`/`doc.set` 读写 `herdr-app` 布局文档）：
 - **每个 GitLab issue 占 1 个干净的调度者 Tab**（自动归入对应仓库的 Space，如 `web-v1`）；
 - **成员以侧边栏子代理挂载在所属调度者下方**（`hc run --parent <调度者ID> --no-notify --outlive-parent`），默认折叠不刷满标签栏，点击可 Peek 偷看或 Keep 固定成独立标签，进入 `blocked` 时侧边栏自动标红；
 - **关闭窗口不断电**：关掉 `Herdr.app` 窗口后，`herdr-core` 后台守护进程继续保活所有调度者、成员与常驻监听服务，重新打开桌面端即刻恢复现场。
@@ -198,7 +198,7 @@ flowchart TD
 
 ## 怎么装与日常运行
 
-前提：安装好 **Herdr Desktop（`Herdr.app` + `herdr-app` + `herdr-core` / `hc`）**、`glab`（已登录）以及角色配置里用到的 Agent CLI（`agy` / `codex` / `omp` / `claude` / `pi`）。
+前提：安装好 **`herdr-core` / `hc`**（桌面端可用 Herdr Desktop 或 Alma；未装 `herdr-app` 时自动直写 `herdr-core` 布局文档）、`glab`（已登录）以及角色配置里用到的 Agent CLI（`agy` / `codex` / `omp` / `claude` / `pi`）。
 
 ```sh
 # 1. 克隆到 ~/.hwf 并执行安装（链接 skill、安装 agy Hooks 与 omp 扩展、校验依赖）

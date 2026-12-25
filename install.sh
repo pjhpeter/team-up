@@ -110,7 +110,12 @@ fi
 
 # 7. 依赖检查
 python3 -c 'import yaml' 2>/dev/null && echo "[已有]   python3 + PyYAML（只有测试用到）" || echo "[注意]   测试需要 PyYAML：python3 -m pip install pyyaml"
-for c in hc herdr-app glab swiftc omp claude codex droid agy pi; do
+for c in hc glab swiftc omp claude codex droid agy pi; do
   command -v "$c" >/dev/null 2>&1 && echo "[已有]   $c" || echo "[注意]   没装 $c（角色配置里用到）"
 done
+if command -v herdr-app >/dev/null 2>&1; then
+  echo "[已有]   herdr-app（Herdr Desktop 桌面 IPC）"
+else
+  echo "[可选]   未装 herdr-app（使用 Alma 等直连 herdr-core 客户端时无需安装，布局自动走 hc doc.get/doc.set）"
+fi
 echo "装好了。每个要接入的仓库跑一次：python3 $HWF/scripts/init-project.py <仓库路径> --apply"

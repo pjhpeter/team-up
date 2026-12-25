@@ -16,7 +16,7 @@ from hwf_core.io import parse_iso_ts, read_json_dict
 from hwf_core.proc import run_cmd
 
 HC_SYNTAX_EXIT, HC_NOT_FOUND_EXIT, HC_BLOCKED_EXIT = 2, 3, 9
-DEFAULT_SPACE_ID = "sp-hwf-team"
+DEFAULT_SPACE_ID, LAYOUT_DOC_NAME = "sp-hwf-team", "herdr-app"
 TEAM_TERMINAL_ENV: Mapping[str, str] = {"AGENTS_MEMORY_QUIET": "1"}
 KNOWN_AGENT_KINDS = frozenset({"agy", "codex", "claude", "droid", "omp", "pi"})
 SHELL_NAMES = frozenset({"sh", "zsh", "bash", "fish", "dash", "ksh", "nu", "pwsh", "powershell"})
@@ -423,19 +423,187 @@ def close_terminal(target: str, *, remove: bool = True, wait_s: float = 5.0, tim
                 return
             time.sleep(0.2)
 
-def _app_run(sub_args: Sequence[str], *, binary: Any = None, timeout: int = 3, env: Any = None, **kw: Any):
+def _desktop_ipc_disabled(env: Any = None) -> bool:
     src = _env(env)
     dis = str(src.get("HERDR_APP_DISABLE") or "").strip().lower() in ("1", "true", "yes")
-    if dis or str(src.get("HC_SESSION") or "").strip() not in ("", "default"):
+    return dis or str(src.get("HC_SESSION") or "").strip() not in ("", "default")
+
+def _app_run(sub_args: Sequence[str], *, binary: Any = None, timeout: int = 3, env: Any = None, **kw: Any):
+    if _desktop_ipc_disabled(env):
         return None, "skipped for isolated session"
     try:
         return _run([binary or herdr_app_bin(env), *sub_args], timeout=timeout, env=env, **kw), ""
     except (OSError, subprocess.SubprocessError) as exc:
         return None, str(exc)
 
-def app_ls(*, timeout: int = 3, **kw: Any) -> dict[str, Any] | None:
-    res, _ = _app_run(["ls"], timeout=timeout, **kw)
-    return dict(p) if (res is not None and res.returncode == 0 and (p := _jmap(res.stdout)) is not None) else None
+def _space_display_name(space: Mapping[str, Any]) -> str:
+    if name := str(space.get("name") or "").strip():
+        return name
+    return os.path.basename(str(space.get("folder") or "").rstrip("/\\"))
+
+def _layout_node_terminals(node: Any) -> list[str]:
+    if not isinstance(node, Mapping):
+        return []
+    out: list[str] = []
+    content = node.get("content")
+    if isinstance(content, Mapping) and content.get("terminal"):
+        out.append(str(content["terminal"]))
+    for child in node.get("children") or ():
+        out.extend(_layout_node_terminals(child))
+    return out
+
+def layout_doc_get(*, binary: Any = None, timeout: int = 5, env: Any = None, **kw: Any) -> dict[str, Any] | None:
+    """直读 herdr-core 共享布局文档 `herdr-app`，兼容仅使用 Alma、未装 Herdr Desktop 的环境。"""
+    try:
+        res = hc_rpc("doc.get", {"name": LAYOUT_DOC_NAME}, binary=binary, timeout=timeout, env=env, **kw)
+    except (HerdrRuntimeError, OSError, subprocess.SubprocessError):
+        return None
+    val = res.get("value")
+    return dict(val) if isinstance(val, Mapping) and isinstance(val.get("spaces"), list) else None
+
+def upsert_layout_tab(
+    tab_id: str, label: str, *, terminal_id: str = "", space_id: str = "", cwd: str = "",
+    prune_stale_hwf: bool = True, binary: Any = None, timeout: int = 5, env: Any = None, **kw: Any,
+) -> str:
+    """在 herdr-core 布局文档 `herdr-app` 中创建或重命名标签页（带 version 冲突重试），返回所属 space 展示名。"""
+    tid, term_id, sp_id, term_cwd = tab_id.strip(), terminal_id.strip(), space_id.strip(), cwd.strip()
+    if not tid:
+        return ""
+    resolved_info = False
+    known_addrs: set[str] | None = None
+
+    def _resolve_missing(*, need_cwd: bool = False) -> None:
+        nonlocal term_id, sp_id, term_cwd, resolved_info
+        if resolved_info or (term_id and sp_id and (not need_cwd or term_cwd)):
+            return
+        resolved_info = True
+        info: Mapping[str, Any] | None = None
+        try:
+            if term_id:
+                info = get_terminal(term_id, binary=binary, timeout=timeout, env=env, **kw)
+            else:
+                matched = list_terminals(
+                    labels={"herdr.tab": tid}, detailed=True, binary=binary, timeout=timeout, env=env, **kw,
+                )
+                info = matched[0] if matched else None
+        except (HerdrRuntimeError, OSError, subprocess.SubprocessError):
+            info = None
+        if isinstance(info, Mapping):
+            term_id = term_id or str(info.get("address") or "").strip()
+            sp_id = sp_id or str(info.get("space_id") or "").strip()
+            term_cwd = term_cwd or str(info.get("cwd") or "").strip()
+
+    def _load_known_addrs() -> set[str]:
+        nonlocal known_addrs
+        if known_addrs is not None:
+            return known_addrs
+        known_addrs = set()
+        try:
+            items = list_terminals(all_states=True, detailed=False, binary=binary, timeout=timeout, env=env, **kw)
+            addrs = {str(t.get("address") or "").strip() for t in items if t.get("address")}
+            if addrs and (not term_id or term_id in addrs):
+                known_addrs = addrs
+        except (HerdrRuntimeError, OSError, subprocess.SubprocessError):
+            pass
+        return known_addrs
+
+    for attempt in range(5):
+        res = hc_rpc("doc.get", {"name": LAYOUT_DOC_NAME}, binary=binary, timeout=timeout, env=env, **kw)
+        version = int(res.get("version") or 0)
+        raw_val = res.get("value")
+        doc: dict[str, Any] = dict(raw_val) if isinstance(raw_val, Mapping) else {}
+        spaces: list[dict[str, Any]] = [
+            {**s, "tabs": [dict(t) for t in (s.get("tabs") or ()) if isinstance(t, Mapping)]}
+            for s in (doc.get("spaces") or ()) if isinstance(s, Mapping)
+        ]
+        doc["spaces"] = spaces
+
+        changed, found_space_name = False, ""
+        matched_tab: dict[str, Any] | None = None
+        for sp in spaces:
+            for tab in sp["tabs"]:
+                if str(tab.get("id") or "") == tid:
+                    matched_tab, found_space_name = tab, _space_display_name(sp)
+                    break
+            if matched_tab is not None:
+                break
+
+        if matched_tab is None:
+            _resolve_missing()
+            if term_id:
+                for sp in spaces:
+                    for tab in sp["tabs"]:
+                        if term_id in _layout_node_terminals(tab.get("root")):
+                            matched_tab, found_space_name = tab, _space_display_name(sp)
+                            break
+                    if matched_tab is not None:
+                        break
+
+        if matched_tab is not None:
+            if str(matched_tab.get("name") or "") != label:
+                matched_tab["name"] = label
+                changed = True
+        else:
+            if not (term_id and sp_id):
+                return ""
+            target_sp = next((sp for sp in spaces if str(sp.get("id") or "") == sp_id), None)
+            if target_sp is None:
+                _resolve_missing(need_cwd=True)
+                target_sp = {"id": sp_id, "folder": term_cwd, "name": "", "tabs": []}
+                spaces.append(target_sp)
+            target_sp["tabs"].append({
+                "id": tid,
+                "name": label,
+                "root": {
+                    "id": tid,
+                    "type": "row",
+                    "children": [{
+                        "id": f"adopt:p:{term_id}",
+                        "type": "block",
+                        "content": {"terminal": term_id},
+                    }],
+                },
+            })
+            found_space_name, changed = _space_display_name(target_sp), True
+
+        # 顺手清理已彻底移除的旧 tb-hwf-* 空壳标签，防止无 Herdr Desktop 清理时文档无限膨胀
+        if prune_stale_hwf and any(
+            str(t.get("id") or "").startswith("tb-hwf-") and str(t.get("id") or "") != tid
+            for sp in spaces for t in sp["tabs"]
+        ):
+            addrs = _load_known_addrs()
+            if addrs:
+                for sp in spaces:
+                    kept = []
+                    for t in sp["tabs"]:
+                        t_id = str(t.get("id") or "")
+                        t_terms = _layout_node_terminals(t.get("root"))
+                        if t_id.startswith("tb-hwf-") and t_id != tid and t_terms and all(a not in addrs for a in t_terms):
+                            changed = True
+                            continue
+                        kept.append(t)
+                    sp["tabs"] = kept
+
+        if not changed:
+            return found_space_name
+        try:
+            hc_rpc("doc.set", {"name": LAYOUT_DOC_NAME, "value": doc, "version": version},
+                   binary=binary, timeout=timeout, env=env, **kw)
+            return found_space_name
+        except HerdrRuntimeError as exc:
+            if attempt >= 4 or (exc.kind != "conflict" and "conflict" not in str(exc).lower()):
+                raise
+    return ""
+
+def app_ls(
+    *, binary: Any = None, hc_binary: Any = None, timeout: int = 3, env: Any = None, **kw: Any,
+) -> dict[str, Any] | None:
+    if _desktop_ipc_disabled(env):
+        return None
+    res, _ = _app_run(["ls"], binary=binary, timeout=timeout, env=env, **kw)
+    if res is not None and res.returncode == 0 and (p := _jmap(res.stdout)) is not None:
+        return dict(p)
+    return layout_doc_get(binary=hc_binary, timeout=timeout, env=env, **kw)
 
 def app_do(command: str, args: Mapping[str, Any], *, timeout: int = 3, **kw: Any) -> tuple[bool, str]:
     res, err = _app_run(["do", command, json.dumps(dict(args), ensure_ascii=False)], timeout=timeout, **kw)
@@ -465,7 +633,7 @@ def find_space_for_scheduler(
         clbl = caller_term.get("labels") or {}
         if cs := str(clbl.get("herdr.space") or caller_term.get("space_id") or "").strip():
             return cs
-    raw_sp = (app_ls(binary=app_binary, env=env) or {}).get("spaces") or ()
+    raw_sp = (app_ls(binary=app_binary, hc_binary=binary, env=env) or {}).get("spaces") or ()
     spaces = [s for s in raw_sp if isinstance(s, Mapping) and s.get("id")]
     rr = os.path.realpath(repo) if repo else ""
     preds = (
@@ -478,13 +646,31 @@ def find_space_for_scheduler(
 
 def rename_tab(
     tab_id: str, label: str, *, terminal_id: str = "", issue_tag: str = "",
+    space_id: str = "", layout_terminal_id: str = "",
     binary: Any = None, app_binary: Any = None, env: Any = None,
 ) -> None:
     if terminal_id:
         lbls = {"hwf.tab_label": label, **({"hwf.issue": issue_tag.lstrip("#")} if issue_tag else {})}
         set_labels(terminal_id, lbls, binary=binary, env=env)
-    if tab_id:
-        app_do("tab.rename", {"id": tab_id, "name": label}, binary=app_binary, env=env)
+    if not tab_id:
+        return
+    ok, _ = app_do("tab.rename", {"id": tab_id, "name": label}, binary=app_binary, env=env)
+    if ok or _desktop_ipc_disabled(env):
+        return
+    # Herdr Desktop 未安装/未运行（如改用 Alma 客户端）时，直写 herdr-core 布局文档并同步 where 标签
+    layout_tid = layout_terminal_id or terminal_id
+    try:
+        space_name = upsert_layout_tab(
+            tab_id, label, terminal_id=layout_tid, space_id=space_id, binary=binary, env=env,
+        )
+    except (HerdrRuntimeError, OSError, subprocess.SubprocessError):
+        return
+    if layout_tid:
+        where = f"{space_name} / {label}" if space_name else label
+        try:
+            set_labels(layout_tid, {"where": where}, binary=binary, env=env)
+        except (HerdrRuntimeError, OSError, subprocess.SubprocessError):
+            pass
 
 
 def _file_mtime(p: str) -> float:

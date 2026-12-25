@@ -398,5 +398,174 @@ class StartTerminalTests(unittest.TestCase):
             self.assertIn(str(local_bin), parts)
 
 
+class LayoutDocFallbackTests(unittest.TestCase):
+    def test_app_ls_and_find_space_fallback_to_herdr_core_layout_doc(self) -> None:
+        doc = {
+            "spaces": [
+                {
+                    "id": "sp-team",
+                    "name": "Team Up 调度",
+                    "folder": "/repo/app-a",
+                    "tabs": [{"id": "tb-hwf-1", "name": "#80 调度 首页优化"}],
+                },
+                {
+                    "id": "sp-mono",
+                    "name": "",
+                    "folder": "/repo/demo-app",
+                    "tabs": [{"id": "tb-manual", "name": ""}],
+                },
+            ]
+        }
+        with (
+            mock.patch.object(HR, "_app_run", return_value=(None, "No such file or directory")),
+            mock.patch.object(HR, "hc_rpc", return_value={"value": doc, "version": 12}) as mock_rpc,
+        ):
+            labels = HR.app_tab_labels(env={"PATH": "/bin"})
+            self.assertEqual(labels, {"tb-hwf-1": "#80 调度 首页优化"})
+            space_id = HR.find_space_for_scheduler(
+                "/repo/demo-app", caller_term={}, binary="/custom/hc", app_binary="/missing/herdr-app", env={"PATH": "/bin"},
+            )
+            self.assertEqual(space_id, "sp-mono")
+            self.assertEqual(mock_rpc.call_args.kwargs["binary"], "/custom/hc")
+
+    def test_rename_tab_fallback_inserts_and_updates_layout_doc_and_where(self) -> None:
+        state = {
+            "version": 10,
+            "value": {
+                "spaces": [
+                    {
+                        "id": "sp-team",
+                        "name": "Team Up 调度",
+                        "folder": "/repo/app-a",
+                        "tabs": [
+                            {
+                                "id": "tb-manual",
+                                "name": "gitlab 监听",
+                                "root": {"id": "tb-manual", "type": "row", "children": [{"id": "p1", "type": "block", "content": {"terminal": "t3"}}]},
+                            }
+                        ],
+                    }
+                ]
+            },
+        }
+        set_label_calls: list[tuple[str, dict[str, str]]] = []
+
+        def fake_rpc(method: str, params: dict, **_kw: object) -> dict:
+            if method == "doc.get":
+                self.assertEqual(params["name"], "herdr-app")
+                return {"value": json.loads(json.dumps(state["value"])), "version": state["version"]}
+            if method == "doc.set":
+                self.assertEqual(params["version"], state["version"])
+                state["value"] = json.loads(json.dumps(params["value"]))
+                state["version"] += 1
+                return {"version": state["version"]}
+            raise AssertionError(f"unexpected rpc: {method}")
+
+        with (
+            mock.patch.object(HR, "app_do", return_value=(False, "herdr-app not found")),
+            mock.patch.object(HR, "hc_rpc", side_effect=fake_rpc),
+            mock.patch.object(HR, "set_labels", side_effect=lambda t, lbls, **_kw: set_label_calls.append((t, dict(lbls)))),
+        ):
+            # 1) 首次创建调度者标签页：自动收编写入 doc "herdr-app"，并同步 where
+            HR.rename_tab(
+                "tb-hwf-80", "#80 调度 首页性能优化",
+                terminal_id="t2qk", issue_tag="#80", space_id="sp-team", env={"PATH": "/bin"},
+            )
+            tabs = state["value"]["spaces"][0]["tabs"]
+            self.assertEqual(len(tabs), 2)
+            self.assertEqual(tabs[1]["id"], "tb-hwf-80")
+            self.assertEqual(tabs[1]["name"], "#80 调度 首页性能优化")
+            self.assertEqual(tabs[1]["root"]["children"][0]["content"]["terminal"], "t2qk")
+            self.assertEqual(
+                set_label_calls,
+                [
+                    ("t2qk", {"hwf.tab_label": "#80 调度 首页性能优化", "hwf.issue": "80"}),
+                    ("t2qk", {"where": "Team Up 调度 / #80 调度 首页性能优化"}),
+                ],
+            )
+
+            # 2) 二次改名：原地更新，不重复插入 tab
+            set_label_calls.clear()
+            HR.rename_tab(
+                "tb-hwf-80", "#80 调度 首页优化v2",
+                terminal_id="t2qk", issue_tag="#80", space_id="sp-team", env={"PATH": "/bin"},
+            )
+            tabs = state["value"]["spaces"][0]["tabs"]
+            self.assertEqual(len(tabs), 2)
+            self.assertEqual(tabs[1]["name"], "#80 调度 首页优化v2")
+            self.assertEqual(set_label_calls[-1], ("t2qk", {"where": "Team Up 调度 / #80 调度 首页优化v2"}))
+
+    def test_upsert_layout_tab_retries_version_conflict_and_prunes_dead_hwf_tabs(self) -> None:
+        state = {
+            "version": 3,
+            "value": {
+                "spaces": [
+                    {
+                        "id": "sp-mono",
+                        "name": "",
+                        "folder": "/repo/demo-app",
+                        "tabs": [
+                            {
+                                "id": "tb-manual-1",
+                                "name": "常驻监听",
+                                "root": {"id": "tb-manual-1", "type": "row", "children": [{"id": "p0", "type": "block", "content": {"terminal": "t_gone_manual"}}]},
+                            },
+                            {
+                                "id": "tb-hwf-dead",
+                                "name": "#70 调度 已收尾",
+                                "root": {"id": "tb-hwf-dead", "type": "row", "children": [{"id": "adopt:p:t_dead", "type": "block", "content": {"terminal": "t_dead"}}]},
+                            },
+                            {
+                                "id": "tb-hwf-live",
+                                "name": "#75 调度 进行中",
+                                "root": {"id": "tb-hwf-live", "type": "row", "children": [{"id": "adopt:p:t_live", "type": "block", "content": {"terminal": "t_live"}}]},
+                            },
+                        ],
+                    }
+                ]
+            },
+        }
+        set_attempts = 0
+
+        def fake_rpc(method: str, params: dict, **_kw: object) -> dict:
+            nonlocal set_attempts
+            if method == "doc.get":
+                return {"value": json.loads(json.dumps(state["value"])), "version": state["version"]}
+            if method == "doc.set":
+                set_attempts += 1
+                if set_attempts == 1:
+                    state["version"] += 1
+                    raise HR.HerdrRuntimeError("version conflict", returncode=1, kind="conflict")
+                self.assertEqual(params["version"], state["version"])
+                state["value"] = json.loads(json.dumps(params["value"]))
+                state["version"] += 1
+                return {"version": state["version"]}
+            raise AssertionError(f"unexpected rpc: {method}")
+
+        with (
+            mock.patch.object(HR, "hc_rpc", side_effect=fake_rpc),
+            mock.patch.object(HR, "list_terminals", return_value=[{"address": "t_live"}, {"address": "t_new"}]),
+        ):
+            sp_name = HR.upsert_layout_tab("tb-hwf-81", "#81 调度 登录失败分析", terminal_id="t_new", space_id="sp-mono")
+        self.assertEqual(sp_name, "demo-app")
+        self.assertEqual(set_attempts, 2)
+        tab_ids = [t["id"] for t in state["value"]["spaces"][0]["tabs"]]
+        self.assertEqual(tab_ids, ["tb-manual-1", "tb-hwf-live", "tb-hwf-81"])
+
+    def test_rename_tab_skips_layout_doc_when_app_do_succeeds_or_isolated(self) -> None:
+        with (
+            mock.patch.object(HR, "app_do", return_value=(True, "ok")),
+            mock.patch.object(HR, "upsert_layout_tab") as mock_upsert,
+        ):
+            HR.rename_tab("tb-hwf-1", "#1 调度 测试", env={"PATH": "/bin"})
+            mock_upsert.assert_not_called()
+
+        with (
+            mock.patch.object(HR, "upsert_layout_tab") as mock_upsert,
+        ):
+            HR.rename_tab("tb-hwf-1", "#1 调度 测试", env={"HC_SESSION": "hwf-verify"})
+            mock_upsert.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

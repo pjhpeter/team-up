@@ -33,8 +33,12 @@ def main(argv: Sequence[str]) -> int:
             raise RuntimeError("不在 Herdr 终端里（没有 HC_TERMINAL_ID）")
         info, label = HR.get_terminal(tid), label_for(argv[0], " ".join(argv[1:]))
         tag = issue_of(label)
-        HR.rename_tab(str(info.get("tab_id") or ""), label, terminal_id=str(info.get("address") or ""),
-                      issue_tag="" if tag == NO_ISSUE else tag)
+        HR.rename_tab(
+            str(info.get("tab_id") or ""), label,
+            terminal_id=str(info.get("address") or ""),
+            issue_tag="" if tag == NO_ISSUE else tag,
+            space_id=str(info.get("space_id") or ""),
+        )
         print(label)
         return 0
     except (RuntimeError, ValueError, KeyError, OSError) as err:

@@ -438,13 +438,15 @@ class ResetAndStartSchedulerAgyTests(unittest.TestCase):
                  patch.object(START.HR, "new_tab_id", return_value="tab-1"), \
                  patch.object(START.HR, "start_terminal", return_value={"address": "t_sched1", "pane_id": "t_sched1", "name": "delivery-scheduler-x"}) as mock_start, \
                  patch.object(START.HR, "wait_until_ready", return_value={"pane_id": "t_sched1", "agent_status": "idle"}), \
-                 patch.object(START.HR, "rename_tab"), \
+                 patch.object(START.HR, "rename_tab") as mock_rename, \
                  patch.object(START.HR, "send_text") as mock_send:
                 name = START.start(str(repo), "", "", "run task")
             self.assertTrue(name.startswith("delivery-scheduler-"))
             self.assertIn("t_sched1", json.loads(claims_file.read_text(encoding="utf-8")))
             self.assertEqual(mock_start.call_args.kwargs["terminal_env"]["AGENTS_MEMORY_QUIET"], "1")
             self.assertIn("PATH", mock_start.call_args.kwargs["terminal_env"])
+            self.assertEqual(mock_rename.call_args.kwargs["space_id"], "sp-1")
+            self.assertEqual(mock_rename.call_args.kwargs["layout_terminal_id"], "t_sched1")
             mock_send.assert_called_once()
 
             with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir)}), \
@@ -453,6 +455,7 @@ class ResetAndStartSchedulerAgyTests(unittest.TestCase):
                  patch.object(START.HR, "find_space_for_scheduler", return_value="sp-1"), \
                  patch.object(START.HR, "new_tab_id", return_value="tab-2"), \
                  patch.object(START.HR, "start_terminal", return_value={"address": "t_sched2", "pane_id": "t_sched2", "name": "delivery-scheduler-y"}), \
+                 patch.object(START.HR, "rename_tab"), \
                  patch.object(START.HR, "wait_until_ready", side_effect=RuntimeError("boom")), \
                  patch.object(START.HR, "close_terminal") as mock_close:
                 with self.assertRaises(RuntimeError):

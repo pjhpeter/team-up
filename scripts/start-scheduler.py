@@ -69,8 +69,9 @@ def start(repo, model, thinking, prompt):
     name, tab_id = new_scheduler_name(existing), HR.new_tab_id()
     if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", name):
         raise RuntimeError(f"invalid scheduler name: {name}")
+    space_id = HR.find_space_for_scheduler(repo)
     labels = {
-        "herdr.space": HR.find_space_for_scheduler(repo), "herdr.tab": tab_id, "hwf.role": "scheduler",
+        "herdr.space": space_id, "herdr.tab": tab_id, "hwf.role": "scheduler",
         "hwf.kind": kind, "hwf.repo": os.path.realpath(repo) if repo else "", "hwf.tab_label": tab_label,
     }
     created = HR.start_terminal(
@@ -81,7 +82,7 @@ def start(repo, model, thinking, prompt):
         raise RuntimeError("hc run returned no terminal address")
     try:
         fs.claim_pane(tid)
-        HR.rename_tab(tab_id, tab_label)
+        HR.rename_tab(tab_id, tab_label, space_id=space_id, layout_terminal_id=tid)
         HR.wait_until_ready(tid, timeout_s=START_TIMEOUT_S, kind=kind)
         HR.send_text(tid, f"（入口已用 {name} 启动你，工具 {kind}、模型 {lm}、思考 {lt or '默认'}；已登记不要改名。）\n" + prompt)
         _LAST_PANE_BY_NAME[name] = tid

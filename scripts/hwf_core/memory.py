@@ -780,6 +780,7 @@ def save_memory(
         "rel_path": f"{proj}/{fn}",
         "title": clean_title,
         "summary": clean_summary or clean_desc,
+        "content_preview": body_text[:400].rstrip() + ("…" if len(body_text) > 400 else ""),
         "bytes": size_bytes,
         "synced": synced,
         **({"sync_detail": sync_detail} if sync_detail else {}),

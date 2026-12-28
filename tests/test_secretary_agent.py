@@ -535,6 +535,51 @@ class SecretaryAgentTest(unittest.TestCase):
         self.assertIn("network down", second["tool_trace"][0]["result"]["sync_warning"])
         self.assertIn("推送失败", self.w.replies[-1]["text"])
 
+    def test_memory_save_fallback_hides_prior_list_noise_and_shows_saved_content(self) -> None:
+        """回归：先 list_memory 查重、后 save_memory 未带 reply 时，不回吐前置查重列表，且展示实际记下的内容。"""
+        mem_root = self.home / "memory_clean_reply"
+        (mem_root / "_global").mkdir(parents=True)
+        (mem_root / "_global" / "MEMORY.md").write_text("# Global Memory\n", encoding="utf-8")
+        (mem_root / "web-mono").mkdir(parents=True)
+        (mem_root / "web-mono" / "MEMORY.md").write_text(
+            "# web-mono Memory\n\n- [旧条目](unrelated-note.md) — 与本次无关的缓存记录\n",
+            encoding="utf-8",
+        )
+        (mem_root / "web-mono" / "unrelated-note.md").write_text(
+            "---\nname: unrelated-note\ndescription: 无关旧条目\nmetadata:\n"
+            "  type: project\n  created_by: pi\n  updated_by: pi\n---\n\nmonorepo 旧记录。\n",
+            encoding="utf-8",
+        )
+        self.sec._explicit_memory_root = mem_root
+
+        self.w.respond_seq(
+            {
+                "tool_calls": [
+                    {"name": "list_memory", "args": {"query": "monorepo"}},
+                    {"name": "list_memory", "args": {}},
+                ],
+            },
+            {
+                "tool_calls": [{
+                    "name": "save_memory",
+                    "args": {
+                        "project": "web-mono",
+                        "file": "build-cache-rule.md",
+                        "title": "构建缓存规则",
+                        "summary": "保持原有校验口径，禁止擅自更改",
+                        "content": "- 2026-12-28：不得擅自修改既有的构建校验规则。\n- 确需调整须先与用户确认。",
+                    },
+                }],
+            },
+        )
+        self.b.handle(msg("om_mem_clean", "记住这个地方：monorepo 构建校验规则不要擅自改"))
+        reply = self.w.replies[-1]["text"]
+        self.assertIn("已记录长期记忆 `web-mono/build-cache-rule.md`", reply)
+        self.assertIn("不得擅自修改既有的构建校验规则", reply)
+        self.assertNotIn("找到以下长期记忆", reply)
+        self.assertNotIn("unrelated-note.md", reply)
+        self.assertNotIn("当前已接入长期记忆库", reply)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1378,9 +1378,15 @@ class SecretaryAgent:
     def _fallback_summary(self, tool_trace: list[dict[str, Any]], *, patrol_any_paused: bool = False) -> str:
         """当工具已执行但模型未能给出收口文本时，基于真实工具结果生成如实回执。"""
         has_created = any(s["call"]["name"] == "create_task" and s["result"].get("ok") for s in tool_trace)
+        has_memory_write = any(
+            s["call"]["name"] in ("save_memory", "delete_memory") and s["result"].get("ok") for s in tool_trace
+        )
         lines: list[str] = []
         for step in tool_trace:
             name, res = step["call"]["name"], step["result"]
+            # 写入/删除记忆成功后，前置的 list_memory / read_memory 仅是内部查重与对齐步骤，不向用户刷屏输出
+            if has_memory_write and name in ("list_memory", "read_memory"):
+                continue
             if name == "set_patrol_tasks":
                 lines.extend(res.get("lines") or ([res["detail"]] if res.get("detail") else []))
                 if patrol_any_paused and not any("恢复巡检" in l for l in lines):
@@ -1413,7 +1419,9 @@ class SecretaryAgent:
                 sync_txt = "，已同步推送" if res.get("synced") else (
                     f"（{res['sync_warning']}）" if res.get("sync_warning") else "（已写入本地记忆库）"
                 )
-                lines.append(f"{verb} `{res['rel_path']}`（{res.get('title', '')}）{sync_txt}。")
+                preview = str(res.get("content_preview") or res.get("summary") or "").strip()
+                body_block = f"\n记录内容：\n{preview}" if preview else ""
+                lines.append(f"{verb} `{res['rel_path']}`（{res.get('title', '')}）{sync_txt}。{body_block}")
             elif name == "delete_memory" and res.get("ok"):
                 sync_txt = "，已同步推送" if res.get("synced") else (
                     f"（{res['sync_warning']}）" if res.get("sync_warning") else "（已从本地记忆库移除）"

@@ -13,9 +13,44 @@ from hwf_core.proc import read_git_origin_url
 _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 TERMINAL_FAILED = frozenset({"failed", "canceled", "skipped"})
+TERMINAL_ALL = TERMINAL_FAILED | frozenset({"success", "manual"})
 PRE_RUNNING = frozenset({"created", "waiting_for_resource", "preparing", "pending", "scheduled"})
 DEFAULT_INTERVAL_S, DEFAULT_TIMEOUT_S, DEFAULT_CREATE_TIMEOUT_S, DEFAULT_MAX_NET_ERRORS = 15.0, 1800.0, 180.0, 6
+MAX_DOWNSTREAM_PIPELINES = 20
 _log = lambda msg: print(f"{fmt_local(fmt='%Y-%m-%dT%H:%M:%S')} [wait-pipeline] {msg}", file=sys.stderr, flush=True)
+
+
+def _is_int_id(val):
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _latest_named_item(items, name):
+    hits = [x for x in items if isinstance(x, dict) and str(x.get("name") or "") == name]
+    if not hits:
+        return None
+    # GitLab /jobs 与 /bridges 通常按 id 降序，重试后的新记录 id 更大；无整数 id 时沿用末项。
+    if all(_is_int_id(x.get("id")) for x in hits):
+        return max(hits, key=lambda x: x["id"])
+    return hits[-1]
+
+
+def _dedup_latest_bridges(items):
+    by_name, order = {}, []
+    for b in items:
+        if not isinstance(b, dict):
+            continue
+        key = str(b.get("name") or "") or f"__bridge_{len(order)}"
+        if key not in by_name:
+            order.append(key)
+            by_name[key] = b
+            continue
+        prev = by_name[key]
+        if _is_int_id(b.get("id")) and _is_int_id(prev.get("id")):
+            if b["id"] > prev["id"]:
+                by_name[key] = b
+        else:
+            by_name[key] = b
+    return [by_name[k] for k in order]
 
 
 def _is_full_sha(sha):
@@ -148,6 +183,97 @@ def wait_for_pipeline(
                 pass
         return done(1, st, False, **ex, **({"failed_jobs": fj} if fj is not None else {}))
 
+    def locate_job(root_pid, root_st):
+        jobs = get(f"projects/{enc}/pipelines/{root_pid}/jobs?per_page=100")
+        root_jobs = jobs if isinstance(jobs, list) else []
+        seen_jobs, seen_set = [], set()
+
+        def remember_jobs(jlist):
+            for j in jlist:
+                if isinstance(j, dict) and (nm := str(j.get("name") or "")) and nm not in seen_set:
+                    seen_set.add(nm)
+                    seen_jobs.append(nm)
+
+        remember_jobs(root_jobs)
+        if hit := _latest_named_item(root_jobs, job_name):
+            return ([{"item": hit, "pipeline_id": root_pid, "bridge": "", "status": str(hit.get("status") or "").lower()}],
+                    False, seen_jobs, [])
+
+        # 根流水线未命中时，沿 /bridges 递归查下游子流水线（支持 monorepo 父子流水线与跨项目触发）。
+        queue = [(enc, root_pid, root_st, "", True)]
+        visited = {root_pid}
+        matches, bridge_summaries, has_pending, scanned = [], [], False, 0
+        while queue:
+            p_enc, p_id, p_st, b_chain, is_root = queue.pop(0)
+            if not is_root:
+                if p_st in PRE_RUNNING:
+                    has_pending = True
+                    continue
+                try:
+                    djobs = get(f"projects/{p_enc}/pipelines/{p_id}/jobs?per_page=100")
+                except WaitPipelineError as exc:
+                    if exc.transient:
+                        raise
+                    continue
+                djlist = djobs if isinstance(djobs, list) else []
+                remember_jobs(djlist)
+                if hit := _latest_named_item(djlist, job_name):
+                    matches.append({"item": hit, "pipeline_id": p_id, "bridge": b_chain,
+                                    "status": str(hit.get("status") or "").lower()})
+                    continue
+            try:
+                bridges = get(f"projects/{p_enc}/pipelines/{p_id}/bridges?per_page=100")
+            except WaitPipelineError as exc:
+                if exc.transient:
+                    raise
+                bridges = []
+            for b in _dedup_latest_bridges(bridges if isinstance(bridges, list) else []):
+                b_name = str(b.get("name") or "")
+                b_st = str(b.get("status") or "").lower()
+                dp = b.get("downstream_pipeline") if isinstance(b.get("downstream_pipeline"), dict) else None
+                dp_id = int(dp["id"]) if (dp and dp.get("id") is not None) else None
+                dp_st = str(dp.get("status") or "").lower() if dp else ""
+                bridge_summaries.append({"name": b_name, "status": b_st, "downstream_pipeline_id": dp_id,
+                                         "downstream_status": dp_st})
+                if b_name == job_name:
+                    matches.append({"item": b, "pipeline_id": p_id, "bridge": b_chain, "status": b_st,
+                                    "downstream_pipeline_id": dp_id})
+                    continue
+                if dp_id is not None:
+                    dp_enc = str(dp["project_id"]) if dp.get("project_id") is not None else p_enc
+                    eff_st = dp_st or b_st
+                    if eff_st not in TERMINAL_ALL:
+                        has_pending = True
+                    if dp_id not in visited and scanned < MAX_DOWNSTREAM_PIPELINES:
+                        visited.add(dp_id)
+                        scanned += 1
+                        next_chain = f"{b_chain}/{b_name}" if b_chain else b_name
+                        queue.append((dp_enc, dp_id, dp_st, next_chain, False))
+                elif b_st not in TERMINAL_ALL:
+                    has_pending = True
+        return matches, has_pending, seen_jobs, bridge_summaries
+
+    def job_not_found_result(root_st, base, seen_jobs, bridge_summaries):
+        avail = seen_jobs[:20]
+        parts = []
+        if avail:
+            parts.append("available jobs: " + ", ".join(avail[:10]))
+        if bridge_summaries:
+            bs = ", ".join(
+                f"{b['name']}(#{b['downstream_pipeline_id'] or '-'}:{b['downstream_status'] or b['status']})"
+                for b in bridge_summaries[:5]
+            )
+            parts.append("bridges: " + bs)
+        extra = {**base, "pipeline_status": root_st, "job": job_name,
+                 "reason": f"job '{job_name}' not found after pipeline ended ({root_st})"}
+        if avail:
+            extra["available_jobs"] = avail
+        if bridge_summaries:
+            extra["bridges"] = bridge_summaries
+        if parts:
+            extra["hint"] = "; ".join(parts)
+        return done(1, "job_not_found", False, **extra)
+
     while True:
         try:
             if rid is None:
@@ -180,19 +306,48 @@ def wait_for_pipeline(
             if job_name:
                 cur_st = ""
                 if st not in PRE_RUNNING:
-                    jobs = get(f"projects/{enc}/pipelines/{rid}/jobs?per_page=100")
-                    jlist = jobs if isinstance(jobs, list) else []
-                    if hit := [j for j in jlist if str(j.get("name") or "") == job_name]:
-                        last = hit[-1]
-                        cur_st, lbl = str(last.get("status") or "").lower(), f"pipeline #{rid} job {job_name}"
-                        cur_ex = {**base, "pipeline_status": st, "job": job_name, "web_url": str(last.get("web_url") or wurl)}
-                    elif st in TERMINAL_FAILED:
-                        return done(1, st, False, **base, pipeline_status=st, job=job_name, reason=f"ended {st}")
+                    matches, has_pending, seen_jobs, bridge_summaries = locate_job(rid, st)
+                    if matches:
+                        chosen = (next((m for m in matches if m["status"] in TERMINAL_FAILED), None)
+                                  or next((m for m in matches if m["status"] not in TERMINAL_ALL), None)
+                                  or next((m for m in matches if m["status"] == "manual"), None)
+                                  or matches[0])
+                        item = chosen["item"]
+                        cur_st = chosen["status"]
+                        cur_ex = {**base, "pipeline_status": st, "job": job_name,
+                                  "web_url": str(item.get("web_url") or wurl)}
+                        if chosen["pipeline_id"] != rid:
+                            cur_ex["downstream_pipeline_id"] = chosen["pipeline_id"]
+                            if chosen.get("bridge"):
+                                cur_ex["bridge"] = chosen["bridge"]
+                            lbl = f"pipeline #{rid} -> #{chosen['pipeline_id']} job {job_name}"
+                        else:
+                            if chosen.get("downstream_pipeline_id"):
+                                cur_ex["downstream_pipeline_id"] = chosen["downstream_pipeline_id"]
+                            lbl = f"pipeline #{rid} job {job_name}"
+                        if len(matches) > 1:
+                            cur_ex["matched_jobs"] = [
+                                {"pipeline_id": m["pipeline_id"], "bridge": m["bridge"], "status": m["status"],
+                                 "web_url": str(m["item"].get("web_url") or "")}
+                                for m in matches
+                            ]
+                            if cur_st not in TERMINAL_ALL:
+                                done_cnt = sum(1 for m in matches if m["status"] == "success")
+                                lbl = f"{lbl} ({done_cnt}/{len(matches)} done)"
+                    elif st in TERMINAL_ALL and not has_pending:
+                        if st in TERMINAL_FAILED:
+                            return done(1, st, False, **base, pipeline_status=st, job=job_name, reason=f"ended {st}")
+                        return job_not_found_result(st, base, seen_jobs, bridge_summaries)
+                if not cur_st:
+                    wait_key = f"waiting_job:{st}"
+                    if wait_key != last_st:
+                        log_fn and log_fn(f"pipeline #{rid} ({base['ref']}) status={st}, waiting for job {job_name}")
+                        last_st = wait_key
             if cur_st:
                 if res := finish(cur_st, cur_ex, with_failed=not job_name):
                     return res
-                if cur_st != last_st and log_fn:
-                    log_fn(f"{lbl} status={cur_st}")
+                if cur_st != last_st:
+                    log_fn and log_fn(f"{lbl} status={cur_st}")
                     last_st = cur_st
             net_errs = 0
         except WaitPipelineError as exc:

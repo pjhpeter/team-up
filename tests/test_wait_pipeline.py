@@ -423,6 +423,307 @@ class WaitPipelineTest(unittest.TestCase):
         self.assertEqual(info["elapsed_s"], 30.0)
         self.assertEqual(commit_calls[0], 1)
 
+    def test_waits_for_job_inside_downstream_child_pipeline(self) -> None:
+        now = [0.0]
+        logs: list[str] = []
+        poll = [0]
+
+        def fake_sleep(sec: float) -> None:
+            now[0] += sec
+
+        def fake_run(cmd, **_kw):
+            path = cmd[-1]
+            if path.endswith("/pipelines/1001"):
+                poll[0] += 1
+                return _ok({
+                    "id": 1001,
+                    "status": "running",
+                    "ref": "develop",
+                    "sha": "1111222233334444555566667777888899990000",
+                    "web_url": "https://git.example.com/group/monorepo/-/pipelines/1001",
+                })
+            if path.endswith("/pipelines/1001/jobs?per_page=100"):
+                return _ok([
+                    {"id": 101, "name": "repo:quality", "status": "success"},
+                    {"id": 102, "name": "app:prepare", "status": "success"},
+                ])
+            if path.endswith("/pipelines/1001/bridges?per_page=100"):
+                if poll[0] == 1:
+                    # 首轮桥接刚创建，尚未生成下游子流水线，不能提前报错
+                    return _ok([{
+                        "id": 103,
+                        "name": "app:web:pipeline",
+                        "status": "created",
+                        "downstream_pipeline": None,
+                    }])
+                return _ok([{
+                    "id": 103,
+                    "name": "app:web:pipeline",
+                    "status": "running",
+                    "downstream_pipeline": {
+                        "id": 1002,
+                        "project_id": 42,
+                        "status": "running",
+                        "web_url": "https://git.example.com/group/monorepo/-/pipelines/1002",
+                    },
+                }])
+            if path.endswith("projects/42/pipelines/1002/jobs?per_page=100"):
+                job_st = "running" if poll[0] == 2 else "success"
+                return _ok([
+                    {"id": 202, "name": "deploy_web_alt", "status": "running"},
+                    {
+                        "id": 201,
+                        "name": "deploy_web",
+                        "status": job_st,
+                        "web_url": "https://git.example.com/group/monorepo/-/jobs/201",
+                    },
+                ])
+            raise AssertionError(f"unexpected api call: {path}")
+
+        code, info = WP.wait_for_pipeline(
+            "git.example.com",
+            "group/monorepo",
+            pipeline_id=1001,
+            job_name="deploy_web",
+            interval_s=15.0,
+            timeout_s=1800.0,
+            run=fake_run,
+            sleep_fn=fake_sleep,
+            now_fn=lambda: now[0],
+            retry_delays=(),
+            log_fn=logs.append,
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(info["ok"])
+        self.assertEqual(info["pipeline_id"], 1001)
+        self.assertEqual(info["downstream_pipeline_id"], 1002)
+        self.assertEqual(info["bridge"], "app:web:pipeline")
+        self.assertEqual(info["job"], "deploy_web")
+        self.assertEqual(info["status"], "success")
+        self.assertEqual(info["web_url"], "https://git.example.com/group/monorepo/-/jobs/201")
+        self.assertTrue(any("waiting for job deploy_web" in line for line in logs))
+        self.assertTrue(any("#1001 -> #1002 job deploy_web status=running" in line for line in logs))
+
+    def test_missing_job_stops_immediately_after_pipeline_and_children_end(self) -> None:
+        now = [0.0]
+
+        def fake_sleep(sec: float) -> None:
+            now[0] += sec
+
+        def fake_run(cmd, **_kw):
+            path = cmd[-1]
+            if path.endswith("/pipelines/1001"):
+                return _ok({
+                    "id": 1001,
+                    "status": "success",
+                    "ref": "develop",
+                    "sha": "11112222",
+                    "web_url": "https://git.example.com/p/1001",
+                })
+            if path.endswith("/pipelines/1001/jobs?per_page=100"):
+                return _ok([{"id": 1, "name": "repo:quality", "status": "success"}])
+            if path.endswith("/pipelines/1001/bridges?per_page=100"):
+                return _ok([
+                    {
+                        "id": 2,
+                        "name": "app:web:pipeline",
+                        "status": "success",
+                        "downstream_pipeline": {"id": 1002, "project_id": 42, "status": "success"},
+                    },
+                    {
+                        "id": 3,
+                        "name": "app:desktop:manual",
+                        "status": "manual",
+                        "downstream_pipeline": None,
+                    },
+                ])
+            if path.endswith("projects/42/pipelines/1002/jobs?per_page=100"):
+                return _ok([{"id": 4, "name": "lint-guard", "status": "success"}])
+            if path.endswith("projects/42/pipelines/1002/bridges?per_page=100"):
+                return _ok([])
+            raise AssertionError(f"unexpected api call: {path}")
+
+        code, info = WP.wait_for_pipeline(
+            "git.example.com",
+            "group/monorepo",
+            pipeline_id=1001,
+            job_name="deploy_web",
+            interval_s=15.0,
+            timeout_s=1800.0,
+            run=fake_run,
+            sleep_fn=fake_sleep,
+            now_fn=lambda: now[0],
+            retry_delays=(),
+            log_fn=None,
+        )
+        self.assertEqual(code, 1)
+        self.assertFalse(info["ok"])
+        self.assertEqual(info["status"], "job_not_found")
+        self.assertEqual(info["elapsed_s"], 0.0)
+        self.assertEqual(info["available_jobs"], ["repo:quality", "lint-guard"])
+        self.assertEqual(info["bridges"][0]["name"], "app:web:pipeline")
+        self.assertIn("lint-guard", info["hint"])
+        self.assertIn("app:web:pipeline(#1002:success)", info["hint"])
+        self.assertIn("app:desktop:manual(#-:manual)", info["hint"])
+
+    def test_fire_and_forget_bridge_keeps_waiting_after_parent_success(self) -> None:
+        now = [0.0]
+        poll = [0]
+
+        def fake_sleep(sec: float) -> None:
+            now[0] += sec
+
+        def fake_run(cmd, **_kw):
+            path = cmd[-1]
+            if path.endswith("/pipelines/300"):
+                poll[0] += 1
+                return _ok({"id": 300, "status": "success", "ref": "develop", "web_url": "https://git.example.com/p/300"})
+            if path.endswith("/pipelines/300/jobs?per_page=100"):
+                return _ok([{"id": 1, "name": "prepare", "status": "success"}])
+            if path.endswith("/pipelines/300/bridges?per_page=100"):
+                dp_st = "created" if poll[0] == 1 else "success"
+                return _ok([{
+                    "id": 2,
+                    "name": "trigger-deploy",
+                    "status": "success",
+                    "downstream_pipeline": {"id": 301, "project_id": 999, "status": dp_st},
+                }])
+            if path.endswith("projects/999/pipelines/301/jobs?per_page=100"):
+                return _ok([{"id": 3, "name": "deploy_web", "status": "success", "web_url": "https://git.example.com/j/3"}])
+            raise AssertionError(f"unexpected api call: {path}")
+
+        code, info = WP.wait_for_pipeline(
+            "git.example.com",
+            "group/parent",
+            pipeline_id=300,
+            job_name="deploy_web",
+            interval_s=10.0,
+            timeout_s=300.0,
+            run=fake_run,
+            sleep_fn=fake_sleep,
+            now_fn=lambda: now[0],
+            retry_delays=(),
+            log_fn=None,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(info["downstream_pipeline_id"], 301)
+        self.assertEqual(info["elapsed_s"], 10.0)
+
+    def test_nested_bridges_and_direct_bridge_job_name(self) -> None:
+        def fake_run_nested(cmd, **_kw):
+            path = cmd[-1]
+            if path.endswith("/pipelines/400"):
+                return _ok({"id": 400, "status": "running", "ref": "develop", "web_url": "https://git.example.com/p/400"})
+            if path.endswith("/pipelines/400/jobs?per_page=100"):
+                return _ok([])
+            if path.endswith("/pipelines/400/bridges?per_page=100"):
+                return _ok([{"id": 10, "name": "stage-a", "status": "running",
+                             "downstream_pipeline": {"id": 401, "project_id": 10, "status": "running"}}])
+            if path.endswith("projects/10/pipelines/401/jobs?per_page=100"):
+                return _ok([])
+            if path.endswith("projects/10/pipelines/401/bridges?per_page=100"):
+                return _ok([{"id": 20, "name": "stage-b", "status": "running",
+                             "downstream_pipeline": {"id": 402, "project_id": 20, "status": "running"}}])
+            if path.endswith("projects/20/pipelines/402/jobs?per_page=100"):
+                return _ok([{"id": 30, "name": "deploy_web", "status": "success", "web_url": "https://git.example.com/j/30"}])
+            raise AssertionError(f"unexpected api call: {path}")
+
+        code, info = WP.wait_for_pipeline(
+            "git.example.com", "group/root", pipeline_id=400, job_name="deploy_web",
+            run=fake_run_nested, sleep_fn=lambda _: None, now_fn=lambda: 0.0, retry_delays=(), log_fn=None,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(info["downstream_pipeline_id"], 402)
+        self.assertEqual(info["bridge"], "stage-a/stage-b")
+
+        # 直接传 bridge 名字也能命中
+        def fake_run_bridge(cmd, **_kw):
+            path = cmd[-1]
+            if path.endswith("/pipelines/500"):
+                return _ok({"id": 500, "status": "success", "ref": "develop", "web_url": "https://git.example.com/p/500"})
+            if path.endswith("/pipelines/500/jobs?per_page=100"):
+                return _ok([])
+            if path.endswith("/pipelines/500/bridges?per_page=100"):
+                return _ok([{"id": 50, "name": "app:web:pipeline", "status": "success",
+                             "web_url": "https://git.example.com/j/50",
+                             "downstream_pipeline": {"id": 501, "project_id": 42, "status": "success"}}])
+            raise AssertionError(f"unexpected api call: {path}")
+
+        code_b, info_b = WP.wait_for_pipeline(
+            "git.example.com", "group/monorepo", pipeline_id=500, job_name="app:web:pipeline",
+            run=fake_run_bridge, sleep_fn=lambda _: None, now_fn=lambda: 0.0, retry_delays=(), log_fn=None,
+        )
+        self.assertEqual(code_b, 0)
+        self.assertEqual(info_b["downstream_pipeline_id"], 501)
+        self.assertEqual(info_b["web_url"], "https://git.example.com/j/50")
+
+    def test_retried_bridge_and_retried_job_pick_highest_id(self) -> None:
+        def fake_run(cmd, **_kw):
+            path = cmd[-1]
+            if path.endswith("/pipelines/600"):
+                return _ok({"id": 600, "status": "success", "ref": "develop", "web_url": "https://git.example.com/p/600"})
+            if path.endswith("/pipelines/600/jobs?per_page=100"):
+                return _ok([])
+            if path.endswith("/pipelines/600/bridges?per_page=100"):
+                # GitLab 按 id 降序返回重试记录：id=200 是最新成功，id=100 是旧失败
+                return _ok([
+                    {"id": 200, "name": "app:web:pipeline", "status": "success",
+                     "downstream_pipeline": {"id": 602, "project_id": 42, "status": "success"}},
+                    {"id": 100, "name": "app:web:pipeline", "status": "failed",
+                     "downstream_pipeline": {"id": 601, "project_id": 42, "status": "failed"}},
+                ])
+            if path.endswith("projects/42/pipelines/602/jobs?per_page=100"):
+                return _ok([
+                    {"id": 902, "name": "deploy_web", "status": "success", "web_url": "https://git.example.com/j/902"},
+                    {"id": 901, "name": "deploy_web", "status": "failed", "web_url": "https://git.example.com/j/901"},
+                ])
+            raise AssertionError(f"unexpected api call: {path}")
+
+        code, info = WP.wait_for_pipeline(
+            "git.example.com", "group/monorepo", pipeline_id=600, job_name="deploy_web",
+            run=fake_run, sleep_fn=lambda _: None, now_fn=lambda: 0.0, retry_delays=(), log_fn=None,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(info["downstream_pipeline_id"], 602)
+        self.assertEqual(info["web_url"], "https://git.example.com/j/902")
+
+    def test_multiple_downstream_pipelines_with_same_job_name_wait_for_all(self) -> None:
+        now = [0.0]
+        poll = [0]
+
+        def fake_sleep(sec: float) -> None:
+            now[0] += sec
+
+        def fake_run(cmd, **_kw):
+            path = cmd[-1]
+            if path.endswith("/pipelines/700"):
+                poll[0] += 1
+                return _ok({"id": 700, "status": "running", "ref": "develop", "web_url": "https://git.example.com/p/700"})
+            if path.endswith("/pipelines/700/jobs?per_page=100"):
+                return _ok([])
+            if path.endswith("/pipelines/700/bridges?per_page=100"):
+                return _ok([
+                    {"id": 1, "name": "app:a", "status": "success",
+                     "downstream_pipeline": {"id": 701, "project_id": 42, "status": "success"}},
+                    {"id": 2, "name": "app:b", "status": "running",
+                     "downstream_pipeline": {"id": 702, "project_id": 42, "status": "running"}},
+                ])
+            if path.endswith("projects/42/pipelines/701/jobs?per_page=100"):
+                return _ok([{"id": 11, "name": "deploy_web", "status": "success", "web_url": "https://git.example.com/j/11"}])
+            if path.endswith("projects/42/pipelines/702/jobs?per_page=100"):
+                st = "running" if poll[0] == 1 else "success"
+                return _ok([{"id": 22, "name": "deploy_web", "status": st, "web_url": "https://git.example.com/j/22"}])
+            raise AssertionError(f"unexpected api call: {path}")
+
+        code, info = WP.wait_for_pipeline(
+            "git.example.com", "group/monorepo", pipeline_id=700, job_name="deploy_web",
+            interval_s=10.0, timeout_s=300.0, run=fake_run, sleep_fn=fake_sleep, now_fn=lambda: now[0],
+            retry_delays=(), log_fn=None,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(info["elapsed_s"], 10.0)
+        self.assertEqual(len(info["matched_jobs"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

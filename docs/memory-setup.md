@@ -17,12 +17,13 @@
 ```text
 ~/.agents/memory/（私有 Git 仓）
   ├─ 启动注入 ──▶ 各 Agent（Antigravity / Codex / Claude Code / omp / Pi）
+  ├─ 飞书秘书 ──▶ secretary_agent.py 直接查/读/写/删记忆，自动校验、同步与撤回回滚
   ├─ 静默保护 ──▶ team-up 启动团队成员与后台服务时自动注入 AGENTS_MEMORY_QUIET=1
   ├─ 周期体检 ──▶ retrospect.py 每周二/五评估结构、锚点、膨胀与任务引用率
   └─ 自动自愈 ──▶ self-improve.py heal-memory 追踪代码改名并修复失效 anchors
 ```
 
-## 与 `team-up` 的 4 处联动
+## 与 `team-up` 的 5 处联动
 
 1. **自动化会话静默保护（开箱自动生效）**
    - 记忆系统的「回合结束防漏记检查」与「定期整理提醒」只适合真人在对话的场景，放到全自动交付子代理里会打断正常交卷。
@@ -42,6 +43,10 @@
 
 4. **失效代码锚点确定性自愈（`scripts/self-improve.py heal-memory`）**
    - 业务仓重构导致文件改名或移动、记忆条目里的 `anchors` 标红时，运行 `heal-memory` 会通过 `git log` 追踪唯一新路径并自动回写 frontmatter，写完自动跑 `memory-lint.py` 校验。
+
+5. **飞书秘书直接读写长期记忆（`scripts/hwf_core/memory.py` + `scripts/secretary_agent.py`）**
+   - 在飞书私聊或群 `@机器人` 直接说「记住……」「查一下之前记过的……」「删掉某条记忆」，秘书通过受控原子工具（`list_memory` / `read_memory` / `save_memory` / `delete_memory`）维护条目与 `MEMORY.md` 索引，写后自动跑 `memory-lint.py`（失败回滚）与 `memory-sync.py --path` 推送，并接入飞书 3 分钟消息撤回自动回滚。
+   - **未接入零侵入**：使用环境未配置 `~/.agents/memory/`（或 `AGENTS_MEMORY_ROOT` 目录不可用）时，直接返回「当前环境未接入可用的长期记忆系统」，不会报错或误建 GitLab 任务单。
 
 ## 从零搭建与接入步骤（约 10 分钟）
 
@@ -147,7 +152,7 @@ python3 ~/.hwf/scripts/self-improve.py heal-memory --memory-root ~/my-memory --c
 ## 常见问题排查
 
 - **没有建 `~/.agents/memory/` 会报错吗？**
-  不会。`retrospect.py` 会将记忆健康度标记为 `available=false` 并安静跳过，不影响交付与复盘。
+  不会。`retrospect.py` 会将记忆健康度标记为 `available=false` 并安静跳过，飞书秘书在被要求读写长期记忆时会直接回复「当前环境未接入可用的长期记忆系统」，不影响交付与复盘。
 - **团队里只有我自己配了记忆库，会影响其他人吗？**
   不会。记忆库只存在本机 `~/.agents/memory/`，由你自己的私有仓同步；团队其他人未配置时零影响。
 - **成员在交付结束时反复被记忆检查钩子拦住怎么办？**

@@ -11,9 +11,10 @@ from typing import Any
 from urllib.parse import quote
 
 import gitlab_projects as GP
+from hwf_core import memory as _MEM
 import task_intent as _TI
 
-MAX_AGENT_STEPS = 4
+MAX_AGENT_STEPS = 5
 MAX_HISTORY_TURNS = 10
 HISTORY_TTL_S = 7200
 HISTORY_CHAR_BUDGET = 6000
@@ -22,8 +23,11 @@ MAX_SCOPES = 100
 FAILED_TURN_TTL_S = 1800
 FAILED_TURN_MAX_S = 86400
 
-READ_ONLY_TOOLS = frozenset({"get_task_detail", "get_overview"})
-WRITE_TOOLS = frozenset({"set_patrol_tasks", "set_quiet_mode", "relay_to_task", "create_task"})
+READ_ONLY_TOOLS = frozenset({"get_task_detail", "get_overview", "list_memory", "read_memory"})
+WRITE_TOOLS = frozenset({
+    "set_patrol_tasks", "set_quiet_mode", "relay_to_task", "create_task",
+    "save_memory", "delete_memory",
+})
 ALL_TOOLS = READ_ONLY_TOOLS | WRITE_TOOLS
 VALID_MODES = frozenset({"analyze", "deliver", "debug"})
 ALL_WORDS = frozenset({"all", "全部", "所有", "*"})
@@ -73,6 +77,18 @@ AGENT_SYSTEM_PROMPT = """你是用户的私人研发秘书，通过飞书帮他�
 6. create_task
    args: {"title": str(不超过30字的中文短语概括需求对象), "description": str(可选，默认自动带上用户原话与话题/引用前文), "mode": "analyze" | "deliver" | "debug"(默认 "analyze")}
    作用：新建 GitLab 需求单。
+7. list_memory
+   args: {"project": str(可选，如 "_global" 或项目目录名), "query": str(可选，按关键词检索)}
+   作用：检查环境是否已接入共用长期记忆库，列出已有记忆项目、单项目索引条目或按关键词搜索。只读。
+8. read_memory
+   args: {"project": str, "file": str(如 "build-cache-rule.md")}
+   作用：读取某条长期记忆的完整元数据与正文（用于回答记忆查询，或在更新旧条目时避免丢失原有要点）。只读。
+9. save_memory
+   args: {"project": str("_global" 或项目目录名), "file": str(英文短横线文件名如 "build-cache-rule.md"), "title": str(索引短标题), "summary": str(索引一句话说明，≤80字), "content": str(精简 Markdown 正文，不含 frontmatter，建议 ≤2KB), "description": str(可选，默认同 summary), "type": "user" | "feedback" | "project" | "reference"(默认 "feedback"), "anchors": [str](可选，绑定的仓库相对路径), "create_project": bool(可选，仅确需新建项目目录时传 true)}
+   作用：新增或更新一条长期记忆并自动维护 MEMORY.md、跑静态体检与 Git 同步推送。
+10. delete_memory
+   args: {"project": str, "file": str}
+   作用：删除单条长期记忆并同步清理索引与推送。
 
 输出要求：只输出一个 JSON 对象，不要附加解释：
 - 调用工具：{"tool_calls": [{"name": "工具名", "args": {...}}]}
@@ -83,10 +99,11 @@ AGENT_SYSTEM_PROMPT = """你是用户的私人研发秘书，通过飞书帮他�
 1. 精准定位、绝不漏单：用户明确写出任务编号（如 733、#733、frontend/web-mono#23）时，按任务本身的 iid（及 project）匹配，绝不要把子单标题里的「[父 ...#733]」错当成 #733 本身；一句话提到多个目标或多种操作时，同一轮调齐全部所需工具，不要悄悄丢掉任何一项。数量/尺寸/错误码（如「484个样本」「500报错」）不是任务编号。
 2. 对话连贯、直截了当：结合 recent_chat 理解「是」「好」「刚才那个」「顺便把 733 也停了」等承接语；用户在回复秘书上一句提问时直接承接秘书上一句，不要错路由到别的待办任务。工具能直接办完的事（如静音到明早9点、暂停多个任务）直接调工具执行，不要多此一举反复求确认；做不到的事直接如实说明，绝不反问一个没有工具能执行的确认项。
 3. 现状现查、判断转交：问任务客观进度/状态/卡点/在等谁时，先调 get_task_detail 或 get_overview 看真实数据再答复，不编造、不替调度者猜原因；问原因、方案取舍、质疑结论或任何指令/补充/对调度者提问的答复，一律调 relay_to_task 原文转交（问停工或异常原因时可顺便先查状态，在最终回复里附一句现状）。
-4. 开工授权底线：relay_to_task / create_task 的 mode 只有用户本次原话明确要求开始实现/改代码才用 "deliver"，明确要求修 bug/修复故障才用 "debug"；普通诉求、只读分析、暂停、继续测试、回复「同意/允许/可以」、或引用他人发言一律 "analyze"，拿不准一律 "analyze"。
-5. 歧义与未核实引用：多张任务 waiting_user=true 且用户只回「同意/允许」未点名也未回复具体任务时，用 reply 列出这些任务的编号和标题请用户选；unresolved_task_reference=true 且用户未明确要求「独立新需求」时，不要建单，请用户补充任务编号或链接。
-6. 机器人常用方式（用户问用法时直接答）：直接说需求默认先只读分析，明确说修 bug/开工才会进入修复或交付；发「#123 补充」关联已有 issue；支持 /go、/status、/new、/免打扰、/详尽、/暂停巡检、/恢复巡检；群里每句都要 @机器人；私聊支持自然语言查进度、控巡检与临时静音。
-7. 说话简明扼要、说人话，先说结论再说细节；提到具体任务编号时一律带项目路径（优先直接使用任务目录或工具返回的 ref，如 frontend/web-mono#23）；不编造未执行的操作结果。
+4. 长期记忆读写：用户要求「记住/记下来/写进记忆库/更新或删除某条记忆」或查询过往记忆时，调用记忆工具处理，不要误当成新建 GitLab 需求单（若同时含具体任务执行指令，可同轮组合调用）。写入前先调 list_memory 确认记忆系统可用、核对真实项目目录名与相似条目（更新旧条目须先 read_memory）；归属项目明确且唯一匹配时直接 save_memory 落盘，归属不明确时先列出候选项目向用户确认，不要瞎猜乱建新目录。若任意记忆工具返回 memory_unavailable，直接如实回复「当前环境未接入可用的长期记忆系统，无法读取或保存长期记忆」，绝不假装已记住。写正文控制在 2KB 内、日期用绝对日期（按 now 推算），落盘后明确告知写入位置（项目/文件名）、摘要与同步状态。
+5. 开工授权底线：relay_to_task / create_task 的 mode 只有用户本次原话明确要求开始实现/改代码才用 "deliver"，明确要求修 bug/修复故障才用 "debug"；普通诉求、只读分析、暂停、继续测试、回复「同意/允许/可以」、或引用他人发言一律 "analyze"，拿不准一律 "analyze"。
+6. 歧义与未核实引用：多张任务 waiting_user=true 且用户只回「同意/允许」未点名也未回复具体任务时，用 reply 列出这些任务的编号和标题请用户选；unresolved_task_reference=true 且用户未明确要求「独立新需求」时，不要建单，请用户补充任务编号或链接。
+7. 机器人常用方式（用户问用法时直接答）：直接说需求默认先只读分析，明确说修 bug/开工才会进入修复或交付；发「#123 补充」关联已有 issue；支持 /go、/status、/new、/免打扰、/详尽、/暂停巡检、/恢复巡检；群里每句都要 @机器人；私聊支持自然语言查进度、控巡检、设临时静音与读写长期记忆（需已接入共用记忆库）。
+8. 说话简明扼要、说人话，先说结论再说细节；提到具体任务编号时一律带项目路径（优先直接使用任务目录或工具返回的 ref，如 frontend/web-mono#23）；不编造未执行的操作结果。
 """
 
 
@@ -373,6 +390,19 @@ class SecretaryAgent:
     @property
     def secretary(self) -> Any:
         return self.bridge.secretary
+
+    def _known_repo_projects(self, candidates: list[dict[str, Any]]) -> list[str]:
+        """收集当前 team-up 已接入仓库的规范记忆项目名，供惰性建库与项目对齐参考。"""
+        names: set[str] = set()
+        for gp, rp in (self.secretary._repos() or {}).items():
+            if nm := _MEM.infer_repo_project_name(rp, str(gp)):
+                names.add(nm)
+        if nm := _MEM.infer_repo_project_name(None, str(self.bridge.project or "")):
+            names.add(nm)
+        for c in candidates:
+            if nm := _MEM.infer_repo_project_name(c.get("repo"), str(c.get("project") or "")):
+                names.add(nm)
+        return sorted(names)
 
     def _task_index(self, candidates: list[dict[str, Any]], idents: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """生成极简任务目录：每张任务一行元信息，绝不预塞全量评论。"""
@@ -1090,6 +1120,64 @@ class SecretaryAgent:
                 "execution_pending": bool(created.get("execution_pending")),
             }
 
+        def tool_list_memory(args: dict[str, Any]) -> dict[str, Any]:
+            return _MEM.list_memory(
+                s.memory_root,
+                project=args.get("project"),
+                query=args.get("query"),
+                known_repo_projects=self._known_repo_projects(cands),
+            )
+
+        def tool_read_memory(args: dict[str, Any]) -> dict[str, Any]:
+            return _MEM.read_memory(
+                s.memory_root,
+                project=str(args.get("project") or ""),
+                filename=str(args.get("file") or args.get("filename") or ""),
+            )
+
+        def tool_save_memory(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal has_writes
+            b.ensure_not_recalled(mid)
+            author = _MEM.normalize_author((getattr(s, "cfg", None) or {}).get("tool") or "secretary")
+            res = _MEM.save_memory(
+                s.memory_root,
+                project=str(args.get("project") or ""),
+                filename=str(args.get("file") or args.get("filename") or ""),
+                title=str(args.get("title") or ""),
+                summary=str(args.get("summary") or ""),
+                content=str(args.get("content") or args.get("body") or ""),
+                description=str(args.get("description") or ""),
+                entry_type=str(args.get("type") or "feedback"),
+                author=author,
+                anchors=args.get("anchors") if "anchors" in args else None,
+                create_project=bool(args.get("create_project", False)),
+                known_repo_projects=self._known_repo_projects(cands),
+            )
+            rb = res.pop("rollback_token", None)
+            if res.get("ok"):
+                has_writes = True
+                if isinstance(rb, dict):
+                    b.record_delivery(mid, src, {"kind": "memory", **rb})
+                verb = "更新记忆" if res.get("action") == "updated" else "记录记忆"
+                action_notes.append(f"{verb} {res['rel_path']}")
+            return res
+
+        def tool_delete_memory(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal has_writes
+            b.ensure_not_recalled(mid)
+            res = _MEM.delete_memory(
+                s.memory_root,
+                project=str(args.get("project") or ""),
+                filename=str(args.get("file") or args.get("filename") or ""),
+            )
+            rb = res.pop("rollback_token", None)
+            if res.get("ok"):
+                has_writes = True
+                if isinstance(rb, dict):
+                    b.record_delivery(mid, src, {"kind": "memory", **rb})
+                action_notes.append(f"删除记忆 {res['rel_path']}")
+            return res
+
         tool_handlers = {
             "get_task_detail": tool_get_task_detail,
             "get_overview": tool_get_overview,
@@ -1097,6 +1185,10 @@ class SecretaryAgent:
             "set_quiet_mode": tool_set_quiet_mode,
             "relay_to_task": tool_relay_to_task,
             "create_task": tool_create_task,
+            "list_memory": tool_list_memory,
+            "read_memory": tool_read_memory,
+            "save_memory": tool_save_memory,
+            "delete_memory": tool_delete_memory,
         }
 
         # 7. Agent 多步编排循环
@@ -1186,8 +1278,9 @@ class SecretaryAgent:
                 step_results.append({"call": call, "result": res})
                 tool_trace.append({"call": call, "result": res})
 
-            # 快速收口：全是写/控制工具且全部成功 → 1 轮直出，不再多跑一次模型！
-            if not has_read_call and all_ok:
+            # 快速收口：全是写/控制工具且全部成功且无同步告警 → 1 轮直出，不再多跑一次模型！
+            has_sync_warning = any(bool(r["result"].get("sync_warning")) for r in step_results)
+            if not has_read_call and all_ok and not has_sync_warning:
                 final_reply = draft_reply or self._fallback_summary(tool_trace, patrol_any_paused=patrol_any_paused)
                 break
 
@@ -1240,8 +1333,11 @@ class SecretaryAgent:
             t["call"]["name"] == "create_task" and t["result"].get("ok") for t in tool_trace
         )
         reply_in_thread = True if created_in_group else in_th
-        # 批量或多工具写操作保留逐项摘要供 report_failure 展示；单次转交/建单交由 report_failure 按 delivered 给「不用重发」
-        b.relay_summary = reply_md if (has_writes and (len(tool_trace) >= 2 or len(relay_plan) >= 2)) else None
+        # 批量、多工具或记忆写操作保留摘要供 report_failure 展示；单次转交/建单交由 report_failure 按 delivered 给「不用重发」
+        memory_write_ok = any(
+            t["call"]["name"] in ("save_memory", "delete_memory") and t["result"].get("ok") for t in tool_trace
+        )
+        b.relay_summary = reply_md if (has_writes and (len(tool_trace) >= 2 or len(relay_plan) >= 2 or memory_write_ok)) else None
         b.persist()
         rid = b.reply(mid, reply_md, f"agent-{mid}", in_thread=reply_in_thread)
         if has_writes and rid:
@@ -1312,6 +1408,31 @@ class SecretaryAgent:
             elif name == "get_task_detail" and res.get("ok"):
                 ls = (res.get("live_status") or {}).get("summary_line")
                 lines.append(ls or f"[{res['ref']}]({res['url']}) {res.get('title', '')}（{res.get('state', '')}）")
+            elif name == "save_memory" and res.get("ok"):
+                verb = "已更新长期记忆" if res.get("action") == "updated" else "已记录长期记忆"
+                sync_txt = "，已同步推送" if res.get("synced") else (
+                    f"（{res['sync_warning']}）" if res.get("sync_warning") else "（已写入本地记忆库）"
+                )
+                lines.append(f"{verb} `{res['rel_path']}`（{res.get('title', '')}）{sync_txt}。")
+            elif name == "delete_memory" and res.get("ok"):
+                sync_txt = "，已同步推送" if res.get("synced") else (
+                    f"（{res['sync_warning']}）" if res.get("sync_warning") else "（已从本地记忆库移除）"
+                )
+                lines.append(f"已删除长期记忆 `{res['rel_path']}`{sync_txt}。")
+            elif name == "list_memory" and res.get("ok"):
+                if res.get("matches"):
+                    m_lines = [f"- `{m['project']}/{m['file']}` {m['title']}：{m.get('summary', '')}" for m in res["matches"][:8]]
+                    lines.append("找到以下长期记忆：\n" + "\n".join(m_lines))
+                elif res.get("project") and res.get("entries"):
+                    e_lines = [f"- `{e['file']}` {e['title']}：{e.get('summary', '')}" for e in res["entries"][:12]]
+                    lines.append(f"项目 `{res['project']}` 记忆条目：\n" + "\n".join(e_lines))
+                elif res.get("projects"):
+                    p_txt = "、".join(f"{p['project']}({p['entries']})" for p in res["projects"])
+                    lines.append(f"当前已接入长期记忆库，包含项目：{p_txt}。")
+                else:
+                    lines.append("当前长期记忆库暂无条目。")
+            elif name == "read_memory" and res.get("ok"):
+                lines.append(f"`{res['rel_path']}`：{res.get('description') or res.get('body', '')[:200]}")
             elif not res.get("ok") and res.get("detail"):
                 lines.append(res["detail"])
         return "\n".join(l for l in lines if l) or "已处理完成。"

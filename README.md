@@ -13,7 +13,7 @@
 | 文档 | 内容 |
 | --- | --- |
 | [Herdr 团队模式详解](docs/team-mode.md) | 完整架构与运行指南：角色与模型、四道交卷硬门槛、大任务拆单、10 标签体系、自动清脑与收尾清理 |
-| [飞书接入与秘书指南](docs/feishu-setup.md) | 飞书自然语言提需求、工具化智能秘书（半小时巡检 / 空转快检 / 暂停巡检 / 临时静音）、接入步骤与排障 |
+| [飞书接入与秘书指南](docs/feishu-setup.md) | 飞书自然语言提需求、工具化智能秘书（半小时巡检 / 空转快检 / 暂停巡检 / 临时静音 / 读写长期记忆）、接入步骤与排障 |
 | [GitLab 主动接活指南](docs/proactive.md) | 无人触发时跨全量非归档项目的只读排查（`auto` 档）、交互报告、标注与规则回归验证 |
 | [通用验证基座与远程护栏同步](docs/verification-base.md) | 面向任意项目的自动建验证护栏（含 Monorepo 子包探测）、单向棘轮、确定性硬门禁（`repo-gate.py`）、四道沙盒自进化、跨仓迁移（`migrate`）与**内网私有远程共享仓从零搭建指南** |
 | [共用记忆系统接入指南](docs/memory-setup.md) | 为所有交付 Agent 接入跨会话长期记忆库（`~/.agents/memory/`），包含从零搭建私有记忆仓、自动化会话静默保护、复盘健康度体检与失效代码锚点自愈 |
@@ -64,7 +64,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 | `roles.yaml` | **全部角色的团队默认配置源（入库）**：定义 11 个交付角色（`team`）与 5 个后台服务（`services`：`secretary` / `proactive` / `retrospect` / `verify_synth` / `typesafe`，支持 `fallbacks` 自动降级链）。本机个人覆盖写在不入库的 `roles.local.yaml`，**全部角色与后台服务改完免重启热读生效** |
 | `herdr/` | `herdr/config.yaml` 为 `role_config.py sync` 生成的团队默认配置参考（请勿手改）；如需将角色切为 `droid`，会自动托管对应 `droid-<role>.json` |
 | `scripts/herdr_runtime.py` | `herdr-core`（`hc`）统一运行时底座：封装终端启停、标签、状态轮询、发送前清理 `agy` 可关弹层（如 `/usage`）与发后启动核验、布局文档读写（优先 `herdr-app`，未运行时自动回退至 `hc` 原生 `doc.get`/`doc.set` 同步标签页与子成员显示名并随关闭自动清理，兼容 Alma）与多工具会话文件反查 |
-| `scripts/hwf_core/` | Python 3.9+ 标准库零依赖共享正交底座（`io.py`、`proc.py`、`state_docs.py`、`html_page.py`、`cli.py`、`accounts.py`、`cdp.py`）：统一收口原子读写与文件锁、子进程/Git 探测、核心状态文档读写、单文件浅色 HTML 渲染、CLI 包装、测试账号多格式解析与本地 CDP 通信 |
+| `scripts/hwf_core/` | Python 3.9+ 标准库零依赖共享正交底座（`io.py`、`proc.py`、`state_docs.py`、`html_page.py`、`cli.py`、`accounts.py`、`cdp.py`、`memory.py`）：统一收口原子读写与文件锁、子进程/Git 探测、核心状态文档读写、单文件浅色 HTML 渲染、CLI 包装、测试账号多格式解析、本地 CDP 通信与共用长期记忆库受控读写 |
 | `scripts/` | 全部核心自动化脚本（详见下节分类速查） |
 | `omp-extensions/` 与 `scripts/agy-scheduler-guard.py` | 调度者双工具硬守卫：`agy-scheduler-guard.py` 挂载至 `~/.gemini/config/hooks.json`（仅对 `delivery-scheduler-*` 生效），拦截手改 `INDEX.md`、直改业务代码/解冲突、在 `.hwf/tmp` 或 `/tmp` 下建 worktree、裸发评论、裸等待、超 2500 字派活、终端弹框、内置子代理代干活与静默躺平；`omp-extensions/` 兼容 `omp` 调度者 |
 | `gitlab-inbox.config.json` / `jev-gates.json` / `proactive-rules.md` | 收件箱共用配置、Jev 五道决策关卡与红线基线清单（运行时自动叠加不入库的 `state/jev-gates.override.json` 并按 mtime 热加载）、GitLab 主动接活规则 |
@@ -80,7 +80,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 
 | 类别 | 主要脚本 |
 | --- | --- |
-| 公共底座（`hwf_core/`） | `hwf_core/io.py`、`hwf_core/proc.py`、`hwf_core/state_docs.py`、`hwf_core/html_page.py`、`hwf_core/cli.py`、`hwf_core/accounts.py`、`hwf_core/cdp.py` |
+| 公共底座（`hwf_core/`） | `hwf_core/io.py`、`hwf_core/proc.py`、`hwf_core/state_docs.py`、`hwf_core/html_page.py`、`hwf_core/cli.py`、`hwf_core/accounts.py`、`hwf_core/cdp.py`、`hwf_core/memory.py` |
 | 调度与成员编排 | `herdr_runtime.py`、`start-scheduler.py`、`find-scheduler.py`、`name-tab.py`、`reset-session.py`、`role_config.py`、`member-start.py`、`member-wait.py`、`member-settle.py`、`member-release.py`、`dev-review-loop.py`、`active_locks.py` |
 | 常驻服务与智能体 | `gitlab-inbox.py`、`gitlab_projects.py`、`feishu-bridge.py`、`secretary.py`、`secretary_agent.py`、`task_intent.py`、`proactive.py`、`retrospect.py`、`poll_backoff.py` |
 | 门禁、自进化与收尾 | `task-record.py`、`verify_base.py`、`verify-bootstrap.py`、`repo-gate.py`、`verify-evolve.py`（含 `synthesize` 受控合成层）、`verify-sync.py`、`eval-harness.py`、`self-improve.py`、`semantic-lint.py`、`jev_client.py`、`jev_gates.py`、`wait-pipeline.py`、`wrapup.py`、`clean-tmp.py`、`stop-test-services.py`、`init-project.py`、`update-runtime.py` |
@@ -90,7 +90,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 
 ### 1. 飞书提需求与私聊秘书（可选）
 - 私聊机器人或群里 `@机器人` 直接用大白话提需求、追问进度或转发指令（如「让 484 先停止测试」「画布同步那个先别测了」），不必记住固定前缀；群聊按话题隔离，私聊统一走秘书主窗口不乱开话题。
-- 私聊秘书内置工具化智能 Agent（按需查单/总览、批量暂停/恢复巡检、定时静音至指定时间、转达/建单自由组合，瞬时失败自动重试并记录诊断日志，配固定预算滑动对话窗口防上下文膨胀），复用 `roles.yaml` / `roles.local.yaml` 的 `services.secretary`；默认免打扰（仅即时推送待办、风险、实质答复与整项交卷；暂停巡检不截断实时评论转发且父单发指令自动联动恢复子单；拆单无论同仓或跨仓均在父单统一汇总验收），白天（09:00–23:00）每半小时巡检一次、每 5 分钟快检调度者空转与异常中断（排除 `agy` 后台命令与等子单父单；停工先直接催调度者一次，催不动再告警）。
+- 私聊秘书内置工具化智能 Agent（按需查单/总览、批量暂停/恢复巡检、定时静音至指定时间、转达/建单及共用长期记忆读写自由组合，未接入记忆系统时自动返回未接入提示；瞬时失败自动重试并记录诊断日志，配固定预算滑动对话窗口防上下文膨胀），复用 `roles.yaml` / `roles.local.yaml` 的 `services.secretary`；默认免打扰（仅即时推送待办、风险、实质答复与整项交卷；暂停巡检不截断实时评论转发且父单发指令自动联动恢复子单；拆单无论同仓或跨仓均在父单统一汇总验收），白天（09:00–23:00）每半小时巡检一次、每 5 分钟快检调度者空转与异常中断（排除 `agy` 后台命令与等子单父单；停工先直接催调度者一次，催不动再告警）。
 - 详细用法、接入步骤与排障见 [飞书接入与秘书指南](docs/feishu-setup.md)。
 
 ### 2. GitLab 主动接活（`auto` 只读分析）
@@ -125,6 +125,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 - **多 Agent 共享长期记忆**：将跨项目偏好（`_global/`）与单仓避坑经验（`<项目>/`）以纯文本 Markdown 托管在私有 Git 仓 `~/.agents/memory/`（支持环境变量 `AGENTS_MEMORY_ROOT` 自定义路径），所有交付成员与日常对话共享同一份记忆。
 - **与 `team-up` 无缝联动**：
   - 调度者、交付子代理与后台服务启动时自动注入 `AGENTS_MEMORY_QUIET=1`，照常读取记忆索引但免受对话防漏记钩子打断；
+  - 飞书秘书支持在聊天中直接查/读/写/删长期记忆（自动校验、`memory-sync.py` 同步推送与撤回回滚；未接入记忆库时自动返回未接入提示）；
   - 周二/周五周期复盘自动评估记忆库结构、失效代码锚点、体积膨胀、整理间隔与任务引用率；
   - 业务仓重构改名后，可运行 `python3 ~/.hwf/scripts/self-improve.py heal-memory --apply` 确定性修复失效代码锚点。
 - **快速上手**：可基于公开框架仓 `https://github.com/pjhpeter/memory` 推送到你自己的**私有** Git 仓库后克隆至 `~/.agents/memory` 并执行 `sh ~/.agents/memory/install.sh`（不接记忆库时 `team-up` 照常运行）。完整搭建与各 Agent 挂接步骤见 [共用记忆系统接入指南](docs/memory-setup.md)。

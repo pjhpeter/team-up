@@ -57,7 +57,7 @@ HELP_TEXT = (
     "用法：\n"
     "1. 直接说要做什么（或「需求：<要做的事>」）→ 默认先分析；明确说修 bug 进入修复\n"
     "2. 发「#123 补充」→ 关联已有 issue 并同步评论；支持 /go、/status、/new、/免打扰、/详尽\n"
-    "3. 私聊即智能秘书：自然对话即可查进度、转达调度者、暂停/恢复巡检或设临时静音（如「停止巡查到明早9点」），也支持 /暂停巡检、/恢复巡检\n"
+    "3. 私聊即智能秘书：自然对话即可查进度、转达调度者、暂停/恢复巡检、设临时静音（如「停止巡查到明早9点」）或读写长期记忆，也支持 /暂停巡检、/恢复巡检\n"
     "群里每句话（含话题内）都要 @我"
 )
 _HELP_W = frozenset("帮助 用法 /help help".split())
@@ -476,6 +476,17 @@ class Bridge:
             return False
 
     def _rollback_item(self, mid, ent, item):
+        if item.get("kind") == "memory":
+            from hwf_core import memory as _MEM
+            try:
+                done, line = _MEM.rollback_memory_change(item)
+            except Exception as e:
+                log(f"rollback recalled memory {item.get('project')}/{item.get('file')} failed: {e}")
+                return None
+            if not done:
+                return None
+            log(f"rolled back recalled memory {item.get('project')}/{item.get('file')} op={item.get('op')}")
+            return line
         p, i = item["project"], int(item["iid"])
         u, ref = item.get("url") or self.issue_url(p, i), self.issue_ref(p, i)
         canon = secretary_module().canon

@@ -9,6 +9,7 @@ if (_SD := str(Path(__file__).resolve().parent)) not in sys.path:
     sys.path.insert(0, _SD)
 
 import herdr_runtime as _HR
+from hwf_core import memory as _MEM
 from hwf_core.io import JSON_CACHE, load_script
 from hwf_core.state_docs import (
     NO_USER_TODO_RE as _NO_TD, TERMINAL_STATUS, is_active_delivery_status,
@@ -69,7 +70,7 @@ _LPFX = re.compile(r"^(?:[#>*\-\s]+|@\S+\s+)+")
 _UTAIL = re.compile(r"https?://[^/\s]+/(.+?)/-/(?:issues|work_items)/(\d+)")
 INTRO = (
     "我是你的秘书，所有需求在此跟进：拍板/提问/交卷实时转发（默认免打扰，/详尽 全转）；"
-    "白天半小时巡检，直接说话就能查进度、转达调度者、暂停/恢复巡检或设临时静音（如「停止巡查到明早9点」）。"
+    "白天半小时巡检，直接说话就能查进度、转达调度者、暂停/恢复巡检、设临时静音（如「停止巡查到明早9点」）或读写长期记忆。"
 )
 _LAZY = dict(
     _AL="active_locks.py", _GP="gitlab_projects.py", _INTENT="task_intent.py",
@@ -213,7 +214,7 @@ class Secretary:
          if k and k in self.state["msgs"]), None
     )
 
-    def __init__(self, bridge, home=HWF_HOME):
+    def __init__(self, bridge, home=HWF_HOME, memory_root=None):
         st = bridge.state.setdefault("secretary", {})
         [st.setdefault(k, {}) for k in ("issues", "followed", "msgs", "held", "announced", "patrol_paused", "patrol_msgs")]
         st.setdefault("recent", [])
@@ -221,11 +222,16 @@ class Secretary:
         self.__dict__.update(
             bridge=bridge, home=home, state=st, _ipth=home / "state" / "gitlab-inbox.json",
             _lo_u=[], _lo_e=[], _ic=(None, set(), set(), set()), _kc=(None, {}, {}),
-            _ecfg=dict(bcfg.get("secretary") or {}), intent_error=None, intent_diag="",
+            _ecfg=dict(bcfg.get("secretary") or {}), _explicit_memory_root=memory_root,
+            intent_error=None, intent_diag="",
             jev=getattr(bridge, "jev", None) or _mod("_JC").JevClient(
                 bcfg.get("typesafe") if "typesafe" in bcfg else None))
         self._merge_links()
         self._mcfg()
+
+    @property
+    def memory_root(self):
+        return _MEM.resolve_memory_root(self._explicit_memory_root)
 
     _inb = lambda self: raw if _isd(raw := JSON_CACHE.get(self._ipth, default={}, copy=False)) else {}
     _repos = lambda self: dict(raw.get("projects") or {}) if _isd(

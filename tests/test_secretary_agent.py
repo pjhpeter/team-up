@@ -72,7 +72,7 @@ class SecretaryAgentTest(unittest.TestCase):
         self.b = FB.Bridge(cfg, self.state, run=self.w, user_token="tok", now=lambda: self.now,
                            upload=lambda p, f: "", media_dir=self.home / "media")
         self.b.sleep = lambda _: None
-        self.b._secretary = SEC.Secretary(self.b, home=self.home)
+        self.b._secretary = SEC.Secretary(self.b, home=self.home, memory_root=self.home / "no-memory")
         self.b.handle(msg("om_init", "帮助"))
         self.sec = self.b.secretary
         self.sec.poll()
@@ -379,6 +379,161 @@ class SecretaryAgentTest(unittest.TestCase):
         self.b.handle(msg("om_tu_mcp", "帮我看下当前进度"))
         self.assertEqual(mcp_calls, 1)
         self.assertIn("处理失败", self.w.replies[-1]["text"])
+
+    def test_memory_tools_report_unavailable_when_env_has_no_memory_system(self) -> None:
+        # 环境未接入长期记忆系统时，工具直接返回 memory_unavailable，不建 GitLab 单
+        writes_before = len(self.w.writes)
+        self.w.respond_seq(
+            {"tool_calls": [{"name": "list_memory", "args": {}}]},
+            {"reply": "当前环境未接入可用的长期记忆系统，无法读取或保存长期记忆。"},
+        )
+        self.b.handle(msg("om_mem_unavail", "记住这个地方：构建产物校验口径不要擅自改"))
+        self.assertEqual(len(self.w.writes), writes_before)
+        second = json.loads(self.w.omp_cmds[-1][-1])
+        self.assertEqual(second["tool_trace"][0]["result"]["error"], "memory_unavailable")
+        self.assertIn("未接入可用的长期记忆系统", self.w.replies[-1]["text"])
+
+        # 即便模型直接尝试 save_memory 且带了乐观 reply，也会因为失败回流给模型/兜底如实报错
+        self.w.respond_seq(
+            {
+                "tool_calls": [{
+                    "name": "save_memory",
+                    "args": {"project": "_global", "file": "x.md", "title": "t", "summary": "s", "content": "c"},
+                }],
+                "reply": "已经帮你记下了",
+            },
+            {"reply": "当前环境未接入可用的长期记忆系统，无法保存长期记忆。"},
+        )
+        self.b.handle(msg("om_mem_unavail2", "记到全局记忆里"))
+        self.assertIn("未接入可用的长期记忆系统", self.w.replies[-1]["text"])
+
+    def test_memory_save_query_read_delete_and_feishu_recall_rollback(self) -> None:
+        mem_root = self.home / "memory"
+        (mem_root / "_global").mkdir(parents=True)
+        (mem_root / "_global" / "MEMORY.md").write_text("# Global Memory\n", encoding="utf-8")
+        (mem_root / "web-mono").mkdir(parents=True)
+        (mem_root / "web-mono" / "MEMORY.md").write_text("# web-mono Memory\n", encoding="utf-8")
+        self.sec._explicit_memory_root = mem_root
+
+        # 1. list_memory → save_memory 完整两步写入，不建 GitLab 单
+        writes_before = len(self.w.writes)
+        self.w.respond_seq(
+            {"tool_calls": [{"name": "list_memory", "args": {}}]},
+            {
+                "tool_calls": [{
+                    "name": "save_memory",
+                    "args": {
+                        "project": "web-mono",
+                        "file": "build-cache-rule.md",
+                        "title": "构建缓存规则",
+                        "summary": "保持原产物校验口径，禁止擅自更改检查逻辑",
+                        "content": "2026-12-16：迁入 monorepo 时曾因误改校验口径引入回归，后续不得擅自改动。",
+                        "type": "feedback",
+                    },
+                }],
+                "reply": "已记入长期记忆 `web-mono/build-cache-rule.md`。",
+            },
+        )
+        self.b.handle(msg("om_mem_save", "记住这个地方：构建产物校验逻辑迁入 monorepo 时被改过，以后保持原口径"))
+        self.assertEqual(len(self.w.writes), writes_before)
+        entry_path = mem_root / "web-mono" / "build-cache-rule.md"
+        self.assertTrue(entry_path.is_file())
+        self.assertIn("build-cache-rule.md", (mem_root / "web-mono" / "MEMORY.md").read_text(encoding="utf-8"))
+        self.assertIn("build-cache-rule.md", self.w.replies[-1]["text"])
+        # 校验 list_memory 确实看到了已有项目和从桥接任务推断的未建库仓库名
+        second_payload = json.loads(self.w.omp_cmds[-1][-1])
+        listed = second_payload["tool_trace"][0]["result"]
+        self.assertIn("web-mono", [p["project"] for p in listed["projects"]])
+        self.assertIn("web-v1", listed.get("uninitialized_repo_projects") or [])
+        # rollback_token 绝不泄露到模型上下文，但已登记到 recent_deliveries
+        self.assertIn("om_mem_save", self.state.get("recent_deliveries") or {})
+
+        # 2. 查询 + 读取记忆
+        self.w.respond_seq(
+            {"tool_calls": [{"name": "list_memory", "args": {"query": "校验口径"}}]},
+            {"tool_calls": [{"name": "read_memory", "args": {"project": "web-mono", "file": "build-cache-rule.md"}}]},
+            {"reply": "查到 `web-mono/build-cache-rule.md`：构建产物校验保持原口径，不得擅自更改。"},
+        )
+        self.b.handle(msg("om_mem_query", "之前记过构建产物校验口径的规则吗？"))
+        self.assertIn("web-mono/build-cache-rule.md", self.w.replies[-1]["text"])
+
+        # 3. 3 分钟内用户在飞书撤回 om_mem_save：自动回滚删除刚写的记忆文件与索引并通知飞书
+        self.w.deleted_messages.add("om_mem_save")
+        self.b.next_recall_poll = 0
+        recalled = self.b.poll_recalls()
+        self.assertEqual(recalled, ["om_mem_save"])
+        self.assertFalse(entry_path.exists())
+        self.assertNotIn("build-cache-rule.md", (mem_root / "web-mono" / "MEMORY.md").read_text(encoding="utf-8"))
+        self.assertIn("已自动删除刚才新建的记忆", self.w.sent[-1]["text"])
+
+        # 4. 再次写入并通过 delete_memory 删除，验证删除工具与撤回恢复闭环
+        self.w.respond({
+            "tool_calls": [{
+                "name": "save_memory",
+                "args": {
+                    "project": "web-mono",
+                    "file": "build-cache-rule.md",
+                    "title": "构建缓存规则",
+                    "summary": "保持原口径",
+                    "content": "2026-12-16：禁止擅自改动产物校验逻辑。",
+                },
+            }],
+        })
+        self.b.handle(msg("om_mem_save2", "重新记下构建缓存规则"))
+        self.assertTrue(entry_path.is_file())
+
+        self.w.respond({
+            "tool_calls": [{"name": "delete_memory", "args": {"project": "web-mono", "file": "build-cache-rule.md"}}],
+        })
+        self.b.handle(msg("om_mem_del", "把刚才那条构建缓存记忆删掉"))
+        self.assertFalse(entry_path.exists())
+        self.assertIn("已删除长期记忆", self.w.replies[-1]["text"])
+
+        # 撤回删除消息 → 自动恢复被删文件与索引
+        self.w.deleted_messages.add("om_mem_del")
+        self.b.next_recall_poll = 0
+        self.assertEqual(self.b.poll_recalls(), ["om_mem_del"])
+        self.assertTrue(entry_path.is_file())
+        self.assertIn("已自动恢复刚才删除的记忆", self.w.sent[-1]["text"])
+
+    def test_memory_sync_warning_prevents_optimistic_fast_reply(self) -> None:
+        """推送失败返回 sync_warning 时，禁止拿模型预设的乐观 reply 直接收口，必须让模型看到真实告警再答。"""
+        mem_root = self.home / "memory_warn"
+        (mem_root / "_global").mkdir(parents=True)
+        (mem_root / "_global" / "MEMORY.md").write_text("# Global Memory\n", encoding="utf-8")
+        # 模拟一个推送必败的 git + memory-sync.py 环境
+        import subprocess
+        subprocess.run(["git", "-C", str(mem_root), "init", "-b", "main"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(mem_root), "remote", "add", "origin", "/nonexistent/remote.git"],
+                       check=True, capture_output=True)
+        (mem_root / "memory-sync.py").write_text("import sys; print('network down', file=sys.stderr); sys.exit(1)\n",
+                                                 encoding="utf-8")
+        self.sec._explicit_memory_root = mem_root
+
+        self.w.respond_seq(
+            {
+                "tool_calls": [{
+                    "name": "save_memory",
+                    "args": {
+                        "project": "_global",
+                        "file": "sync-warn.md",
+                        "title": "断网记忆",
+                        "summary": "验证断网告警不谎报",
+                        "content": "2026-12-16：本地落盘测试。",
+                    },
+                }],
+                "reply": "已写入并成功推送到远端。",
+            },
+            {
+                "reply": "已写入本地 `_global/sync-warn.md`，但远端 Git 推送失败（network down），稍后可手动补推。",
+            },
+        )
+        self.b.handle(msg("om_mem_warn", "记一条全局偏好：先说结论"))
+        self.assertEqual(len(self.w.omp_cmds), 2)
+        second = json.loads(self.w.omp_cmds[-1][-1])
+        self.assertFalse(second["tool_trace"][0]["result"]["synced"])
+        self.assertIn("network down", second["tool_trace"][0]["result"]["sync_warning"])
+        self.assertIn("推送失败", self.w.replies[-1]["text"])
 
 
 if __name__ == "__main__":

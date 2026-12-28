@@ -109,15 +109,15 @@ team:
 services:
   # 飞书秘书：私聊/群聊自然语言意图分类与无目标问答
   secretary:
-    tool: omp
-    model: jc-gpt/gpt-6-luna
+    tool: pi
+    model: jc-gpt/gpt-6.1-terra
     thinking: medium
     timeout_s: 120
 
   # GitLab 主动接活：事件分诊与 auto 档只读代码分析
   proactive:
-    tool: omp
-    model: jc-gpt/gpt-6-luna
+    tool: pi
+    model: jc-gpt/gpt-6.1-terra
     thinking: medium
 
   # 周期复盘（每周二/周五 12:00）：汇总过程数据与规则库自动演进（已弃用 droid，改用 agy 并自动降级 codex）

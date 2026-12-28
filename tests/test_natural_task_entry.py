@@ -52,7 +52,7 @@ class NaturalEntryTest(unittest.TestCase):
         self.prompts = []
 
         def run(cmd, **kwargs):
-            if cmd[0] == "omp":
+            if cmd[0] in ("omp", "pi"):
                 self.prompts.append(cmd)
                 payload = json.loads(cmd[-1])
                 if not payload.get("tool_trace"):
@@ -84,7 +84,7 @@ class NaturalEntryTest(unittest.TestCase):
         failures = [1]
 
         def run(cmd, **kwargs):
-            if cmd[0] == "omp" and failures:
+            if cmd[0] in ("omp", "pi") and failures:
                 failures.pop()
                 return subprocess.CompletedProcess(cmd, 1, "", "")
             return succeed(cmd, **kwargs)

@@ -37,7 +37,7 @@ class ModelProcess:
 
     def __call__(self, cmd, **kwargs):
         # 分类入口只能调用模型进程；任何 GitLab、文件工具调用都会使测试失败。
-        if cmd[0] != "omp":
+        if cmd[0] not in ("omp", "pi"):
             raise AssertionError(f"Unexpected external command: {cmd}")
         self.calls.append((cmd, kwargs))
         if self.error is not None:
@@ -119,7 +119,7 @@ class TaskIntentTest(unittest.TestCase):
         candidates = [{"iid": 27, "title": "导出"}]
         self.sec.classify_intent(text, context, candidates=candidates, linked_issue=27, recent=candidates)
         cmd, _ = self.model.calls[-1]
-        for flag in ("--no-context-files", "--no-skills", "--no-rules", "--no-extensions", "--no-lsp"):
+        for flag in ("--no-session", "--no-tools", "--no-extensions", "--no-skills", "--no-context-files", "--no-mcp"):
             self.assertIn(flag, cmd)
         material = json.loads(cmd[-1])
         self.assertEqual(material, {"current_message": text, "context": context, "candidates": candidates,
@@ -254,7 +254,7 @@ class TaskIntentTest(unittest.TestCase):
                                     "reference": "linked", "evidence": text})
 
                 def run(cmd, **kwargs):
-                    return self.model(cmd, **kwargs) if cmd[0] == "omp" else world(cmd, **kwargs)
+                    return self.model(cmd, **kwargs) if cmd[0] in ("omp", "pi") else world(cmd, **kwargs)
 
                 cfg = {"gitlab_host": "git.example.com", "default_project": "frontend/web-v1",
                        "users": {TFB.ME: "pengjh"}, "bot_open_id": TFB.BOT}
@@ -386,10 +386,19 @@ class TaskIntentTest(unittest.TestCase):
     def test_shared_runner_keeps_read_tool_transport(self) -> None:
         self.model.respond({"action": "answer", "mode": "analyze", "reply": "正在开发。", "issue": None,
                             "reference": "none", "evidence": ""})
+        # 默认 pi 应彻底禁用工具与 MCP
         self.assertIsNotNone(self.sec.classify_intent("现在怎样？"))
-        cmd, _ = self.model.calls[-1]
-        self.assertEqual(cmd[cmd.index("--tools") + 1], "read")
-        self.assertNotIn("--no-tools", cmd)
+        pi_cmd, _ = self.model.calls[-1]
+        self.assertEqual(pi_cmd[0], "pi")
+        self.assertIn("--no-tools", pi_cmd)
+        self.assertIn("--no-mcp", pi_cmd)
+        # 显式切回 omp 时仍保留 --tools read 兼容护栏（规避 omp --no-tools 空返回缺陷）
+        self.sec._ecfg["tool"] = "omp"
+        self.assertIsNotNone(self.sec.classify_intent("现在怎样？"))
+        omp_cmd, _ = self.model.calls[-1]
+        self.assertEqual(omp_cmd[0], "omp")
+        self.assertEqual(omp_cmd[omp_cmd.index("--tools") + 1], "read")
+        self.assertNotIn("--no-tools", omp_cmd)
 
     def test_jev_fast_relay_handles_explicit_linked_recent_name_and_downgrades_weak_auth(self) -> None:
         def make_jev(action: str, target: str, mode: str, auth: float):

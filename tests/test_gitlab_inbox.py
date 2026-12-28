@@ -7645,8 +7645,8 @@ class ProactiveFollowedTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 0, json.dumps(issue_obj), "")
                 if base == f"projects/{proj}/issues/768/notes":
                     return subprocess.CompletedProcess(cmd, 0, json.dumps(notes_store), "")
-            if cmd[0] == "omp":
-                is_ro = "--tools" in cmd and cmd[cmd.index("--tools") + 1] == "read,grep,glob"
+            if cmd[0] in ("omp", "pi"):
+                is_ro = "--tools" in cmd and cmd[cmd.index("--tools") + 1] in ("read,grep,glob", "read,grep,find,ls")
                 txt = (
                     "只读分析完成；如需开始修改与交付，请在此回复 `/go`。"
                     if is_ro else json.dumps({"summary": "bug", "plan": "只读分析", "flag": "",

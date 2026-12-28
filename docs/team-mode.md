@@ -51,8 +51,8 @@ flowchart LR
 | `dev` / `dev-fe` / `dev-be` | 分别负责通用、前端、后端开发；常规需求一次交付可运行代码与真实单测；`debug`/不可逆高危切片走先红后绿留证 | `codex` + `gpt-6.2-sol`，medium |
 | `test` 测试 | 独立执行网页（Ego Lite）和 Electron 真机验收、成段录屏与上传；若本机 `roles.local.yaml` 另配了 `test-desktop`，纯 Web 派 `test`、Electron/需 Computer Use 派 `test-desktop` | `codex` + `gpt-6.2-sol`，medium |
 | `precheck` / `test-writer` / `test-herdr` | 按需可选：超大 diff 机械预审 / 复杂改造用例矩阵 / 需访问 Herdr socket 的验证任务 | `codex`（见 `roles.yaml`） |
-| `secretary` 秘书（后台服务） | 飞书消息意图识别、批量传话、巡检管理与总览问答 | `omp` + `jc-gpt/gpt-6-luna`，medium |
-| `proactive` 主动接活（后台服务） | GitLab 闲置 issue / 失败流水线研判与只读排查 | `omp` + `jc-gpt/gpt-6-luna`，medium |
+| `secretary` 秘书（后台服务） | 飞书消息意图识别、批量传话、巡检管理与总览问答 | `pi` + `jc-gpt/gpt-6.1-terra`，medium |
+| `proactive` 主动接活（后台服务） | GitLab 闲置 issue / 失败流水线研判与只读排查 | `pi` + `jc-gpt/gpt-6.1-terra`，medium |
 | `retrospect` 周期复盘（后台服务） | 周二/周五中午过程复盘、双向体检、记忆与验证沉淀有效性评估、积压规则受控合成及 Jev 关卡演进（支持 `fallbacks` 自动降级与连续失败飞书强告警） | `agy` + `gemini-4-neon-high`，high（降级 `codex`） |
 | `verify_synth` 验证合成器（后台服务） | 只读提炼积压的验证沉淀候选为确定性正则或修正单测命令，全量经四道沙盒/实跑裁决 | `agy` + `gemini-4-neon-medium`，medium（降级 `codex`） |
 | `typesafe` Jev（后台服务） | 概率快筛、免打扰补判、红线语义预检 | `typesafe` + `jev-1.14.0` |

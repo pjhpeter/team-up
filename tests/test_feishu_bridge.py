@@ -72,7 +72,7 @@ class World:
             return ok({"ok": True})
         if cmd[0] == "lark-cli":
             return self.lark(cmd, input, cwd)
-        if cmd[0] == "omp":
+        if cmd[0] in ("omp", "pi"):
             material = json.loads(cmd[-1])
             trace = material.get("tool_trace") or []
             if trace:

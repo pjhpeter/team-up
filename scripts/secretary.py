@@ -34,7 +34,7 @@ _ROLE = {
     "test-writer": "写用例", "test": "测试", "test-desktop": "桌面测试", "test-herdr": "测试",
     "dev": "开发", "dev-fe": "前端开发", "dev-be": "后端开发",
 }
-_DEF_MDL = {"tool": "omp", "model": "jc-gpt/gpt-6-luna", "thinking": "medium", "timeout_s": 120}
+_DEF_MDL = {"tool": "pi", "model": "jc-gpt/gpt-6.1-terra", "thinking": "medium", "timeout_s": 120}
 _QFWD = frozenset("todo risk answer delivery-done".split())
 KIND_TAG = re.compile(r"\s*<!--\s*hwf-kind:([a-z-]+)\s*-->\s*")
 RECEIPT = re.compile(

@@ -59,6 +59,8 @@ class RepoConsistencyTests(unittest.TestCase):
             self.assertIn(role, data["team"])
         for svc in ("secretary", "proactive", "retrospect", "typesafe"):
             self.assertIn(svc, data["services"])
+        self.assertEqual(data["services"]["secretary"]["tool"], "pi")
+        self.assertEqual(data["services"]["proactive"]["tool"], "pi")
 
         in_sync, target = RC.sync_herdr_config(HWF_ROOT, check_only=True)
         self.assertTrue(in_sync, f"{target} 与 roles.yaml 未同步，请运行 role_config.py sync")

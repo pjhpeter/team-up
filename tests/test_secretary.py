@@ -87,12 +87,12 @@ class World(TFB.World):
             return ok({"complete": True, "how": "screen", "text": self.pane_screens.get(target, "")})
         if cmd[0] == "ps":
             return subprocess.CompletedProcess(cmd, 0, self.ps_output, "")
-        if cmd[0] == "omp":
+        if cmd[0] in ("omp", "pi"):
             self.omp_cmds.append(cmd)
-        if cmd[0] == "omp" and getattr(self, "omp_queue", None):
+        if cmd[0] in ("omp", "pi") and getattr(self, "omp_queue", None):
             out = self.omp_queue.pop(0)
             return subprocess.CompletedProcess(cmd, 0, out, "")
-        if cmd[0] == "omp" and self.omp_out:
+        if cmd[0] in ("omp", "pi") and self.omp_out:
             return subprocess.CompletedProcess(cmd, 0, self.omp_out, "")
         return super().__call__(cmd, input, env, cwd, **kw)
 
@@ -2922,7 +2922,7 @@ class SecretaryTest(unittest.TestCase):
 
         def flaky_run(cmd, **kw):
             nonlocal calls
-            if cmd[0] == "omp":
+            if cmd[0] in ("omp", "pi"):
                 calls += 1
                 if calls == 1:
                     raise subprocess.TimeoutExpired(cmd, 120)

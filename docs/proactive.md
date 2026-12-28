@@ -65,7 +65,7 @@ flowchart LR
 1. 仓库根目录存在 [`proactive-rules.md`](../proactive-rules.md) 即自动启用；首次运行只记下当前时间作为水位起点，不追溯历史旧单。
 2. **模型配置**：
    - 初筛使用钥匙串 `typesafe-jev-api` 的 TypeSafe Jev（模型配在 [`roles.yaml`](../roles.yaml) 的 `services.typesafe`，未配钥匙串时自动跳过初筛直接调大模型）。
-   - 分诊与只读分析默认使用 `services.proactive`（`omp` + `jc-gpt/gpt-6-luna`，思考 `medium`）。只改本机配置可写入不入库的 `~/.hwf/roles.local.yaml`，免重启热生效。
+   - 分诊与只读分析默认使用 `services.proactive`（`pi` + `jc-gpt/gpt-6.1-terra`，思考 `medium`）。只改本机配置可写入不入库的 `~/.hwf/roles.local.yaml`，免重启热生效。
 3. **自动克隆缺失仓库**：命中 `auto` 且本地尚未克隆对应仓库时，程序自动把 `git@<host>:<project>.git` 克隆到 `~/code/<repo>`（目录重名时用 `<namespace-slug>-<repo>`）并持久化到 `gitlab-inbox.local.json`。
 
 ## 数据存放与保留策略
@@ -83,5 +83,5 @@ flowchart LR
 | --- | --- |
 | 报告一直是空的 | 看收件箱标签页有无 `[proactive]` 日志或 `proactive off`；确认 issue 已指派/`@` 本人或机器人、非 `备忘` 轻单，且创建已满 2 小时 |
 | 命中 `auto` 但没写评论 | 瞬时超时或写评论失败会自动重试最多 2 次（仅写评论失败时直接复用已生成的分析，不重跑模型）；查看报告中的 `auto_error` 或收件箱日志 `[proactive] auto execution failed`（常见是未克隆仓库 SSH 权限不足或只读模型超时） |
-| 出现大量「判不了」 | 看收件箱日志 `judge ... failed` 原因；在终端直接测 `omp -p --model jc-gpt/gpt-6-luna '你好' < /dev/null` 是否正常返回 |
+| 出现大量「判不了」 | 看收件箱日志 `judge ... failed` 原因；在终端直接测 `pi -p --no-session --model jc-gpt/gpt-6.1-terra '你好' < /dev/null` 是否正常返回 |
 | 想临时暂停某条规则 | 把 [`proactive-rules.md`](../proactive-rules.md) 里对应规则档位改为 `off`（或 `observe` 只记不回帖），下一轮自动生效，无需重启 |

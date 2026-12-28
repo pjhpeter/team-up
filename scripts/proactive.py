@@ -20,7 +20,7 @@ from hwf_core.io import (
 HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
 RULES_PATH, STATE_DIR = HWF_HOME / "proactive-rules.md", HWF_HOME / "state"
 DEFAULTS = dict(
-    tool="omp", model="jc-gpt/gpt-6-luna", thinking="medium", gitlab_every_s=900,
+    tool="pi", model="jc-gpt/gpt-6.1-terra", thinking="medium", gitlab_every_s=900,
     issue_delay_s=7200, overlap_s=300, release_ref=r"^(main|release-.+)$", daily_cap=200,
     judge_timeout_s=90, retries=3, auto_retries=2, judge_per_tick=10, auto_timeout_s=300,
     auto_max_comment_chars=4000, inputs_keep_days=14, jev_hit_threshold=0.20,
@@ -550,7 +550,7 @@ class Scout:
         cwd.mkdir(parents=True, exist_ok=True)
         cfg = {**self.cfg, **RC.resolve_service_role(
             "proactive", overrides=self._ov, defaults=DEFAULTS, hwf_home=self.hwf_home)}
-        tool = str(cfg.get("tool") or "omp").strip().lower()
+        tool = str(cfg.get("tool") or "pi").strip().lower()
         try:
             txt, usage, err, diag = RC.run_headless(
                 "proactive", prompt=prompt, system_prompt=sys_p, mode=mode, forbid_tools=False,

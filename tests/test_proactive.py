@@ -115,9 +115,9 @@ class World:
                 return ok(json.dumps({"id": 900 + len(self.writes), "body": fields.get("body", "")}))
             as_user = bool(env and env.get("GITLAB_TOKEN") == "user-tok")
             return self.gitlab_get(path, as_user=as_user)
-        if cmd[0] == "omp":
+        if cmd[0] in ("omp", "pi"):
             prompt = cmd[-1]
-            is_readonly_auto = "--tools" in cmd and cmd[cmd.index("--tools") + 1] == "read,grep,glob"
+            is_readonly_auto = "--tools" in cmd and cmd[cmd.index("--tools") + 1] in ("read,grep,glob", "read,grep,find,ls")
             if is_readonly_auto:
                 self.auto_prompts.append(prompt)
                 if self.auto_fail:
@@ -450,9 +450,9 @@ class ScoutTest(unittest.TestCase):
         self.assertIn("只读分析结论", fields["body"])
         self.assertIn("/go", fields["body"])
         self.assertIn(f"<!-- hwf-proactive:auto:{recs[0]['id']} -->", fields["body"])
-        # 确认只读 omp 用 --tools read,grep,glob 调用（不含未知工具 ls 或不可用工具 find）
-        auto_cmd = [c for c in self.w.calls if c[0] == "omp" and "--tools" in c and c[c.index("--tools") + 1] == "read,grep,glob"][0]
-        self.assertEqual(auto_cmd[auto_cmd.index("--tools") + 1], "read,grep,glob")
+        # 确认默认只读 pi 用 --tools read,grep,find,ls 调用（只开放只读工具）
+        auto_cmd = [c for c in self.w.calls if c[0] == "pi" and "--tools" in c and c[c.index("--tools") + 1] == "read,grep,find,ls"][0]
+        self.assertEqual(auto_cmd[auto_cmd.index("--tools") + 1], "read,grep,find,ls")
 
     def test_auto_mode_pipeline_posts_to_mr_without_at_mentions_and_without_go_hint(self) -> None:
         self.rules.write_text(RULES_AUTO)

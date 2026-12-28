@@ -33,7 +33,7 @@ class BatchRelayTest(unittest.TestCase):
         previous = self.b.run
 
         def run(cmd, **kwargs):
-            if cmd[0] == "omp":
+            if cmd[0] in ("omp", "pi"):
                 payload = json.loads(cmd[-1])
                 self.materials.append(payload)
                 if self.response is None:

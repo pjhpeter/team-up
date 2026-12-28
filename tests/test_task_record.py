@@ -2036,6 +2036,137 @@ class ContentGuardTests(Case):
                 code_ok, msg_ok = TR.note(str(repo), task, issue, "delivery-done", body, [], jev=None)
                 self.assertEqual(code_ok, TR.EXIT_OK, msg_ok)
 
+    def test_manual_review_accepts_loop_suffixed_ledger_and_top_level_review_file_with_isolation(self) -> None:
+        """回归 #94：闭环带后缀任务名台账 + 顶层 review-r3.md 应直接通过 release-check，同时严守跨仓/跨单/重合隔离。"""
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            origin = root / "origin.git"
+            repo = root / "demo-monorepo"
+            other_repo = root / "other-repo"
+            other_repo.mkdir()
+            subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(origin), str(repo)], check=True, capture_output=True)
+
+            def git(*args: str) -> str:
+                r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True)
+                return r.stdout.strip()
+
+            git("config", "user.email", "t@example.com")
+            git("config", "user.name", "Test")
+            (repo / "app.ts").write_text("export const v = 1;\n", encoding="utf-8")
+            git("add", "app.ts")
+            git("commit", "-m", "init")
+            git("branch", "-M", "main")
+            git("push", "-u", "origin", "main")
+            git("checkout", "-b", "release-94", "origin/main")
+            (repo / "app.ts").write_text("export const v = 2;\n", encoding="utf-8")
+            git("add", "app.ts")
+            git("commit", "-m", "feat: r1")
+            c1 = git("rev-parse", "HEAD")
+            (repo / "app.ts").write_text("export const v = 3;\n", encoding="utf-8")
+            git("add", "app.ts")
+            git("commit", "-m", "fix: r3 manual reviewed")
+            c2 = git("rev-parse", "HEAD")
+            git("push", "origin", f"{c2}:refs/heads/release-94")
+
+            task = "frontend-demo-monorepo-94"
+            issue = "https://git.example.com/frontend/demo-monorepo/-/issues/94"
+            tdir = repo / ".hwf/tmp" / task
+            (tdir / "loop-demo-monorepo-dev-fe/run-001").mkdir(parents=True)
+            (tdir / "loop-demo-monorepo-dev-fe/run-001/summary.json").write_text(
+                json.dumps({"outcome": "escalate", "final_sha": c1}), encoding="utf-8",
+            )
+            # 调度者把单步终审稿直接写在任务根目录 review-r3.md（未手动搬进 reviews/），且存在派活提示 dispatch-review-r3.md
+            (tdir / "dispatch-review-r3.md").write_text(f"请核验 {c2}，通过则写 常规评审通过。\n", encoding="utf-8")
+            (tdir / "review-r3.md").write_text(f"评审版本 release-94...{c2}。\n\n常规评审通过\n", encoding="utf-8")
+
+            body = "\n".join([
+                "整项交付完成，MR：https://git.example.com/frontend/demo-monorepo/-/merge_requests/579",
+                "",
+                "| 验收项 | 结果 | 录屏与时间段（或免录说明） |",
+                "| --- | --- | --- |",
+                "| 1. 空安全 | 通过 | 纯单测：`pnpm test` 通过 |",
+            ])
+            state_dir = root / "hwf-state"
+            state_dir.mkdir()
+            ledger = state_dir / "role-ledger.jsonl"
+
+            def write_ledger(rows: list[dict]) -> None:
+                ledger.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+
+            with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir)}):
+                TR.state_set(str(repo), task, "当前阶段", "待上线")
+
+                # 1) 真实 #94 场景：dev/code-review 带 dev-review-loop 后缀任务名，arch/test 用精确任务名
+                write_ledger([
+                    {"ts": 1000, "issue": "#94", "issue_url": issue, "project": "frontend/demo-monorepo", "repo": str(repo),
+                     "profile": "dev-fe", "name": "i94-dev-fe", "pane_id": "p-dev", "session": "s-dev",
+                     "task": f"{task}-demo-monorepo-dev-fe开发"},
+                    {"ts": 1100, "issue": "#94", "issue_url": issue, "project": "frontend/demo-monorepo", "repo": str(repo),
+                     "profile": "arch", "name": "i94-arch", "pane_id": "p-arch", "session": "s-arch", "task": task},
+                    {"ts": 1200, "issue": "#94", "issue_url": issue, "project": "frontend/demo-monorepo", "repo": str(repo),
+                     "profile": "code-review", "name": "i94-code-review", "pane_id": "p-cr", "session": "s-cr",
+                     "task": f"{task}-demo-monorepo-dev-fe评审"},
+                    {"ts": 1300, "issue": "#94", "issue_url": issue, "project": "frontend/demo-monorepo", "repo": str(repo),
+                     "profile": "test", "name": "i94-test", "pane_id": "p-test", "session": "s-test", "task": task},
+                ])
+                rel_ok = TR.release_check(str(repo), "release-94", "origin/main", [c2], task=task, fetch=False)
+                self.assertEqual(rel_ok["problems"], [])
+                code_ok, msg_ok = TR.note(str(repo), task, issue, "delivery-done", body, [], jev=None)
+                self.assertEqual(code_ok, TR.EXIT_OK, msg_ok)
+
+                # 2) 同仓同 issue 下调度者传入自定义短标签（如 #94冲突复核）同样命中
+                write_ledger([
+                    {"ts": 1000, "issue": "#94", "repo": str(repo), "profile": "dev-fe", "name": "i94-dev-fe",
+                     "pane_id": "p-dev", "session": "s-dev", "task": task},
+                    {"ts": 1200, "issue": "#94", "repo": str(repo), "profile": "code-review", "name": "i94-cr",
+                     "pane_id": "p-cr", "session": "s-cr", "task": "#94冲突复核"},
+                ])
+                rel_custom = TR.release_check(str(repo), "release-94", "origin/main", [c2], task=task, fetch=False)
+                self.assertEqual(rel_custom["problems"], [])
+
+                # 3) 安全回归：评审者与闭环带后缀 dev 共用同一 pane_id 必须拦截（不可漏读 dev）
+                write_ledger([
+                    {"ts": 1000, "issue": "#94", "repo": str(repo), "profile": "dev-fe", "name": "i94-dev-fe",
+                     "pane_id": "p-same", "session": "s-dev", "task": f"{task}-demo-monorepo-dev-fe开发"},
+                    {"ts": 1200, "issue": "#94", "repo": str(repo), "profile": "code-review", "name": "i94-cr",
+                     "pane_id": "p-same", "session": "s-cr", "task": task},
+                ])
+                rel_overlap = TR.release_check(str(repo), "release-94", "origin/main", [c2], task=task, fetch=False)
+                self.assertTrue(any("缺少独立评审角色记录" in p for p in rel_overlap["problems"]), rel_overlap["problems"])
+
+                # 4) 安全回归 INV-GATE-02：其他仓库 #94 的 code-review 绝不能跨仓放行本仓 #94
+                write_ledger([
+                    {"ts": 1000, "issue": "#94", "repo": str(repo), "profile": "dev-fe", "name": "i94-dev-fe",
+                     "pane_id": "p-dev", "session": "s-dev", "task": task},
+                    {"ts": 1200, "issue": "#94", "repo": str(other_repo), "profile": "code-review", "name": "i94-cr",
+                     "pane_id": "p-cr", "session": "s-cr", "task": "other-repo-94-dev评审"},
+                ])
+                rel_xrepo = TR.release_check(str(repo), "release-94", "origin/main", [c2], task=task, fetch=False)
+                self.assertTrue(any("缺少独立评审角色记录" in p for p in rel_xrepo["problems"]), rel_xrepo["problems"])
+
+                # 5) 安全回归：同仓不同 issue（#93 误填了 #94 的 task）绝不能被 #94 借用
+                write_ledger([
+                    {"ts": 1000, "issue": "#94", "repo": str(repo), "profile": "dev-fe", "name": "i94-dev-fe",
+                     "pane_id": "p-dev", "session": "s-dev", "task": task},
+                    {"ts": 1200, "issue": "#93", "repo": str(repo), "profile": "code-review", "name": "i93-cr",
+                     "pane_id": "p-cr", "session": "s-cr", "task": task},
+                ])
+                rel_xiid = TR.release_check(str(repo), "release-94", "origin/main", [c2], task=task, fetch=False)
+                self.assertTrue(any("缺少独立评审角色记录" in p for p in rel_xiid["problems"]), rel_xiid["problems"])
+
+                # 6) 仅有派活提示 dispatch-review-r3.md 而无评审结果稿 -> 必须拦截
+                (tdir / "review-r3.md").unlink()
+                write_ledger([
+                    {"ts": 1000, "issue": "#94", "repo": str(repo), "profile": "dev-fe", "name": "i94-dev-fe",
+                     "pane_id": "p-dev", "session": "s-dev", "task": task},
+                    {"ts": 1200, "issue": "#94", "repo": str(repo), "profile": "code-review", "name": "i94-cr",
+                     "pane_id": "p-cr", "session": "s-cr", "task": task},
+                ])
+                rel_prompt_only = TR.release_check(str(repo), "release-94", "origin/main", [c2], task=task, fetch=False)
+                self.assertTrue(any("未通过独立代码评审" in p for p in rel_prompt_only["problems"]), rel_prompt_only["problems"])
+
     def test_tiny_mode_exemption_supports_natural_phrases_without_negative_false_positive(self) -> None:
         """M3 精准免审匹配：肯定表述放行，否定句（如不允许免评审/子单不因极简免审）与已升级回常规的声明绝不误豁免。"""
         self.assertTrue(TR._is_debug_or_tiny_exempt("- 交付路径：极简短路径（用户确认）"))

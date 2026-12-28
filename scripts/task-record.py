@@ -19,7 +19,7 @@ from hwf_core.proc import parse_git_remote, run_cmd
 from hwf_core.state_docs import (
     BARE_ISSUE_TASK_RE, INDEX_RELATIVE, INDEX_STORE, ISSUE_URL_RE, ROLE_LEDGER_INDEX,
     TOP_CLOSE, TOP_OPEN, IndexRow, canon_issue_url, format_kind_tag, format_split_steps_wait_summary,
-    is_no_user_todo, merge_progress_steps, normalize_step_commits, normalize_wait_for_packages,
+    is_no_user_todo, iter_manual_review_files, merge_progress_steps, normalize_step_commits, normalize_wait_for_packages,
     parse_issue_triple, read_progress_json, read_state_top, resolve_scheduler_identity,
     sanitize_cell, state_history_path, state_path, step_child_key, task_id_candidates,
     validate_step_dag,
@@ -608,12 +608,13 @@ def note_content_guard_problems(body: str, *, kind: str, jev=None,
             for r in ms if (k := str(r["rule_id"])) in tg]
 
 
-def _load_task_role_ledger(repo: str, task: str, issue_url="", *, iid_tag="") -> list[dict]:
+def _load_task_role_ledger(repo: str, task: str, issue_url="", *, iid_tag="", release_ref="") -> list[dict]:
     _m("_FS").sync_role_ledger(lg := role_ledger_path())
     if iid_tag:
         i = re.sub(r"\D+", "", str(iid_tag))
         return ROLE_LEDGER_INDEX.query_task(lg, repo=repo, issue_url=issue_url, iid=i) if i else []
-    return ROLE_LEDGER_INDEX.query_task(lg, repo=repo, task=task, issue_url=issue_url, iid=_iid_of(task, issue_url))
+    iid = _iid_of(task, issue_url) or (m[1] if (release_ref and (m := re.search(r"(\d+)$", release_ref))) else "")
+    return ROLE_LEDGER_INDEX.query_task(lg, repo=repo, task=task, issue_url=issue_url, iid=iid)
 
 
 def _is_debug_or_tiny_exempt(state_text: str, body="", *, allow_tiny=True) -> bool:
@@ -646,9 +647,7 @@ def _split_roles(rows):
 
 
 def _has_trusted_manual_reviewer(repo: str, task: str, issue_url="", release_ref="") -> bool:
-    rows = _load_task_role_ledger(repo, task, issue_url) or (
-        _load_task_role_ledger(repo, "", issue_url, iid_tag=m[1])
-        if (release_ref and (m := re.search(r"(\d+)$", release_ref))) else [])
+    rows = _load_task_role_ledger(repo, task, issue_url, release_ref=release_ref)
     devs, revs, _ = _split_roles(rows)
     return bool(revs) and any(all(_overlap(d, rv) is None for d in devs) for rv in revs)
 
@@ -703,7 +702,7 @@ def _eval_approval(repo, tdir: Path, commits, *, task, issue_url, release_ref, p
             sn += 1
             if d.get("outcome") == "approved" and (sha := _s(d, "final_sha").strip()) and (f := _commit(repo, sha)):
                 ap.add(f)
-    for rf in (sorted((tdir / "reviews").glob("*.md")) if (tdir / "reviews").is_dir() else ()):
+    for rf in iter_manual_review_files(tdir):
         txt = _read(rf)
         if _RX["rpass"].search(txt) and not _RX["rfail"].search(txt) and (
             cs := list(dict.fromkeys(m[0].lower() for m in re.finditer(r"\b[0-9a-f]{7,40}\b", txt, re.I)))

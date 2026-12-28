@@ -145,12 +145,12 @@ def _budget_entry(data, wt_key):
     return e
 
 
-def _role_ledger_has_arch_for_task(task):
+def _role_ledger_has_arch_for_task(task, repo=""):
     if not (lp := state_dir() / "role-ledger.jsonl").is_file():
         return None
     iid = m.group(1) if (m := _TASK_IID_RE.search((task or "").strip())) else ""
-    rows = ROLE_LEDGER_INDEX.query_task(lp, task=task, iid=iid)
-    if not rows and iid:
+    rows = ROLE_LEDGER_INDEX.query_task(lp, repo=repo, task=task, iid=iid)
+    if not rows and iid and not repo:
         rows = [r for r in ROLE_LEDGER_INDEX.query_task(lp, iid=iid)
                 if str(r.get("issue") or "").strip() == f"#{iid}" or (task and task in str(r.get("task") or ""))]
     return any(str(r.get("profile") or "").strip() in ("arch", "arch-lite") for r in rows) if rows else None
@@ -178,7 +178,7 @@ def evaluate_review_budget(repo, task, worktree, requested_max_rounds, arch_ruli
             err = f"无法读：{exc}"
         if not err and len(re.sub(r"\s+", "", body)) < 20:
             err = f"内容过短：{rp}"
-        elif not err and task and _role_ledger_has_arch_for_task(task) is False:
+        elif not err and task and _role_ledger_has_arch_for_task(task, repo=repo) is False:
             err = "role-ledger.jsonl 无 arch"
         if err:
             return deny(EXIT_ERROR, "error", "invalid_arch_ruling_file", err)

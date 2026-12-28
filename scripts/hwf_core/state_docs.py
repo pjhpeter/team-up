@@ -500,24 +500,61 @@ class RoleLedgerIndex:
         by_task, by_iid, _ = self._sync(ledger_path)
         triple = parse_issue_triple(issue_url)
         t_iid, t_repo = iid or (triple[2] if triple else ""), (os.path.realpath(repo) if repo else "")
-        cands = (*(by_task.get(task, ()) if task else ()), *(by_iid.get(t_iid, ()) if t_iid else ()))
+        # 无 issue 编号的任务也要带上 dev-review-loop 生成的阶段子标签（<task>-<stage>开发/评审）
+        sub_cands = (
+            [r for k, rs in by_task.items() if k.startswith(f"{task}-") and k.endswith(("开发", "评审")) for r in rs]
+            if task and not t_iid else ()
+        )
+        cands = (*(by_task.get(task, ()) if task else ()), *sub_cands, *(by_iid.get(t_iid, ()) if t_iid else ()))
         return list({
             id(r): r for r in cands
-            if _ledger_record_matches_scope(r, repo_real=t_repo, task=task, triple=triple)
+            if _ledger_record_matches_scope(r, repo_real=t_repo, task=task, triple=triple, iid=t_iid)
         }.values())
 
 
+def _ledger_rec_iid(rec: dict[str, Any], rt: Optional[tuple[str, str, str]] = None) -> str:
+    if rt:
+        return rt[2]
+    m = _LEDGER_IID_RE.search(str(rec.get("issue") or ""))
+    return m.group(1) if m else ""
+
+
 def _ledger_record_matches_scope(
-    rec: dict[str, Any], *, repo_real: str, task: str, triple: Optional[tuple[str, str, str]]
+    rec: dict[str, Any], *, repo_real: str, task: str, triple: Optional[tuple[str, str, str]], iid: str = ""
 ) -> bool:
     rt = parse_issue_triple(str(rec.get("issue_url") or ""))
     rec_proj = str(rec.get("project") or "").strip("/").lower()
     rec_repo, rec_task = str(rec.get("repo") or "").strip(), str(rec.get("task") or "").strip()
+    rec_iid, t_iid = _ledger_rec_iid(rec, rt), iid or (triple[2] if triple else "")
     if (rt and triple and rt != triple) or (rec_proj and triple and rec_proj != triple[1]):
         return False
-    if rec_repo and repo_real and os.path.realpath(rec_repo) != repo_real:
+    if rec_iid and t_iid and rec_iid != t_iid:
         return False
-    return not (rec_task and task and rec_task != task and not (rt and triple and rt == triple))
+    rec_repo_real = os.path.realpath(rec_repo) if rec_repo else ""
+    if rec_repo_real and repo_real and rec_repo_real != repo_real:
+        return False
+    if not (rec_task and task and rec_task != task):
+        return True
+    # 跨仓隔离前提下，允许同一仓+同一 issue 的自定义 --task 标签及 dev-review-loop 子标签命中
+    same_issue = bool(rt and triple and rt == triple)
+    same_repo_iid = bool(
+        rec_repo_real and repo_real and rec_repo_real == repo_real and rec_iid and t_iid and rec_iid == t_iid
+    )
+    loop_subtask = rec_task.startswith(f"{task}-") and rec_task.endswith(("开发", "评审"))
+    return same_issue or same_repo_iid or loop_subtask
+
+
+def iter_manual_review_files(tdir: Path) -> list[Path]:
+    """收集任务目录下的手工评审稿：优先 `reviews/*.md`，兼容顶层 `review*.md` / `code-review*.md`。"""
+    seen: dict[Path, None] = {}
+    if (rdir := tdir / "reviews").is_dir():
+        for rf in sorted(rdir.glob("*.md")):
+            seen[rf] = None
+    for pat in ("review*.md", "code-review*.md"):
+        for rf in sorted(tdir.glob(pat)):
+            if not rf.name.endswith(".comment.md"):
+                seen[rf] = None
+    return list(seen)
 
 
 ROLE_LEDGER_INDEX = RoleLedgerIndex()

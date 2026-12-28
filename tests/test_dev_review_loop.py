@@ -901,6 +901,26 @@ class DevReviewLoopFlowTests(unittest.TestCase):
         self.assertEqual(res_fake.reason, "invalid_arch_ruling_file")
         self.assertIn("role-ledger.jsonl", res_fake.next_action)
 
+        # 同仓自定义短标签的 arch 记录应命中，跨仓同 #iid 的 arch 记录必须隔离拦截
+        other_repo = self.root / "other-repo"
+        other_repo.mkdir(exist_ok=True)
+        ledger.write_text(
+            json.dumps({"issue": "#701", "repo": str(self.repo), "profile": "dev", "name": "i701-dev",
+                        "task": "frontend-web-v1-701-dev开发"}) + "\n"
+            + json.dumps({"issue": "#701", "repo": str(other_repo), "profile": "arch", "name": "i701-arch",
+                          "task": "other-repo-701"}) + "\n",
+            encoding="utf-8",
+        )
+        self.assertFalse(LOOP._role_ledger_has_arch_for_task("frontend-web-v1-701", repo=str(self.repo)))
+        ledger.write_text(
+            json.dumps({"issue": "#701", "repo": str(self.repo), "profile": "dev", "name": "i701-dev",
+                        "task": "frontend-web-v1-701-dev开发"}) + "\n"
+            + json.dumps({"issue": "#701", "repo": str(self.repo), "profile": "arch", "name": "i701-arch",
+                          "task": "#701越界与令牌裁定"}) + "\n",
+            encoding="utf-8",
+        )
+        self.assertTrue(LOOP._role_ledger_has_arch_for_task("frontend-web-v1-701", repo=str(self.repo)))
+
         # 用合法用户拍板链接 --user-ruling 解锁并恢复完整评审通过
         user_note = "https://git.example.com/frontend/web-v1/-/issues/701#note_99001"
 

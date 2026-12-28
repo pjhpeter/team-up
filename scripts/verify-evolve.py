@@ -23,6 +23,7 @@ if (_SD := str(Path(__file__).resolve().parent)) not in sys.path:
 
 import role_config as RC
 import verify_base as VB
+from hwf_core.state_docs import iter_manual_review_files
 from hwf_core.io import (
     append_jsonl,
     atomic_write_json,
@@ -440,7 +441,7 @@ def capture_learnings(
     bounce_pairs: list[tuple[str, str, str]] = []
 
     if tdir and tdir.is_dir():
-        for rf in sorted(tdir.glob("reviews/*.md")):
+        for rf in iter_manual_review_files(tdir):
             md_files.append(("review", rf))
         for rf in sorted(tdir.glob("loop-*/**/review-r*.md")):
             md_files.append(("review", rf))

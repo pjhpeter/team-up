@@ -33,10 +33,13 @@ GI = L.load_script("gitlab-inbox.py", "gitlab_inbox")
 GP = L.load_script("gitlab_projects.py", "gitlab_projects")
 FS = L.load_script("find-scheduler.py", "find_scheduler")
 
-# Permanently redirect GI.STATE_PATH away from ~/.hwf/state so no test can ever write into real HOME.
+# Permanently redirect GI paths away from ~/.hwf so no test can ever write into real HOME.
 _SANDBOX_DIR = Path(tempfile.mkdtemp(prefix="hwf-pbt-gi-sandbox-"))
 atexit.register(lambda: shutil.rmtree(_SANDBOX_DIR, ignore_errors=True))
-GI.STATE_PATH = _SANDBOX_DIR / "gitlab-inbox.json"
+GI.HWF_HOME = _SANDBOX_DIR
+GI.CONFIG_PATH = _SANDBOX_DIR / "gitlab-inbox.config.json"
+GI.LOCAL_CONFIG_PATH = _SANDBOX_DIR / "gitlab-inbox.local.json"
+GI.STATE_PATH = _SANDBOX_DIR / "state" / "gitlab-inbox.json"
 
 
 def _make_inbox(
@@ -51,6 +54,7 @@ def _make_inbox(
         "bot_username": "pjhagent",
         "allowed_users": ["pengjh"],
         "projects": projects if projects is not None else {},
+        "code_root": str(_SANDBOX_DIR / "code"),
     }
     if extra_cfg:
         cfg.update(extra_cfg)

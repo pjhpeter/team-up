@@ -3000,6 +3000,112 @@ class SecretaryTest(unittest.TestCase):
         self.assertFalse(self.sec._nudge(iss, "w1:p1", self.now - 1800, self.now + 60))
         self.assertNotIn("stall_nudged_at", iss)
 
+    def test_forwarded_agent_notes_never_replay_after_issue_state_rebuild(self) -> None:
+        """回归：单据状态重建/重开时，已转发的 Agent 评论绝不因 posted_notes 回退水位而重复推送飞书。"""
+        # 用户从飞书发评论（记入 posted_notes），随后 Agent 连续回复 2 条并成功转发到飞书
+        user_nid = self.w.next_note
+        self.w.next_note += 1
+        self.w.issues[7]["notes"].append({
+            "id": user_nid, "body": "@pjhagent 暂停跟踪", "system": False,
+            "author": {"username": "pengjh", "name": "彭嘉辉"},
+        })
+        self.state["posted_notes"].append(user_nid)
+        self.w.agent_note(7, "@pengjh 收到，已暂停跟踪。\n<!-- hwf-kind:answer -->")
+        self.w.agent_note(7, "@pengjh 好的，已结束调度。\n<!-- hwf-kind:answer -->")
+        self.sec.poll()
+        self.assertEqual(len(self.forwarded()), 2)
+        fwd_ids = list(self.state["secretary"]["forwarded_notes"])
+        self.assertEqual(len(fwd_ids), 2)
+
+        # 模拟单据记录被清空后重新进入跟踪（如意外丢状态或关单后重开）
+        self.state["secretary"]["issues"].pop(URL7, None)
+        self.sec.poll()
+        self.assertEqual(len(self.forwarded()), 2)
+        self.assertEqual(self.state["secretary"]["issues"][URL7]["last_note"], fwd_ids[-1])
+
+        # 之后真正新增的 Agent 回复仍正常转发一次
+        self.w.agent_note(7, "@pengjh 重开后的新回复。\n<!-- hwf-kind:answer -->")
+        self.sec.poll()
+        self.assertEqual(len(self.forwarded()), 3)
+        self.assertIn("重开后的新回复", self.forwarded()[-1]["text"])
+
+    def test_foreign_host_or_corrupt_inbox_file_preserves_tracked_issues_and_patrol_paused(self) -> None:
+        """回归：gitlab-inbox.json 被异源测试覆盖或内容损坏时，不得误清在跟任务与暂停巡检名单。"""
+        self.sec.pause_patrol(URL7, project="frontend/web-v1", iid=7, title="旧单")
+        self.assertIn(URL7, self.state["secretary"]["patrol_paused"])
+        logs: list[str] = []
+        self.b.log = logs.append
+
+        # 1. 异源覆盖（例如某测试写入 git.example 的假单，而当前 bridge.host 是 git.example.com）
+        foreign_url = "https://git.example/frontend/web-v1/-/issues/999"
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {foreign_url: {"project": "frontend/web-v1", "iid": 999}},
+            "watched_issues": {foreign_url: {"project": "frontend/web-v1", "iid": 999, "event_key": "todo:1", "title": "假单"}},
+        }), encoding="utf-8")
+        self.sec.poll()
+        self.assertIn(URL7, self.state["secretary"]["issues"])
+        self.assertIn(URL7, self.state["secretary"]["patrol_paused"])
+        self.assertNotIn(foreign_url, self.state["secretary"]["issues"])
+        self.assertTrue(any("foreign-host:git.example" in ln for ln in logs), logs)
+
+        # 2. 文件损坏（非法 JSON）
+        (self.home / "state/gitlab-inbox.json").write_text("{corrupt", encoding="utf-8")
+        self.sec.poll()
+        self.assertIn(URL7, self.state["secretary"]["issues"])
+        self.assertIn(URL7, self.state["secretary"]["patrol_paused"])
+        self.assertTrue(any("unreadable" in ln for ln in logs), logs)
+
+        # 3. 恢复为合法空清单后，自动解除保护并按正常逻辑清理已退跟单据
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({"origins": {}}), encoding="utf-8")
+        self.sec.poll()
+        self.assertNotIn(URL7, self.state["secretary"]["issues"])
+        self.assertNotIn(URL7, self.state["secretary"]["patrol_paused"])
+
+    def test_untrack_command_permanently_drops_from_watch_and_survives_resume_all(self) -> None:
+        """回归：/取消跟踪 彻底移出跟踪清单，不受「/恢复巡检 全部」复活，仅在新 GitLab 触发或显式发消息时恢复。"""
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {URL7: {"project": "frontend/web-v1", "iid": 7, "repo": str(self.home / "repo")}},
+            "watched_issues": {URL7: {
+                "project": "frontend/web-v1", "iid": 7, "title": "旧单", "status": "active",
+                "event_key": "todo:100", "updated_at": "2026-12-02T13:59:24Z",
+            }},
+        }), encoding="utf-8")
+        self.sec.pause_patrol(URL7, project="frontend/web-v1", iid=7, title="旧单")
+        self.b.handle(msg("om_untrack", "/取消跟踪 #7"))
+        self.assertIn("已移出跟踪清单", self.w.replies[-1]["text"])
+        self.assertNotIn(URL7, self.state["secretary"]["issues"])
+        self.assertNotIn(URL7, self.state["secretary"]["patrol_paused"])
+        self.assertIn(URL7, self.state["secretary"]["untracked"])
+        mirror = json.loads((self.home / "state/untracked-issues.json").read_text(encoding="utf-8"))
+        self.assertIn(URL7, mirror)
+
+        # 后续轮询即使 gitlab-inbox.json 尚未清理旧 event_key，也不会重新纳管或推新评论
+        self.w.agent_note(7, "@pengjh 退跟后的旧评论不应推送。\n<!-- hwf-kind:answer -->")
+        self.sec.poll()
+        self.assertNotIn(URL7, self.state["secretary"]["issues"])
+        self.assertEqual(self.forwarded(), [])
+
+        # 执行「/恢复巡检 全部」绝不会把已退跟任务拉回巡检
+        self.b.handle(msg("om_res_all", "/恢复巡检 全部"))
+        self.assertIn(URL7, self.state["secretary"]["untracked"])
+        self.assertNotIn(URL7, self.state["secretary"]["issues"])
+
+        # /取消跟踪 全部 必须被拒绝
+        self.b.handle(msg("om_ut_all", "/取消跟踪 全部"))
+        self.assertIn("不支持一次性移出全部任务", self.w.replies[-1]["text"])
+
+        # 当 GitLab 出现全新 event_key 且更新时间晚于退跟时刻时，自动解除退跟并重新跟踪
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {URL7: {"project": "frontend/web-v1", "iid": 7, "repo": str(self.home / "repo")}},
+            "watched_issues": {URL7: {
+                "project": "frontend/web-v1", "iid": 7, "title": "旧单", "status": "active",
+                "event_key": "todo:999", "updated_at": "2099-01-01T00:00:00Z",
+            }},
+        }), encoding="utf-8")
+        self.sec.poll()
+        self.assertNotIn(URL7, self.state["secretary"]["untracked"])
+        self.assertIn(URL7, self.state["secretary"]["issues"])
+
 
 if __name__ == "__main__":
     unittest.main()

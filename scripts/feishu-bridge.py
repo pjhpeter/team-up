@@ -225,7 +225,7 @@ class Bridge:
     @property
     def secretary(self):
         if self._secretary is None:
-            self._secretary = secretary_module().Secretary(self)
+            self._secretary = secretary_module().Secretary(self, home=HWF_HOME)
         return self._secretary
 
     @property
@@ -796,6 +796,8 @@ class Bridge:
             pre, s = s[:bm.end()].strip(), tl
         ps = s.split(None, 1)
         hd, cb = ps[0].lower(), f"{pre} {ps[1].strip() if len(ps) > 1 else ''}".strip()
+        if hd in sm.UNTRACK_COMMANDS:
+            return ("untrack", cb)
         return ("pause", cb) if hd in sm.PATROL_PAUSE_COMMANDS else (("resume", cb) if hd in sm.PATROL_RESUME_COMMANDS else None)
 
     def handle_patrol_command(self, msg, op, args_text, *, linked=None, target=None, private=True):
@@ -825,6 +827,8 @@ class Bridge:
             if not items:
                 if raw.lower() not in sm.PATROL_ALL_WORDS:
                     return False
+                if op == "untrack":
+                    return self._r(mid, "停止跟踪必须明确指定任务编号，不支持一次性移出全部任务。", "untrack-all-denied", in_th) or True
                 ths = [t for t in self.state["threads"].values() if t.get("chat_id") == ch]
                 ck = None if private else {(self._pj(t), int(t["iid"])) for t in ths}
                 if op == "pause":
@@ -848,12 +852,55 @@ class Bridge:
                 target = target or (None if s.patrol_targets(msg) else self.recover_task_reply(msg))
                 [(pu := self._purl(u)) and add(*pu) for u in ([target] if target else s.patrol_targets(msg))]
             if not items:
+                if op == "untrack":
+                    bd = "请指明要移出跟踪清单的任务编号，如「/取消跟踪 #494」（也可对任务消息点回复发送）。"
+                    return self._r(mid, bd, "untrack-usage", in_th) or True
                 pu = [u for u, _ in s.patrol_paused_items()] if private else []
-                bd = (s.format_paused_list() + "\n\n" if private else "") + "用法：「/暂停巡检 #编号」移出，「/恢复巡检 #编号」或「/恢复巡检 全部」恢复。"
+                bd = (s.format_paused_list() + "\n\n" if private else "") + "用法：「/暂停巡检 #编号」移出，「/恢复巡检 #编号」或「/恢复巡检 全部」恢复；「/取消跟踪 #编号」彻底移出跟踪清单。"
                 (rid := self._r(mid, bd, "patrol-list", in_th)) and pu and s.remember_patrol_msg(rid, pu)
                 return True
+        if op == "untrack":
+            self.apply_untrack_actions(msg, items, send_reply=True)
+            return True
         self.apply_patrol_actions(msg, items, send_reply=True)
         return True
+
+    def apply_untrack_actions(self, msg, items, *, send_reply=True):
+        self.ensure_not_recalled(msg["message_id"])
+        s, sm = self.secretary, secretary_module()
+        kt, pm, ut = s.known_tasks(), s.state.get("patrol_paused", {}), s.state.get("untracked", {})
+        ls, changed_any = [], False
+        rt_map, sc = self.state["recent_targets"], self.intent_scope(msg)
+        for it in items:
+            p, i = self._pj(it), int(it["iid"])
+            u, ref = sm.canon(self.issue_url(p, i)), self.issue_ref(p, i)
+            kn = kt.get(u) or pm.get(u) or ut.get(u)
+            tl = str((kn or {}).get("title") or "")
+            if kn is None:
+                if not (kn := self._tapi(_ip(p, f"/{i}"))) or kn.get("iid") != i:
+                    ls.append(f"{ref}：没找到这张任务，未移出跟踪清单。")
+                    continue
+                tl = str(kn.get("title") or "")
+            for rt, th in list(self.state["threads"].items()):
+                if not th.get("closed") and (self._pj(th), int(th["iid"])) == (p, i):
+                    self._close_th(rt, th)
+            if rl := rt_map.get(sc):
+                kp = [x for x in rl if (self._pj(x), x["iid"]) != (p, i)]
+                rt_map.__setitem__(sc, kp) if kp else rt_map.pop(sc, None)
+            ch_flag, ent = s.untrack(u, project=p, iid=i, title=tl)
+            changed_any |= ch_flag
+            ts = ent.get("title", "")
+            nt = "已移出跟踪清单。" if ch_flag else "本来就已移出跟踪清单。"
+            ls.append(f"[{ref}]({u}){' ' + ts if ts else ''}：{nt}")
+        changed_any and ls.append(
+            "后续不再巡检、不再转发评论，也不会在「恢复巡检」时重新拉回（GitLab issue 保持不关闭；日后如需再跟进，在 GitLab 重新 @机器人 或在此发 #编号 消息即可恢复）。"
+        )
+        self.persist()
+        if send_reply:
+            rep_txt = "\n".join(ls) or "跟踪清单未变更。"
+            self._r(msg["message_id"], rep_txt, "untrack-act", bool(msg.get("thread_id")))
+            self._log_direct_turn(msg, rep_txt, [self.issue_ref(self._pj(it), int(it["iid"])) for it in items])
+        return ls
 
     def apply_patrol_actions(self, msg, items, *, send_reply=True):
         self.ensure_not_recalled(msg["message_id"])
@@ -1181,6 +1228,7 @@ class Bridge:
         # 在 _attach 写入前判断是否原本就已由秘书跟进，避免模型兜底或显式 #编号续聊误回「已关联」。
         was_tracked = priv and s.is_tracking(url)
         self.ensure_not_recalled(mid)
+        s.retrack(url)
         if rest or ctx:
             bd = self.execution_body("\n\n".join(x for x in (rest, ctx) if x), mode)
             pid = self.note_as_user(tp, iid, f"@{self.agent} {bd}\n\n_（来自飞书）_")
@@ -1233,6 +1281,7 @@ class Bridge:
             if t.get("closed"):
                 return self._r(mid, "这张 issue 已关闭，请回主聊天新开或发 #编号。", "closed", True)
         p, i = t["project"], t["iid"]
+        self.secretary.retrack(self.issue_url(p, i))
         ctx = "" if text.startswith("/") else self.message_context(msg, p, exclude_related=(root, msg.get("root_id") or ""))
         body = "\n\n".join(x for x in (self.strip_images(text), ctx) if x) + "\n\n_（来自飞书）_"
         bd = text if text.startswith("/") else self.execution_body(body, mode)

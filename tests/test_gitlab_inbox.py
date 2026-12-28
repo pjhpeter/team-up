@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import atexit
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import shlex
 import sys
@@ -23,6 +25,14 @@ assert SPEC is not None and SPEC.loader is not None
 INBOX = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = INBOX
 SPEC.loader.exec_module(INBOX)
+
+# 模块级沙箱兜底：即便新增 TestCase 漏写 setUp，也绝不覆写本机 ~/.hwf 下的任何配置或状态文件。
+_SANDBOX_DIR = Path(tempfile.mkdtemp(prefix="hwf-inbox-sandbox-"))
+atexit.register(shutil.rmtree, _SANDBOX_DIR, True)
+INBOX.HWF_HOME = _SANDBOX_DIR
+INBOX.CONFIG_PATH = _SANDBOX_DIR / "gitlab-inbox.config.json"
+INBOX.LOCAL_CONFIG_PATH = _SANDBOX_DIR / "gitlab-inbox.local.json"
+INBOX.STATE_PATH = _SANDBOX_DIR / "state" / "gitlab-inbox.json"
 
 REPO = "/repo/web-v1"
 URL = "https://git.example/frontend/web-v1/-/issues/7"
@@ -8080,6 +8090,18 @@ class RepoSwitchSingleSchedulerTests(unittest.TestCase):
 class AgyOverlayAndSendVerificationTests(unittest.TestCase):
     """回归 #78：agy 停在 /usage（Models & Quota）弹层或发后 started=false 时，先清弹层、未启动绝不标已转交。"""
 
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="hwf-inbox-agy-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        patcher = patch.object(INBOX, "STATE_PATH", self.tmp / "state.json")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_state_path_never_points_to_real_hwf_home(self) -> None:
+        real_state = (Path.home() / ".hwf" / "state" / "gitlab-inbox.json").resolve()
+        self.assertNotEqual(INBOX.STATE_PATH.resolve(), real_state)
+        self.assertNotEqual((_SANDBOX_DIR / "gitlab-inbox.json").resolve(), real_state)
+
     OVERLAY_SCREEN = (
         "────────────────────────────────────────\n"
         ">\n"
@@ -8216,6 +8238,38 @@ class AgyOverlayAndSendVerificationTests(unittest.TestCase):
         rec = state["scheduler_recoveries"]["t9er"]
         self.assertIn("did not start session", rec["reason"])
         self.assertTrue(rec.get("escalated_at"))
+
+    def test_sync_untracked_evicts_work_item_alias_and_allows_future_revival(self) -> None:
+        """飞书秘书写入 untracked-issues.json 后，收件箱同步清掉 origins/watched_issues/followed 且不拦截日后重新 @ 唤醒。"""
+        work_item_url = "https://git.example/frontend/web-v1/-/work_items/7"
+        state: dict[str, Any] = {
+            "origins": {work_item_url: {"project": "frontend/web-v1", "project_id": 10, "iid": 7, "repo": REPO}},
+            "watched_issues": {URL: {"project": "frontend/web-v1", "iid": 7, "status": "active", "event_key": "todo:1"}},
+            "followed": {URL: {"project": "frontend/web-v1", "iid": 7}},
+            "launch_targets": {URL: {"pane_id": "t1"}},
+        }
+        (self.tmp / "untracked-issues.json").write_text(json.dumps({
+            URL: {"project": "frontend/web-v1", "iid": 7, "untracked_at": 1000.0, "event_key": "todo:1"},
+        }), encoding="utf-8")
+        world = FakeWorld([])
+        inbox = make(world, state)
+        dropped = inbox.sync_untracked()
+        self.assertEqual(dropped, [URL])
+        self.assertEqual(state["origins"], {})
+        self.assertEqual(state["watched_issues"], {})
+        self.assertEqual(state["followed"], {})
+        self.assertEqual(state["launch_targets"], {})
+        self.assertEqual(state["untracked_applied"].get(URL), 1000.0)
+
+        # 日后在 GitLab 重新 @机器人 唤醒并重新入 origins：同一 untracked_at 不得被再次误删
+        state["origins"][URL] = {"project": "frontend/web-v1", "project_id": 10, "iid": 7, "repo": REPO}
+        self.assertEqual(inbox.sync_untracked(), [])
+        self.assertIn(URL, state["origins"])
+
+        # 退跟清单移除该单后，untracked_applied 随之清理
+        (self.tmp / "untracked-issues.json").write_text("{}", encoding="utf-8")
+        inbox.sync_untracked()
+        self.assertNotIn(URL, state["untracked_applied"])
 
 
 

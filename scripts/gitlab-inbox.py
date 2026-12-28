@@ -93,6 +93,7 @@ _C = {
         ("bad_params_notified", []), ("followed", {}), ("proactive_followed", []), ("watched_issues", {}),
         ("user_todo_watermark", None), ("user_assigned_since", ""), ("subtasks", {}),
         ("split_step_failures", {}), ("scheduler_sessions", {}), ("scheduler_recoveries", {}),
+        ("untracked_applied", {}),
     ),
 }
 _RX = {
@@ -154,8 +155,10 @@ _log_ret = lambda m, val=False: (log(m), val)[1]
 _done = lambda b, td: b.api(f"todos/{td['id']}/mark_as_done", "POST")
 _py = lambda b, sc, *a, **kw: b._exec([sys.executable, str(sc), *a], **kw)
 _mode = lambda b, u: str(o.get("mode", DELIVER)) if (o := b.state["origins"].get(u)) is not None else CHAT
-_drop_urls = lambda b, u, *bs: any(
-    [_isd(d := b.state.get(k)) and any([d.pop(x, None) is not None for x in (u, _canon(u))]) for k in bs])
+_drop_urls = lambda b, u, *bs: any([
+    _isd(d := b.state.get(k)) and any([d.pop(x, None) is not None for x in list(d) if x == u or _canon(x) == _canon(u)])
+    for k in bs
+])
 def _clear_fails(b, pu, idx=None, *, keep_stages=()):
     ks = ([f"{_canon(pu)}#{idx}"] if idx is not None
           else [k for k in b.state["split_step_failures"] if k.startswith(f"{_canon(pu)}#")])
@@ -2057,6 +2060,7 @@ class Inbox:
             st["user_assigned_since"], st["user_assigned_checked_at"], chg = n_iso, now, True
         elif lc is None or now - lc >= 300:
             st["user_assigned_checked_at"], chg, ok = now, True, True
+            ut_urls = {_canon(k) for k in self._untracked_map()}
             for user in sorted(self.allowed):
                 q = f"issues?scope=all&state=opened&assignee_username={quote(user)}&updated_after={quote(s_s)}&per_page=100"
                 if (iss_l := _try_api(self, q, None, polling=True, env=env, err=f"assigned {user}")) is None:
@@ -2064,6 +2068,8 @@ class Inbox:
                 else:
                     for iss in (x for x in iss_l if _isd(x) and x.get("state") == "opened"):
                         u = _canon(_s(iss, "web_url"))
+                        if u in ut_urls:
+                            continue
                         chg = _watch_standby(
                             self, skip_u, iss, u, _proj_of(u), "assigned_user",
                             _s(_d(iss.get("author")), "username").strip() or user, f"user-assigned:{u}", skip_ex=True) or chg
@@ -2878,11 +2884,42 @@ class Inbox:
         chg and save_state(st)
         return act
 
+    def _untracked_map(self) -> dict[str, Any]:
+        raw = JSON_CACHE.get(STATE_PATH.with_name("untracked-issues.json"), default={}, copy=False)
+        return raw if _isd(raw) else {}
+
+    def sync_untracked(self) -> list[str]:
+        st, raw = self.state, self._untracked_map()
+        applied = st.setdefault("untracked_applied", {})
+        chg, dropped = False, []
+        active_canon: set[str] = set()
+        for ru, meta in raw.items():
+            if not _isd(meta):
+                continue
+            cu = _canon(ru)
+            if not cu:
+                continue
+            active_canon.add(cu)
+            uat = float(meta.get("untracked_at") or 0.0)
+            if uat <= float(applied.get(cu) or 0.0):
+                continue
+            if _drop_urls(self, cu, "origins", "watched_issues", "followed", "subtasks", "launch_targets"):
+                dropped.append(cu)
+                log(f"untracked: {cu}")
+            applied[cu] = uat
+            chg = True
+        for k in [k for k in list(applied) if _canon(k) not in active_canon]:
+            applied.pop(k, None)
+            chg = True
+        chg and save_state(st)
+        return dropped
+
     def poll(self) -> None:
         if not self.me:
             u = self.api("user")
             self.me, self.me_id = u["username"], (u["id"] if _isi(u.get("id")) else self.me_id)
         self.notify_protocol_change()
+        self.sync_untracked()
         err = None
         try:
             self.track_reopened()

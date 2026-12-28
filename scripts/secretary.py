@@ -3,14 +3,14 @@
 import hashlib, json, os, re, subprocess, sys, time
 from contextlib import suppress
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 if (_SD := str(Path(__file__).resolve().parent)) not in sys.path:
     sys.path.insert(0, _SD)
 
 import herdr_runtime as _HR
 from hwf_core import memory as _MEM
-from hwf_core.io import JSON_CACHE, load_script
+from hwf_core.io import BoundedListIndex, JSON_CACHE, atomic_write_json, load_script
 from hwf_core.state_docs import (
     NO_USER_TODO_RE as _NO_TD, TERMINAL_STATUS, is_active_delivery_status,
     is_cancelled_status, is_no_user_todo, is_terminal_status, parent_subtask_wait, read_state_top,
@@ -18,14 +18,17 @@ from hwf_core.state_docs import (
 
 HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
 STALE_FOLLOW_DAYS = 14
+_FWD_CAP = 2000
 BOOT_ERROR_GRACE_S, BOOT_STALL_S = 60, 600
 WAITING_LABEL, SHIP_LABEL = "状态:等你处理", "状态:待上线"
 PATROL_PAUSE_COMMANDS = frozenset("/暂停巡检 /移出巡检 /暂停跟踪 /mute-patrol /patrol-pause".split())
 PATROL_RESUME_COMMANDS = frozenset("/恢复巡检 /加入巡检 /恢复跟踪 /unmute-patrol /patrol-resume".split())
+UNTRACK_COMMANDS = frozenset("/取消跟踪 /停止跟踪 /移出跟踪 /踢出跟踪 /untrack".split())
 PATROL_ALL_WORDS = frozenset("全部 所有 all *".split())
 PATROL_NATURAL_HINTS = (
-    "巡检", "巡查", "取消跟踪", "停止跟踪", "移出跟踪", "恢复跟踪",
-    "不再跟踪", "别再跟踪", "不要再跟踪", "别跟踪", "不用跟踪",
+    "巡检", "巡查", "取消跟踪", "停止跟踪", "移出跟踪", "踢出跟踪", "提出跟踪",
+    "移出清单", "踢出清单", "恢复跟踪", "停止跟进", "不再跟进", "取消跟进",
+    "不再跟踪", "别再跟踪", "不要再跟踪", "别跟踪", "不用跟踪", "不用再巡查", "不再巡查",
 )
 _NO_RES_CMD = frozenset("/status /免打扰 /quiet /详尽 /verbose".split())
 _PMARK = ("半小时巡检", "已暂停巡检", "移出巡检", "暂停巡检", "恢复巡检")
@@ -134,6 +137,7 @@ class Secretary:
     ref = lambda self, p, i: _mod("_GP").format_issue_ref(p, i, getattr(self.bridge, "project", ""))
     chat = property(lambda self: str(self.state.get("chat_id") or ""))
     is_patrol_paused = lambda self, u: canon(u) in self.state.get("patrol_paused", {})
+    is_untracked = lambda self, u: canon(u) in self.state.get("untracked", {})
     is_tracking = lambda self, u: canon(u) in self.state["issues"]
     auto_resume_patrol = lambda self, u, t="": bool(
         (not t or self.should_auto_resume_text(t)) and self.resume_patrol(u)[0])
@@ -216,11 +220,16 @@ class Secretary:
 
     def __init__(self, bridge, home=HWF_HOME, memory_root=None):
         st = bridge.state.setdefault("secretary", {})
-        [st.setdefault(k, {}) for k in ("issues", "followed", "msgs", "held", "announced", "patrol_paused", "patrol_msgs")]
+        [st.setdefault(k, {}) for k in (
+            "issues", "followed", "msgs", "held", "announced", "patrol_paused", "patrol_msgs", "untracked",
+        )]
         st.setdefault("recent", [])
+        st.setdefault("forwarded_notes", [])
         bcfg = getattr(bridge, "cfg", None) or {}
         self.__dict__.update(
             bridge=bridge, home=home, state=st, _ipth=home / "state" / "gitlab-inbox.json",
+            _upth=home / "state" / "untracked-issues.json",
+            _fwd_idx=BoundedListIndex(st["forwarded_notes"], _FWD_CAP),
             _lo_u=[], _lo_e=[], _ic=(None, set(), set(), set()), _kc=(None, {}, {}),
             _ecfg=dict(bcfg.get("secretary") or {}), _explicit_memory_root=memory_root,
             intent_error=None, intent_diag="",
@@ -236,6 +245,32 @@ class Secretary:
     _inb = lambda self: raw if _isd(raw := JSON_CACHE.get(self._ipth, default={}, copy=False)) else {}
     _repos = lambda self: dict(raw.get("projects") or {}) if _isd(
         raw := JSON_CACHE.get(self.home / "gitlab-inbox.local.json", default={}, copy=False)) else {}
+
+    def _is_forwarded(self, nid):
+        fn = self.state.setdefault("forwarded_notes", [])
+        return self._fwd_idx.contains(fn, nid)
+
+    def _mark_forwarded(self, nid):
+        if isinstance(nid, int):
+            fn = self.state.setdefault("forwarded_notes", [])
+            self._fwd_idx.add(fn, nid)
+
+    def _inbox_health(self):
+        raw = JSON_CACHE.get(self._ipth, default=None, copy=False)
+        if raw is None:
+            return ({}, "unreadable" if self._ipth.exists() else "missing")
+        if not _isd(raw):
+            return ({}, "invalid")
+        host = _s(getattr(self.bridge, "host", "")).lower()
+        if host:
+            hosts = {
+                nl for b in ("origins", "watched_issues")
+                for u in (raw.get(b) or ())
+                if isinstance(u, str) and (nl := urlsplit(u.strip()).netloc.lower())
+            }
+            if hosts and host not in hosts:
+                return (raw, f"foreign-host:{','.join(sorted(hosts))}")
+        return (raw, "ok")
 
     def _mcfg(self):
         self.cfg = _mod("_RC").resolve_service_role(
@@ -266,7 +301,7 @@ class Secretary:
             st["held"][cu] = [e for e in sorted(st["held"].get(cu, []) + st["held"].pop(u), key=lambda x: x["id"])
                               if not (e["id"] in sn or sn.add(e["id"]))]
         st["msgs"] = {m: canon(u) for m, u in st["msgs"].items()}
-        for b in ("followed", "patrol_paused"):
+        for b in ("followed", "patrol_paused", "untracked"):
             mp = st.setdefault(b, {})
             [mp.setdefault(canon(u), mp.pop(u)) for u in [k for k in mp if canon(k) != k]]
         pm = st.setdefault("patrol_msgs", {})
@@ -318,25 +353,99 @@ class Secretary:
         mid and (u := self.single_task_url(text)) and u in self.known_tasks() and self.remember_message(mid, u)
     )
 
+    def _write_untracked_mirror(self):
+        ut = self.state.get("untracked") or {}
+        with suppress(OSError):
+            atomic_write_json(self._upth, ut, compact=True)
+
+    def _untrack_revived(self, cu, inb):
+        ut = (self.state.get("untracked") or {}).get(cu)
+        if not _isd(ut):
+            return False
+        uat, old_ek = float(ut.get("untracked_at") or 0.0), _s(ut.get("event_key"))
+        for ru, it in (inb.get("watched_issues") or {}).items():
+            if not _isd(it) or canon(ru) != cu:
+                continue
+            ek = _s(it.get("event_key"))
+            uts = _ts(it.get("updated_at") or "")
+            if ek and ek != old_ek and not ek.startswith("user-assigned:") and (uts <= 0 or uts > uat - 2.0):
+                return True
+        la_map = inb.get("launched_at") or {}
+        if _isd(la_map):
+            proj, iid = _s(ut.get("project")), ut.get("iid")
+            tid = f"{proj.replace('/', '-')}-{iid}" if proj and iid is not None else ""
+            for k, v in la_map.items():
+                if ((canon(str(k)) == cu or (tid and str(k) == tid))
+                        and isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) > uat + 1.0):
+                    return True
+        return False
+
+    def untrack(self, url, *, project="", iid=None, title=""):
+        cu, st = canon(url), self.state
+        kn = st["issues"].get(cu) or st.get("patrol_paused", {}).get(cu) or self.watched().get(cu) or {}
+        if (not project or iid is None) and kn.get("project") and isinstance(kn.get("iid"), int):
+            project, iid = project or str(kn["project"]), int(kn["iid"]) if iid is None else iid
+        elif (not project or iid is None) and hasattr(self.bridge, "host"):
+            pp, pi = _mod("_GP").parse_issue_url(self.bridge.host, cu)
+            project, iid = project or pp, pi if iid is None else iid
+        if not project or iid is None:
+            raise ValueError(f"cannot determine project/iid for untrack: {url}")
+        rt = title or str(kn.get("title") or "")
+        inb, ek = self._inb(), ""
+        for ru, it in (inb.get("watched_issues") or {}).items():
+            if _isd(it) and canon(ru) == cu:
+                ek = _s(it.get("event_key"))
+                rt = rt or _s(it.get("title"))
+                break
+        ut = st.setdefault("untracked", {})
+        was_tracked = (
+            cu in st["issues"] or cu in st.get("patrol_paused", {})
+            or cu in st.get("followed", {}) or cu in self.watched()
+        )
+        already = cu in ut and not was_tracked
+        now = float(self.bridge.now() if hasattr(self.bridge, "now") else time.time())
+        self._drop_issue(cu)
+        ent = ut[cu] = {
+            "project": project, "iid": int(iid), "title": rt, "untracked_at": now,
+            **({"event_key": ek} if ek else {}),
+        }
+        self._write_untracked_mirror()
+        return (not already), ent
+
+    def retrack(self, url):
+        cu, ut = canon(url), self.state.get("untracked")
+        if _isd(ut) and ut.pop(cu, None) is not None:
+            self._write_untracked_mirror()
+            return True
+        return False
+
     def watched(self):
         fd, rp, inb, b = {}, self._repos(), self._inb(), self.bridge
+        ut = self.state.get("untracked") or {}
+        if ut:
+            for cu in list(ut):
+                if self._untrack_revived(cu, inb):
+                    self.retrack(cu)
+            ut = self.state.get("untracked") or {}
         for u, o in (inb.get("origins") or {}).items():
+            cu = canon(u)
+            if cu in ut:
+                continue
             sub = (dict(is_subtask=True, parent_iid=int(o["parent_iid"]), parent_url=str(o.get("parent_url") or ""),
                         release_mode=str(o.get("release_mode") or "")) if o.get("parent_iid") else {})
-            fd[canon(u)] = dict(project=o["project"], iid=int(o["iid"]), repo=o.get("repo") or rp.get(o["project"], ""),
-                                notify=o.get("notify", ""), initiator=o.get("initiator", ""), standby=False, **sub)
+            fd[cu] = dict(project=o["project"], iid=int(o["iid"]), repo=o.get("repo") or rp.get(o["project"], ""),
+                          notify=o.get("notify", ""), initiator=o.get("initiator", ""), standby=False, **sub)
         fu, iss_d = {canon(u) for u in (inb.get("followed") or ())}, self.state["issues"]
         for is_w, src in ((True, inb.get("watched_issues") or {}), (False, self.state.get("followed") or {})):
             for u, it in src.items():
-                if _isd(it) and (cu := canon(u)) not in fd and (p := str(it.get("project") or "")) and isinstance(i := it.get("iid"), int):
+                if _isd(it) and (cu := canon(u)) not in fd and cu not in ut and (p := str(it.get("project") or "")) and isinstance(i := it.get("iid"), int):
                     wx = dict(watch_kind=str(it.get("kind") or ""), watch_actor=str(it.get("actor") or "")) if is_w else {}
                     fd[cu] = dict(project=p, iid=i, repo=rp.get(p, ""), title=str(it.get("title") or ""),
                                   standby=bool(is_w and it.get("status") == "standby" and cu not in fu
                                                and not iss_d.get(cu, {}).get("relayed_from_feishu")), **wx)
         for t in b.state.get("threads", {}).values():
-            not t.get("closed") and fd.setdefault(
-                canon(b.issue_url(t["project"], t["iid"])),
-                {"project": t["project"], "iid": int(t["iid"]), "repo": rp.get(t["project"], "")})
+            if not t.get("closed") and (cu := canon(b.issue_url(t["project"], t["iid"]))) not in ut:
+                fd.setdefault(cu, {"project": t["project"], "iid": int(t["iid"]), "repo": rp.get(t["project"], "")})
         return fd
 
     def _gl_err(self, err, u, lbl, on_404):
@@ -360,6 +469,12 @@ class Secretary:
             if (not ek or ann.get(u) == ek or not p or not isinstance(i, int)
                     or (snapshot is not None and ((p, i) not in snapshot.floors or p in snapshot.project_errors))):
                 continue
+            if self.is_untracked(u):
+                if self._untrack_revived(u, self._inb()):
+                    self.retrack(u)
+                else:
+                    mk(u, ek)
+                    continue
             if self.is_patrol_paused(u):
                 mk(u, ek)
                 continue
@@ -394,9 +509,15 @@ class Secretary:
             return
         gp, b, st = _mod("_GP"), self.bridge, self.state
         all_quiet = self.is_all_silenced()
+        _, inb_status = self._inbox_health()
+        inbox_suspect = inb_status not in ("ok", "missing")
         watched = self.watched() if watched is None else watched
+        if inbox_suspect:
+            self._log(f"secretary ignored {inb_status} gitlab-inbox.json to preserve tracked issues")
+            if inb_status.startswith("foreign-host:") and (host := _s(getattr(b, "host", "")).lower()):
+                watched = {u: it for u, it in watched.items() if urlsplit(u).netloc.lower() == host}
         snapshot = b.gitlab_poll_snapshot(watched) if snapshot is None else snapshot
-        self.announce_watched_issues(snapshot)
+        not inbox_suspect and self.announce_watched_issues(snapshot)
         iss_d, held, fol = st["issues"], st["held"], st["followed"]
         posted, ferr = set(b.state.get("posted_notes") or ()), None
         for u, it in (iss_d | watched).items():
@@ -428,7 +549,10 @@ class Secretary:
                                 ns = [n for n in ns if _ts(n.get("created_at")) >= sn]
                                 kn["last_note"] = 0 if ns else lt
                             else:
-                                kn["last_note"] = max([n["id"] for n in ns if n["id"] in posted] or [n["id"] for n in ns], default=0)
+                                # 已转发的 Agent 评论也计入初始水位锚点，避免单据重建或重开时倒退回旧用户评论重推历史回复。
+                                fwd_ids = set(st.get("forwarded_notes") or ())
+                                anchors = [n["id"] for n in ns if n["id"] in posted or n["id"] in fwd_ids]
+                                kn["last_note"] = max(anchors or [n["id"] for n in ns], default=0)
                             kn.pop("standby_since", None)
                     pn = kn["last_note"]
                     pend = held.get(u, []) + self.fresh_entries(u, kn, ns, forward)
@@ -444,7 +568,7 @@ class Secretary:
             except Exception as err:
                 self._gl_err(err, u, "poll", lambda: self._drop_issue(u)) and (ferr := ferr or err)
                 continue
-            if iss.get("state") == "closed" or u not in watched:
+            if iss.get("state") == "closed" or (not inbox_suspect and u not in watched):
                 self._drop_issue(u)
             elif u in fol:
                 now = b.now()
@@ -475,6 +599,8 @@ class Secretary:
 
     def flush(self, u, iss, pend):
         for i, e in enumerate(pend):
+            if self._is_forwarded(e["id"]):
+                continue
             try:
                 self.forward(u, iss, e)
             except Exception:
@@ -496,6 +622,7 @@ class Secretary:
         cu, p, i, t = canon(url), str(iss["project"]), int(iss["iid"]), str(iss.get("title") or "")
         if iss.get("state") == "closed":
             return {"project": p, "iid": i, "title": t, "closed": True}
+        self.retrack(cu)
         self.state["followed"][cu] = {
             **(self.state["followed"].get(cu) or {}), "project": p, "iid": i,
             "last_active_at": int(self.bridge.now()), **({"title": t} if t else {}),
@@ -559,7 +686,7 @@ class Secretary:
         return True
 
     def should_forward(self, n, include_users=False, verbose=False, issue=None):
-        if n.get("system") or n["id"] in self.bridge.state.get("posted_notes", ()):
+        if n.get("system") or n["id"] in self.bridge.state.get("posted_notes", ()) or self._is_forwarded(n["id"]):
             return False
         if (n.get("author") or {}).get("username") != self.bridge.agent:
             return include_users
@@ -615,6 +742,7 @@ class Secretary:
         k = f"sec-{iss['iid']}-{ent['id']}" if iss.get("project") == getattr(self.bridge, "project", "") else f"sec-{pt}-{iss['iid']}-{ent['id']}"
         tx = f"**[{self._dref(iss)}]({url}#note_{ent['id']}) {iss.get('title', '')}**\n{bd}"
         mid = self.say(tx, k)
+        self._mark_forwarded(ent["id"])
         self.remember_message(mid, url)
         self._record_push(mid, tx, (self.ref(str(iss.get("project") or ""), int(iss["iid"])),))
 
@@ -1369,6 +1497,7 @@ class Secretary:
         if not (bd := self.relay_body(msg, text, mode=mode, project=p, exclude_related=(omid,) if omid else ())):
             return b.reply(mid, "这条没有内容，没转。", f"sec-empty-{mid}", in_thread=th)
         hasattr(b, "ensure_not_recalled") and b.ensure_not_recalled(mid)
+        self.retrack(cu)
         nid = b.note_as_user(p, i, f"@{b.agent} {bd}")
         hasattr(b, "record_delivery") and b.record_delivery(
             mid, msg, {"kind": "note", "project": p, "iid": i, "note_id": nid, "url": cu})

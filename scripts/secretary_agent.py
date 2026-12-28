@@ -25,7 +25,7 @@ FAILED_TURN_MAX_S = 86400
 
 READ_ONLY_TOOLS = frozenset({"get_task_detail", "get_overview", "list_memory", "read_memory"})
 WRITE_TOOLS = frozenset({
-    "set_patrol_tasks", "set_quiet_mode", "relay_to_task", "create_task",
+    "set_patrol_tasks", "untrack_tasks", "set_quiet_mode", "relay_to_task", "create_task",
     "save_memory", "delete_memory",
 })
 ALL_TOOLS = READ_ONLY_TOOLS | WRITE_TOOLS
@@ -67,26 +67,29 @@ AGENT_SYSTEM_PROMPT = """你是用户的私人研发秘书，通过飞书帮他�
    作用：查询全部在途任务的实时总览、待处理清单、已暂停与静音状态。只读。
 3. set_patrol_tasks
    args: {"pause": "all" | [{"iid": int, "project": str(可选)}], "resume": "all" | [{"iid": int, "project": str(可选)}]}
-   作用：批量暂停或恢复单张、多张或全部任务的巡检与空转告警。不给调度者发评论，不唤醒已退出调度者。
-4. set_quiet_mode
+   作用：短期暂停或恢复具体任务的半小时巡检与空转告警（任务仍在跟踪清单里，实时回复/交卷仍会转发，后续恢复巡检时会拉回）。不给调度者发评论，不唤醒已退出调度者。注意：若用户只是说「休息了/暂时别巡查/明天10点恢复/全局恢复巡查」请优先用 set_quiet_mode；若用户说「以后都不要跟踪/踢出跟踪清单/不再巡查某单」请用 untrack_tasks。
+4. untrack_tasks
+   args: {"tasks": [{"iid": int, "project": str(可选)}]}
+   作用：将指定的一张或多张任务彻底移出跟踪清单（永久停止跟踪）。同步从飞书秘书与 GitLab 收件箱移除，不再轮询、不再转发、不再出现在巡检中，且后续「恢复巡检」绝不会把它们拉回；不关闭 GitLab issue、不给调度者发评论。必须明确指定任务编号，不支持一次性移出全部。用户说「把 X 踢出/提出/移出跟踪清单」「X 以后都不用再巡查/跟踪了」「停止/取消跟踪 X」时务必调用本工具，不要误用 set_patrol_tasks。
+5. set_quiet_mode
    args: {"action": "mute" | "unmute", "until": str(本地ISO时间如 "2026-12-18T09:00:00", mute时可选，省略表示一直静音到手动解除), "scope": "patrol" | "all"(默认 "patrol"), "reason": str(可选)}
-   作用：设置或解除私聊临时静音。scope="patrol" 只停半小时巡检与空转告警，任务新提问/交卷照常转达；scope="all" 暂存全部主动通知，到期或解除时自动补发。
-5. relay_to_task
+   作用：设置或解除私聊全局临时静音（适用于「休息了暂停巡查」「停巡查到明早9点/明天10点」「恢复巡查吧」等全局时间窗口开关，不影响单任务的暂停或退跟状态）。scope="patrol" 只停半小时巡检与空转告警，任务新提问/交卷照常转达；scope="all" 暂存全部主动通知，到期或解除时自动补发。
+6. relay_to_task
    args: {"iid": int, "message": str, "project": str(可选), "mode": "analyze" | "deliver" | "debug"(默认 "analyze")}
    作用：把用户原话/指令/答复转交给指定任务的调度者。多任务分拆时各写给该目标的那部分指令，不要混入其他任务的指令。
-6. create_task
+7. create_task
    args: {"title": str(不超过30字的中文短语概括需求对象), "description": str(可选，默认自动带上用户原话与话题/引用前文), "mode": "analyze" | "deliver" | "debug"(默认 "analyze")}
    作用：新建 GitLab 需求单。
-7. list_memory
+8. list_memory
    args: {"project": str(可选，如 "_global" 或项目目录名), "query": str(可选，按关键词检索)}
    作用：检查环境是否已接入共用长期记忆库，列出已有记忆项目、单项目索引条目或按关键词搜索。只读。
-8. read_memory
+9. read_memory
    args: {"project": str, "file": str(如 "build-cache-rule.md")}
    作用：读取某条长期记忆的完整元数据与正文（用于回答记忆查询，或在更新旧条目时避免丢失原有要点）。只读。
-9. save_memory
+10. save_memory
    args: {"project": str("_global" 或项目目录名), "file": str(英文短横线文件名如 "build-cache-rule.md"), "title": str(索引短标题), "summary": str(索引一句话说明，≤80字), "content": str(精简 Markdown 正文，不含 frontmatter，建议 ≤2KB), "description": str(可选，默认同 summary), "type": "user" | "feedback" | "project" | "reference"(默认 "feedback"), "anchors": [str](可选，绑定的仓库相对路径), "create_project": bool(可选，仅确需新建项目目录时传 true)}
    作用：新增或更新一条长期记忆并自动维护 MEMORY.md、跑静态体检与 Git 同步推送。
-10. delete_memory
+11. delete_memory
    args: {"project": str, "file": str}
    作用：删除单条长期记忆并同步清理索引与推送。
 
@@ -102,7 +105,7 @@ AGENT_SYSTEM_PROMPT = """你是用户的私人研发秘书，通过飞书帮他�
 4. 长期记忆读写：用户要求「记住/记下来/写进记忆库/更新或删除某条记忆」或查询过往记忆时，调用记忆工具处理，不要误当成新建 GitLab 需求单（若同时含具体任务执行指令，可同轮组合调用）。写入前先调 list_memory 确认记忆系统可用、核对真实项目目录名与相似条目（更新旧条目须先 read_memory）；归属项目明确且唯一匹配时直接 save_memory 落盘，归属不明确时先列出候选项目向用户确认，不要瞎猜乱建新目录。若任意记忆工具返回 memory_unavailable，直接如实回复「当前环境未接入可用的长期记忆系统，无法读取或保存长期记忆」，绝不假装已记住。写正文控制在 2KB 内、日期用绝对日期（按 now 推算），落盘后明确告知写入位置（项目/文件名）、摘要与同步状态。
 5. 开工授权底线：relay_to_task / create_task 的 mode 只有用户本次原话明确要求开始实现/改代码才用 "deliver"，明确要求修 bug/修复故障才用 "debug"；普通诉求、只读分析、暂停、继续测试、回复「同意/允许/可以」、或引用他人发言一律 "analyze"，拿不准一律 "analyze"。
 6. 歧义与未核实引用：多张任务 waiting_user=true 且用户只回「同意/允许」未点名也未回复具体任务时，用 reply 列出这些任务的编号和标题请用户选；unresolved_task_reference=true 且用户未明确要求「独立新需求」时，不要建单，请用户补充任务编号或链接。
-7. 机器人常用方式（用户问用法时直接答）：直接说需求默认先只读分析，明确说修 bug/开工才会进入修复或交付；发「#123 补充」关联已有 issue；支持 /go、/status、/new、/免打扰、/详尽、/暂停巡检、/恢复巡检；群里每句都要 @机器人；私聊支持自然语言查进度、控巡检、设临时静音与读写长期记忆（需已接入共用记忆库）。
+7. 机器人常用方式（用户问用法时直接答）：直接说需求默认先只读分析，明确说修 bug/开工才会进入修复或交付；发「#123 补充」关联已有 issue；支持 /go、/status、/new、/免打扰、/详尽、/暂停巡检、/恢复巡检、/取消跟踪；群里每句都要 @机器人；私聊支持自然语言查进度、控巡检、彻底移出跟踪清单、设临时静音与读写长期记忆（需已接入共用记忆库）。
 8. 说话简明扼要、说人话，先说结论再说细节；提到具体任务编号时一律带项目路径（优先直接使用任务目录或工具返回的 ref，如 frontend/web-mono#23）；不编造未执行的操作结果。
 """
 
@@ -479,8 +482,9 @@ class SecretaryAgent:
         linked_issue: int | None,
         linked_project: str | None,
         linked_projects_by_iid: dict[int, str],
+        allow_all: bool = True,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """将 pause/resume 参数解析为标准巡检动作列表和错误列表。"""
+        """将 pause/resume/untrack 参数解析为标准动作列表和错误列表。"""
         if raw is None or raw == [] or raw == "":
             return [], []
         b, s = self.bridge, self.secretary
@@ -494,6 +498,8 @@ class SecretaryAgent:
                 items.append({"op": op, "project": proj, "iid": iid})
 
         if isinstance(raw, str) and raw.strip().lower() in ALL_WORDS:
+            if not allow_all:
+                return [], [{"ok": False, "error": "all_not_allowed", "detail": "停止跟踪必须明确指定任务编号，不支持一次性移出全部任务"}]
             ths = [t for t in b.state["threads"].values() if t.get("chat_id") == chat_id]
             chat_keys = None if private else {(b._pj(t), int(t["iid"])) for t in ths}
             if op == "pause":
@@ -521,6 +527,9 @@ class SecretaryAgent:
             elif isinstance(entry, str):
                 st = entry.strip()
                 if st.lower() in ALL_WORDS:
+                    if not allow_all:
+                        errors.append({"ok": False, "error": "all_not_allowed", "detail": "停止跟踪必须明确指定任务编号，不支持一次性移出全部任务"})
+                        continue
                     sub_items, sub_errs = self._parse_patrol_target_list(
                         "all", op, private=private, chat_id=chat_id, candidates=candidates,
                         linked_issue=linked_issue, linked_project=linked_project,
@@ -897,6 +906,37 @@ class SecretaryAgent:
                 **({"errors": errors} if errors else {}),
             }
 
+        def tool_untrack_tasks(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal has_writes
+            b.ensure_not_recalled(mid)
+            raw_targets = args.get("tasks", args.get("items", args.get("targets")))
+            if raw_targets is None and ("iid" in args or "issue" in args):
+                raw_targets = [args]
+            items, errors = self._parse_patrol_target_list(
+                raw_targets, "untrack", private=private, chat_id=ch,
+                candidates=cands, linked_issue=li, linked_project=lp, linked_projects_by_iid=lpbi,
+                allow_all=False,
+            )
+            if errors and not items:
+                return {"ok": False, "error": errors[0].get("error", "invalid_target"), "errors": errors,
+                        "detail": "；".join(e.get("detail", "") for e in errors if e.get("detail"))}
+            if not items:
+                return {"ok": False, "error": "missing_tasks", "detail": "缺少要移出跟踪清单的任务编号"}
+            lines = b.apply_untrack_actions(msg, items, send_reply=False)
+            has_writes = True
+            removed_keys = {(it["project"], int(it["iid"])) for it in items}
+            cands[:] = [c for c in cands if (b._pj(c), c.get("iid")) not in removed_keys]
+            refs = [b.issue_ref(it["project"], int(it["iid"])) for it in items]
+            action_notes.append(f"移出跟踪：{len(items)} 项")
+            return {
+                "ok": not errors,
+                "changed": True,
+                "count": len(items),
+                "refs": refs,
+                "lines": lines,
+                **({"errors": errors} if errors else {}),
+            }
+
         def tool_set_quiet_mode(args: dict[str, Any]) -> dict[str, Any]:
             nonlocal has_writes
             b.ensure_not_recalled(mid)
@@ -1182,6 +1222,7 @@ class SecretaryAgent:
             "get_task_detail": tool_get_task_detail,
             "get_overview": tool_get_overview,
             "set_patrol_tasks": tool_set_patrol_tasks,
+            "untrack_tasks": tool_untrack_tasks,
             "set_quiet_mode": tool_set_quiet_mode,
             "relay_to_task": tool_relay_to_task,
             "create_task": tool_create_task,
@@ -1391,6 +1432,8 @@ class SecretaryAgent:
                 lines.extend(res.get("lines") or ([res["detail"]] if res.get("detail") else []))
                 if patrol_any_paused and not any("恢复巡检" in l for l in lines):
                     lines.append("后续半小时巡检与空转告警不再提醒这些任务（交卷、待办、风险与回复仍会照常转发）；发「/恢复巡检」或直接给任务发消息即可恢复。")
+            elif name == "untrack_tasks":
+                lines.extend(res.get("lines") or ([res["detail"]] if res.get("detail") else []))
             elif name == "set_quiet_mode":
                 lines.append(res.get("summary") or res.get("detail") or "静音状态已更新。")
             elif name == "relay_to_task":

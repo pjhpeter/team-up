@@ -580,6 +580,40 @@ class SecretaryAgentTest(unittest.TestCase):
         self.assertNotIn("unrelated-note.md", reply)
         self.assertNotIn("当前已接入长期记忆库", reply)
 
+    def test_untrack_tasks_tool_drops_multiple_projects_and_rejects_all(self) -> None:
+        """自然语言「踢出跟踪清单」走 untrack_tasks，彻底退跟且不受恢复全部巡检复活，同时禁止 tasks='all'。"""
+        self.w.respond({
+            "tool_calls": [{"name": "untrack_tasks", "args": {"tasks": [
+                {"project": "frontend/web-mono", "iid": 23},
+                {"iid": 733},
+            ]}}],
+        })
+        self.b.handle(msg("om_ut_multi", "将 23 和 733 提出跟踪清单，以后都不用再巡查了"))
+        reply = self.w.replies[-1]["text"]
+        self.assertIn("已移出跟踪清单", reply)
+        self.assertIn("frontend/web-mono#23", reply)
+        self.assertIn("frontend/web-v1#733", reply)
+        self.assertNotIn(self.url23, self.state["secretary"]["issues"])
+        self.assertNotIn(self.url733, self.state["secretary"]["issues"])
+        self.assertIn(self.url23, self.state["secretary"]["untracked"])
+        self.assertIn(self.url733, self.state["secretary"]["untracked"])
+
+        # 后续恢复巡查全部时，已退跟的 23 和 733 绝不被拉回
+        self.w.respond({"tool_calls": [{"name": "set_patrol_tasks", "args": {"resume": "all"}}]})
+        self.b.handle(msg("om_res_after_ut", "恢复巡查吧"))
+        self.assertIn(self.url23, self.state["secretary"]["untracked"])
+        self.assertIn(self.url733, self.state["secretary"]["untracked"])
+
+        # 试图传 tasks="all" 必须被工具拒绝
+        self.w.respond_seq(
+            {"tool_calls": [{"name": "untrack_tasks", "args": {"tasks": "all"}}]},
+            {"reply": "停止跟踪必须明确指定任务编号，不支持一次性移出全部任务。"},
+        )
+        self.b.handle(msg("om_ut_deny_all", "把全部任务都停止跟踪"))
+        second = json.loads(self.w.omp_cmds[-1][-1])
+        self.assertFalse(second["tool_trace"][0]["result"]["ok"])
+        self.assertEqual(second["tool_trace"][0]["result"]["error"], "all_not_allowed")
+
 
 if __name__ == "__main__":
     unittest.main()

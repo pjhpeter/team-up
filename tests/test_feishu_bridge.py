@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import atexit
 import importlib.util
 import json
 import re
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,6 +20,13 @@ assert SPEC is not None and SPEC.loader is not None
 FB = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = FB
 SPEC.loader.exec_module(FB)
+
+# 模块级沙箱兜底：避免任何测试意外落盘到真实 ~/.hwf/state/feishu-bridge.json。
+_FB_SANDBOX_DIR = Path(tempfile.mkdtemp(prefix="hwf-feishu-sandbox-"))
+atexit.register(shutil.rmtree, _FB_SANDBOX_DIR, True)
+FB.HWF_HOME = _FB_SANDBOX_DIR
+FB.STATE_PATH = _FB_SANDBOX_DIR / "state" / "feishu-bridge.json"
+FB.MEDIA_DIR = _FB_SANDBOX_DIR / "state" / "feishu-media"
 
 ME = "ou_me"
 BOT = "ou_bot"

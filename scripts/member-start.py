@@ -187,7 +187,7 @@ def _start_member(name, sched, prof_name, prof, cwd, label, issue, repo, tab_lab
     _req(tid := str(created.get("address") or ""), f"启动 {name} 失败")
     _sync_member_title(tid, name, sched, tab_label)
     try:
-        return HR.wait_until_ready(tid, timeout_s=START_TIMEOUT_S, kind=str(prof["kind"]))
+        return HR.wait_until_ready(tid, timeout_s=START_TIMEOUT_S, kind=str(prof["kind"]), ready_settle_s=6.0)
     except HR.HerdrRuntimeError:
         with suppress(HR.HerdrRuntimeError):
             HR.close_terminal(tid)

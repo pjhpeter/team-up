@@ -81,7 +81,7 @@ python3 ~/.hwf/scripts/repo-gate.py --repo <仓库> --record-override <rule_id> 
 python3 ~/.hwf/scripts/verify-evolve.py capture --repo <仓库> --task <任务标识>
 python3 ~/.hwf/scripts/verify-evolve.py evolve --repo <仓库>
 python3 ~/.hwf/scripts/verify-evolve.py synthesize --repo <仓库> --dry-run
-python3 ~/.hwf/scripts/verify-evolve.py synthesize --repo <仓库> --max-items 12 [--recheck-manual]
+python3 ~/.hwf/scripts/verify-evolve.py synthesize --repo <仓库> --max-items 24 [--recheck-manual] [--recheck-rejected]
 # 业务仓 Agent 补测完成或确认无需保留后归档清理（支持 --all-gaps 一键清该仓缺口，可 rollback）
 python3 ~/.hwf/scripts/verify-evolve.py resolve --repo <仓库或slug> --id <learning_id> --decision promoted_to_repo_test --reason "已补单测"
 python3 ~/.hwf/scripts/verify-evolve.py resolve --repo <仓库或slug> --all-gaps --decision promoted_to_repo_test --reason "本仓缺失单测已统一补齐"

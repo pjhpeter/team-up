@@ -1195,6 +1195,8 @@ class Inbox:
         else:
             lt_map.pop(key, None)
         save_state(st)
+        tgt = self._last_launch.get("launch_target") or self._last_launch.get("pane_id") or "ok"
+        log(f"launched team-up {key} -> {tgt}")
         return True
 
     def scheduler_params(self, description: str) -> tuple[str, str, str]:

@@ -496,6 +496,87 @@ class ResetAndStartSchedulerAgyTests(unittest.TestCase):
                 reused = START.launch_team_up(str(repo), "task-b")
             self.assertEqual(reused, {"action": "reused", "target": "t_old1", "pane_id": "t_old1", "session": "sess-2"})
 
+    def test_start_scheduler_retries_in_same_pane_only_when_session_confirmed_unstarted(self) -> None:
+        """回归 12-28 t2s7..t2sb 连续启动失败：确认未启动后在同窗格重试 1 次，已启动则不重发，仍失败再回收。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "my-repo"
+            state_dir = Path(tmp) / "state"
+            repo.mkdir()
+            state_dir.mkdir()
+            claims_file = state_dir / "scheduler-claims.json"
+
+            # 1) 首次 not_started，回读确认仍 idle/turn=0 -> 同窗格重试 1 次成功，不重复开窗
+            send_calls = {"n": 0}
+            def send_once_fail_then_ok(tid, text):
+                send_calls["n"] += 1
+                if send_calls["n"] == 1:
+                    raise START.HR.HerdrRuntimeError(
+                        f"hc send to {tid} did not start session (status=idle, started=false)",
+                        returncode=1, kind="not_started",
+                    )
+                return {"started": True, "status": "idle", "turn": 0}
+
+            with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir)}), \
+                 patch.object(START, "resolve_scheduler_launch", return_value=("agy", ["--model", "m"])), \
+                 patch.object(START.HR, "list_agents", return_value=[]), \
+                 patch.object(START.HR, "find_space_for_scheduler", return_value="sp-1"), \
+                 patch.object(START.HR, "new_tab_id", return_value="tab-r1"), \
+                 patch.object(START.HR, "start_terminal", return_value={"address": "t2s7", "pane_id": "t2s7"}) as mock_start, \
+                 patch.object(START.HR, "rename_tab"), \
+                 patch.object(START.HR, "wait_until_ready", return_value={"pane_id": "t2s7", "agent_status": "idle"}) as mock_wait, \
+                 patch.object(START.HR, "get_terminal", return_value={"address": "t2s7", "state": "live", "agent_status": "idle", "turn": 0}), \
+                 patch.object(START.HR, "send_text", side_effect=send_once_fail_then_ok), \
+                 patch.object(START.HR, "close_terminal") as mock_close, \
+                 patch.object(START, "SEND_RETRY_DELAY_S", 0.0):
+                name = START.start(str(repo), "", "", "run task")
+            self.assertTrue(name.startswith("delivery-scheduler-"))
+            self.assertEqual(mock_start.call_count, 1)
+            self.assertEqual(mock_wait.call_args.kwargs["ready_settle_s"], 6.0)
+            self.assertEqual(send_calls["n"], 2)
+            mock_close.assert_not_called()
+            self.assertIn("t2s7", json.loads(claims_file.read_text(encoding="utf-8")))
+
+            # 2) 首次 not_started 但回读已切 working -> 视为已启动，绝不重复发送
+            with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir)}), \
+                 patch.object(START, "resolve_scheduler_launch", return_value=("agy", ["--model", "m"])), \
+                 patch.object(START.HR, "list_agents", return_value=[]), \
+                 patch.object(START.HR, "find_space_for_scheduler", return_value="sp-1"), \
+                 patch.object(START.HR, "new_tab_id", return_value="tab-r2"), \
+                 patch.object(START.HR, "start_terminal", return_value={"address": "t2s8", "pane_id": "t2s8"}), \
+                 patch.object(START.HR, "rename_tab"), \
+                 patch.object(START.HR, "wait_until_ready", return_value={"pane_id": "t2s8", "agent_status": "idle"}), \
+                 patch.object(START.HR, "get_terminal", return_value={"address": "t2s8", "state": "live", "agent_status": "working", "turn": 0}), \
+                 patch.object(
+                     START.HR, "send_text",
+                     side_effect=START.HR.HerdrRuntimeError("not started", returncode=1, kind="not_started"),
+                 ) as mock_send2, \
+                 patch.object(START.HR, "close_terminal") as mock_close2:
+                START.start(str(repo), "", "", "run task 2")
+            mock_send2.assert_called_once()
+            mock_close2.assert_not_called()
+
+            # 3) 重试仍 not_started -> 正常关闭窗格并释放 claim
+            with patch.dict(os.environ, {"HWF_STATE_DIR": str(state_dir)}), \
+                 patch.object(START, "resolve_scheduler_launch", return_value=("agy", ["--model", "m"])), \
+                 patch.object(START.HR, "list_agents", return_value=[]), \
+                 patch.object(START.HR, "find_space_for_scheduler", return_value="sp-1"), \
+                 patch.object(START.HR, "new_tab_id", return_value="tab-r3"), \
+                 patch.object(START.HR, "start_terminal", return_value={"address": "t2s9", "pane_id": "t2s9"}), \
+                 patch.object(START.HR, "rename_tab"), \
+                 patch.object(START.HR, "wait_until_ready", return_value={"pane_id": "t2s9", "agent_status": "idle"}), \
+                 patch.object(START.HR, "get_terminal", return_value={"address": "t2s9", "state": "live", "agent_status": "idle", "turn": 0}), \
+                 patch.object(
+                     START.HR, "send_text",
+                     side_effect=START.HR.HerdrRuntimeError("not started", returncode=1, kind="not_started"),
+                 ) as mock_send3, \
+                 patch.object(START.HR, "close_terminal") as mock_close3, \
+                 patch.object(START, "SEND_RETRY_DELAY_S", 0.0):
+                with self.assertRaises(START.HR.HerdrRuntimeError):
+                    START.start(str(repo), "", "", "run task 3")
+            self.assertEqual(mock_send3.call_count, 2)
+            mock_close3.assert_called_once_with("t2s9")
+            self.assertNotIn("t2s9", json.loads(claims_file.read_text(encoding="utf-8")))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -891,6 +891,120 @@ class SendTextOverlayAndVerifyTests(unittest.TestCase):
         self.assertEqual(res_slash["started"], False)
         self.assertEqual(len(slash_keys), 1)
 
+    def test_wait_until_ready_agy_settles_model_footer_and_caps_wait(self) -> None:
+        """agy 初绘空壳先报 idle 时等待模型段就绪；超时则兜底放行不卡死。"""
+        boot_shell = (
+            "Antigravity CLI 1.6.5\n"
+            "> Accept-edits mode: file edits auto-approved\n"
+            "? for shortcuts                                         accept-edits\n"
+        )
+        settled_screen = (
+            "Antigravity CLI 1.6.5\n"
+            "> Accept-edits mode: file edits auto-approved\n"
+            "? for shortcuts                  accept-edits · Gemini Neon · medium\n"
+        )
+        screens = iter([boot_shell, boot_shell, settled_screen])
+        clock = iter([0.0, 1.0, 1.5])
+        with (
+            mock.patch.object(
+                HR, "get_terminal",
+                return_value={"address": "t2s7", "state": "live", "agent_status": "idle", "reported": True},
+            ) as mock_get,
+            mock.patch.object(HR, "read_screen", side_effect=lambda *a, **kw: next(screens)),
+            mock.patch.object(HR.time, "monotonic", side_effect=lambda: next(clock)),
+        ):
+            info = HR.wait_until_ready("t2s7", timeout_s=90.0, kind="agy", ready_settle_s=6.0, sleep_fn=lambda _s: None)
+        self.assertEqual(info["agent_status"], "idle")
+        self.assertEqual(mock_get.call_count, 3)
+
+        # 未来 agy 底栏文案变化时，满 ready_settle_s 必须兜底放行
+        clock_cap = iter([0.0, 1.0, 7.5])
+        with (
+            mock.patch.object(
+                HR, "get_terminal",
+                return_value={"address": "t2s8", "state": "live", "agent_status": "idle", "reported": True},
+            ) as mock_get2,
+            mock.patch.object(HR, "read_screen", return_value=boot_shell),
+            mock.patch.object(HR.time, "monotonic", side_effect=lambda: next(clock_cap)),
+        ):
+            info2 = HR.wait_until_ready("t2s8", timeout_s=90.0, kind="agy", ready_settle_s=6.0, sleep_fn=lambda _s: None)
+        self.assertEqual(info2["agent_status"], "idle")
+        self.assertEqual(mock_get2.call_count, 2)
+
+    def test_send_text_grace_polls_late_start_recovers_unsubmitted_draft_and_includes_screen_diag(self) -> None:
+        """started=false 时支持短轮询慢启动、草稿残留补 Enter（不重复粘贴）以及失败附屏底摘要。"""
+        # 1) 慢启动：第 1 次回读仍 idle，第 2 次短轮询已切 working -> 放行
+        get_seq = iter([
+            {"address": "t2s7", "state": "live", "status": {"app": "antigravity", "state": "idle"}, "turn": 0},
+            {"address": "t2s7", "state": "live", "status": {"app": "antigravity", "state": "idle"}, "turn": 0},
+            {"address": "t2s7", "state": "live", "status": {"app": "antigravity", "state": "working"}, "turn": 0},
+        ])
+
+        def slow_start_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["hc", "get"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(next(get_seq)), "")
+            if cmd[:2] == ["hc", "read"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"text": self.NORMAL_SCREEN}), "")
+            if cmd[:2] == ["hc", "send"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"started": False, "status": "idle", "turn": 0}), "")
+            raise AssertionError(cmd)
+
+        res_slow = HR.send_text("t2s7", "启动调度任务", runner=slow_start_run, sleep_fn=lambda _s: None)
+        self.assertEqual(res_slow["started"], False)
+
+        # 2) 输入已粘贴到框内但 Enter 被吞 -> 只补发 enter，不重复调用 hc send
+        draft_screen = (
+            "────────────────────────────────────────────────────────\n"
+            "> [Pasted text #1 +28 lines]\n"
+            "────────────────────────────────────────────────────────\n"
+            "? for shortcuts                          accept-edits · Gemini Neon · medium\n"
+        )
+        draft_screens = iter([self.NORMAL_SCREEN, draft_screen])
+        enter_pressed = False
+        send_count = 0
+        keys_cmds: list[list[str]] = []
+
+        def draft_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            nonlocal enter_pressed, send_count
+            if cmd[:2] == ["hc", "get"]:
+                st = "working" if enter_pressed else "idle"
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"address": "t2s9", "state": "live", "status": {"app": "antigravity", "state": st}, "turn": 0}), ""
+                )
+            if cmd[:2] == ["hc", "read"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"text": next(draft_screens)}), "")
+            if cmd[:2] == ["hc", "send"]:
+                send_count += 1
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"started": False, "status": "idle", "turn": 0}), "")
+            if cmd[:2] == ["hc", "keys"]:
+                keys_cmds.append(list(cmd))
+                enter_pressed = True
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"ok": True}), "")
+            raise AssertionError(cmd)
+
+        HR.send_text("t2s9", "超长调度任务", runner=draft_run, sleep_fn=lambda _s: None)
+        self.assertEqual(send_count, 1)
+        self.assertEqual(len(keys_cmds), 1)
+        self.assertEqual(keys_cmds[0][-2:], ["t2s9", "enter"])
+
+        # 3) 确实未启动时，错误消息带精简屏底摘要，杜绝黑盒销毁现场
+        def diag_fail_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["hc", "get"]:
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"address": "t2sb", "state": "live", "status": {"app": "antigravity", "state": "idle"}, "turn": 0}), ""
+                )
+            if cmd[:2] == ["hc", "read"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"text": self.NORMAL_SCREEN}), "")
+            if cmd[:2] == ["hc", "send"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"started": False, "status": "idle", "turn": 0}), "")
+            raise AssertionError(cmd)
+
+        with self.assertRaises(HR.HerdrRuntimeError) as ctx:
+            HR.send_text("t2sb", "hello", runner=diag_fail_run, sleep_fn=lambda _s: None)
+        self.assertEqual(ctx.exception.kind, "not_started")
+        self.assertIn("screen=", str(ctx.exception))
+        self.assertIn("? for shortcuts", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

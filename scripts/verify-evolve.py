@@ -1791,6 +1791,38 @@ def _verify_evidence_files(eval_root: Path, raw_files: Any) -> list[str]:
     return verified
 
 
+def _rejected_patterns_of(cand: Mapping[str, Any]) -> list[str]:
+    """汇总候选已被沙盒拒绝过的正则（含初始 pattern、历史 synth_pattern 与 rejected_patterns），用于去重防反复合成。"""
+    out: list[str] = []
+    seen: set[str] = set()
+    def _add(raw: Any) -> None:
+        p = str(raw or "").strip()
+        if p and p not in seen:
+            seen.add(p)
+            out.append(p)
+    for item in (cand.get("rejected_patterns") or ()):
+        _add(item)
+    if str(cand.get("kind") or "") == "rule_sandbox_rejected":
+        _add(cand.get("pattern"))
+    if str(cand.get("synth_status") or "") == "sandbox_rejected":
+        _add(cand.get("synth_pattern"))
+    return out
+
+
+def _candidate_evidence_sig(cand: Mapping[str, Any], lrn: Mapping[str, Any] | None = None) -> str:
+    """计算候选对应的样本与缺陷证据指纹：无新样本或新证据时不重复合成已拒误报规则。"""
+    src = lrn if isinstance(lrn, Mapping) else {}
+    parts = (
+        str(cand.get("kind") or ""),
+        str(cand.get("pattern") or ""),
+        str(cand.get("at") or ""),
+        str(src.get("bad_sha") or ""),
+        str(src.get("good_sha") or ""),
+        str(src.get("summary") or cand.get("summary") or ""),
+    )
+    return hashlib.sha1("\x1f".join(parts).encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+
 def _build_synth_prompt(repo: Path, manifest: Mapping[str, Any], candidates: Sequence[Mapping[str, Any]]) -> str:
     stacks = ", ".join(str(x) for x in (manifest.get("detected_stacks") or ())) or "unknown"
     existing_gates = [
@@ -1800,8 +1832,15 @@ def _build_synth_prompt(repo: Path, manifest: Mapping[str, Any], candidates: Seq
     ][:12]
     compact_items = []
     for c in candidates:
-        compact_items.append({
+        rej_pats = _rejected_patterns_of(c)
+        bt_samples = [
+            {k: s.get(k) for k in ("sha", "file", "line", "snippet") if s.get(k)}
+            for s in (c.get("backtest_samples") or ())[:2]
+            if isinstance(s, Mapping)
+        ]
+        item: dict[str, Any] = {
             "learning_id": c.get("learning_id"),
+            "task": c.get("task") or "",
             "kind": c.get("kind"),
             "summary": c.get("summary"),
             "suggested_kind": c.get("suggested_kind") or "",
@@ -1810,14 +1849,22 @@ def _build_synth_prompt(repo: Path, manifest: Mapping[str, Any], candidates: Seq
             "reason": c.get("reason") or "",
             "pattern": c.get("pattern") or "",
             "reject_reasons": c.get("reject_reasons") or [],
-        })
+        }
+        if rej_pats:
+            item["rejected_patterns"] = rej_pats
+        if c.get("synth_reason"):
+            item["prev_synth_reason"] = c.get("synth_reason")
+        if bt_samples:
+            item["backtest_samples"] = bt_samples
+        compact_items.append(item)
     return (
         "你是研发验证基座的受控规则与测试核查合成器（只读模式，严禁修改任何文件）。\n"
         "你的工作目录是最新 origin/main 的干净代码副本；你可以只读查阅与候选相关的源码、测试文件和 git 历史，但请聚焦目标路径、不要全仓泛扫。\n"
         f"目标仓库：{repo.name}（技术栈：{stacks}）\n"
         f"当前已挂载的部分基座命令：{json.dumps(existing_gates, ensure_ascii=False)}\n\n"
-        "请逐条核查下面的 pending_candidates，替不懂底层代码细节的用户把能自动闭环的全部闭环，每条选择以下 5 种动作之一：\n"
-        "1. `regex_rule`：坏模式能用**精准单行 Python 正则**稳定命中且零误伤正常代码。必须提供 `pattern`、`globs`、`scope`（prod_code/tests/all）、`sample_file`、`bad_line`、`good_line`、`fix_hint`。\n"
+        "请逐条核查下面的 pending_candidates（已按任务与测试路径分组，可一次读完相关测试文件集中判断），替不懂底层代码细节的用户把能自动闭环的全部闭环，每条选择以下 5 种动作之一：\n"
+        "1. `regex_rule`：坏模式能用**精准单行 Python 正则**稳定命中且零误伤正常代码。必须提供 `pattern`、`globs`、`scope`（prod_code/tests/all）、`sample_file`、`bad_line`、`good_line`、`fix_hint`。"
+        "**禁止重复输出 `rejected_patterns` 中已被沙盒拒绝的正则或其硬凑变体**；若 `reject_reasons`/`backtest_samples` 表明正样本未命中或历史提交回放误报，优先查阅主干源码与测试改选 `already_covered`、`fixed_test_cmd` 或 `needs_repo_test`。\n"
         "2. `fixed_test_cmd`：适用于任何候选类型（包括 `manual_guard_candidate` / `test_bind_failed` / `rule_sandbox_rejected`）。"
         "若最新主干已存在对应的专项回归单测文件/用例，且可拼出一条安全、独立的快测命令（单条命令，无管道/重定向/`&&`，≤60s 通过），给出 `test_cmd` 与 `globs` 供外层实跑绑定。\n"
         "3. `already_covered`：经查阅最新主干代码与测试文件确认，**该回归点已经被原修复任务的回归单测或既有测试套件覆盖**（例如对应测试文件里已经写有针对该边界/时序的断言，且随默认测试套件或已挂载门禁运行），无需另写正则或重复补测。"
@@ -1846,6 +1893,7 @@ def synthesize_pending_candidates(
     max_items: int = 12,
     batch_size: int = _SYNTH_DEFAULT_BATCH_SIZE,
     recheck_manual: bool = False,
+    recheck_rejected: bool = False,
     backtest_limit: int = VB.BACKTEST_COMMITS,
     dry_run: bool = False,
     fetch_origin: bool = True,
@@ -1855,8 +1903,8 @@ def synthesize_pending_candidates(
 ) -> dict[str, Any]:
     """
     受控规则/测试核查合成层：
-      - 自动 fetch 最新 origin/main 并在干净 detached worktree 内分批只读核查、跑四道沙盒与测试试跑，绝不碰主仓工作区；
-      - 所有提案一律不信任模型结论：正则强制过四道沙盒，单测过安全白名单 + 实跑，already_covered 硬校验证据文件真实存在；
+      - 自动 fetch 最新 origin/main 并在干净 detached worktree 内按任务与测试路径分组只读核查、跑四道沙盒与测试试跑，绝不碰主仓工作区；
+      - 所有提案一律不信任模型结论：正则强制过四道沙盒（并拦截重复已拒误报正则），单测过安全白名单 + 实跑，already_covered 硬校验证据文件真实存在；
       - 已覆盖/已过时的候选自动移出 pending_candidates 归档至 resolved_candidates（可 rollback）；
       - 真正缺失单测且无法正则化的标为 needs_repo_test 并附大白话业务影响，供复盘按仓库打包成高层提案。
     """
@@ -1876,9 +1924,15 @@ def synthesize_pending_candidates(
         default={"schema_version": VB.SCHEMA_VERSION, "rules": [], "pending_candidates": [], "resolved_candidates": []},
     )
     pending_all = [dict(c) for c in (rules_doc.get("pending_candidates") or ()) if isinstance(c, Mapping)]
+    learnings_by_id = {
+        str(r.get("learning_id") or ""): r
+        for r in read_jsonl(bdir / "learnings.jsonl")
+        if isinstance(r, Mapping) and r.get("learning_id")
+    }
 
     eligible: list[dict[str, Any]] = []
     for c in pending_all:
+        lid = str(c.get("learning_id") or "")
         kind = str(c.get("kind") or "")
         st = str(c.get("synth_status") or "")
         att = int(c.get("synth_attempts") or 0)
@@ -1889,8 +1943,16 @@ def synthesize_pending_candidates(
         if st == "keep_manual":
             if not recheck_manual:
                 continue
-        elif att >= _SYNTH_MAX_ATTEMPTS:
-            continue
+        else:
+            ev_sig = _candidate_evidence_sig(c, learnings_by_id.get(lid))
+            prev_sig = str(c.get("synth_evidence_sig") or "")
+            same_evidence = (not prev_sig) or (prev_sig == ev_sig)
+            if not recheck_rejected:
+                # 沙盒初始已拒的 rule_sandbox_rejected 在无新样本证据时最多再核查 1 次，避免反复合成误报正则
+                if kind == "rule_sandbox_rejected" and st == "sandbox_rejected" and att >= 1 and same_evidence:
+                    continue
+                if att >= _SYNTH_MAX_ATTEMPTS and same_evidence:
+                    continue
         eligible.append(c)
         if len(eligible) >= max(1, int(max_items)):
             break
@@ -1908,6 +1970,15 @@ def synthesize_pending_candidates(
             "kept_manual": [],
             "rejected": [],
         }
+
+    # 按任务与关联测试/路径分组排序，让指向同一批测试文件的候选落在同一批内一次核实
+    eligible.sort(
+        key=lambda c: (
+            str(c.get("task") or ""),
+            tuple(sorted(str(g).strip() for g in (c.get("globs") or ()) if str(g).strip())),
+            str(c.get("learning_id") or ""),
+        )
+    )
 
     home_p = Path(hwf_home) if hwf_home is not None else RC.HWF_HOME
     step = max(1, int(batch_size or _SYNTH_DEFAULT_BATCH_SIZE))
@@ -1932,11 +2003,6 @@ def synthesize_pending_candidates(
         " ".join(str(g.get("cmd") or "").split())
         for g in (*on_paths, *(manifest.get("always") or ()))
         if isinstance(g, Mapping)
-    }
-    learnings_by_id = {
-        str(r.get("learning_id") or ""): r
-        for r in read_jsonl(bdir / "learnings.jsonl")
-        if isinstance(r, Mapping) and r.get("learning_id")
     }
     used_label = ""
     processed_count = 0
@@ -2090,13 +2156,26 @@ def synthesize_pending_candidates(
 
                 if action == "regex_rule":
                     pat = str(prop.get("pattern") or "").strip()
+                    orig_lrn = learnings_by_id.get(lid) or {}
+                    ev_sig = _candidate_evidence_sig(cand, orig_lrn)
+                    rej_pats = _rejected_patterns_of(cand)
                     if not pat or pat in existing_rule_pats:
                         reason = "空正则或已存在同模式规则"
                         updated_pending_meta[lid] = {
                             "synth_attempts": att_next, "synth_status": "sandbox_rejected",
-                            "synth_reason": reason, "synth_at": now_s,
+                            "synth_reason": reason, "synth_evidence_sig": ev_sig, "synth_at": now_s,
+                            **({"rejected_patterns": rej_pats} if rej_pats else {}),
                         }
                         rejected.append({"learning_id": lid, "reason": reason})
+                        continue
+                    if pat in rej_pats:
+                        reason = "重复输出已被沙盒拒绝的正则，已停止重复合成"
+                        updated_pending_meta[lid] = {
+                            "synth_attempts": att_next, "synth_status": "sandbox_rejected",
+                            "synth_reason": reason, "synth_pattern": pat,
+                            "rejected_patterns": rej_pats, "synth_evidence_sig": ev_sig, "synth_at": now_s,
+                        }
+                        rejected.append({"learning_id": lid, "pattern": pat, "reason": reason})
                         continue
                     globs = [str(g).strip() for g in (prop.get("globs") or cand.get("globs") or ()) if str(g).strip()]
                     scope = str(prop.get("scope") or "prod_code")
@@ -2106,7 +2185,6 @@ def synthesize_pending_candidates(
                     if rid in existing_rule_ids:
                         rid = _slug_id("evolved_synth", f"{rid}_{lid}")
 
-                    orig_lrn = learnings_by_id.get(lid) or {}
                     bad_sha = str(orig_lrn.get("bad_sha") or "")
                     good_sha = str(orig_lrn.get("good_sha") or "")
                     sample_fp = str(prop.get("sample_file") or "").strip()
@@ -2170,11 +2248,14 @@ def synthesize_pending_candidates(
                         activated_rules.append({"id": rid, "learning_id": lid, "pattern": pat, "message": enforced["message"]})
                     else:
                         reason = "；".join(sb["reject_reasons"])[:220]
+                        next_rej_pats = [*rej_pats, pat] if pat not in rej_pats else rej_pats
                         updated_pending_meta[lid] = {
                             "synth_attempts": att_next,
                             "synth_status": "sandbox_rejected",
                             "synth_reason": reason,
                             "synth_pattern": pat,
+                            "rejected_patterns": next_rej_pats[-8:],
+                            "synth_evidence_sig": ev_sig,
                             "synth_at": now_s,
                         }
                         rejected.append({"learning_id": lid, "pattern": pat, "reason": reason})
@@ -2516,6 +2597,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     psy.add_argument("--max-items", type=int, default=12)
     psy.add_argument("--batch-size", type=int, default=_SYNTH_DEFAULT_BATCH_SIZE)
     psy.add_argument("--recheck-manual", action="store_true", help="重新核查历史 keep_manual 项是否已在主干被单测覆盖")
+    psy.add_argument("--recheck-rejected", action="store_true", help="强制重新核查已沙盒拒绝且无新样本变化的候选")
     psy.add_argument("--backtest-commits", type=int, default=VB.BACKTEST_COMMITS)
     psy.add_argument("--dry-run", action="store_true")
     psy.add_argument("--no-fetch", action="store_true")
@@ -2578,6 +2660,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 max_items=a.max_items,
                 batch_size=a.batch_size,
                 recheck_manual=a.recheck_manual,
+                recheck_rejected=a.recheck_rejected,
                 backtest_limit=a.backtest_commits,
                 dry_run=a.dry_run,
                 fetch_origin=not a.no_fetch,

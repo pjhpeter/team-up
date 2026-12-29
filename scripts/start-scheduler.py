@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """按 roles.yaml 启动或复用 Herdr Desktop 调度者（支持直接 PROMPT 启动与 --launch）。"""
 
-import argparse, json, os, re, subprocess, sys, uuid
+import argparse, json, os, re, subprocess, sys, time, uuid
 from contextlib import suppress
 from pathlib import Path
 
@@ -10,7 +10,7 @@ sys.path.insert(0, str(_SCRIPTS_DIR))
 import herdr_runtime as HR, role_config as _RC
 from hwf_core.io import hwf_home, load_script
 
-HWF_HOME, START_TIMEOUT_S = hwf_home(), 90.0
+HWF_HOME, START_TIMEOUT_S, SEND_RETRY_DELAY_S = hwf_home(), 90.0, 1.5
 SCHEDULER_PROMPT_TEMPLATE = """\
 你是这项需求的 Herdr 调度者（技术负责人）。
 需求：{task}
@@ -59,6 +59,30 @@ def resolve_scheduler_launch(model, thinking, *, repo=None, hwf_home=HWF_HOME):
     return str(comp["kind"]), args
 
 
+def _send_initial_prompt(tid, text, *, sleep_fn=None):
+    """新建调度窗格首条发送：若遇冷启动 not_started，确认旧会话确实未启动后在同窗格重试 1 次，避免重复开窗或误杀已启动会话。"""
+    sleeper = time.sleep if sleep_fn is None else sleep_fn
+    try:
+        HR.send_text(tid, text)
+        return
+    except HR.HerdrRuntimeError as exc:
+        if exc.kind != "not_started":
+            raise
+        try:
+            info = HR.get_terminal(tid)
+        except HR.HerdrRuntimeError:
+            raise exc
+        st = str(info.get("agent_status") or "").strip().lower()
+        turn = info.get("turn")
+        if info.get("state") == "live" and (st == "working" or (isinstance(turn, int) and turn > 0)):
+            return
+        if info.get("state") == "live" and st in ("idle", "done") and (not isinstance(turn, int) or turn == 0):
+            sleeper(SEND_RETRY_DELAY_S)
+            HR.send_text(tid, text)
+            return
+        raise
+
+
 def start(repo, model, thinking, prompt):
     fs, (kind, args) = _fs(), resolve_scheduler_launch(model, thinking, repo=repo)
     lm = model or next((str(args[i + 1]).rsplit("/", 1)[-1] for i, a in enumerate(args[:-1]) if a in ("--model", "-m")), "default")
@@ -83,8 +107,8 @@ def start(repo, model, thinking, prompt):
     try:
         fs.claim_pane(tid)
         HR.rename_tab(tab_id, tab_label, space_id=space_id, layout_terminal_id=tid)
-        HR.wait_until_ready(tid, timeout_s=START_TIMEOUT_S, kind=kind)
-        HR.send_text(tid, f"（入口已用 {name} 启动你，工具 {kind}、模型 {lm}、思考 {lt or '默认'}；已登记不要改名。）\n" + prompt)
+        HR.wait_until_ready(tid, timeout_s=START_TIMEOUT_S, kind=kind, ready_settle_s=6.0)
+        _send_initial_prompt(tid, f"（入口已用 {name} 启动你，工具 {kind}、模型 {lm}、思考 {lt or '默认'}；已登记不要改名。）\n" + prompt)
         _LAST_PANE_BY_NAME[name] = tid
         return name
     except (RuntimeError, ValueError, KeyError, OSError, subprocess.SubprocessError):

@@ -562,6 +562,77 @@ class VerifySynthTests(unittest.TestCase):
         self.assertIn("未执行任何用例", after["lrn-zero"]["synth_reason"])
         self.assertIn("Failed to resolve entry", after["lrn-fail-diag"]["test_error_excerpt"])
 
+    def test_synthesize_groups_by_task_and_stops_repeating_rejected_false_positive_rules(self) -> None:
+        """按任务与测试路径分组切片；对 rule_sandbox_rejected 透传已拒正则与回放误报、拦截重复正则并在无新证据时停止空转。"""
+        rules_p = self.bdir / "rules.yaml"
+        rdoc = VB.load_yaml(rules_p, default={})
+        rdoc["pending_candidates"] = [
+            {
+                "learning_id": "lrn-fp-asset",
+                "kind": "rule_sandbox_rejected",
+                "summary": "禁止对 vipsthumbnail 传 fail-on=warning",
+                "pattern": "fail-on=warning",
+                "globs": ["src/*.ts"],
+                "task": "app-4",
+                "reject_reasons": ["正样本（缺陷 diff）未命中", "近 29 次历史提交回放误报 1 处"],
+                "backtest_samples": [{"sha": "abc12345", "file": "src/app.ts", "line": 1, "snippet": "export const okValue = 1;"}],
+                "at": "2026-12-23T10:54:27+08:00",
+            },
+            {"learning_id": "lrn-t87-a", "kind": "manual_guard_candidate", "summary": "导出预算 1", "globs": ["tests/export.test.ts"], "task": "app-87"},
+            {"learning_id": "lrn-t73-a", "kind": "manual_guard_candidate", "summary": "显存 1", "globs": ["tests/vram.test.ts"], "task": "app-73"},
+            {"learning_id": "lrn-t87-b", "kind": "manual_guard_candidate", "summary": "导出预算 2", "globs": ["tests/export.test.ts"], "task": "app-87"},
+        ]
+        VB.dump_yaml(rules_p, rdoc)
+
+        seen_prompts: list[str] = []
+
+        def fake_model(prompt: str, _cwd: Path):
+            seen_prompts.append(prompt)
+            proposals = []
+            if "lrn-fp-asset" in prompt:
+                # 模拟模型固执重复输出已被拒的原始正则
+                proposals.append({
+                    "learning_id": "lrn-fp-asset",
+                    "action": "regex_rule",
+                    "pattern": "fail-on=warning",
+                    "globs": ["src/*.ts"],
+                })
+            for lid in ("lrn-t73-a", "lrn-t87-a", "lrn-t87-b"):
+                if lid in prompt:
+                    proposals.append({"learning_id": lid, "action": "obsolete_or_low_value", "reason": "测试验证分组已处理"})
+            return json.dumps({"proposals": proposals}, ensure_ascii=False), None, ""
+
+        # batch_size=2 时，按 (task, globs) 分组：batch1=[app-4, app-73], batch2=[app-87-a, app-87-b]
+        res1 = VE.synthesize_pending_candidates(
+            self.repo, state_root=self.state_dir, max_items=10, batch_size=2, model_fn=fake_model,
+        )
+        self.assertTrue(res1["ok"])
+        self.assertEqual(len(seen_prompts), 2)
+        self.assertIn("lrn-t87-a", seen_prompts[1])
+        self.assertIn("lrn-t87-b", seen_prompts[1])
+        # 提示词必须透传 rejected_patterns 与 backtest_samples
+        self.assertIn("rejected_patterns", seen_prompts[0])
+        self.assertIn("backtest_samples", seen_prompts[0])
+        # 重复输出已拒正则必须被直接拦截并写入原因与证据指纹
+        self.assertEqual(len(res1["rejected"]), 1)
+        self.assertIn("重复输出已被沙盒拒绝的正则", res1["rejected"][0]["reason"])
+
+        # 第二次运行：无新样本证据时，rule_sandbox_rejected 已尝试 1 次失败即自动跳过，零额外模型调用
+        calls_before = len(seen_prompts)
+        res2 = VE.synthesize_pending_candidates(
+            self.repo, state_root=self.state_dir, max_items=10, batch_size=2, model_fn=fake_model,
+        )
+        self.assertEqual(res2["processed"], 0)
+        self.assertEqual(len(seen_prompts), calls_before)
+
+        # 若追加了新样本证据（如 learnings 刷新了 bad_sha），才会重新解锁核查
+        with (self.bdir / "learnings.jsonl").open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"learning_id": "lrn-fp-asset", "bad_sha": "newbadsha123", "summary": "新样本"}) + "\n")
+        res3 = VE.synthesize_pending_candidates(
+            self.repo, state_root=self.state_dir, max_items=10, batch_size=2, model_fn=fake_model,
+        )
+        self.assertEqual(res3["processed"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

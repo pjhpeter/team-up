@@ -1166,6 +1166,28 @@ class RetrospectTests(unittest.TestCase):
         self.assertEqual(len(b_tst), 1)
         self.assertIn("透明度通道丢失", b_tst[0])
 
+    def test_collect_digest_counts_all_inbox_launch_and_reload_log_formats(self) -> None:
+        """收件箱日志解析应兼容 launched team-up / launched URL / split-plan launched step 与 reloading: 格式。"""
+        now_ts = datetime(2026, 12, 29, 12, 0, 0).timestamp()
+        since_ts = now_ts - 3600
+        ts = datetime.fromtimestamp(now_ts - 600).strftime("%Y-%m-%dT%H:%M:%S")
+        self.files.inbox_events_log.write_text(
+            "\n".join([
+                f"{ts} launched team-up frontend-demo-app-84 -> delivery-scheduler-504ad1",
+                f"{ts} launched https://git.example/frontend/demo-app/-/issues/29",
+                f"{ts} split-plan parent #85 launched step 1 (#87, independent, slots=1/2)",
+                f"{ts} reloading: gitlab-inbox.py",
+                f"{ts} poll failed: start-scheduler: team-up launch failed: hc send to t2s7 did not start session (status=idle, started=false)",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        fake_run = lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, '{"terminals":[]}' if "hc" in str(cmd[0]) else "", "")
+        dg = retro_mod.collect_digest({"projects": {}}, self.files, since_ts, now_ts, run=fake_run, hwf_home=self.root)
+        ls = dg["gitlab_inbox"]["log_summary"]
+        self.assertEqual(ls["launched_team_up"], 3)
+        self.assertEqual(ls["hot_reloads"], 1)
+        self.assertEqual(ls["poll_failed"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

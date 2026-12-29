@@ -30,6 +30,14 @@ _AGY_OVERLAY_FOOTER_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+_AGY_EMPTY_PROMPT_PREFIXES = (
+    "accept-edits mode:",
+    "plan mode:",
+    "try \"",
+    "ask anything",
+    "type your message",
+    "shift+tab",
+)
 _KIND_ALIASES = {
     "antigravity": "agy", "antigravity-cli": "agy", "agy": "agy",
     "claude-code": "claude", "claude": "claude", "codex-cli": "codex", "codex": "codex",
@@ -355,11 +363,47 @@ def has_dismissible_agy_overlay(screen_text: str) -> bool:
     return any(_AGY_OVERLAY_FOOTER_RE.search(ln) for ln in lines[-3:])
 
 
+def has_agy_startup_settled(screen_text: str) -> bool:
+    """判断刚启动的 agy 是否已完成模型/状态挂载，避开初始空壳早熟 idle 竞态。"""
+    lines = [ln.strip() for ln in (screen_text or "").splitlines() if ln.strip()]
+    if not lines:
+        return False
+    tail = lines[-2:]
+    return any("? for shortcuts" in ln and ("·" in ln or "•" in ln) for ln in tail)
+
+
+def has_agy_unsubmitted_draft(screen_text: str) -> bool:
+    """判断 agy 主输入态是否残留已粘贴但未提交的输入草稿（回车被吞时可补按 Enter 而不重复粘贴）。"""
+    lines = [ln.strip() for ln in (screen_text or "").splitlines() if ln.strip()]
+    if not lines or not any("? for shortcuts" in ln for ln in lines[-2:]):
+        return False
+    window = lines[-12:-1]
+    if any("[pasted text" in ln.lower() for ln in window):
+        return True
+    for ln in reversed(window):
+        if ln.startswith(">"):
+            body = ln[1:].strip()
+            if not body:
+                return False
+            low = body.lower()
+            return not any(low.startswith(p) for p in _AGY_EMPTY_PROMPT_PREFIXES)
+    return False
+
+
+def _compact_screen_tail(screen_text: str, *, max_chars: int = 160) -> str:
+    lines = [" ".join(ln.split()) for ln in (screen_text or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    joined = " | ".join(lines[-3:])
+    return joined[:max_chars]
+
+
 def dismiss_agy_overlay(
     target: str, *, info: Mapping[str, Any] | None = None, max_presses: int = 2,
-    sleep_fn: Any = time.sleep, timeout: int = 10, **kw: Any,
+    sleep_fn: Any = None, timeout: int = 10, **kw: Any,
 ) -> dict[str, Any]:
     """发消息前清理 agy 底部可关闭弹层，避免 idle 态吞输入；working/blocked 与非 agy 窗格绝不按 Esc。"""
+    sleeper = time.sleep if sleep_fn is None else sleep_fn
     term = dict(info) if isinstance(info, Mapping) else None
     if term is None:
         try:
@@ -367,67 +411,77 @@ def dismiss_agy_overlay(
         except HerdrRuntimeError as exc:
             if is_not_found_error(exc):
                 raise
-            return {"had_overlay": False, "cleared": True, "presses": 0, "info": None}
+            return {"had_overlay": False, "cleared": True, "presses": 0, "info": None, "screen": ""}
     if term.get("state") == "finished" or term.get("agent_status") in ("working", "blocked"):
-        return {"had_overlay": False, "cleared": True, "presses": 0, "info": term}
+        return {"had_overlay": False, "cleared": True, "presses": 0, "info": term, "screen": ""}
     kind = str(term.get("agent") or "").strip().lower()
     if kind and kind != "agy":
-        return {"had_overlay": False, "cleared": True, "presses": 0, "info": term}
+        return {"had_overlay": False, "cleared": True, "presses": 0, "info": term, "screen": ""}
     try:
         screen = read_screen(target, lines=0, visible_only=True, timeout=timeout, **kw)
     except HerdrRuntimeError:
-        return {"had_overlay": False, "cleared": True, "presses": 0, "info": term}
+        return {"had_overlay": False, "cleared": True, "presses": 0, "info": term, "screen": ""}
     if not has_dismissible_agy_overlay(screen):
-        return {"had_overlay": False, "cleared": True, "presses": 0, "info": term}
+        return {"had_overlay": False, "cleared": True, "presses": 0, "info": term, "screen": screen}
     presses = 0
     for idx in range(max(1, int(max_presses))):
         if idx > 0:
             try:
                 cur = get_terminal(target, timeout=timeout, **kw)
                 if cur.get("state") == "finished" or cur.get("agent_status") in ("working", "blocked"):
-                    return {"had_overlay": True, "cleared": False, "presses": presses, "info": cur}
+                    return {"had_overlay": True, "cleared": False, "presses": presses, "info": cur, "screen": screen}
             except HerdrRuntimeError:
                 pass
         hc_json("keys", "--json", target, "esc", timeout=max(timeout, 15), **kw)
         presses += 1
-        sleep_fn(0.3)
+        sleeper(0.3)
         try:
             screen = read_screen(target, lines=0, visible_only=True, timeout=timeout, **kw)
         except HerdrRuntimeError:
-            return {"had_overlay": True, "cleared": False, "presses": presses, "info": term}
+            return {"had_overlay": True, "cleared": False, "presses": presses, "info": term, "screen": ""}
         if not has_dismissible_agy_overlay(screen):
-            return {"had_overlay": True, "cleared": True, "presses": presses, "info": term}
-    return {"had_overlay": True, "cleared": False, "presses": presses, "info": term}
+            return {"had_overlay": True, "cleared": True, "presses": presses, "info": term, "screen": screen}
+    return {"had_overlay": True, "cleared": False, "presses": presses, "info": term, "screen": screen}
 
 
 def _send_accepted(
-    res: Mapping[str, Any], target: str, *, timeout: int = 10, **kw: Any,
+    res: Mapping[str, Any], target: str, *, timeout: int = 10,
+    grace_polls: int = 3, poll_s: float = 0.5, sleep_fn: Any = None, **kw: Any,
 ) -> tuple[bool, dict[str, Any] | None]:
-    """核验 hc send --json 是否已触发会话启动；started 为 False 时回读一次状态防慢启动误判。"""
+    """核验 hc send --json 是否已触发会话启动；started 为 False 时短轮询复核防慢启动误判。"""
     if res.get("started") is not False:
         return True, None
     pre_status = str(res.get("status") or "").strip().lower()
     if pre_status == "working":
         return True, None
-    try:
-        post = get_terminal(target, timeout=timeout, **kw)
-    except HerdrRuntimeError:
-        return False, None
-    post_status = str(post.get("agent_status") or "").strip().lower()
-    sent_turn, post_turn = res.get("turn"), post.get("turn")
-    if (
-        post_status == "working"
-        or (isinstance(sent_turn, int) and isinstance(post_turn, int) and post_turn > sent_turn)
-        or (post_status == "blocked" and pre_status != "blocked")
-    ):
-        return True, post
+    sleeper = time.sleep if sleep_fn is None else sleep_fn
+    sent_turn = res.get("turn")
+    post: dict[str, Any] | None = None
+    attempts = 1 + max(0, int(grace_polls))
+    for idx in range(attempts):
+        if idx > 0:
+            sleeper(poll_s)
+        try:
+            post = get_terminal(target, timeout=timeout, **kw)
+        except HerdrRuntimeError:
+            return False, post
+        post_status = str(post.get("agent_status") or "").strip().lower()
+        post_turn = post.get("turn")
+        if (
+            post_status == "working"
+            or (isinstance(sent_turn, int) and isinstance(post_turn, int) and post_turn > sent_turn)
+            or (post_status == "blocked" and pre_status != "blocked")
+        ):
+            return True, post
+        if post.get("state") == "finished":
+            return False, post
     return False, post
 
 
 def send_text(
     target: str, text: str, *, force: bool = False, wait: bool = False,
     timeout: int = 60, if_status: Any = None, clear_overlay: bool = True,
-    verify_started: bool | None = None, sleep_fn: Any = time.sleep, **kw: Any,
+    verify_started: bool | None = None, sleep_fn: Any = None, **kw: Any,
 ) -> dict[str, Any]:
     if clear_overlay and not force:
         ov = dismiss_agy_overlay(target, sleep_fn=sleep_fn, **kw)
@@ -448,21 +502,30 @@ def send_text(
     )
     if not should_verify:
         return res
-    accepted, post = _send_accepted(res, target, **kw)
+    accepted, post = _send_accepted(res, target, sleep_fn=sleep_fn, **kw)
     if accepted:
         return res
+    post_screen = ""
     # 竞态窗口兜底：发前瞬间恰好弹出可关弹层（或预检短暂读屏失败）时，清弹层后补发一次再复核
     if clear_overlay and not force:
         ov2 = dismiss_agy_overlay(target, info=post, sleep_fn=sleep_fn, **kw)
+        post_screen = str(ov2.get("screen") or "")
         if ov2["had_overlay"] and ov2["cleared"]:
             res2 = hc_json(*args, timeout=send_timeout, **kw)
-            ok2, post = _send_accepted(res2, target, **kw)
+            ok2, post = _send_accepted(res2, target, sleep_fn=sleep_fn, **kw)
             if ok2:
                 return res2
             res = res2
+        elif not ov2["had_overlay"] and post_screen and has_agy_unsubmitted_draft(post_screen):
+            # 文本已进入输入框但 Enter 被刚启动的 TUI 吞掉：只补按一次 Enter，避免重复粘贴正文
+            hc_json("keys", "--json", target, "enter", timeout=max(timeout, 15), **kw)
+            ok3, post = _send_accepted(res, target, sleep_fn=sleep_fn, **kw)
+            if ok3:
+                return res
     st = (post.get("agent_status") if isinstance(post, Mapping) else None) or res.get("status") or "unknown"
+    tail_info = f"; screen={tail}" if (tail := _compact_screen_tail(post_screen)) else ""
     raise HerdrRuntimeError(
-        f"hc send to {target} did not start session (status={st}, started=false)",
+        f"hc send to {target} did not start session (status={st}, started=false{tail_info})",
         returncode=1, kind="not_started",
     )
 
@@ -495,25 +558,43 @@ def start_terminal(
 
 def wait_until_ready(
     target: str, *, timeout_s: float = 90.0, kind: str = "", poll_s: float = 0.5,
-    blocked_grace_s: float = 15.0, binary: Any = None, env: Any = None,
+    blocked_grace_s: float = 15.0, ready_settle_s: float = 0.0,
+    sleep_fn: Any = None, binary: Any = None, env: Any = None, **kw: Any,
 ) -> dict[str, Any]:
+    sleeper = time.sleep if sleep_fn is None else sleep_fn
     started = time.monotonic()
     deadline, grace = started + max(1.0, float(timeout_s)), max(0.0, float(blocked_grace_s))
-    norm_kind, blocked_since = normalize_kind(kind), None
+    settle_limit = max(0.0, float(ready_settle_s))
+    norm_kind, blocked_since, idle_since = normalize_kind(kind), None, None
 
     def tail(n: int = 30) -> str:
         try:
-            return read_screen(target, lines=n, visible_only=True, binary=binary, timeout=10, env=env).strip()[-300:]
+            return read_screen(target, lines=n, visible_only=True, binary=binary, timeout=10, env=env, **kw).strip()[-300:]
         except HerdrRuntimeError:
             return ""
 
     while True:
-        info = get_terminal(target, binary=binary, timeout=15, env=env)
+        info = get_terminal(target, binary=binary, timeout=15, env=env, **kw)
         if info.get("state") == "finished":
             raise HerdrRuntimeError(f"terminal {target} exited (code={info.get('exit_code')}): {tail()}")
         if (st := info.get("agent_status")) in ("idle", "done"):
+            if norm_kind == "agy" and settle_limit > 0 and not info.get("agent_session"):
+                try:
+                    screen = read_screen(target, lines=0, visible_only=True, binary=binary, timeout=10, env=env, **kw)
+                except HerdrRuntimeError:
+                    return info
+                if has_agy_startup_settled(screen):
+                    return info
+                now = time.monotonic()
+                if idle_since is None:
+                    idle_since = now
+                if (now - idle_since) >= settle_limit or now >= deadline:
+                    return info
+                sleeper(poll_s)
+                continue
             return info
         now = time.monotonic()
+        idle_since = None
         blocked_since = (now if blocked_since is None else blocked_since) if st == "blocked" else None
         if blocked_since is not None and ((now - blocked_since) >= grace or now >= deadline):
             raise HerdrRuntimeError(f"terminal {target} blocked during startup: {tail()}")
@@ -522,7 +603,7 @@ def wait_until_ready(
                 return info
         if now >= deadline:
             raise HerdrRuntimeError(f"terminal {target} timeout after {timeout_s:.0f}s (status={st})")
-        time.sleep(poll_s)
+        sleeper(poll_s)
 
 def close_terminal(
     target: str, *, remove: bool = True, wait_s: float = 5.0, timeout: int = 20,

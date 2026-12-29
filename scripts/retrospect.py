@@ -750,11 +750,15 @@ def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
     fbl["api_or_catchup_errors"] += len(hs)
     fbl["error_samples"] = (fbl["error_samples"] + hs)[:8]
     inbl = _sum_logs(inb, (
-        ("launched team-up", "launched_team_up"), ("poll failed:", "poll_failed!"),
+        ("poll failed:", "poll_failed!"),
         ("rejected:", "prompt_rejected!"), ("busy; retry next round", "reset_busy"),
         ("Status query failed", "status_query_failed!"), ("resume stage failed", "resume_stage_failed!"),
-        ("reloading gitlab-inbox", "hot_reloads"),
-    ), (("poll_timeouts", sum("poll failed:" in l and "timed out" in l for l in inb)),
+    ), (("launched_team_up", sum(
+            any(k in l for k in ("launched team-up", "launched https://", "launched http://", "launched step "))
+            for l in inb
+        )),
+        ("hot_reloads", sum(("reloading gitlab-inbox" in l or "reloading: " in l) for l in inb)),
+        ("poll_timeouts", sum("poll failed:" in l and "timed out" in l for l in inb)),
         ("protocol_update_broadcasts", sum("protocol " in l and "notified" in l for l in inb))))
     mems = files.read_json(files.members_state, {})
     ir, ln, idl = Counter(), 0, 0
@@ -1425,7 +1429,7 @@ class Retrospect:
                         _try(lambda rp=str(rstr): ve.evolve_repository(rp, state_root=f.dir))
                         if do_synth:
                             _try(lambda rp=str(rstr): ve.synthesize_pending_candidates(
-                                rp, state_root=f.dir, hwf_home=self.hwf_home, max_items=12,
+                                rp, state_root=f.dir, hwf_home=self.hwf_home, max_items=24,
                             ))
             _try(_sweep_verify_bases)
         dg = collect_digest(self.raw_config, f, since_ts, now_ts, run=self.run, hwf_home=self.hwf_home)

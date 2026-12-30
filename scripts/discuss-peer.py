@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 import json
 import os
@@ -11,6 +12,7 @@ from pathlib import Path
 import re
 import secrets
 import sys
+import threading
 import time
 from typing import Any, Mapping, Sequence
 
@@ -20,7 +22,7 @@ if (_SD := str(Path(__file__).resolve().parent)) not in sys.path:
 import active_locks as AL
 import herdr_runtime as HR
 import role_config as RC
-from hwf_core.io import atomic_write_text, load_script, state_dir
+from hwf_core.io import atomic_write_json, atomic_write_text, load_script, read_json_dict, state_dir
 from hwf_core.proc import git_main_repo
 
 START_TIMEOUT_S = 90.0
@@ -62,6 +64,22 @@ def _main_repo(cwd: str) -> Path | None:
 def _discuss_dir(peer_name: str, *, hwf_home: Path | None = None) -> Path:
     base = (hwf_home / "state") if hwf_home is not None else state_dir()
     return base / "discuss" / peer_name
+
+
+def _meta_path(peer_name: str, *, hwf_home: Path | None = None) -> Path:
+    return _discuss_dir(peer_name, hwf_home=hwf_home) / "meta.json"
+
+
+def _save_peer_meta(peer_name: str, updates: Mapping[str, Any], *, hwf_home: Path | None = None) -> dict[str, Any]:
+    path = _meta_path(peer_name, hwf_home=hwf_home)
+    cur = read_json_dict(path, strict=False)
+    cur.update({k: v for k, v in updates.items() if v is not None})
+    atomic_write_json(path, cur, compact=False)
+    return cur
+
+
+def _load_peer_meta(peer_name: str, *, hwf_home: Path | None = None) -> dict[str, Any]:
+    return read_json_dict(_meta_path(peer_name, hwf_home=hwf_home), strict=False)
 
 
 def _next_round_index(peer_dir: Path) -> int:
@@ -169,6 +187,7 @@ def _prepare_dispatch_text(
     first_round: bool,
     prompt_text: str = "",
     file_path: str = "",
+    perspective: str = "",
     hwf_home: Path | None = None,
 ) -> tuple[str, str]:
     """生成投递给临时对手的短消息（超长内容自动落盘传路径，防止粘贴截断）。"""
@@ -199,7 +218,8 @@ def _prepare_dispatch_text(
             body = raw
 
     if first_round:
-        return f"{READONLY_GUARD_HEADER}\n\n{body}", resolved_file
+        role_note = f"\n3. 本次专属视角：{_s(perspective)}" if _s(perspective) else ""
+        return f"{READONLY_GUARD_HEADER}{role_note}\n\n{body}", resolved_file
     return body, resolved_file
 
 
@@ -225,7 +245,8 @@ def _wait_and_collect(
 ) -> dict[str, Any]:
     wm = wait_mod or _mod("_WAIT")
     sm = settle_mod or _mod("_SETTLE")
-    with AL.ActiveWorkGuard(kind="discuss-wait", target=target, task=target, install_signal_handlers=True):
+    is_main = threading.current_thread() is threading.main_thread()
+    with AL.ActiveWorkGuard(kind="discuss-wait", target=target, task=target, install_signal_handlers=is_main):
         wait_code, wait_msg = wm.wait(target, {"idle", "done", "blocked"}, None, None)
 
     result: dict[str, Any] = {
@@ -264,6 +285,7 @@ def start_peer(
     cwd: str,
     role: str = "discuss",
     topic: str = "",
+    perspective: str = "",
     name: str = "",
     tool_override: str = "",
     model_override: str = "",
@@ -277,7 +299,7 @@ def start_peer(
     wait_mod=None,
     settle_mod=None,
 ) -> dict[str, Any]:
-    """拉起一个临时只读讨论对手，可选投递首轮 Brief 并同步等待收稿。"""
+    """拉起一个临时只读讨论对手，可选指定专属视角、投递首轮 Brief 并同步等待收稿。"""
     work_dir = str(Path(cwd or os.getcwd()).expanduser().resolve())
     if not Path(work_dir).is_dir():
         raise DiscussPeerError(f"工作目录不存在：{work_dir}")
@@ -297,13 +319,15 @@ def start_peer(
     parent_tid, parent_info = _parent_context(hr_mod)
     parent_name = _s(parent_info.get("name"))
     parent_labels = parent_info.get("labels") if isinstance(parent_info.get("labels"), Mapping) else {}
-    title = f"{peer_name} · {topic.strip()}" if _s(topic) else f"{peer_name} ({prof['kind']}/{prof['model'] or 'default'})"
+    tag_desc = " / ".join(x for x in (_s(topic), _s(perspective)) if x)
+    title = f"{peer_name} · {tag_desc}" if tag_desc else f"{peer_name} ({prof['kind']}/{prof['model'] or 'default'})"
     labels = {
         "hwf.ephemeral": "1",
         "hwf.purpose": "discuss",
         "hwf.role": role,
         "hwf.kind": prof["kind"],
         "hwf.title": title[:80],
+        **({"hwf.perspective": _s(perspective)[:60]} if _s(perspective) else {}),
         **({"hwf.parent": parent_tid} if parent_tid else {}),
         **({"hwf.parent_name": parent_name} if parent_name else {}),
         **({"hwf.repo": prof["repo"]} if prof["repo"] else {}),
@@ -355,12 +379,27 @@ def start_peer(
         "parent_id": parent_tid,
         "cwd": work_dir,
         "role": role,
+        "perspective": _s(perspective),
         "tool": prof["kind"],
         "model": prof["model"],
         "thinking": prof["thinking"],
         "brief_file": "",
         "sent": False,
     }
+    _save_peer_meta(
+        peer_name,
+        {
+            "name": peer_name,
+            "pane_id": tid,
+            "role": role,
+            "perspective": _s(perspective),
+            "tool": prof["kind"],
+            "model": prof["model"],
+            "round": 0,
+            "sent_at": 0.0,
+        },
+        hwf_home=hwf_home,
+    )
 
     if _s(brief) or _s(brief_file):
         peer_dir = _discuss_dir(peer_name, hwf_home=hwf_home)
@@ -370,10 +409,12 @@ def start_peer(
             first_round=True,
             prompt_text=brief,
             file_path=brief_file,
+            perspective=perspective,
             hwf_home=hwf_home,
         )
         sent_at = time.time()
         hr_mod.send_text(tid, dispatch_text, timeout=60)
+        _save_peer_meta(peer_name, {"round": 1, "sent_at": sent_at, "last_out": _s(out_path)}, hwf_home=hwf_home)
         out["sent"] = True
         out["brief_file"] = saved_brief
         if wait:
@@ -412,7 +453,8 @@ def ask_peer(
     peer_name = _s(info.get("name")) or target
     pane_id = _s(info.get("pane_id") or info.get("address")) or target
     peer_dir = _discuss_dir(peer_name, hwf_home=hwf_home)
-    round_idx = _next_round_index(peer_dir)
+    meta = _load_peer_meta(peer_name, hwf_home=hwf_home)
+    round_idx = max(_next_round_index(peer_dir), int(meta.get("round") or 0) + 1)
 
     dispatch_text, saved_prompt = _prepare_dispatch_text(
         peer_name=peer_name,
@@ -424,6 +466,7 @@ def ask_peer(
     )
     sent_at = time.time()
     hr_mod.send_text(pane_id, dispatch_text, timeout=60)
+    _save_peer_meta(peer_name, {"round": round_idx, "sent_at": sent_at, "last_out": _s(out_path)}, hwf_home=hwf_home)
 
     out: dict[str, Any] = {
         "ok": True,
@@ -453,6 +496,80 @@ def ask_peer(
     return out
 
 
+def collect_peers(
+    targets: Sequence[str] = (),
+    *,
+    all_mine: bool = False,
+    out_dir: str = "",
+    hwf_home: Path | None = None,
+    hr_mod=HR,
+    wait_mod=None,
+    settle_mod=None,
+) -> dict[str, Any]:
+    """并行等待 1 个或多个已投递任务的临时讨论对手完成，并将各自回复落盘返回。"""
+    resolved: list[tuple[str, str, dict[str, Any]]] = []
+    if all_mine:
+        parent_tid = _s(hr_mod.current_terminal_id())
+        if not parent_tid:
+            raise DiscussPeerError("当前不在 Herdr 终端内（缺少 HC_TERMINAL_ID），请显式传入临时对手名称")
+        for item in list_peers(include_all=False, hr_mod=hr_mod):
+            resolved.append((item["name"] or item["pane_id"], item["pane_id"], item))
+    else:
+        if not targets:
+            raise DiscussPeerError("请指定要收稿的临时对手名称/ID，或使用 --all-mine")
+        for tgt in dict.fromkeys(_s(t) for t in targets if _s(t)):
+            info = hr_mod.get_terminal(tgt, timeout=15)
+            if not is_ephemeral_peer(info):
+                raise DiscussPeerError(f"目标终端 {tgt!r} 不是临时讨论对手（缺少 hwf.ephemeral=1），拒绝操作")
+            lbls = info.get("labels") if isinstance(info.get("labels"), Mapping) else {}
+            nm = _s(info.get("name")) or tgt
+            pid = _s(info.get("pane_id") or info.get("address")) or tgt
+            resolved.append((nm, pid, {"role": _s(lbls.get("hwf.role")), "perspective": _s(lbls.get("hwf.perspective"))}))
+
+    if not resolved:
+        return {"ok": True, "results": []}
+
+    custom_dir = Path(out_dir).expanduser().resolve() if _s(out_dir) else None
+
+    def _collect_one(entry: tuple[str, str, dict[str, Any]]) -> dict[str, Any]:
+        peer_name, pane_id, extra = entry
+        meta = _load_peer_meta(peer_name, hwf_home=hwf_home)
+        peer_dir = _discuss_dir(peer_name, hwf_home=hwf_home)
+        round_idx = max(int(meta.get("round") or 0), 1)
+        sent_at = float(meta.get("sent_at") or 0.0)
+        if custom_dir is not None:
+            reply_dest = custom_dir / f"{peer_name}-r{round_idx}-reply.md"
+        elif _s(meta.get("last_out")):
+            reply_dest = Path(_s(meta.get("last_out"))).expanduser().resolve()
+        else:
+            reply_dest = peer_dir / f"r{round_idx}-reply.md"
+        collected = _wait_and_collect(
+            peer_name,
+            sent_at=sent_at,
+            out_path=reply_dest,
+            hr_mod=hr_mod,
+            wait_mod=wait_mod,
+            settle_mod=settle_mod,
+        )
+        return {
+            "ok": collected["wait_exit_code"] == 0,
+            "name": peer_name,
+            "pane_id": pane_id,
+            "round": round_idx,
+            "role": _s(meta.get("role") or extra.get("role")),
+            "perspective": _s(meta.get("perspective") or extra.get("perspective")),
+            **collected,
+        }
+
+    if len(resolved) == 1:
+        results = [_collect_one(resolved[0])]
+    else:
+        with ThreadPoolExecutor(max_workers=min(len(resolved), 6)) as pool:
+            results = list(pool.map(_collect_one, resolved))
+
+    return {"ok": all(r["ok"] for r in results), "results": results}
+
+
 def list_peers(*, include_all: bool = False, hr_mod=HR) -> list[dict[str, Any]]:
     """列出存活的 hwf.ephemeral=1 临时讨论对手（默认仅列当前父终端名下）。"""
     parent_tid = _s(hr_mod.current_terminal_id())
@@ -468,6 +585,7 @@ def list_peers(*, include_all: bool = False, hr_mod=HR) -> list[dict[str, Any]]:
             "name": _s(term.get("name")),
             "pane_id": _s(term.get("pane_id") or term.get("address")),
             "role": _s(labels.get("hwf.role")),
+            "perspective": _s(labels.get("hwf.perspective")),
             "tool": _s(labels.get("hwf.kind") or term.get("agent")),
             "status": _s(term.get("agent_status") or term.get("state") or "unknown"),
             "parent": _s(term.get("parent") or labels.get("hwf.parent")),
@@ -543,6 +661,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--cwd", default=os.getcwd(), help="工作目录（默认当前目录）")
     p_start.add_argument("--role", default="discuss", help="角色名（热读 roles.yaml/roles.local.yaml 的 team.<role>，默认 discuss）")
     p_start.add_argument("--topic", default="", help="议题短标题（用于窗格标题与自动命名）")
+    p_start.add_argument("--perspective", default="", help="该对手在多人讨论中的专属视角（如「产品与安全边界」）")
     p_start.add_argument("--name", default="", help="自定义临时窗格名（可选）")
     p_start.add_argument("--tool", default="", help="临时覆盖工具（codex/agy/pi/claude/omp）")
     p_start.add_argument("--model", default="", help="临时覆盖模型")
@@ -560,6 +679,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("--out", default="", help="回复落盘路径（可选）")
     p_ask.add_argument("--no-wait", action="store_true", help="仅发送不等待（便于并行向多个对手发问）")
     p_ask.add_argument("--json", action="store_true", help="输出 JSON")
+
+    p_collect = sub.add_parser("collect", help="并行等待 1 个或多个已投递任务的临时对手完成并统一收稿落盘")
+    p_collect.add_argument("targets", nargs="*", help="要收稿的临时对手名称或 ID")
+    p_collect.add_argument("--all-mine", action="store_true", help="收稿当前终端拉起的全部临时对手")
+    p_collect.add_argument("--out-dir", default="", help="可选统一回复输出目录")
+    p_collect.add_argument("--json", action="store_true", help="输出 JSON")
 
     p_list = sub.add_parser("list", help="列出存活的临时讨论对手")
     p_list.add_argument("--all", action="store_true", dest="include_all", help="列出全机全部临时讨论对手（默认仅当前父终端名下）")
@@ -585,6 +710,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cwd=args.cwd,
                 role=args.role,
                 topic=args.topic,
+                perspective=args.perspective,
                 name=args.name,
                 tool_override=args.tool,
                 model_override=args.model,
@@ -627,6 +753,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             ]
             _emit(res, as_json=args.json, lines=lines)
             return int(res.get("wait_exit_code", 0)) if not res["ok"] else 0
+
+        if args.cmd == "collect":
+            res = collect_peers(args.targets, all_mine=args.all_mine, out_dir=args.out_dir)
+            lines = [
+                (
+                    f"- {r['name']}（r{r['round']}{' · ' + r['perspective'] if r.get('perspective') else ''}）："
+                    + (f"已落盘 {r['reply_path']}（{r.get('reply_chars', 0)} chars）" if r.get("reply_path")
+                       else f"未完成 exit={r.get('wait_exit_code')}：{r.get('wait_message')}")
+                )
+                for r in res["results"]
+            ] or ["CLEAN: no ephemeral discuss peers to collect"]
+            _emit(res, as_json=args.json, lines=lines)
+            return 0 if res["ok"] else 1
 
         if args.cmd == "list":
             items = list_peers(include_all=args.include_all)

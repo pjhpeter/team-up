@@ -314,6 +314,77 @@ team:
         self.assertIn("t-normal-child", hr.terminals)
         self.assertFalse(wait_state.exists())
 
+    def test_multi_peer_parallel_start_ask_and_collect_all_mine(self) -> None:
+        hr = FakeHR(parent_tid="t-parent")
+        wait_mod = FakeWait(0, "ok")
+
+        class PerPeerSettle:
+            def read_reply(self, info, screen, *, min_reply_ts: float = 0.0):
+                nm = info.get("name")
+                return f"来自 {nm} 的独立观点（ts>={min_reply_ts > 0}）", "session"
+
+        settle_mod = PerPeerSettle()
+
+        p1 = DP.start_peer(
+            cwd=str(self.repo),
+            topic="方案讨论",
+            perspective="架构与工程落地",
+            name="peer-arch-1",
+            brief="请评估架构方案。",
+            wait=False,
+            hwf_home=self.home,
+            hr_mod=hr,
+        )
+        p2 = DP.start_peer(
+            cwd=str(self.repo),
+            topic="方案讨论",
+            perspective="产品体验与安全边界",
+            name="peer-sec-2",
+            brief="请评估安全与体验。",
+            wait=False,
+            hwf_home=self.home,
+            hr_mod=hr,
+        )
+        self.assertTrue(p1["ok"] and p2["ok"])
+        self.assertEqual(p1["perspective"], "架构与工程落地")
+        self.assertIn("本次专属视角：架构与工程落地", hr.sent[0][1])
+        self.assertIn("本次专属视角：产品体验与安全边界", hr.sent[1][1])
+
+        # 并发收稿第 1 轮（触发 ThreadPoolExecutor，验证子线程不触发 signal 异常）
+        r1 = DP.collect_peers(
+            all_mine=True,
+            hwf_home=self.home,
+            hr_mod=hr,
+            wait_mod=wait_mod,
+            settle_mod=settle_mod,
+        )
+        self.assertTrue(r1["ok"])
+        self.assertEqual(len(r1["results"]), 2)
+        by_name = {it["name"]: it for it in r1["results"]}
+        self.assertEqual(by_name["peer-arch-1"]["round"], 1)
+        self.assertEqual(by_name["peer-arch-1"]["perspective"], "架构与工程落地")
+        self.assertIn("来自 peer-arch-1 的独立观点", Path(by_name["peer-arch-1"]["reply_path"]).read_text(encoding="utf-8"))
+        self.assertIn("来自 peer-sec-2 的独立观点", Path(by_name["peer-sec-2"]["reply_path"]).read_text(encoding="utf-8"))
+
+        # 第 2 轮并行 --no-wait 追问 + collect 指定目标收稿
+        a1 = DP.ask_peer("peer-arch-1", prompt="第2轮聚焦一致性", wait=False, hwf_home=self.home, hr_mod=hr)
+        a2 = DP.ask_peer("peer-sec-2", prompt="第2轮聚焦权限边界", wait=False, hwf_home=self.home, hr_mod=hr)
+        self.assertEqual(a1["round"], 2)
+        self.assertEqual(a2["round"], 2)
+
+        out_dir = self.root / "collected-r2"
+        r2 = DP.collect_peers(
+            ["peer-arch-1", "peer-sec-2"],
+            out_dir=str(out_dir),
+            hwf_home=self.home,
+            hr_mod=hr,
+            wait_mod=wait_mod,
+            settle_mod=settle_mod,
+        )
+        self.assertTrue(r2["ok"])
+        self.assertTrue((out_dir / "peer-arch-1-r2-reply.md").is_file())
+        self.assertTrue((out_dir / "peer-sec-2-r2-reply.md").is_file())
+
     def test_cli_start_validation_and_json_output(self) -> None:
         with patch.object(DP, "list_peers", return_value=[]):
             rc = DP.main(["list", "--json"])

@@ -67,7 +67,7 @@ flowchart LR
 | `real-browser-acceptance` | `test` | 真实浏览器或 Electron 真机验收、人工登录即刻交接、成段录屏与上传、每轮清理服务 |
 | `test-first-evidence` | `dev` / `code-review` | `debug` 修 bug、不可逆高危核心切片及假单测定点反证的先红后绿留证与核验 |
 | `acceptance-test-cases` | 按需可选 | 复杂跨模块改造需要提前写测试矩阵时按需启用 |
-| `advisory-discussion` | 直连 `@discuss` / 本地终端 | 只读方案与建议讨论工作流：摸底核实 + `discuss-peer.py` 异构对手 1–2 轮反迎合切磋 + 清理窗格 + 按需 HTML 拍板页 |
+| `advisory-discussion` | 直连 `@discuss` / 本地终端 | 只读方案与建议讨论工作流：默认 2 人讨论（主控 + 1 个异构对手），可按用户要求加人做多人并行切磋（`discuss-peer.py` + `collect`）+ 清理窗格 + 按需 HTML 拍板页 |
 
 派活保持精简：单条 `hc send` 派活消息不超过 2500 字（较长背景或验收清单先写入 `.hwf/tmp/<任务标识>/dispatch-<角色>.md` 并传路径），只写本次独有的目标、范围、版本与交付位置。所有 `agy` 角色（调度者与 `arch` 等成员）启动时自动注入会话级 `--settings`（包含当前目录的 `trustedWorkspaces` 与 `queuedMessages: "send-immediately"`），中途收到调度或用户补充消息时会在当前步骤结束后立即读入，不再等到整轮结束白耗 token。
 

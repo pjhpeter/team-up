@@ -2,6 +2,35 @@
 
 本文档按版本记录 `team-up` 的正式发版说明（采用无 `v` 前缀语义化版本号 `X.Y.Z`）。全员 `~/.hwf` 默认追踪已通过 GitLab CI 的最新正式 tag。
 
+## [2.1.0] - 2026-12-30
+
+### 发布范围
+- 项目：ai-hub/skills/workflow/team-up（同步推送至 GitHub 镜像并创建双端 Release）
+- 比较范围：2.0.0（7ee01058d036）-> 2.1.0（覆盖 2.0.0 以来全部 53 个功能、优化与修复提交及本版更新日志）
+- 适用端与环境：本机 Herdr Desktop / `herdr-core (hc)` 调度底座、GitLab 收件箱、飞书桥与各业务仓交付门禁环境
+
+### 新增
+- 正式 tag 发版模式、一键发版工具与升级飞书简报：将全员默认更新通道从 `main` 切换为正式语义化 `tag`（`X.Y.Z`），`install.sh` 首次安装自动锁定最新正式 tag，`update-runtime.py` 增加领先 tag 防自动降级保护、GitHub 远端免 `glab` CI 校验与升级后飞书私聊简报；新增 `scripts/release.py`（全套本地硬裁判、`CHANGELOG.md` 自动维护、等待 CI 绿灯、双远端 tag 与 GitLab/GitHub Release 发布）及 `scripts/hwf_core/version.py`；飞书 `/help` 与 `/帮助` 首行实时展示当前运行版本号（b1ac99e、b44e2af）。
+- 飞书私聊直连本机 Agent 与跨模型建议讨论：新增 `scripts/direct_agent.py` 与 `scripts/discuss-peer.py`，支持私聊直接 `/agent <工作区> <指令>`（或不指定仓库直接问答）、`/clear` 原地清空会话上下文；新增 `advisory-discussion` Skill 与 `/agent @discuss` 跨模型只读建议讨论（默认 2 人对垒，支持按需加人并行切磋，用完自动回收临时对手窗格）；同步增强 `/help` / `/帮助` 显式命令说明（8cb3ebf、d0c48e7、51e2487、b9ef914、dd5cb2a、214c372）。
+- 飞书秘书共用记忆读写与重开已关单：支持在飞书私聊中直接查/读/写/删共用长期记忆库并接入撤回回滚（7a9b601、0f3e51b）；支持直接说「重新打开 #123」重开已关闭的 GitLab issue 并转交新问题（9cf096f）；支持 `/取消跟踪` 彻底移出跟踪清单而不关闭工单（8a60221）；所有仓库 issue 展示统一携带项目路径（7d8006e）。
+- 通用验证基座、内网远程共享仓与 Monorepo 支持：新增 `verify-bootstrap.py`、`repo-gate.py`、`verify-evolve.py` 与 `verify-sync.py`，为任意业务仓库自动构建不污染业务仓的确定性验证基座、单向棘轮与四道沙盒演进，支持 Monorepo 子包探测与跨仓迁移，并可通过内网私有 GitLab 仓多机共享（硬拦截 GitHub）（c233f70、1f4b5fc、75c9c85）。
+- Electron CDP 真机测试与录屏链路：打通 `test-electron.py`、`hwf_core/cdp.py` 与 `hwf_core/accounts.py`，支持 Electron 应用 CDP 自动化测试与录屏、OAuth 隔离接力及多格式账号解析（a1312ec、00f75e5）。
+- Pi 成员运行时与 32 条离线评测基线：补齐 `pi` 成员启动授权、会话反查与原文收取（f194809），将 `secretary` 与 `proactive` 默认工具切换为 `pi`（7072c16），团队默认讨论对手 `team.discuss` 升级为 `codex`（b6630dd）；新增 32 条离线回归评测集 `evals/` 与 `scripts/eval-harness.py` 并接入 CI 硬门禁（6e4339c）。
+
+### 优化
+- 精简概率关卡、收敛最小可行 RSI 与双向复盘体检：聚焦 5 项零打标副产品信号，在周期复盘新增共用记忆有效性与验证沉淀覆盖体检、待拍板明细表与 `verify-evolve.py resolve / prune` 归档退场机制；飞书复盘推送精简为极简一句话 + 在线 HTML 直链；明确停止自动造 Jev 规则与高风险自动改仓（2351173、d508073、7a0b42f、016f78c、ef2e324）。
+- 成员技能瘦身与文档体系补全：将四套成员技能瘦身为目标与红线导向并补齐语义注释核查边界（af62e54、698f7d4）；新增 `docs/memory-setup.md` 与 `docs/verification-base.md`，并更新 `AGENTS.md`、`README.md`、`docs/team-mode.md`、`docs/feishu-setup.md` 与 `CHANGELOG.md`（5f23878、b44e2af）。
+
+### 修复
+- 运行时与桌面端兼容：兼容无 `herdr-app` 环境（Alma），直写 `herdr-core` 布局文档同步调度标签页名称，并将子成员显示名同步至布局文档且随关闭自动清理（4593155、4b4d35e）；发送消息前自动清理 `agy` 可关弹层并修复启动竞态失发问题（7bba3bf、f7560c5）。
+- 交付门禁与流程安全堵漏：堵住假通过、越界执行与多处保护缺口，补齐 worktree 防误建防误删双防线，校验并规范化 `--scheduler` 参数防止终端号污染 `INDEX.md`，兼容闭环后缀台账与手工评审稿（5015a5a、f50a8a1、c38b081、f88daf5）。
+- 流水线等待与收件箱稳定性：`wait-pipeline.py` 支持自动展开短 SHA、追踪下游子流水线并在终态未命中或未创建流水线时快速止损（692dddc、ea9b340）；修复主动分析单自动纳入跟踪、裸 `/go` 静默吞掉、未建档调度者重复派单、首轮断网自愈盲区、跨克隆双开调度及已转发评论去重问题（34a4a78、be08bbf、4edf785、95ae99e、8a60221、0110c80）。
+- 验证基座与工具链健壮性：自动补齐工具链 `PATH`，修复 JSONC（如 `tsconfig.*.json`）误拦截、非标准报错空指纹、ENOEXEC 假棘轮、CI 凭据误复活与 `evolve/synthesize` 隔离 worktree 拉取问题（4bd2292、d5eec2d、e0fb7aa、253adeb、9fa9151）。
+
+### 验证与注意事项
+- 验证：发布前由 `scripts/release.py` 自动跑通本地 4 项硬裁判（`role_config.py check`、全量 1,279 项单元测试与属性测试、`verification/run_all.py` 36/36 不变量、`eval-harness.py` 32/32 评测基线）及 GitLab CI 绿灯。
+- 升级与平滑过渡说明：本次发版后，全员 `~/.hwf` 默认只追踪正式发版 tag（不再因日常推送 `main` 频繁更新）；此前处于 `main` 的同事将在最后一次拉取更新后无缝锁定至 `2.1.0`，后续自动升级至新正式 tag 并收到飞书简报；维护者本机可在不入库的 `~/.hwf/gitlab-inbox.local.json` 中配置 `"auto_update": {"channel": "main"}` 先行自测；异常可随时执行 `python3 ~/.hwf/scripts/update-runtime.py --rollback` 回滚。
+
 ## [2.0.0] - 2026-12-18
 
 ### 发布范围

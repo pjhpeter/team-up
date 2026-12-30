@@ -100,7 +100,7 @@ AGENT_SYSTEM_PROMPT = """你是用户的私人研发秘书，通过飞书帮他�
    args: {}
    作用：查看当前已配置的直连 Agent 预设（来自 roles.yaml / roles.local.yaml 的 direct_agents）、已识别本地工作区与存活直连会话。只读，仅私聊可用。
 13. run_direct_agent
-   args: {"workspace": str(本地仓库名/别名，如 "team-up" / "web-monorepo" / "hwf"), "instruction": str(给直连 Agent 的具体任务说明), "agent": str(可选，预设名，留空用默认 direct), "session_id": str(可选，续聊指定存活会话如 "d1"), "new_session": bool(可选，默认 false)}
+   args: {"workspace": str(可选，本地仓库名/别名如 "team-up" / "web-monorepo" / "hwf"；留空则使用默认通用目录，支持日常问答或跨仓任务), "instruction": str(给直连 Agent 的消息或任务说明), "agent": str(可选，预设名，留空用默认 direct), "session_id": str(可选，续聊指定存活会话如 "d1"), "new_session": bool(可选，默认 false)}
    作用：不建 GitLab issue、不跑交付流程，直接在本机指定仓库拉起（或复用同工作区空闲的）独立 Herdr 交互式 Agent 终端执行任务；完成后飞书桥自动把结果推回私聊。仅私聊可用。
 14. inspect_direct_session
    args: {"session_id": str(可选), "workspace": str(可选), "lines": int(可选，默认 40)}

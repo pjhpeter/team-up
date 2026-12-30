@@ -138,7 +138,8 @@ def _build_initial_prompt(
         f"配置预设：{preset}（{kind}/{model or '默认'}）",
         "说明：这是用户通过飞书私聊直接拉起的本机直连会话，**不走** GitLab issue 或 team-up 交付流程"
         "（不要建单、不要维护 .hwf/tmp/INDEX.md 或 STATE.md）。"
-        "请直接按下方用户需求执行，完成后用简洁清晰的中文汇报改动、执行结果与验证情况；"
+        "请直接响应下方用户消息（日常对话、问答、查资料、改代码或运维操作均可），用简洁清晰的中文回复；"
+        "如涉及文件改动或命令执行，附带简要结果与验证情况；"
         "如遇需要拍板或未明确授权的不可逆高风险操作，请停下来说明选项并等待用户回复。",
     ]
     if is_hwf_home:
@@ -149,7 +150,7 @@ def _build_initial_prompt(
         )
     if extra := _s(prompt_prefix):
         lines.append(extra)
-    lines.extend(["", "用户需求：", instruction.strip()])
+    lines.extend(["", "用户消息：", instruction.strip()])
     return "\n".join(lines)
 
 
@@ -172,7 +173,7 @@ def _load_local_bridge_cfg(home: Path, fallback_cfg: Mapping[str, Any] | None) -
     merged = dict(fallback_cfg or {})
     disk = JSON_CACHE.get(home / "feishu-bridge.local.json", default=None, copy=False)
     if isinstance(disk, dict):
-        for k in ("workspaces", "workspace_roots", "direct_agent_default", "direct_idle_ttl_minutes"):
+        for k in ("workspaces", "workspace_roots", "direct_agent_default", "direct_default_workspace", "direct_idle_ttl_minutes"):
             if k in disk:
                 merged[k] = disk[k]
     return merged
@@ -360,6 +361,38 @@ def resolve_workspace(
     }
 
 
+def default_workspace(
+    *,
+    home: Path = HWF_HOME,
+    bridge_cfg: Mapping[str, Any] | None = None,
+    workspaces: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """用户未指定仓库（如 `/agent 你好` 或跨仓问答）时的默认工作目录：优先配置 -> 首个扫描根目录（如 ~/code）-> ~/.hwf。"""
+    cfg = _load_local_bridge_cfg(home, bridge_cfg)
+    ws_list = list(workspaces) if workspaces is not None else discover_workspaces(home=home, bridge_cfg=cfg)
+
+    if pref := _s(cfg.get("direct_default_workspace")):
+        hit, _ = resolve_workspace(pref, ws_list)
+        if hit is not None:
+            return hit
+        p = Path(pref).expanduser()
+        if p.is_dir() and not _is_forbidden_path(p):
+            return {"name": p.name or "default", "path": str(p.resolve()), "source": "default", "aliases": []}
+
+    roots = cfg.get("workspace_roots")
+    if roots is None:
+        roots = list(DEFAULT_WORKSPACE_ROOTS)
+    if isinstance(roots, (list, tuple)):
+        for root_raw in roots:
+            rdir = Path(_s(root_raw)).expanduser()
+            if rdir.is_dir() and not _is_forbidden_path(rdir):
+                return {"name": rdir.name or "code", "path": str(rdir.resolve()), "source": "default", "aliases": []}
+
+    if home.is_dir() and not _is_forbidden_path(home):
+        return {"name": "hwf", "path": str(home.resolve()), "source": "default", "aliases": [".hwf", "~/.hwf"]}
+    return ws_list[0] if ws_list else None
+
+
 def parse_direct_command(text: str) -> dict[str, Any] | None:
     """解析 /agent 或 /direct 显式命令；不匹配时返回 None。"""
     raw = _s(text)
@@ -404,18 +437,20 @@ def parse_direct_command(text: str) -> dict[str, Any] | None:
     t3 = work.split(None, 1)
     target = t3[0]
     instruction = t3[1].strip() if len(t3) > 1 else ""
-    if not instruction:
-        return {"action": "usage", "detail": f"请补充要发给 `{target}` 的具体指令，例如：`/agent {target} 帮我检查并打 tag`。"}
 
     if not new_session and not preset and (sm := _SESSION_ID_RE.match(target)):
+        sid = sm.group(1).lower()
+        if not instruction:
+            return {"action": "usage", "detail": f"请补充要发给 `{sid}` 的内容，例如：`/agent {sid} 继续`。"}
         if instruction.lower() in _REPLY_CLEAR_CMDS:
-            return {"action": "clear", "target": sm.group(1).lower()}
-        return {"action": "send", "session_id": sm.group(1).lower(), "instruction": instruction}
+            return {"action": "clear", "target": sid}
+        return {"action": "send", "session_id": sid, "instruction": instruction}
     return {
         "action": "run",
         "workspace": target,
         "preset": preset,
         "instruction": instruction,
+        "raw": work,
         "new_session": new_session,
     }
 
@@ -737,9 +772,14 @@ class DirectAgentManager:
             )
 
         ws_list = self.list_workspaces()
-        ws, ws_err = resolve_workspace(workspace, ws_list)
-        if ws_err or ws is None:
-            return ws_err or {"ok": False, "error": "workspace_not_found", "detail": "未能定位目标工作区。"}
+        if _s(workspace):
+            ws, ws_err = resolve_workspace(workspace, ws_list)
+            if ws_err or ws is None:
+                return ws_err or {"ok": False, "error": "workspace_not_found", "detail": "未能定位目标工作区。"}
+        else:
+            ws = default_workspace(home=self.home, bridge_cfg=getattr(self.bridge, "cfg", None), workspaces=ws_list)
+            if ws is None:
+                return {"ok": False, "error": "workspace_not_found", "detail": "当前没有可用的默认工作目录，请先指定工作区。"}
 
         want_preset = _s(agent_name) or _s(ws.get("default_agent")) or _s(
             _load_local_bridge_cfg(self.home, getattr(self.bridge, "cfg", None)).get("direct_agent_default")
@@ -1382,7 +1422,7 @@ class DirectAgentManager:
             extra = f" 等共 {len(ws)} 个" if len(ws) > 15 else ""
             lines.append(f"**已识别工作区**：{w_str}{extra}")
         lines.append(
-            "\n用法：`/agent <工作区> <指令>`、`/agent @<预设> <工作区> <指令>`、"
+            "\n用法：`/agent <任意消息>`（默认通用目录直接开聊）、`/agent <工作区> <消息>`、`/agent @<预设> [工作区] <消息>`、"
             "`/agent <会话ID> <追问>`、`/agent 查看 <会话ID>`、`/agent 清空 <会话ID>`、`/agent 关闭 <会话ID|全部>`；"
             "也可在私聊直接用自然语言指挥，或引用直连消息回复 `/clear` 清空上下文。"
         )
@@ -1482,15 +1522,45 @@ class DirectAgentManager:
                 parsed["session_id"], parsed["instruction"], msg=msg, extra_attachments=extra_atts, chat_id=ch,
             )
         else:
-            res = self.start_or_send(
-                workspace=parsed["workspace"],
-                instruction=parsed["instruction"],
-                agent_name=parsed.get("preset", ""),
-                new_session=bool(parsed.get("new_session")),
-                chat_id=ch,
-                msg=msg,
-                extra_attachments=extra_atts,
+            ws_list = self.list_workspaces()
+            hit_ws, ws_err = resolve_workspace(parsed["workspace"], ws_list)
+            has_att = bool(extra_atts) or bool(
+                callable(getattr(b, "find_attachments", None)) and b.find_attachments(msg.get("content") or "")
             )
+            if hit_ws is not None:
+                inst = _s(parsed.get("instruction"))
+                if not inst and not has_att:
+                    b._r(mid, f"请补充要发给 `{hit_ws['name']}` 的内容，例如：`/agent {hit_ws['name']} 你好`。", "direct-usage", in_th)
+                    return True
+                res = self.start_or_send(
+                    workspace=hit_ws["name"],
+                    instruction=inst or "（见附件）",
+                    agent_name=parsed.get("preset", ""),
+                    new_session=bool(parsed.get("new_session")),
+                    chat_id=ch,
+                    msg=msg,
+                    extra_attachments=extra_atts,
+                )
+            elif ws_err and ws_err.get("error") == "ambiguous_workspace" and _s(parsed.get("instruction")):
+                b._r(mid, ws_err.get("detail") or "工作区名称存在歧义，请写全名称。", "direct-ambiguous", in_th)
+                return True
+            else:
+                # 首词不是工作区名（如 `/agent 你好` 或 `/agent 帮我查下最近日志`）：整段作为发给直连 Agent 的内容
+                raw_msg = _s(parsed.get("raw")) or _s(parsed.get("workspace"))
+                if replied_sid and not parsed.get("new_session") and not parsed.get("preset"):
+                    res = self.send_to_session(
+                        replied_sid, raw_msg, msg=msg, extra_attachments=extra_atts, chat_id=ch,
+                    )
+                else:
+                    res = self.start_or_send(
+                        workspace="",
+                        instruction=raw_msg,
+                        agent_name=parsed.get("preset", ""),
+                        new_session=bool(parsed.get("new_session")),
+                        chat_id=ch,
+                        msg=msg,
+                        extra_attachments=extra_atts,
+                    )
         if not res.get("ok"):
             b._r(mid, res.get("detail") or "启动直连 Agent 失败。", "direct-fail", in_th)
             return True

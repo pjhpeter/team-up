@@ -199,21 +199,28 @@ class WorkspaceDiscoveryAndCommandTests(unittest.TestCase):
         self.assertEqual(DA.parse_direct_command("/agent 关闭 全部"), {"action": "close", "target": "全部"})
         self.assertEqual(
             DA.parse_direct_command("/agent look-monorepo 打一个 v1.2.3 tag"),
-            {"action": "run", "workspace": "look-monorepo", "preset": "", "instruction": "打一个 v1.2.3 tag", "new_session": False},
+            {"action": "run", "workspace": "look-monorepo", "preset": "", "instruction": "打一个 v1.2.3 tag",
+             "raw": "look-monorepo 打一个 v1.2.3 tag", "new_session": False},
         )
         self.assertEqual(
             DA.parse_direct_command("/agent @codex-fast team-up 按复盘优化一下脚本"),
-            {"action": "run", "workspace": "team-up", "preset": "codex-fast", "instruction": "按复盘优化一下脚本", "new_session": False},
+            {"action": "run", "workspace": "team-up", "preset": "codex-fast", "instruction": "按复盘优化一下脚本",
+             "raw": "team-up 按复盘优化一下脚本", "new_session": False},
         )
         self.assertEqual(
             DA.parse_direct_command("/agent 新开 @direct agent-worker 跑一遍单测"),
-            {"action": "run", "workspace": "agent-worker", "preset": "direct", "instruction": "跑一遍单测", "new_session": True},
+            {"action": "run", "workspace": "agent-worker", "preset": "direct", "instruction": "跑一遍单测",
+             "raw": "agent-worker 跑一遍单测", "new_session": True},
         )
         self.assertEqual(
             DA.parse_direct_command("/agent d1 顺便推送到远端"),
             {"action": "send", "session_id": "d1", "instruction": "顺便推送到远端"},
         )
-        self.assertEqual(DA.parse_direct_command("/agent team-up")["action"], "usage")
+        self.assertEqual(
+            DA.parse_direct_command("/agent 你好"),
+            {"action": "run", "workspace": "你好", "preset": "", "instruction": "", "raw": "你好", "new_session": False},
+        )
+        self.assertEqual(DA.parse_direct_command("/agent d1")["action"], "usage")
         self.assertEqual(DA.parse_direct_command("/agent @direct")["action"], "usage")
 
 
@@ -600,6 +607,27 @@ direct_agents:
         self.assertIn("已清空直连会话 `d2`", self.w.replies[-1]["text"])
         self.assertIn("`/new`", self.w.replies[-1]["text"])
         self.assertNotIn(pane2, self.hr.closed)
+
+    def test_casual_chat_without_workspace_uses_default_root(self) -> None:
+        # 1. `/agent 你好`：首词不是工作区名，直接在默认根目录（~/code）拉起直连 Agent 开聊
+        self.b.handle(msg("om_hi", "/agent 你好"))
+        self.assertIn("d1", self.w.replies[-1]["text"])
+        self.assertEqual(len(self.hr.terminals), 1)
+        pane1 = self.dm.sessions["d1"]["pane_id"]
+        self.assertEqual(self.hr.terminals[pane1]["cwd"], str(self.code.resolve()))
+        self.assertIn("你好", self.hr.sent[-1][1])
+
+        # 2. `/agent 帮我看看 最近改了什么`（多词且首词不是工作区名）：整段作为消息发给默认目录会话
+        self.hr.terminals[pane1]["agent_status"] = "idle"
+        self.dm.sessions["d1"]["awaiting_reply"] = False
+        self.dm.sessions["d1"]["status"] = "idle"
+        self.b.handle(msg("om_chat2", "/agent 帮我看看 最近改了什么"))
+        self.assertIn("已复用", self.w.replies[-1]["text"])
+        self.assertEqual(self.hr.sent[-1], (pane1, "帮我看看 最近改了什么"))
+
+        # 3. 首词确实命中工作区但没写内容（`/agent team-up`）：提示补充要发给 team-up 的内容
+        self.b.handle(msg("om_only_ws", "/agent team-up"))
+        self.assertIn("请补充要发给 `team-up` 的内容", self.w.replies[-1]["text"])
 
 
 if __name__ == "__main__":

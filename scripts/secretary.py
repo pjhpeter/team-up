@@ -1136,8 +1136,19 @@ class Secretary:
         ns_cnt = iss.get("note_stamp")[1] if isinstance(iss.get("note_stamp"), list) and len(iss["note_stamp"]) > 1 else 0
         if _s(orig.get("mode")).lower() == "chat" and not iss.get("is_subtask") and isinstance(ns_cnt, int) and ns_cnt > 0:
             return False, 0.0, ""
-        lpane = _s(sm.get("pane_id")) or _s(orig.get("launch_pane"))
-        ltgt = _s(sm.get("scheduler")) or _s(sm.get("launch_target")) or _s(orig.get("launch_target"))
+        lt_map = inb.get("launch_targets") or {}
+        lrec = (lt_map.get(cu) if _isd(lt_map.get(cu))
+                else lt_map.get(tid) if tid and _isd(lt_map.get(tid))
+                else next((v for k, v in lt_map.items() if _isd(v) and canon(str(k)) == cu), {}))
+        lpane = _s(sm.get("pane_id")) or _s(orig.get("launch_pane")) or _s(lrec.get("pane_id"))
+        ltgt = (_s(sm.get("scheduler")) or _s(sm.get("launch_target")) or _s(orig.get("launch_target"))
+                or _s(lrec.get("scheduler")) or _s(lrec.get("launch_target")))
+        if lpane:
+            rec_map = inb.get("scheduler_recoveries") or {}
+            srec = rec_map.get(lpane) if _isd(rec_map) and _isd(rec_map.get(lpane)) else None
+            esc_at = float(srec.get("escalated_at") or 0) if srec else 0.0
+            if esc_at > 0:
+                return True, esc_at, _s(srec.get("reason")) or "调度者启动报错中断且自动续跑未恢复"
         if lpane or ltgt:
             _ac is not None and _ac[0] is _UNSET and _ac.__setitem__(0, self._asnap())
             sn = _ac[0] if _ac is not None else self._asnap()

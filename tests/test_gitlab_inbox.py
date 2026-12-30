@@ -8271,18 +8271,181 @@ class AgyOverlayAndSendVerificationTests(unittest.TestCase):
         inbox.sync_untracked()
         self.assertNotIn(URL, state["untracked_applied"])
 
+    def test_unindexed_live_launch_routes_followup_blocks_post_cooldown_duplicate_and_unlocks_safely(self) -> None:
+        """回归 backend/asset#8：未写 INDEX 时追问直转已拉起窗格、error 期不双开也不吞消息（超 600s 同拦）、退出或改接他单立即解锁。"""
+        u8 = "https://git.example/backend/asset/-/issues/8"
+        u9 = "https://git.example/backend/asset/-/issues/9"
+        asset_repo = self.tmp / "asset"
+        (asset_repo / ".hwf/tmp").mkdir(parents=True, exist_ok=True)
+        now_t = 1_000_000.0
+        launched: list[str] = []
+        sent: list[tuple[str, str]] = []
+        live_terms: list[dict[str, Any]] = []
+        launch_seq = [
+            {"action": "created", "target": "delivery-scheduler-6764c2", "pane_id": "t2zn"},
+            {"action": "created", "target": "delivery-scheduler-4b0bb8", "pane_id": "t2zp"},
+            {"action": "created", "target": "delivery-scheduler-next99", "pane_id": "t2zq"},
+        ]
 
+        def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if len(cmd) >= 3 and cmd[1].endswith("start-scheduler.py") and "--launch" in cmd:
+                launched.append(cmd[cmd.index("--task") + 1])
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(launch_seq[len(launched) - 1]), "")
+            if len(cmd) >= 3 and cmd[1].endswith("find-scheduler.py"):
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"task": None, "pane": None, "live_pane": None, "scheduler": None, "status": None}), ""
+                )
+            if cmd[:3] == ["hc", "ls", "--json"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"terminals": list(live_terms)}), "")
+            if cmd[:2] == ["hc", "send"]:
+                pos = [a for a in cmd[2:] if not a.startswith("-")]
+                sent.append((pos[0], pos[1]))
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"started": True}), "")
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
 
+        cfg = {**CONFIG, "projects": {"backend/asset": str(asset_repo)}}
+        state: dict[str, Any] = {}
+        inbox = INBOX.Inbox(cfg, state, run=fake_run, jev=None)
+        inbox.now = lambda: now_t  # type: ignore[method-assign]
 
+        # 1. 首次拉起 t2zn：同步登记 launch_targets 与 scheduler_sessions（带 url/repo/task）
+        rcpt1 = inbox.deliver(str(asset_repo), u8, "首次提问 #note_47212", INBOX.CHAT)
+        self.assertIsNotNone(rcpt1)
+        self.assertEqual(len(launched), 1)
+        self.assertEqual(state["launch_targets"][u8]["pane_id"], "t2zn")
+        self.assertEqual(state["scheduler_sessions"]["t2zn"]["url"], u8)
+        self.assertEqual(state["scheduler_sessions"]["t2zn"]["repo"], str(asset_repo))
+        self.assertEqual(state["scheduler_sessions"]["t2zn"]["task"], "backend-asset-8")
 
+        # 2. 尚未写 INDEX.md，但 t2zn 正常 working -> 29 秒后补充提问直转 t2zn，不刷 recent、不重拉
+        live_terms[:] = [{
+            "address": "t2zn", "name": "delivery-scheduler-6764c2", "state": "live",
+            "status": {"app": "antigravity", "state": "working"}, "cwd": str(asset_repo),
+        }]
+        now_t += 29
+        rcpt2 = inbox.deliver(str(asset_repo), u8, "补充提问 #note_47214", INBOX.CHAT)
+        self.assertIn("已转交目标 issue", rcpt2 or "")
+        self.assertEqual(len(launched), 1)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][0], "t2zn")
 
+        # 3. t2zn 处于 error 停机（尚未写 INDEX.md），即便超过 600 秒冷却期也绝不盲目双开、也不吞消息
+        live_terms[0]["status"] = {"app": "antigravity", "state": "error"}
+        now_t += 700
+        self.assertIsNone(inbox.deliver(str(asset_repo), u8, "报错期补充提问", INBOX.CHAT))
+        self.assertFalse(inbox.launch(str(asset_repo), "直接重拉", u8, u8))
+        self.assertEqual(len(launched), 1)
+        self.assertEqual(len(sent), 1)
 
+        # 4. 外部退路 A：原窗格 t2zn 已改接 #9（scheduler_sessions 切换或 hwf.issue 变更）-> 不错发给 t2zn，立即放行给 #8 新建 t2zp
+        state["scheduler_sessions"]["t2zn"]["url"] = u9
+        rcpt3 = inbox.deliver(str(asset_repo), u8, "改接后重派 #8", INBOX.CHAT)
+        self.assertIn("已转交调度入口", rcpt3 or "")
+        self.assertEqual(len(launched), 2)
+        self.assertEqual(state["launch_targets"][u8]["pane_id"], "t2zp")
 
+        # 5. 外部退路 B：t2zp 退出关闭 -> 超过或未超冷却期均立刻解锁拉起 t2zq
+        live_terms[:] = [{
+            "address": "t2zp", "name": "delivery-scheduler-4b0bb8", "state": "finished",
+            "cwd": str(asset_repo),
+        }]
+        now_t += 30
+        self.assertTrue(inbox.launch(str(asset_repo), "退出后重拉", u8, u8))
+        self.assertEqual(len(launched), 3)
+        self.assertEqual(state["launch_targets"][u8]["pane_id"], "t2zq")
 
+    def test_recover_errored_schedulers_handles_unindexed_boot_model_error_and_ignores_prose(self) -> None:
+        """回归 backend/asset#8：对话模式首轮断网报 plan model not specified（未写 INDEX）能自动续跑并熔断，正文提及超时不误判。"""
+        u8 = "https://git.example/backend/asset/-/issues/8"
+        now_t = 1_000_000.0
+        sends: list[tuple[str, str]] = []
+        screen_text = (
+            "failed to construct executor: plan model not specified; you must specify a valid model\n"
+            "────────────────────────────────────────\n"
+            ">\n"
+            "? for shortcuts\n"
+        )
 
+        def run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["hc", "ls"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"terminals": [{
+                    "pane_id": "t2zn", "name": "delivery-scheduler-6764c2", "state": "live",
+                    "agent": "agy", "agent_status": "idle", "cwd": REPO,
+                }]}), "")
+            if cmd[:2] == ["hc", "get"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                    "address": "t2zn", "name": "delivery-scheduler-6764c2", "state": "live",
+                    "status": {"app": "antigravity", "state": "idle"}, "cwd": REPO,
+                }), "")
+            if cmd[:2] == ["hc", "read"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"text": screen_text}), "")
+            if cmd[:2] == ["hc", "send"]:
+                pos = [a for a in cmd[2:] if not a.startswith("-")]
+                sends.append((pos[0], pos[1]))
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"started": True}), "")
+            return subprocess.CompletedProcess(cmd, 0, "{}", "")
 
+        # 仅有 launch_targets（无 origins、无 INDEX.md、甚至旧态无 scheduler_sessions）仍可自动续跑
+        state: dict[str, Any] = {
+            "launch_targets": {u8: {"pane_id": "t2zn", "scheduler": "delivery-scheduler-6764c2"}},
+        }
+        inbox = make(run, state)  # type: ignore[arg-type]
+        inbox.now = lambda: now_t  # type: ignore[method-assign]
+        self.assertEqual(inbox.recover_errored_schedulers(), ["delivery-scheduler-6764c2"])
+        self.assertEqual(sends, [("t2zn", "继续")])
+        self.assertEqual(state["scheduler_recoveries"]["t2zn"]["url"], u8)
 
+        # 屏尾未动 -> 熔断升级登记 escalated_at（供秘书告警），不再重复发「继续」
+        now_t += 60
+        self.assertEqual(inbox.recover_errored_schedulers(), [])
+        self.assertEqual(len(sends), 1)
+        self.assertTrue(state["scheduler_recoveries"]["t2zn"].get("escalated_at"))
 
+        # 普通中文回复里只讨论 TLS handshake timeout（非真实报错格式）-> 自动清零，绝不误触发续跑
+        screen_text = (
+            "排查结论：12:15 出现 TLS handshake timeout，已在报告中说明。\n"
+            "────────────────────────────────────────\n"
+            ">\n"
+            "? for shortcuts\n"
+        )
+        now_t += 60
+        self.assertEqual(inbox.recover_errored_schedulers(), [])
+        self.assertNotIn("t2zn", state["scheduler_recoveries"])
 
+    def test_poll_deduplicates_deferred_note_between_handle_mention_and_poll_followed(self) -> None:
+        """回归 backend/asset#8：同一轮 poll 中 handle_mention 已延迟重试的 note，poll_followed 本轮不再重复触发第二次。"""
+        u8 = "https://git.example/frontend/web-v1/-/issues/8"
+        now_t = 1_000_000.0
+        t8 = todo("mentioned", url=f"{u8}#note_47214", todo_id=901)
+        t8["target"]["iid"] = 8
+        n47214 = note(47214, body="@pjhagent 补充问题")
+        world = FakeWorld([t8], notes=[n47214], owners={u8: (None, None)})
+        world.by_iid = [{
+            "iid": 8, "project_id": 10, "web_url": u8, "state": "opened",
+            "updated_at": "2026-12-30T04:15:50Z", "user_notes_count": 2,
+        }]
+        state: dict[str, Any] = {
+            "launched_at": {u8: now_t - 60},
+            "followed": {u8: {"project": "frontend/web-v1", "iid": 8}},
+            "follow_since": now_t - 120,
+            "last_reopen_poll": now_t,
+            "followed_pruned_at": now_t,
+        }
+        inbox = make(world, state)
+        inbox.now = lambda: now_t  # type: ignore[method-assign]
+        calls: list[int] = []
+        orig_handle_note = inbox.handle_note
 
+        def wrapped_handle_note(url: str, repo: str, n: dict[str, Any], where: Any, *, recent_notes=None) -> bool:
+            calls.append(int(n["id"]))
+            return orig_handle_note(url, repo, n, where, recent_notes=recent_notes)
 
+        inbox.handle_note = wrapped_handle_note  # type: ignore[method-assign]
+        inbox.poll()
+        self.assertEqual(calls, [47214])  # 本轮仅尝试 1 次，不会在 poll_followed 再打第 2 次 recent
+        self.assertIsNone(inbox._deferred_notes)
+
+        # 下一轮清空 _deferred_notes，正常继续重试
+        now_t += 60
+        inbox.poll()
+        self.assertEqual(calls, [47214, 47214])

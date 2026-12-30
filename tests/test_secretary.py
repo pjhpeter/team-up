@@ -3106,6 +3106,43 @@ class SecretaryTest(unittest.TestCase):
         self.assertNotIn(URL7, self.state["secretary"]["untracked"])
         self.assertIn(URL7, self.state["secretary"]["issues"])
 
+    def test_boot_stall_alerts_on_escalated_recovery_via_launch_targets_for_unindexed_chat_issue(self) -> None:
+        """回归 backend/asset#8：非 origins 对话模式单首轮报错熔断后，秘书通过 launch_targets + scheduler_recoveries 立刻推送告警。"""
+        url8 = "https://git.example.com/frontend/web-v1/-/issues/8"
+        repo = str(self.home / "repo")
+        self.w.issues[8] = {
+            "iid": 8, "title": "App出现cdn流量异常", "state": "opened",
+            "labels": [], "author": {"username": "nmagent"},
+        }
+        self.w.owner = {"task": None, "pane": None, "live_pane": None, "scheduler": None, "status": None}
+        self.state["secretary"]["issues"].pop(URL7, None)
+        self.state["secretary"]["issues"][url8] = {
+            "project": "frontend/web-v1", "iid": 8, "repo": repo, "title": "App出现cdn流量异常",
+            "state": "opened", "labels": [], "note_stamp": ["2026-12-30T04:15:20Z", 2, "opened"],
+            "last_agent_at": self.now,
+        }
+        launch_at = self.now
+        esc_at = launch_at + 180
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {},
+            "launched_at": {url8: launch_at},
+            "launch_targets": {url8: {"pane_id": "t2zn", "scheduler": "delivery-scheduler-6764c2"}},
+            "scheduler_recoveries": {
+                "t2zn": {
+                    "escalated_at": esc_at,
+                    "reason": "终端报网络/连接中断（plan model not specified）；已自动发「继续」但终端仍停在原处",
+                    "url": url8, "name": "delivery-scheduler-6764c2",
+                }
+            },
+        }), encoding="utf-8")
+        self.now = esc_at + 60
+        alerts = self.sec.check_idle_stalls(force=True)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("调度者启动未开工", alerts[0])
+        self.assertIn("plan model not specified", alerts[0])
+        self.assertEqual(self.sec.check_idle_stalls(force=True), [])
+
+
 
 if __name__ == "__main__":
     unittest.main()

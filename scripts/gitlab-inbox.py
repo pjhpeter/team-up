@@ -34,7 +34,10 @@ START_SCHEDULER, CLEAN_TMP, TASK_RECORD = (
 DEFAULT_MAX_IDLE_SCHEDULERS_PER_REPO, SCHEDULER_MAX_DISPATCHES = 0, 8
 SUBTASK_DEAD_PANE_GRACE_S, SUBTASK_BOOT_IDLE_GRACE_S, SUBTASK_LEGACY_BOOT_GRACE_S = 60, 300, 600
 SCHED_AUTO_RESUME_PROMPT, SCHED_AUTO_RESUME_MAX, SCHED_AUTO_RESUME_WINDOW_S = "继续", 2, 900
-_BOOT_ERR_RE = re.compile(r"Verification Required|VALIDATION_REQUIRED|Eligibility check failed|Verify your account", re.I)
+_BOOT_ERR_RE = re.compile(
+    r"Verification Required|VALIDATION_REQUIRED|Eligibility check failed|Verify your account|"
+    r"plan model not specified", re.I,
+)
 _SCHED_USER_ERR_RE = re.compile(
     r"local proxy failed|\b401\b|Unauthorized|token (?:has )?expired|"
     r"not logged in|please (?:re-?)?log ?in|/login|usage limit|quota|rate limit exceeded", re.I,
@@ -42,7 +45,9 @@ _SCHED_USER_ERR_RE = re.compile(
 _SCHED_TRANSIENT_ERR_RE = re.compile(
     r"There was a network issue connecting to the server|Verification Required|VALIDATION_REQUIRED|"
     r"503 Service Unavailable|Reconnecting|waiting for network|Connection failed|error sending request|"
-    r"stream disconnected|connection (?:reset|refused|closed)", re.I,
+    r"stream disconnected|connection (?:reset|refused|closed)|"
+    r"plan model not specified; you must specify a valid model|failed to construct executor:|"
+    r"net/http: TLS handshake timeout", re.I,
 )
 _SCHED_TAIL_AFTER_ERR_RE = re.compile(
     r"^(?:Error ID:|Verify your account|https?://|[─━═\s-]+$|[>❯]\s*$|Tip:|\? for shortcuts|esc to cancel|"
@@ -630,6 +635,7 @@ class Inbox:
         self.dynamic_projects = bool(config["dynamic_projects"]) if "dynamic_projects" in config else not self.projects
         self.state, self.run, self.sleep, self.now = state, run, time.sleep, time.time
         self.me, self.me_id, self._snap, self._last_launch, self._last_child_meta = "", None, None, {}, {}
+        self._deferred_notes: set[int] | None = None
         for k, v in _C["skeys"]:
             state.setdefault(k, dict(v) if isinstance(v, dict) else (list(v) if isinstance(v, list) else v))
         for a, lo, df in (
@@ -1011,12 +1017,26 @@ class Inbox:
                for rp in self._repos() for r in fs.active_rows(rp)
                if getattr(r, "scheduler", "") and (rt := getattr(r, "task", ""))}
         ss = _d(st.get("scheduler_sessions"))
+        lt_by_p, lt_by_n = {}, {}
+        for lk, lrec in _d(st.get("launch_targets")).items():
+            if not _isd(lrec):
+                continue
+            lu = _canon(lk) if str(lk).startswith("http") else ""
+            ltk = "" if lu else str(lk)
+            if lpn := _s(lrec, "pane_id"):
+                lt_by_p[lpn] = (ltk, lu)
+            if lnm := _s(lrec, "scheduler"):
+                lt_by_n[lnm] = (ltk, lu)
         for pn, a in by_p.items():
             if not _is_sc(a):
                 continue
             nm, ast = _s(a, "name"), _s(a, "agent_status")
             meta = _d(ss.get(pn))
             rp, tk, url = act.get(nm) or (_s(meta, "repo"), _s(meta, "task"), _s(meta, "url"))
+            if not (tk or url):
+                ltk, lu = lt_by_p.get(pn) or lt_by_n.get(nm) or ("", "")
+                if ltk or lu:
+                    rp, tk, url = rp or _s(a, "cwd"), ltk, lu
             if not (tk or url):
                 if pn in recs:
                     recs.pop(pn, None)
@@ -1104,11 +1124,15 @@ class Inbox:
 
     def _launch_target_for(self, key: str, url=None) -> dict[str, str]:
         st = self.state
-        if _isd(rec := _d(st.get("launch_targets")).get(key)):
+        lt_map = _d(st.get("launch_targets"))
+        if _isd(rec := lt_map.get(key)):
             if out := {k: v for k in ("pane_id", "scheduler", "launch_target") if (v := _s(rec, k))}:
                 return out
         if url:
             cu = _canon(url)
+            if cu and _isd(rec := _cget(lt_map, cu)):
+                if out := {k: v for k in ("pane_id", "scheduler", "launch_target") if (v := _s(rec, k))}:
+                    return out
             if _isd(orig := _cget(_d(st.get("origins")), cu)):
                 out = {
                     **({"pane_id": lp} if (lp := _s(orig, "launch_pane")) else {}),
@@ -1121,26 +1145,63 @@ class Inbox:
                     return out
         return {}
 
-    def _can_clear_recent_launch(self, key: str, repo: str, url=None) -> str:
-        """600 秒防重拉冷却期内，仅确认上次拉起窗格已退出且无其他在线调度者接手同单时才放行重拉（fail-closed）。"""
+    def _term_owns_issue_launch(self, term: dict, repo: str, url, iid: str) -> bool:
+        """判断上次拉起的存活调度窗格是否仍归属当前 issue，排除已退出、跨仓或改接他单的窗格。"""
+        if not _isd(term) or term.get("state") == "finished":
+            return False
+        pid, nm, lbl = _s(term, "pane_id"), _s(term, "name"), _d(term.get("labels"))
+        if iid and (liid := _s(lbl, "hwf.issue")) and liid != iid:
+            return False
+        if repo and (lrp := _s(lbl, "hwf.repo") or _s(term, "cwd")) and _rp(lrp) != _rp(repo):
+            return False
+        cu = _canon(url) if url else ""
+        if pid and cu:
+            smeta = _d(_d(self.state.get("scheduler_sessions")).get(pid))
+            if (su := _canon(_s(smeta, "url"))) and su != cu:
+                return False
+        if repo and nm:
+            fs = find_scheduler_module()
+            if rows := _try(lambda: fs.latest_rows(repo), ()):
+                exp = (fn(cu) if cu and callable(fn := getattr(fs, "task_id_for", None)) else None) or ""
+                cs = (set(task_id_candidates(cu)) if cu else set()) | ({str(exp)} if exp else set())
+                sfn = getattr(fs, "is_same_issue_task", None)
+                def _same(rt: str) -> bool:
+                    return (
+                        (bool(cs) and rt in cs)
+                        or bool(exp and callable(sfn) and sfn(rt, exp))
+                        or (bool(iid) and bool(re.search(rf"(?:^|-){re.escape(iid)}$", rt)))
+                    )
+                mine = [r for r in rows if r.scheduler == nm]
+                if any(r.open and not _same(r.task) for r in mine):
+                    return False
+                if any((not r.open) and _same(r.task) for r in mine) and not any(r.open and _same(r.task) for r in mine):
+                    return False
+        return True
+
+    def _find_live_launch_owner(self, key: str, repo: str, url=None) -> tuple[str, dict | None]:
+        """核对上次拉起的目标（或同仓同 issue 挂标调度者）当前是否仍存活且归属本单。
+
+        返回 ("live", term) / ("dead", None) / ("unknown", None)。
+        """
         tgt = self._launch_target_for(key, url)
         lp_id, lp_nm, lp_tg = _s(tgt, "pane_id"), _s(tgt, "scheduler"), _s(tgt, "launch_target")
         if not (lp_id or lp_nm or lp_tg):
-            return ""
+            return "unknown", None
         if (live := _hc_list(self, detailed=False, agents_only=False)) is None:
-            return ""
-        if any(
-            (lp_id and _s(t, "pane_id") == lp_id)
-            or (lp_nm and _s(t, "name") == lp_nm)
-            or (lp_tg and lp_tg in (_s(t, "pane_id"), _s(t, "name")))
-            for t in live
-        ):
-            return ""
+            return "unknown", None
         iid = ""
         if (m := ISSUE_URL_RE.search(url or "")) or (m := ISSUE_URL_RE.search(key or "")):
             iid = m.group("iid")
         elif m := re.search(r"-(\d+)$", key or ""):
             iid = m.group(1)
+        matched = next((
+            t for t in live
+            if (lp_id and _s(t, "pane_id") == lp_id)
+            or (lp_nm and _s(t, "name") == lp_nm)
+            or (lp_tg and lp_tg in (_s(t, "pane_id"), _s(t, "name")))
+        ), None)
+        if matched is not None and self._term_owns_issue_launch(matched, repo, url, iid):
+            return "live", matched
         if iid:
             trp = _rp(repo) if repo else ""
             for t in live:
@@ -1153,16 +1214,25 @@ class Inbox:
                         kind, msg = HR.parse_hc_error(r.stdout or "", r.stderr or "")
                         if kind == "not_found" or r.returncode == HR.HC_NOT_FOUND_EXIT or HR.is_not_found_error(msg):
                             continue
-                        return ""
+                        return "unknown", None
                     if not (det := _try(lambda: HR.parse_hc_get_payload(r.stdout), None)):
-                        return ""
+                        return "unknown", None
                     if det.get("state") == "finished":
                         continue
                 lbl = _d(det.get("labels"))
                 if _s(lbl, "hwf.issue") == iid:
                     lrp = _s(lbl, "hwf.repo") or _s(det, "cwd")
                     if not trp or not lrp or _rp(lrp) == trp:
-                        return ""
+                        return "live", det
+        return "dead", None
+
+    def _can_clear_recent_launch(self, key: str, repo: str, url=None) -> str:
+        """600 秒防重拉冷却期内，仅确认上次拉起窗格已退出且无其他在线调度者接手同单时才放行重拉（fail-closed）。"""
+        lstatus, _ = self._find_live_launch_owner(key, repo, url)
+        if lstatus != "dead":
+            return ""
+        tgt = self._launch_target_for(key, url)
+        lp_id, lp_nm, lp_tg = _s(tgt, "pane_id"), _s(tgt, "scheduler"), _s(tgt, "launch_target")
         if lp_id and self.run is subprocess.run:
             _try(lambda: find_scheduler_module().release_claim(lp_id), None)
         return lp_nm or lp_tg or lp_id
@@ -1170,10 +1240,21 @@ class Inbox:
     def launch(self, repo: str, task: str, key: str, url=None) -> bool:
         st, now = self.state, float(self.now())
         self._last_launch = {}
-        if now - st["launched_at"].get(key, 0) < 600:
-            if not (dead := self._can_clear_recent_launch(key, repo, url)):
+        in_cooldown = now - st["launched_at"].get(key, 0) < 600
+        lstatus, lterm = self._find_live_launch_owner(key, repo, url)
+        if in_cooldown:
+            if lstatus != "dead":
                 return _log_ret(f"{key}: recent", False)
+            tgt = self._launch_target_for(key, url)
+            lp_id = _s(tgt, "pane_id")
+            if lp_id and self.run is subprocess.run:
+                _try(lambda: find_scheduler_module().release_claim(lp_id), None)
+            dead = _s(tgt, "scheduler") or _s(tgt, "launch_target") or lp_id
             log(f"{key}: previous target {dead} exited, bypassing launch cooldown")
+        elif lstatus == "live" and _isd(lterm):
+            # 超过 600 秒冷却期后，只要原窗格仍存活且仍归属本单（如首轮断网尚未登记 INDEX），绝不盲目双开。
+            live_ref = _s(lterm, "name") or _s(lterm, "pane_id")
+            return _log_ret(f"{key}: launch target {live_ref} still live", False)
         self.rotate_oversized_idle_schedulers()
         o = st["origins"].get(url or "") or {}
         args = ("--launch", "--repo", repo, "--task", f"{task}{NOTIFY_REMINDER}",
@@ -1192,6 +1273,17 @@ class Inbox:
         if self._last_launch:
             lt_map[key] = dict(self._last_launch)
             _trim(lt_map, 200)
+            if lp := self._last_launch.get("pane_id"):
+                cu = _canon(url) if url else ""
+                m_u = ISSUE_URL_RE.search(cu) if cu else None
+                tk_hint = (
+                    key if (key and not str(key).startswith("http"))
+                    else (_def_tid({"project": m_u["project"], "iid": m_u["iid"]}) if m_u else "")
+                )
+                _touch_sess(
+                    self, lp, reset=True, clear_task=True,
+                    name=self._last_launch.get("scheduler", ""), repo=repo, url=cu, task=tk_hint,
+                )
         else:
             lt_map.pop(key, None)
         save_state(st)
@@ -1242,6 +1334,16 @@ class Inbox:
             bor = False
             if _isd(orig := _cget(origs, _canon(url))) and _s(orig, "repo") != repo:
                 orig["repo"] = repo
+        lkey = url if bor else (task or url)
+        if not pane:
+            # 刚拉起尚未写入 INDEX.md 的存活调度者直接接管追问；若正处于 error/blocked 则先等自愈或人工处理，不双开也不吞消息。
+            lstatus, lterm = self._find_live_launch_owner(lkey, repo, url)
+            if lstatus == "live" and _isd(lterm) and (lp := _s(lterm, "pane_id")):
+                ast = _s(lterm, "agent_status")
+                if ast in ("blocked", "error"):
+                    return _log_ret(f"{lkey}: launch target {lp} is {ast}, waiting for recovery", None)
+                pane = lp
+                bor = False
         if pane:
             if not self.prompt(pane, text):
                 return None
@@ -1249,7 +1351,7 @@ class Inbox:
             self.promote_watched_active(url)
             save_state(self.state)
             return f"已收到，已转交目标 issue {url} 的消息，等待回复。"
-        if not self.launch(repo, f"{CHAT_TAG}{text}" if mode == CHAT else text, url if bor else (task or url), url):
+        if not self.launch(repo, f"{CHAT_TAG}{text}" if mode == CHAT else text, lkey, url):
             return None
         self.promote_watched_active(url) and save_state(self.state)
         return f"已收到目标 issue {url} 的消息。目前没有在线负责人，已转交调度入口。"
@@ -1505,6 +1607,7 @@ class Inbox:
             elif not (repo := self.resolve_issue_repo(url, proj)):
                 return log(f"skip mention {url}#note_{nid}: no repo")
             elif not self.handle_note(url, repo, note, {**iss, "project": iss.get("project", proj)}):
+                self._deferred_notes is not None and self._deferred_notes.add(nid)
                 return
             else:
                 was = (url in st["origins"] or url in st["followed"]
@@ -1861,7 +1964,11 @@ class Inbox:
                 return _log_ret(f"skip followed {url}: no repo", False)
         where = {**issue, **({"project": issue.get("project", project)} if project else {})}
         for n in fresh:
+            nid = int(n["id"])
+            if self._deferred_notes is not None and nid in self._deferred_notes:
+                return False
             if not self.handle_note(url, repo, n, where, recent_notes=notes):
+                self._deferred_notes is not None and self._deferred_notes.add(nid)
                 return False
             self.remember(n["id"])
             save_state(st)
@@ -1962,7 +2069,11 @@ class Inbox:
                     self.remember(n["id"])
                 else:
                     orig["note_retry"] = True
+                    nid = int(n["id"])
+                    if self._deferred_notes is not None and nid in self._deferred_notes:
+                        return
                     if not self.handle_note(url, repo, n, orig, recent_notes=notes):
+                        self._deferred_notes is not None and self._deferred_notes.add(nid)
                         return
                     self.remember(n["id"])
             orig["last_note_id"] = n["id"]
@@ -2922,6 +3033,7 @@ class Inbox:
             self.me, self.me_id = u["username"], (u["id"] if _isi(u.get("id")) else self.me_id)
         self.notify_protocol_change()
         self.sync_untracked()
+        self._deferred_notes = set()
         err = None
         try:
             self.track_reopened()
@@ -2940,6 +3052,8 @@ class Inbox:
             self.poll_followed((self.poll_origins(), self.orchestrate_split_plans())[0])
         except (InboxError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
             err = exc
+        finally:
+            self._deferred_notes = None
         if err is None or not PB.is_server_overload_error(err):
             try:
                 self.poll_user_items()

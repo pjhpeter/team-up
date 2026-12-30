@@ -36,6 +36,7 @@
 | 「重新打开 116」「转告 116：重新打开 issue，有个问题要处理：……[图片]」 | 用本人 GitLab 账号重新打开已关闭的 issue 并恢复飞书跟踪（若同一句附带新问题、指令或附件，重开后紧接着自动转交给调度者；仅在明确要求重开时触发，不会误重开未要求重开的旧单） |
 | 「记住这个地方：……」「查一下之前记过的 XX 规则」「删掉那条过时的 XX 记忆」 | 已接入 `~/.agents/memory/` 共用长期记忆库时，先查索引对齐项目名并直接新增/更新/查询/删除记忆，自动跑 `memory-lint.py` 校验与 `memory-sync.py` 同步推送（3 分钟内撤回消息自动回滚）；未接入长期记忆系统时直接回复「当前环境未接入可用的长期记忆系统」，不会误建 GitLab 任务单 |
 | 「让 web-monorepo 打一个 v1.2.3 tag」「直接让 team-up 按复盘优化一下，不走流程」或 `/agent <工作区> <指令>` | **私聊直连本机 Agent**（不建 GitLab issue、不走交付流程）：按 `roles.yaml` / `roles.local.yaml` 的 `direct_agents` 预设在目标本地仓库拉起独立 Herdr 交互终端，完成后自动把回复推回飞书，引用回复即可多轮续聊，回电脑旁也可直接接管该窗口 |
+| 「在 web-monorepo 开个建议讨论聊聊架构方案」或 `/agent @discuss [工作区] <议题>` | **建议/方案讨论工作流**（`direct_agents.discuss` + `skills/advisory-discussion` + `scripts/discuss-peer.py`）：主控先只读核查源码并按需联网核实一手资料，再拉起 1 个异构强模型临时对手（`team.discuss`）做 1–2 轮反迎合交叉纠偏，用完自动清理临时窗格，给出总结论、互相纠偏表与分级建议清单（多项取舍按需附单文件 HTML 拍板页） |
 | `需求：<内容>`、`/需求 <内容>` | 快捷写法：直接建单 |
 | `#123 <补充>`、`group/repo#123 <补充>` 或贴任意非归档项目 issue 链接 | 关联对应项目的已有 issue（支持跨项目），把补充内容写成评论 |
 | `/go`、`/go 极简`、`/go debug`、`/status`、`/new`、`/免打扰`、`/详尽` | 显式指令照常生效 |
@@ -70,20 +71,26 @@
 
 有时只是想在 `team-up` 或业务仓里根据周期复盘直接优化、改一下 `~/.hwf` 本机配置，或者给某个仓库打个 tag、跑个运维脚本，没必要走完整的 GitLab 建单与交付团队流程。人不在电脑旁时，可以直接在**私聊秘书窗口**让秘书拉起你配置好的本机交互式 Agent（`scripts/direct_agent.py`）：
 
-- **怎么跑**：拉起独立 Herdr 交互终端（命名 `direct-<工作区>-<id>`，与交付调度者 `delivery-scheduler-*` 完全隔离，不受调度者守卫 Hook 拦截，不建 GitLab issue）；完成后自动提取回复回传飞书（超长回复自动落盘 `~/.hwf/state/direct-replies/`），卡在确认或报错时即时推送屏幕提醒；回到电脑旁可直接在 Herdr Desktop 接管该终端。空闲超过 **2 小时**无新交互（含本机终端未产生新轮次）自动关闭回收终端（可在 `feishu-bridge.local.json` 用 `direct_idle_ttl_minutes` 调整，设为 `0` 关闭自动回收）。
+- **怎么跑**：拉起独立 Herdr 交互终端（命名 `direct-<工作区>-<id>`，与交付调度者 `delivery-scheduler-*` 完全隔离，不受调度者守卫 Hook 拦截，不建 GitLab issue）；完成后自动提取回复回传飞书（超长回复自动落盘 `~/.hwf/state/direct-replies/`），卡在确认或报错时即时推送屏幕提醒；回到电脑旁可直接在 Herdr Desktop 接管该终端。空闲超过 **2 小时**无新交互（含本机终端未产生新轮次）自动关闭回收终端（可在 `feishu-bridge.local.json` 用 `direct_idle_ttl_minutes` 调整，设为 `0` 关闭自动回收）；无论手动关闭还是超时回收，均会自动级联清理该会话拉起的 `hwf.ephemeral=1` 临时讨论对手窗格，杜绝孤儿窗格残留。
 - **怎么触发（双轨，仅限私聊）**：
-  - **自然语言**：直接说「直接让 `team-up` 按最近复盘优化一下脚本」「在 `web-monorepo` 帮我打个 `v1.2.3` tag」「改一下 `~/.hwf` 的 `roles.local.yaml`」；若同时像业务需求又像轻量直改，秘书会先简短确认是直连还是建 GitLab 任务。
+  - **自然语言**：直接说「直接让 `team-up` 按最近复盘优化一下脚本」「在 `web-monorepo` 帮我打个 `v1.2.3` tag」「改一下 `~/.hwf` 的 `roles.local.yaml`」「在 `web-monorepo` 开个建议讨论聊聊 xxx 方案」（讨论类自动优先选用 `discuss` 预设）；若同时像业务需求又像轻量直改，秘书会先简短确认是直连还是建 GitLab 任务。
   - **显式命令**：
     - `/agent <任意消息>`（或 `/direct`）：不指定仓库名也能直接开聊或提问（例如 `/agent 你好`、`/agent 帮我查一下 ~/code 下有哪些项目`），默认在 `~/code`（可用 `direct_default_workspace` 自定义）拉起或复用直连会话；
     - `/agent <工作区> <消息>`：首词命中已知本地仓库名/别名时，在该仓库目录拉起或复用空闲直连会话；
-    - `/agent @<预设> [工作区] <消息>`：指定 `direct_agents` 中的特定预设（如 `@codex-fast`）；
+    - `/agent @<预设> [工作区] <消息>`：指定 `direct_agents` 中的特定预设（如内置 `@discuss` 开启跨模型只读建议讨论，或自定义 `@codex-fast`）；
     - `/agent 新开 [@预设] <工作区> <指令>`：强制新开独立终端窗口，不复用已有会话；
     - `/agent <会话ID> <追问>` 或直接**引用回复**机器人发来的直连回执/结果消息：原会话多轮续聊（发图/文件会自动下载到本机并把路径传给 Agent）；
     - `/agent 清空 [会话ID|工作区]`（或 `/agent clear`、引用直连消息直接回复 `/clear` / `/new`）：原地清空对话上下文（自动按工具发送 `/clear` 或 `/new`），保留原 Herdr 标签页与会话 ID，也可自然语言说「清空 `d1` 上下文」；
     - `/agent 列表`、`/agent 查看 [会话ID]`、`/agent 关闭 <会话ID|全部>`：查看存活会话、读终端屏幕、关闭会话。
-- **怎么配置 Agent 预设**：复用 [`roles.yaml`](../roles.yaml) 与本机覆盖 `~/.hwf/roles.local.yaml` 的 `direct_agents` 段（支持 `agy` / `codex` / `claude` / `omp` / `pi` / `droid`，**改完免重启热生效**），默认内置 `direct` 预设（`agy` + `gemini-4-neon-xhigh` + `xhigh`），可按需覆盖或增配多个命名预设：
+- **怎么配置 Agent 预设**：复用 [`roles.yaml`](../roles.yaml) 与本机覆盖 `~/.hwf/roles.local.yaml` 的 `direct_agents` 段（支持 `agy` / `codex` / `claude` / `omp` / `pi` / `droid`，**改完免重启热生效**），默认内置 `direct`（常规直连）与 `discuss`（建议/方案讨论工作流，配合 `team.discuss` 临时对手与 `scripts/discuss-peer.py`）两个预设，可按需覆盖或增配多个命名预设：
   ```yaml
   # ~/.hwf/roles.local.yaml（不入库，免重启热生效）
+  team:
+    # 覆盖建议讨论工作流的临时对手模型（默认 codex/gpt-6.2-astra）
+    discuss:
+      tool: pi
+      model: jc-gpt/gpt-6.3-astra
+      thinking: xhigh
   direct_agents:
     direct:
       tool: agy
@@ -97,6 +104,7 @@
       yolo: true
       description: 轻量快修与打 tag
   ```
+- **本地任意终端也可直接用**：安装 `install.sh` 后，`advisory-discussion` Skill 会同步链接到 `~/.agents/skills/`、`~/.claude/skills/` 与 `~/.codex/skills/`，在电脑上任意终端会话里直接说「按建议讨论工作流分析 xxx」同样会调用 `python3 ~/.hwf/scripts/discuss-peer.py` 拉起异构临时对手切磋并在交卷前自动清理窗格。
 - **工作区如何发现**：自动合并四处来源（仅禁止 `/` 与 `~`）：
   1. `~/.hwf/feishu-bridge.local.json` 里显式配置的 `workspaces`（支持字符串路径或对象 `{path, aliases, agent}`，优先级最高）；
   2. `~/.hwf/gitlab-inbox.local.json` 中已接入的 `projects` 本地路径；

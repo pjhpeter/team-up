@@ -85,6 +85,9 @@ class FakeHerdr:
             raise HR.HerdrRuntimeError("terminal not found", kind="not_found", returncode=1)
         return dict(self.terminals[pane_id])
 
+    def list_terminals(self, **_kw) -> list[dict]:
+        return [dict(v, pane_id=k) for k, v in self.terminals.items() if k not in self.not_found_panes]
+
     def read_screen(self, pane_id: str, *, visible_only: bool = False, **_kw) -> str:
         if visible_only:
             return self.visible_screens.get(pane_id, self.screens.get(pane_id, ""))
@@ -628,6 +631,61 @@ direct_agents:
         # 3. 首词确实命中工作区但没写内容（`/agent team-up`）：提示补充要发给 team-up 的内容
         self.b.handle(msg("om_only_ws", "/agent team-up"))
         self.assertIn("请补充要发给 `team-up` 的内容", self.w.replies[-1]["text"])
+
+    def test_close_and_idle_reap_cascade_clean_ephemeral_discuss_peers(self) -> None:
+        # 1. 手动关闭直连会话时，级联关闭名下 hwf.ephemeral=1 临时子窗格，但保留普通终端与其他会话临时窗格
+        res1 = self.dm.start_or_send(workspace="team-up", instruction="讨论架构", chat_id="oc_priv")
+        pane1 = res1["pane_id"]
+        self.hr.terminals["pn-peer-1"] = {
+            "address": "pn-peer-1",
+            "name": "peer-discuss-a1",
+            "parent": pane1,
+            "labels": {"hwf.ephemeral": "1", "hwf.parent": pane1, "hwf.role": "discuss"},
+            "state": "live",
+            "agent_status": "idle",
+        }
+        self.hr.terminals["pn-normal-1"] = {
+            "address": "pn-normal-1",
+            "name": "normal-child",
+            "parent": pane1,
+            "labels": {"hwf.role": "dev"},
+            "state": "live",
+            "agent_status": "idle",
+        }
+        self.hr.terminals["pn-other-peer"] = {
+            "address": "pn-other-peer",
+            "name": "peer-other",
+            "parent": "pn-other",
+            "labels": {"hwf.ephemeral": "1", "hwf.parent": "pn-other"},
+            "state": "live",
+            "agent_status": "idle",
+        }
+        closed = self.dm.close_session(session_id="d1")
+        self.assertTrue(closed["ok"])
+        self.assertIn("pn-peer-1", self.hr.closed)
+        self.assertIn(pane1, self.hr.closed)
+        self.assertNotIn("pn-normal-1", self.hr.closed)
+        self.assertNotIn("pn-other-peer", self.hr.closed)
+
+        # 2. 空闲超时自动回收时，同样级联关闭其名下 hwf.ephemeral=1 临时子窗格
+        res2 = self.dm.start_or_send(workspace="team-up", instruction="再讨论一次", chat_id="oc_priv")
+        pane2 = res2["pane_id"]
+        self.hr.terminals["pn-peer-2"] = {
+            "address": "pn-peer-2",
+            "name": "peer-discuss-b2",
+            "parent": pane2,
+            "labels": {"hwf.ephemeral": "1", "hwf.parent": pane2},
+            "state": "live",
+            "agent_status": "idle",
+        }
+        self.hr.terminals[pane2]["agent_status"] = "idle"
+        self.dm.sessions["d2"]["awaiting_reply"] = False
+        self.dm.sessions["d2"]["status"] = "idle"
+        self.now += 7300
+        self.dm.poll(force=True)
+        self.assertEqual(self.dm.sessions["d2"]["status"], "closed")
+        self.assertIn("pn-peer-2", self.hr.closed)
+        self.assertIn(pane2, self.hr.closed)
 
 
 if __name__ == "__main__":

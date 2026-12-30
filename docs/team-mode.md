@@ -35,9 +35,9 @@ flowchart LR
 
 ## 角色与模型
 
-全部角色（11 个交付团队成员 + 5 个后台服务 + 私聊直连 Agent 预设 `direct_agents`）的默认工具、模型与思考强度统一定义在入库的 [`roles.yaml`](../roles.yaml)；**只改自己本机用的模型或工具时，编辑不入库的 `~/.hwf/roles.local.yaml`**（只写要覆盖的角色，不会弄脏 git）：
+全部角色（12 个团队角色 + 5 个后台服务 + 私聊直连 Agent 预设 `direct_agents`）的默认工具、模型与思考强度统一定义在入库的 [`roles.yaml`](../roles.yaml)；**只改自己本机用的模型或工具时，编辑不入库的 `~/.hwf/roles.local.yaml`**（只写要覆盖的角色，不会弄脏 git）：
 
-- **本机个人覆盖（`~/.hwf/roles.local.yaml`，不入库）**：换 `tool`（如 `codex` 换 `agy` / `pi`）时整条角色替换，不串入旧工具专属参数；同 `tool` 或省略 `tool` 时只覆盖所写字段（如单改 `model` 或 `thinking`）。**全部 11 个交付角色（含 `scheduler`）、5 个后台服务与 `direct_agents` 直连预设均在运行时直接热读 `roles.yaml` + `roles.local.yaml`，改完免重启生效**，不再依赖旧版插件软链。
+- **本机个人覆盖（`~/.hwf/roles.local.yaml`，不入库）**：换 `tool`（如 `codex` 换 `agy` / `pi`）时整条角色替换，不串入旧工具专属参数；同 `tool` 或省略 `tool` 时只覆盖所写字段（如单改 `model` 或 `thinking`）。**全部 12 个团队角色（含 `scheduler`、`discuss`）、5 个后台服务与 `direct_agents` 直连预设均在运行时直接热读 `roles.yaml` + `roles.local.yaml`，改完免重启生效**，不再依赖旧版插件软链。
 - **改全员默认配置（`~/.hwf/roles.yaml`，入库）**：改完 `team` 段后跑一次 `python3 ~/.hwf/scripts/role_config.py sync` 同步生成参考配置 `herdr/config.yaml` 一同提交。随时可用 `role_config.py show` 查看全部角色当前生效参数与来源（`default` / `local`），用 `role_config.py check` 校验合法性与同步状态。
 
 当前默认配置：
@@ -51,14 +51,15 @@ flowchart LR
 | `dev` / `dev-fe` / `dev-be` | 分别负责通用、前端、后端开发；常规需求一次交付可运行代码与真实单测；`debug`/不可逆高危切片走先红后绿留证 | `codex` + `gpt-6.2-sol`，medium |
 | `test` 测试 | 独立执行网页（Ego Lite）和 Electron 真机验收、成段录屏与上传；若本机 `roles.local.yaml` 另配了 `test-desktop`，纯 Web 派 `test`、Electron/需 Computer Use 派 `test-desktop` | `codex` + `gpt-6.2-sol`，medium |
 | `precheck` / `test-writer` / `test-herdr` | 按需可选：超大 diff 机械预审 / 复杂改造用例矩阵 / 需访问 Herdr socket 的验证任务 | `codex`（见 `roles.yaml`） |
+| `discuss` 临时讨论对手 | 建议/方案讨论工作流（`discuss-peer.py`）拉起的只读异构对手，做 1–2 轮反迎合交叉辩论，用完即焚、不写交付台账 | `codex` + `gpt-6.2-astra`，high |
 | `secretary` 秘书（后台服务） | 飞书消息意图识别、批量传话、巡检管理与总览问答 | `pi` + `jc-gpt/gpt-6.1-terra`，medium |
 | `proactive` 主动接活（后台服务） | GitLab 闲置 issue / 失败流水线研判与只读排查 | `pi` + `jc-gpt/gpt-6.1-terra`，medium |
 | `retrospect` 周期复盘（后台服务） | 周二/周五中午过程复盘、双向体检、记忆与验证沉淀有效性评估、积压规则受控合成及 Jev 关卡演进（支持 `fallbacks` 自动降级与连续失败飞书强告警） | `agy` + `gemini-4-neon-high`，high（降级 `codex`） |
 | `verify_synth` 验证合成器（后台服务） | 只读提炼积压的验证沉淀候选为确定性正则或修正单测命令，全量经四道沙盒/实跑裁决 | `agy` + `gemini-4-neon-medium`，medium（降级 `codex`） |
 | `typesafe` Jev（后台服务） | 概率快筛、免打扰补判、红线语义预检 | `typesafe` + `jev-1.14.0` |
-| `direct` 直连代理（`direct_agents`） | 飞书私聊直连本机仓库拉起独立 Herdr 交互终端（不建单、不走交付流程），支持按需在 `roles.local.yaml` 增配多预设 | `agy` + `gemini-4-neon-xhigh`，xhigh |
+| `direct` / `discuss` 直连代理（`direct_agents`） | 飞书私聊直连本机仓库拉起独立 Herdr 交互终端（不建单、不走交付流程）；`@discuss` 预设自动进入跨模型只读建议讨论工作流，支持按需在 `roles.local.yaml` 增配多预设 | `agy` + `gemini-4-neon-xhigh`，xhigh |
 
-**成员具体作业手册放在 `skills/`**（由 `install.sh` 链接到 `~/.agents/skills/`、`~/.claude/skills/` 和 `~/.codex/skills/`，供各工具含 Pi 单人/团队模式复用）：
+**成员与通用作业手册放在 `skills/`**（由 `install.sh` 链接到 `~/.agents/skills/`、`~/.claude/skills/` 和 `~/.codex/skills/`，供各工具含 Pi 单人/团队模式复用）：
 
 | skill | 适用角色 | 管什么 |
 | --- | --- | --- |
@@ -66,6 +67,7 @@ flowchart LR
 | `real-browser-acceptance` | `test` | 真实浏览器或 Electron 真机验收、人工登录即刻交接、成段录屏与上传、每轮清理服务 |
 | `test-first-evidence` | `dev` / `code-review` | `debug` 修 bug、不可逆高危核心切片及假单测定点反证的先红后绿留证与核验 |
 | `acceptance-test-cases` | 按需可选 | 复杂跨模块改造需要提前写测试矩阵时按需启用 |
+| `advisory-discussion` | 直连 `@discuss` / 本地终端 | 只读方案与建议讨论工作流：摸底核实 + `discuss-peer.py` 异构对手 1–2 轮反迎合切磋 + 清理窗格 + 按需 HTML 拍板页 |
 
 派活保持精简：单条 `hc send` 派活消息不超过 2500 字（较长背景或验收清单先写入 `.hwf/tmp/<任务标识>/dispatch-<角色>.md` 并传路径），只写本次独有的目标、范围、版本与交付位置。所有 `agy` 角色（调度者与 `arch` 等成员）启动时自动注入会话级 `--settings`（包含当前目录的 `trustedWorkspaces` 与 `queuedMessages: "send-immediately"`），中途收到调度或用户补充消息时会在当前步骤结束后立即读入，不再等到整轮结束白耗 token。
 

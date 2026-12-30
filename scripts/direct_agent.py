@@ -965,6 +965,36 @@ class DirectAgentManager:
             "screen_excerpt": _clean_screen_excerpt(screen, max_lines=max(10, min(int(lines), 60))),
         }
 
+    def _close_ephemeral_children(self, parent_pane_id: str) -> list[str]:
+        """级联清理该直连会话名下的全部 hwf.ephemeral=1 临时子窗格（如 discuss-peer 对手），防止漏关残留。"""
+        if not parent_pane_id:
+            return []
+        list_fn = getattr(self.hr, "list_terminals", None)
+        if not callable(list_fn):
+            return []
+        kw = self._hr_kw()
+        try:
+            terms = list_fn(all_states=True, **kw)
+        except Exception:  # noqa: BLE001
+            return []
+        closed: list[str] = []
+        for item in terms or ():
+            if not isinstance(item, Mapping):
+                continue
+            labels = item.get("labels") if isinstance(item.get("labels"), Mapping) else {}
+            if _s(labels.get("hwf.ephemeral")) != "1":
+                continue
+            owner_match = (
+                _s(item.get("parent")) == parent_pane_id
+                or _s(labels.get("hwf.parent")) == parent_pane_id
+            )
+            cid = _s(item.get("pane_id") or item.get("address"))
+            if owner_match and cid and cid != parent_pane_id:
+                with suppress(Exception):
+                    self.hr.close_terminal(cid, **kw)
+                    closed.append(_s(item.get("name")) or cid)
+        return closed
+
     def close_session(self, *, session_id: str = "", workspace: str = "") -> dict[str, Any]:
         raw_id = _s(session_id).lower()
         targets: list[dict[str, Any]] = []
@@ -982,6 +1012,7 @@ class DirectAgentManager:
         closed_refs: list[str] = []
         now = self._now()
         for sess in targets:
+            self._close_ephemeral_children(_s(sess.get("pane_id")))
             with suppress(Exception):
                 self.hr.close_terminal(sess["pane_id"], **kw)
             sess["status"] = "closed"
@@ -1157,6 +1188,7 @@ class DirectAgentManager:
                 info = self.hr.get_terminal(pane, **kw)
             except _HR.HerdrRuntimeError as exc:
                 if _HR.is_not_found_error(exc):
+                    self._close_ephemeral_children(pane)
                     was_waiting = bool(sess.get("awaiting_reply"))
                     sess.update(status="closed", awaiting_reply=False, closed_at=now, updated_at=now)
                     dirty = True
@@ -1172,6 +1204,7 @@ class DirectAgentManager:
                 continue
 
             if info.get("state") == "finished":
+                self._close_ephemeral_children(pane)
                 was_waiting = bool(sess.get("awaiting_reply"))
                 sess.update(status="closed", awaiting_reply=False, closed_at=now, updated_at=now)
                 dirty = True
@@ -1272,6 +1305,7 @@ class DirectAgentManager:
                             sess.update(status="working", updated_at=now)
                             dirty = True
                             continue
+                        self._close_ephemeral_children(pane)
                         with suppress(Exception):
                             self.hr.close_terminal(pane, **kw)
                         sess.update(

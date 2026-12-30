@@ -106,6 +106,13 @@ team:
     thinking: medium
     auto_compact_tokens: 200000
 
+  # 临时讨论对手：用于建议/方案讨论工作流的只读交叉辩论与挑刺，用完即焚（默认选用与主控不同厂商的强推理模型）
+  discuss:
+    tool: codex
+    model: gpt-6.2-astra
+    thinking: high
+    auto_compact_tokens: 200000
+
 services:
   # 飞书秘书：私聊/群聊自然语言意图分类与无目标问答
   secretary:
@@ -159,3 +166,16 @@ direct_agents:
     thinking: xhigh
     yolo: true
     description: 默认直连 Agent：适合轻量修改、按周期复盘优化、打 tag 与日常本机运维操作
+
+  # 建议/方案讨论工作流：只读摸底 + 联网核实 + 拉起异构临时对手交叉辩论 + 用完自动清理窗格
+  discuss:
+    tool: agy
+    model: gemini-4-neon-xhigh
+    thinking: xhigh
+    yolo: true
+    description: 建议/方案讨论工作流：只读核对源码与最新一手资料，用 discuss-peer.py 拉起异构临时对手交叉辩论，收敛建议清单后由你拍板
+    prompt_prefix: >-
+      本次会话采用「建议/方案讨论工作流」，请先阅读 `~/.agents/skills/advisory-discussion/SKILL.md` 并严格按该流程执行：
+      先只读核对源码并按需联网核实最新一手来源，再通过 `python3 ~/.hwf/scripts/discuss-peer.py` 拉起 1 个异构临时对手（默认 `discuss` 角色，复杂议题可按需加到 2 个）做 1–2 轮反迎合交叉纠偏（上限 3 轮）；
+      讨论阶段严格只读，严禁修改本地代码、配置、分支或建 GitLab issue；
+      收敛后先执行 `discuss-peer.py close --all-mine` 确保临时窗格零残留，再输出「一句话总结论 + 互相纠偏表 + 分级建议清单 + 一手来源」（多项取舍或大方案按需生成单文件浅色交互式 HTML 拍板页），最后等待用户拍板下一步。

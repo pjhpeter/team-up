@@ -54,11 +54,14 @@ class RepoConsistencyTests(unittest.TestCase):
         self.assertEqual(data["default_profile"], "scheduler")
         for role in (
             "scheduler", "arch", "arch-lite", "dev", "dev-fe", "dev-be",
-            "test-writer", "test", "test-herdr", "precheck", "code-review",
+            "test-writer", "test", "test-herdr", "precheck", "code-review", "discuss",
         ):
             self.assertIn(role, data["team"])
         for svc in ("secretary", "proactive", "retrospect", "typesafe"):
             self.assertIn(svc, data["services"])
+        self.assertIn("direct", data["direct_agents"])
+        self.assertIn("discuss", data["direct_agents"])
+        self.assertIn("discuss-peer.py", str(data["direct_agents"]["discuss"].get("prompt_prefix") or ""))
         self.assertEqual(data["services"]["secretary"]["tool"], "pi")
         self.assertEqual(data["services"]["proactive"]["tool"], "pi")
 

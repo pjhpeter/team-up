@@ -35,4 +35,7 @@ profiles:
   code-review:
     kind: codex
     args: ["--no-daemon", "-m", "gpt-6.2-astra", "-c", "model_reasoning_effort=medium", "-c", "model_auto_compact_token_limit=200000", "--dangerously-bypass-approvals-and-sandbox"]
+  discuss:
+    kind: codex
+    args: ["--no-daemon", "-m", "gpt-6.2-astra", "-c", "model_reasoning_effort=high", "-c", "model_auto_compact_token_limit=200000", "--dangerously-bypass-approvals-and-sandbox"]
 default_profile: scheduler

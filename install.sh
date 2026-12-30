@@ -1,5 +1,5 @@
 #!/bin/sh
-# 把本仓库装成本机的 Herdr 交付流程。可重复运行。
+# 把本仓库装成本机的 Herdr 交付流程（默认首次安装自动锁定最新正式发版 tag）。可重复运行。
 #   git clone git@git.bootingai.net:ai-hub/skills/workflow/team-up.git ~/.hwf
 #   sh ~/.hwf/install.sh
 set -eu
@@ -8,6 +8,59 @@ here=$(cd "$(dirname "$0")" && pwd)
 [ "$here" = "$HWF" ] || { echo "本仓库必须克隆在 $HWF（协议和脚本按这个路径找文件），现在在 $here"; exit 1; }
 
 mkdir -p "$HWF/state"
+
+# 0. 首次安装默认锁定最新正式发版 tag（跳过更新器重跑、显式指定 main 通道或已有部署历史的机器）
+if [ "${HWF_FROM_UPDATER:-0}" != "1" ] && [ "${HWF_KEEP_CURRENT_REF:-0}" != "1" ] \
+   && [ -d "$HWF/.git" ] && [ ! -f "$HWF/state/deploy-history.jsonl" ] \
+   && [ -z "$(git -C "$HWF" status --porcelain --untracked-files=no 2>/dev/null || true)" ]; then
+  pin_info=$(python3 - "$HWF" <<'PY' 2>/dev/null || true
+import json, sys
+from pathlib import Path
+hwf = Path(sys.argv[1])
+sys.path.insert(0, str(hwf / "scripts"))
+from hwf_core.version import pick_latest_semver_tag
+from hwf_core.proc import git
+channel = "tag"
+for name in ("gitlab-inbox.config.json", "gitlab-inbox.local.json"):
+    p = hwf / name
+    if p.is_file():
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+            ch = str((d.get("auto_update") or {}).get("channel") or "").strip().lower()
+            if ch in ("tag", "main"):
+                channel = ch
+        except Exception:
+            pass
+if channel != "tag":
+    sys.exit(0)
+tag = pick_latest_semver_tag(hwf)
+if not tag:
+    sys.exit(0)
+head = (git(hwf, "rev-parse", "HEAD").stdout or "").strip()
+tsha = (git(hwf, "rev-parse", f"{tag}^{{commit}}").stdout or "").strip()
+br = (git(hwf, "symbolic-ref", "--quiet", "--short", "HEAD").stdout or "").strip()
+if not tsha:
+    sys.exit(0)
+if head != tsha:
+    print(f"switch:{tag}")
+elif br:
+    print(f"detach:{tag}")
+PY
+  )
+  case "$pin_info" in
+    switch:*)
+      target_tag=${pin_info#switch:}
+      echo "[已锁定] 首次安装自动切换至最新正式发版 tag：${target_tag}"
+      git -C "$HWF" checkout --quiet --detach "$target_tag"
+      HWF_FROM_UPDATER=1 exec sh "$HWF/install.sh"
+      ;;
+    detach:*)
+      target_tag=${pin_info#detach:}
+      git -C "$HWF" checkout --quiet --detach "$target_tag"
+      echo "[已锁定] 首次安装已绑定正式发版 tag：${target_tag}"
+      ;;
+  esac
+fi
 
 # 1. 收件箱：共用配置 gitlab-inbox.config.json 已入库；本机只需 gitlab-inbox.local.json 写仓库路径
 if [ ! -f "$HWF/gitlab-inbox.local.json" ]; then
@@ -118,4 +171,14 @@ if command -v herdr-app >/dev/null 2>&1; then
 else
   echo "[可选]   未装 herdr-app（使用 Alma 等直连 herdr-core 客户端时无需安装，布局自动走 hc doc.get/doc.set）"
 fi
+ver=$(python3 - "$HWF" <<'PY' 2>/dev/null || echo "unknown"
+import sys
+from pathlib import Path
+hwf = Path(sys.argv[1])
+sys.path.insert(0, str(hwf / "scripts"))
+from hwf_core.version import runtime_version_display
+print(runtime_version_display(hwf, use_cache=False))
+PY
+)
+echo "[版本]   team-up ${ver}（默认每 15 分钟自动检查并升级至最新已过 CI 的正式 tag）"
 echo "装好了。每个要接入的仓库跑一次：python3 $HWF/scripts/init-project.py <仓库路径> --apply"

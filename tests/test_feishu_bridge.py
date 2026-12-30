@@ -1422,9 +1422,12 @@ class BridgeTest(unittest.TestCase):
         self.assertTrue(any("已删除对应评论（调度者尚未收到）" in s["text"] for s in self.w.sent))
 
     def test_explicit_help_command_works_everywhere_without_forwarding_or_throttle(self) -> None:
-        # 1. 私聊直接发 /help 与 /帮助 均返回结构化功能说明（包含 @discuss、/取消跟踪、/help）
+        # 1. 私聊直接发 /help 与 /帮助 均返回结构化功能说明（包含当前版本号、@discuss、/取消跟踪、/help）
         self.b.handle(msg("om_help_1", "/help"))
         self.assertEqual(self.w.replies[-1]["text"], FB.HELP_TEXT)
+        self.assertIn("team-up 当前版本：", FB.HELP_TEXT)
+        self.assertNotIn("team-up 当前版本：unknown", FB.HELP_TEXT)
+        self.assertIn("team-up 当前版本：2.1.0", FB.format_help_text("2.1.0"))
         self.assertIn("@discuss", FB.HELP_TEXT)
         self.assertIn("/取消跟踪", FB.HELP_TEXT)
         self.assertIn("/help", FB.HELP_TEXT)

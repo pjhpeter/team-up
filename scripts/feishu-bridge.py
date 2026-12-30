@@ -17,7 +17,9 @@ from hwf_core.io import (
     iso_local, load_script, parse_iso_ts, read_keychain,
     reloadable_changes as _core_reloadable_changes, snapshot_mtimes,
 )
+from hwf_core.version import runtime_version_display
 
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
 CONFIG_PATH, INBOX_CONFIG_PATH = HWF_HOME / "feishu-bridge.local.json", HWF_HOME / "gitlab-inbox.config.json"
 STATE_PATH, MEDIA_DIR = HWF_HOME / "state" / "feishu-bridge.json", HWF_HOME / "state" / "feishu-media"
@@ -53,7 +55,7 @@ DENY_TEXTS = (
     "本牛马只吃主人喂的草", "缰绳在主人手里，@我没用", "你不在我的饲料名单上",
     "想使唤我？先向主人交草料", "非主人指令一律装死", "主人没点头，我一动不动", "私活免谈，找我主人去",
 )
-HELP_TEXT = (
+_HELP_BODY = (
     "我可以帮你管 GitLab 研发任务、跟进巡检、读写共用长期记忆，也能直接拉起本机 Agent 干活或做双脑讨论。\n\n"
     "【1. 提需求 & 跟进 GitLab 任务】\n"
     "- 直接说要做什么（或「需求：<内容>」）→ 建单并默认先只读分析；明确说「修 bug」进入修复\n"
@@ -69,6 +71,14 @@ HELP_TEXT = (
     "- 会话管理：`/agent 列表`、`/agent 查看 [会话ID]`、`/agent 清空 [会话ID]`、`/agent 关闭 <会话ID|全部>`（引用直连消息可续聊，回 `/clear` 原地清空上下文）\n\n"
     "【提示】随时发 `/help` 查看本说明；群聊每句话（含话题内）都要 `@我`。"
 )
+
+
+def format_help_text(version=None, *, root=None) -> str:
+    ver = str(version).strip() if version else runtime_version_display(root or _REPO_ROOT)
+    return f"team-up 当前版本：{ver}\n\n{_HELP_BODY}"
+
+
+HELP_TEXT = format_help_text(root=_REPO_ROOT)
 _HELP_CMDS = frozenset({"/help", "/帮助"})
 _HELP_W = frozenset("帮助 用法 /help /帮助 help".split())
 _ELOG, _DCACHE, _SEC, _SA, _DA, CHILDREN = None, {}, None, None, None, []
@@ -143,6 +153,7 @@ def _fms(ct):
 
 class Bridge:
     help_text, log, strip_images = HELP_TEXT, staticmethod(log), staticmethod(strip_attachments)
+    current_help_text = staticmethod(lambda: format_help_text(root=_REPO_ROOT))
     find_attachments = staticmethod(find_attachments)
     intent_scope = staticmethod(
         lambda m: json.dumps([m.get("chat_id", ""), m.get("sender_id"), m.get("thread_id") or "main"])
@@ -838,7 +849,7 @@ class Bridge:
         tg = tg if tg and (pu := self._purl(tg)) and self.is_project_allowed(pu[0]) else None
         cmd = self.strip_images(text)
         if cmd.strip().lower() in _HELP_CMDS:
-            return self._r(mid, HELP_TEXT, "help", in_th)
+            return self._r(mid, self.current_help_text(), "help", in_th)
         dsid = self.direct_agents.target_session(msg) if priv else None
         if self.direct_agents.handle_command(msg, cmd, private=priv, replied_sid=dsid):
             return
@@ -899,7 +910,7 @@ class Bridge:
             return self.natural_entry(msg, text, user, linked=lk, target=tg)
         if priv or self.now() - st["help_sent"].get(ch, 0) >= 600:
             not priv and st["help_sent"].__setitem__(ch, self.now())
-            self._r(mid, HELP_TEXT, "help", not priv)
+            self._r(mid, self.current_help_text(), "help", not priv)
 
     def _ans_bound(self, msg, text, user, proj, iid, rest):
         s, rest = self.secretary, self.strip_images(rest)
@@ -1160,7 +1171,7 @@ class Bridge:
         if miss := list(dict.fromkeys(int(m.group(0)) for m in _INUM_RE.finditer(plain) if int(m.group(0)) not in ki and not qty.match(plain[m.end():])))[:5]:
             ps.append(f"## 未找到的编号\n原话里的数字 {'、'.join(map(str, miss))} 如果是任务编号：默认项目和秘书跟进清单里都没有这张任务。")
         (f := s.status_facts(text, candidates, linked_issue=linked_issue, recent=recent, linked_issues=linked_issues)) and ps.append(f)
-        ps += ["## 机器人用法\n" + HELP_TEXT, "## 候选任务最近评论\n" + "\n".join(s.recent_notes(candidates=candidates))]
+        ps += ["## 机器人用法\n" + self.current_help_text(), "## 候选任务最近评论\n" + "\n".join(s.recent_notes(candidates=candidates))]
         return s.classify_intent(
             text, "\n\n".join(ps), candidates=candidates, linked_issue=linked_issue,
             recent=recent, **({"linked_issues": linked_issues} if linked_issues else {}))

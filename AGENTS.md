@@ -2,7 +2,11 @@
 
 ## 本仓维护与发布
 
-仅限 team-up。**开发仓与线上运行目录必须隔离**：所有代码、协议、技能与角色配置改动、本地测试与提交推送一律在独立开发仓（如 `~/code/team-up`）完成，**严禁直接编辑线上运行目录 `~/.hwf` 内的受追踪文件**（`~/.hwf` 仅作为只读部署副本，自带 `pre-commit` 只读保护钩子）。改成员技能编辑开发仓 `skills/` 源文件，每次修改协议、技能、角色配置、脚本或安装方式，收尾前核对 `README.md` 与 `docs/` 下相关文档并同步更新；无需修改时也在交付结果中说明。验证通过、确认内容适宜公开后，可直提 `main`，不强推；推送 `origin` 与 `github`，回读两端 `main` 的 SHA 一致并待 GitLab CI 通过后，执行 `python3 ~/.hwf/scripts/update-runtime.py` 将线上 `~/.hwf` 原子更新至新版本（异常时用 `--rollback` 或 `--ref <tag|sha>` 一键回滚）。
+仅限 team-up。**开发仓与线上运行目录必须隔离**：所有代码、协议、技能与角色配置改动、本地测试与提交推送一律在独立开发仓（如 `~/code/team-up`）完成，**严禁直接编辑线上运行目录 `~/.hwf` 内的受追踪文件**（`~/.hwf` 仅作为只读部署副本，自带 `pre-commit` 只读保护钩子）。改成员技能编辑开发仓 `skills/` 源文件，每次修改协议、技能、角色配置、脚本或安装方式，收尾前核对 `README.md` 与 `docs/` 下相关文档并同步更新；无需修改时也在交付结果中说明。
+
+**日常提交与打 tag 发版分离**：
+- **日常迭代（不打扰全员）**：验证通过、确认内容适宜公开后，直提 `main` 并同步推送 `origin` 与 `github`（不强推），核验两端 `main` SHA 一致且 GitLab CI 通过。维护者本机可在不入库的 `~/.hwf/gitlab-inbox.local.json` 配置 `"auto_update": {"channel": "main"}` 先行自测；全员 `~/.hwf` 默认追踪正式 `tag`（如 `2.1.0`），不会因日常推 `main` 被频繁热重载。
+- **正式发版（推给全员）**：确认阶段改动稳定后，在独立开发仓使用 `python3 scripts/release.py` 统一打无 `v` 前缀语义化 `X.Y.Z` tag 发版（`status` 查看积攒提交、`notes <ver>` 生成中文说明草稿并润色、`publish <ver> --notes-file <file>` 自动跑通本地 4 项硬裁判、更新并提交 `CHANGELOG.md`、推送双远端 `main`、等待 GitLab CI 绿灯、在 GitLab 创建 annotated tag + Release 并同步推送单 tag 至 GitHub 与创建 GitHub Release）。发版且 CI 绿灯后，全员 `~/.hwf` 15 分钟内自动升级至新 tag 并发送飞书升级简报（异常可用 `python3 ~/.hwf/scripts/update-runtime.py --rollback` 或 `--ref <tag|sha>` 一键回滚）。
 
 ## 规则维护方式
 

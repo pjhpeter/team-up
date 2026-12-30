@@ -39,7 +39,7 @@
 | 「在 web-monorepo 开个建议讨论聊聊架构方案」或 `/agent @discuss [工作区] <议题>` | **建议/方案讨论工作流**（`direct_agents.discuss` + `skills/advisory-discussion` + `scripts/discuss-peer.py`）：默认 **2 人讨论**（主控 + 1 个异构强模型临时对手 `team.discuss`），开局或中途要求多人讨论时可按需添加更多角色与视角；只读核查源码与一手资料、1–2 轮反迎合交叉纠偏、用完自动清理窗格，输出总结论、互相纠偏表与分级建议清单（多项取舍按需附单文件 HTML 拍板页） |
 | `需求：<内容>`、`/需求 <内容>` | 快捷写法：直接建单 |
 | `#123 <补充>`、`group/repo#123 <补充>` 或贴任意非归档项目 issue 链接 | 关联对应项目的已有 issue（支持跨项目），把补充内容写成评论 |
-| `/help`（或 `/帮助`） | 随时查看机器人有哪些功能及常用命令说明（私聊/群聊、引用消息或话题内均直接回复，不转发到任务或直连会话） |
+| `/help`（或 `/帮助`） | 随时查看当前 `team-up` 版本号、机器人功能及常用命令说明（私聊/群聊、引用消息或话题内均直接回复，不转发到任务或直连会话） |
 | `/go`、`/go 极简`、`/go debug`、`/status`、`/new`、`/免打扰`、`/详尽` | 显式指令照常生效 |
 | 调度者贴出编号选项后回一个数字（如 `1`） | 收件箱核对界面题目未变后，替你在电脑上按键选中该选项并回帖结果 |
 | 发图片/文件后再说明需求（或对附件点「回复」） | 附件按原文件名上传并附进 issue 描述或评论，供 Agent 查看 |
@@ -245,7 +245,7 @@ GitLab git.bootingai.net，新 issue 建在 frontend/web-v1，指派给 <Agent �
 python3 ~/.hwf/scripts/feishu-bridge.py
 ```
 
-看到 `feishu-websocket: connected` 即已连通。关掉 Herdr Desktop 窗口时 `herdr-core` 后台守护进程仍会保持它运行；在开发仓发布并通过 CI 后，常驻 `gitlab-inbox.py` 默认每 15 分钟自动受控更新 `~/.hwf`（也可手动运行 `python3 ~/.hwf/scripts/update-runtime.py` 立即更新；更新期间通过 `state/updating.lock` 暂停重载，切齐后飞书桥会在队列空闲时一次性整包热重载）；修改 `roles.local.yaml` 免重启生效；只有修改 `feishu-bridge.local.json` 时才需要在该标签页按 `Ctrl+C` 重跑。
+看到 `feishu-websocket: connected` 即已连通。关掉 Herdr Desktop 窗口时 `herdr-core` 后台守护进程仍会保持它运行；开发仓打正式 tag 发版并通过 CI 后，常驻 `gitlab-inbox.py` 默认每 15 分钟自动将 `~/.hwf` 受控升级至新 tag 并给飞书私聊发一条简短升级提醒（含版本号与更新要点；也可手动运行 `python3 ~/.hwf/scripts/update-runtime.py` 立即更新；更新期间通过 `state/updating.lock` 暂停重载，切齐后飞书桥会在队列空闲时一次性整包热重载；随时发 `/help` 可查看当前版本号）；修改 `roles.local.yaml` 免重启生效；只有修改 `feishu-bridge.local.json` 时才需要在该标签页按 `Ctrl+C` 重跑。
 
 ### 7. 端到端试跑
 

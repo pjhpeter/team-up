@@ -2,7 +2,7 @@
 
 **这是什么**：一套运行在 **Herdr Desktop（`Herdr.app` + `herdr-core` / `hc`）** 上的多 AI Agent 团队交付系统，用「六条铁律红线 + 四道交卷硬门槛 + 角色资源菜单 + 脚本硬底座」把 GitLab 需求从摸底分析推进到真机验收与待上线 MR。
 
-每个 GitLab issue 占 1 个独立的调度者 Tab（默认 `agy` + `gemini-4-neon-medium`），领取的 `arch` / `dev` / `code-review` / `test` 等成员作为 `hc` **侧边栏子代理**折叠挂载在对应调度者下方；常规/复杂需求的开头验收清单与全部需求的结尾真机交付由你本人把关，进入极简模式或 `debug` 模式后免等确认验收条件直接自动推进，中间的独立性、红线预检与防卡死全部由脚本与 Hook 自动兜底。本机 `~/.hwf` 作为只读线上运行目录，日常开发与测试在独立开发仓（如 `~/code/team-up`）完成，经 CI 通过后由 `update-runtime.py` 受控更新至 `~/.hwf`。
+每个 GitLab issue 占 1 个独立的调度者 Tab（默认 `agy` + `gemini-4-neon-medium`），领取的 `arch` / `dev` / `code-review` / `test` 等成员作为 `hc` **侧边栏子代理**折叠挂载在对应调度者下方；常规/复杂需求的开头验收清单与全部需求的结尾真机交付由你本人把关，进入极简模式或 `debug` 模式后免等确认验收条件直接自动推进，中间的独立性、红线预检与防卡死全部由脚本与 Hook 自动兜底。本机 `~/.hwf` 作为只读线上运行目录，日常开发与测试在独立开发仓（如 `~/code/team-up`）完成；全员默认按正式发布 `tag`（如 `2.1.0`）受控升级，不随日常 `main` 提交频繁变动，详见 [CHANGELOG.md](CHANGELOG.md)。
 
 *(注：旧版终端 `herdr 0.9.5` + `hwf` 的最后一个稳定封版保留在 git tag `1.0.0`，当前 `main` 为 Herdr Desktop + `hc` 单轨架构。)*
 
@@ -24,7 +24,7 @@
 前提：本机已安装 `herdr-core` / `hc`（搭配 Herdr Desktop 或 Alma 桌面端均可；未运行 `herdr-app` 时标签页命名、子成员显示名同步与空间读取自动走 `herdr-core` 原生布局文档 `doc.get`/`doc.set`）、已登录 `glab`，以及角色配置用到的 Agent CLI（`agy` / `codex` / `omp` / `pi` / `claude`）。
 
 ```sh
-# 1. 克隆并安装（链接 skills、安装 agy 调度者 Hooks 与 omp 扩展、校验依赖）
+# 1. 克隆并安装（首次安装自动切至最新正式发版 tag，链接 skills、安装 agy Hooks 与 omp 扩展、校验依赖）
 git clone git@git.bootingai.net:ai-hub/skills/workflow/team-up.git ~/.hwf
 sh ~/.hwf/install.sh
 
@@ -64,8 +64,9 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 | `roles.yaml` | **全部角色的团队默认配置源（入库）**：定义 12 个团队角色（`team`，含临时只读讨论对手 `discuss`）、5 个后台服务（`services`：`secretary` / `proactive` / `retrospect` / `verify_synth` / `typesafe`，支持 `fallbacks` 自动降级链）与私聊直连本机 Agent 预设（`direct_agents`：`direct` / `discuss`）。本机个人覆盖写在不入库的 `roles.local.yaml`，**全部角色、后台服务与直连预设改完免重启热读生效** |
 | `herdr/` | `herdr/config.yaml` 为 `role_config.py sync` 生成的团队默认配置参考（请勿手改）；如需将角色切为 `droid`，会自动托管对应 `droid-<role>.json` |
 | `scripts/herdr_runtime.py` | `herdr-core`（`hc`）统一运行时底座：封装终端启停、标签、状态轮询、发送前清理 `agy` 可关弹层（如 `/usage`）与发后启动核验、布局文档读写（优先 `herdr-app`，未运行时自动回退至 `hc` 原生 `doc.get`/`doc.set` 同步标签页与子成员显示名并随关闭自动清理，兼容 Alma）与多工具会话文件反查 |
-| `scripts/hwf_core/` | Python 3.9+ 标准库零依赖共享正交底座（`io.py`、`proc.py`、`state_docs.py`、`html_page.py`、`cli.py`、`accounts.py`、`cdp.py`、`memory.py`）：统一收口原子读写与文件锁、子进程/Git 探测、核心状态文档读写、单文件浅色 HTML 渲染、CLI 包装、测试账号多格式解析、本地 CDP 通信与共用长期记忆库受控读写 |
+| `scripts/hwf_core/` | Python 3.9+ 标准库零依赖共享正交底座（`io.py`、`proc.py`、`state_docs.py`、`html_page.py`、`cli.py`、`accounts.py`、`cdp.py`、`memory.py`、`version.py`）：统一收口原子读写与文件锁、子进程/Git 探测、核心状态文档读写、单文件浅色 HTML 渲染、CLI 包装、测试账号多格式解析、本地 CDP 通信、共用长期记忆库受控读写及版本号解析与飞书升级通知 |
 | `scripts/` | 全部核心自动化脚本（详见下节分类速查） |
+| `CHANGELOG.md` | 按语义化版本（无 `v` 前缀 `X.Y.Z`）记录历次正式发版说明，由 `scripts/release.py` 发版时自动维护 |
 | `omp-extensions/` 与 `scripts/agy-scheduler-guard.py` | 调度者双工具硬守卫与秘书工具扩展：`agy-scheduler-guard.py` 挂载至 `~/.gemini/config/hooks.json`（仅对 `delivery-scheduler-*` 生效），拦截手改 `INDEX.md`、直改业务代码/解冲突、在 `.hwf/tmp` 或 `/tmp` 下建 worktree、裸发评论、裸等待、超 2500 字派活、终端弹框、写/通用子代理（放行只读 `research` 子代理）与静默躺平；`omp-extensions/pi-secretary-tools.mjs` 为 `pi` 飞书秘书提供受控原生工具调用；其余扩展兼容 `omp` 调度者 |
 | `gitlab-inbox.config.json` / `jev-gates.json` / `proactive-rules.md` | 收件箱共用配置、精简 Jev 安全与初筛基线清单（仅保留免打扰过滤、主动初筛与密钥/远控/自动合 `main` 安全兜底，默认停止自动造规调阈值）、GitLab 主动接活规则 |
 | `templates/project/` | `init-project.py` 写入目标业务仓库的配置与说明模板 |
@@ -80,10 +81,10 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 
 | 类别 | 主要脚本 |
 | --- | --- |
-| 公共底座（`hwf_core/`） | `hwf_core/io.py`、`hwf_core/proc.py`、`hwf_core/state_docs.py`、`hwf_core/html_page.py`、`hwf_core/cli.py`、`hwf_core/accounts.py`、`hwf_core/cdp.py`、`hwf_core/memory.py` |
+| 公共底座（`hwf_core/`） | `hwf_core/io.py`、`hwf_core/proc.py`、`hwf_core/state_docs.py`、`hwf_core/html_page.py`、`hwf_core/cli.py`、`hwf_core/accounts.py`、`hwf_core/cdp.py`、`hwf_core/memory.py`、`hwf_core/version.py` |
 | 调度与成员编排 | `herdr_runtime.py`、`start-scheduler.py`、`find-scheduler.py`、`name-tab.py`、`reset-session.py`、`role_config.py`、`member-start.py`、`member-wait.py`、`member-settle.py`、`member-release.py`、`discuss-peer.py`、`dev-review-loop.py`、`active_locks.py` |
 | 常驻服务与智能体 | `gitlab-inbox.py`、`gitlab_projects.py`、`feishu-bridge.py`、`direct_agent.py`、`secretary.py`、`secretary_agent.py`、`task_intent.py`、`proactive.py`、`retrospect.py`、`poll_backoff.py` |
-| 门禁、自进化与收尾 | `task-record.py`、`verify_base.py`、`verify-bootstrap.py`、`repo-gate.py`、`verify-evolve.py`（含 `synthesize` 受控合成层）、`verify-sync.py`、`eval-harness.py`、`self-improve.py`、`semantic-lint.py`、`jev_client.py`、`jev_gates.py`、`wait-pipeline.py`、`wrapup.py`、`clean-tmp.py`、`stop-test-services.py`、`init-project.py`、`update-runtime.py` |
+| 门禁、自进化与收尾 | `task-record.py`、`verify_base.py`、`verify-bootstrap.py`、`repo-gate.py`、`verify-evolve.py`（含 `synthesize` 受控合成层）、`verify-sync.py`、`eval-harness.py`、`self-improve.py`、`semantic-lint.py`、`jev_client.py`、`jev_gates.py`、`wait-pipeline.py`、`wrapup.py`、`clean-tmp.py`、`stop-test-services.py`、`init-project.py`、`update-runtime.py`、`release.py` |
 | 测试与证据上传 | `test-account.py`、`test-browser.py`、`test-electron.py`、`test-evidence.py`、`test-record.py`、`upload-media.py`、`upload-html.py`、`upload-snippet.py` |
 
 ## 常用能力一览
@@ -146,9 +147,9 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 | 查看某个终端详情 / 最近输出 | `hc get <name\|id>` / `hc read --lines 80 <name\|id>` |
 | 查看全部角色当前生效模型与来源 | `python3 ~/.hwf/scripts/role_config.py show` |
 | 校验角色配置与同步状态 | `python3 ~/.hwf/scripts/role_config.py check` |
-| 查看线上运行版本与更新状态 | `python3 ~/.hwf/scripts/update-runtime.py --status` |
-| 更新线上运行目录至最新已过 CI 版本 | `python3 ~/.hwf/scripts/update-runtime.py` |
-| 线上异常一键回滚至上一版本（或指定 tag） | `python3 ~/.hwf/scripts/update-runtime.py --rollback` / `--ref 2.0.0` |
+| 查看线上运行版本、更新通道与最新正式 tag | `python3 ~/.hwf/scripts/update-runtime.py --status` |
+| 按当前通道立即更新至最新已过 CI 版本（默认正式 tag） | `python3 ~/.hwf/scripts/update-runtime.py` |
+| 线上异常一键回滚至上一版本（或指定 tag） | `python3 ~/.hwf/scripts/update-runtime.py --rollback` / `--ref 2.1.0` |
 
 > **使用提醒**：
 > 1. 关闭 `Herdr.app` 窗口后 `herdr-core` 后台 daemon 继续保活所有终端与常驻脚本；重开应用即可恢复。
@@ -171,11 +172,30 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
    # 可选：全隔离性能基准对比（不触碰 ~/.hwf/state）
    python3 benchmarks/bench_suite.py --mode quick --compare benchmarks/baseline.json
    ```
-4. 推送 `origin` 与 `github` 并待 GitLab CI 通过后，其他机器与本机常驻的 `gitlab-inbox.py` 默认每 15 分钟会在后台自动拉取并原子更新 `~/.hwf`（自检失败自动秒回滚并拉黑该坏 SHA，避免反复试错；各台机器可在不入库的 `gitlab-inbox.local.json` 里配置 `"auto_update": {"channel": "tag"}` 仅追正式发布 tag，或 `"enabled": false` 改为纯手动）。如需立刻更新或手动回滚：
+4. **日常提交（不触发全员更新）**：推送 `origin` 与 `github` 的 `main` 分支并核对 GitLab CI 绿灯。全员 `~/.hwf` 默认只追踪正式发版 `tag`（每 15 分钟自动检查，且在当前版本领先最新 tag 时防自动降级，自检失败自动秒回滚并拉黑坏 SHA）；维护者或想先行自测的机器可在不入库的 `~/.hwf/gitlab-inbox.local.json` 里显式配置：
+   ```json
+   {
+     "auto_update": {
+       "channel": "main"
+     }
+   }
+   ```
+   如需完全改为纯手动升级可设 `"enabled": false`；如需关闭自动升级后的飞书简报可设 `"notify_feishu": false`。
+5. **正式打 tag 发版（同步推给全员）**：确认 `main` 改动稳定后，在独立开发仓使用 `scripts/release.py` 一键发版（自动跑全套本地校验、更新并提交 `CHANGELOG.md`、推双远端 `main`、等 GitLab CI 绿灯、在 GitLab 创建 annotated tag + Release，并同步推送单 tag 与 Release 至 GitHub）：
+   ```sh
+   cd ~/code/team-up
+   python3 scripts/release.py status
+   python3 scripts/release.py notes 2.1.0 --output /tmp/release-2.1.0.md
+   # 润色 /tmp/release-2.1.0.md 后先 dry-run 检查，再正式发布：
+   python3 scripts/release.py publish 2.1.0 --notes-file /tmp/release-2.1.0.md --dry-run
+   python3 scripts/release.py publish 2.1.0 --notes-file /tmp/release-2.1.0.md
+   ```
+   发版后全员常驻 `gitlab-inbox.py` 会在 15 分钟内自动将 `~/.hwf` 升级到新 tag 并向飞书私聊发送一条简短升级提醒（含版本号与更新要点；飞书发送 `/help` 也可随时查看当前运行版本号）。如需立刻手动更新、切指定版本或回滚：
    ```sh
    python3 ~/.hwf/scripts/update-runtime.py
-   # 如需切到指定发布 tag 或上线后秒回滚：
-   python3 ~/.hwf/scripts/update-runtime.py --ref 2.0.0
+   # 如需切到指定发布 tag、临时切 main 或上线后秒回滚：
+   python3 ~/.hwf/scripts/update-runtime.py --ref 2.1.0
+   python3 ~/.hwf/scripts/update-runtime.py --channel main
    python3 ~/.hwf/scripts/update-runtime.py --rollback
    ```
 

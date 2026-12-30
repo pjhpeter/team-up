@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""受控更新与回滚线上运行目录（默认 ~/.hwf）：CI 核验、更新锁防半成品热重载、自动刷新链接与一键回滚。"""
+"""受控更新与回滚线上运行目录（默认 ~/.hwf）：默认追正式 tag、CI 核验、更新锁、升级飞书提醒与一键回滚。"""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
-import re
 import stat
 import subprocess
 import sys
@@ -33,6 +32,14 @@ from hwf_core.io import (
     read_jsonl,
     verify_reload_targets,
 )
+from hwf_core.version import (
+    detect_runtime_version,
+    extract_release_summary,
+    parse_semver,
+    pick_latest_semver_tag,
+    read_tag_notes,
+    send_feishu_private_markdown,
+)
 
 DEPLOY_HISTORY_FILENAME = "deploy-history.jsonl"
 AUTO_UPDATE_STATE_FILENAME = "auto-update.json"
@@ -40,10 +47,10 @@ AUTO_UPDATE_LOCK_FILENAME = "auto-update.lock"
 AUTO_UPDATE_DEFAULTS = {
     "enabled": True,
     "interval_seconds": 900,
-    "channel": "main",
+    "channel": "tag",
     "remote": "origin",
+    "notify_feishu": True,
 }
-_SEMVER_TAG_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 HOOK_MARKER = "# HWF_RUNTIME_READONLY_GUARD"
 REINSTALL_TRIGGERS = (
     "install.sh",
@@ -61,7 +68,7 @@ if [ "${{HWF_ALLOW_RUNTIME_COMMIT:-0}}" = "1" ]; then
 fi
 cat >&2 <<'EOF'
 [team-up 只读保护] 已拦截：当前目录是线上运行副本（~/.hwf），禁止直接在此开发提交。
-请前往独立开发仓（例如 ~/code/team-up）修改、跑通测试并推送，等 CI 通过后执行：
+请前往独立开发仓（例如 ~/code/team-up）修改、跑通测试并推送，打 tag 发版或等 CI 通过后执行：
   python3 ~/.hwf/scripts/update-runtime.py
 如确需应急绕过，请显式设置环境变量：HWF_ALLOW_RUNTIME_COMMIT=1
 EOF
@@ -125,27 +132,25 @@ def _tags_at(runtime: Path, sha: str, runner: Callable[..., Any] = subprocess.ru
     return [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
 
 
+def _is_ancestor(
+    runtime: Path,
+    ancestor_sha: str,
+    descendant_sha: str,
+    *,
+    runner: Callable[..., Any] = subprocess.run,
+) -> bool:
+    if not ancestor_sha or not descendant_sha:
+        return False
+    res = _git(runtime, "merge-base", "--is-ancestor", ancestor_sha, descendant_sha, runner=runner)
+    return res.returncode == 0
+
+
 def needs_reinstall(changed_files: Sequence[str]) -> bool:
     for raw in changed_files:
         norm = raw.replace("\\", "/").lstrip("./")
         if any((norm == t or norm.startswith(t)) if t.endswith("/") else (norm == t) for t in REINSTALL_TRIGGERS):
             return True
     return False
-
-
-def pick_latest_semver_tag(runtime: Path, runner: Callable[..., Any] = subprocess.run) -> Optional[str]:
-    """返回仓库中版本号最高的正式 semver tag（v?X.Y.Z），忽略预发布标签。"""
-    res = _git(runtime, "tag", "-l", runner=runner)
-    if res.returncode != 0:
-        return None
-    best: Optional[tuple[tuple[int, int, int], str]] = None
-    for raw in (res.stdout or "").splitlines():
-        name = raw.strip()
-        if m := _SEMVER_TAG_RE.match(name):
-            ver = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
-            if best is None or ver > best[0]:
-                best = (ver, name)
-    return best[1] if best is not None else None
 
 
 def pick_rollback_target(history_path: Path, current_sha: str) -> str:
@@ -177,6 +182,9 @@ def check_gitlab_ci_success(
         host, project = GP.parse_remote(url)
     except ValueError as exc:
         raise UpdateError(f"无法解析远端 {remote} 的 GitLab 项目路径（{url}）：{exc}", exit_code=2) from exc
+    if host == "github.com":
+        # 外网 GitHub 镜像用户不具备内网 GitLab 权限；正式 tag 发版前已由内网 CI 把关，这里直接放行。
+        return {"checked": False, "status": "github_remote_skip_gitlab_ci", "host": host}
     pid = quote(project, safe="")
     cmd = ["glab", "api", "--hostname", host, f"projects/{pid}/pipelines?sha={target_sha}&per_page=10"]
     res = _run(cmd, cwd=runtime, timeout=30, runner=runner)
@@ -281,22 +289,84 @@ def runtime_update_lock(runtime: Path, *, from_sha: str, target_sha: str) -> Ite
         lock_path.unlink(missing_ok=True)
 
 
+def resolve_auto_update_config(raw_config: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
+    cfg = dict(AUTO_UPDATE_DEFAULTS)
+    sub = raw_config.get("auto_update") if isinstance(raw_config, Mapping) else None
+    if isinstance(sub, Mapping):
+        if "enabled" in sub:
+            cfg["enabled"] = bool(sub["enabled"])
+        if isinstance(sub.get("interval_seconds"), (int, float)) and not isinstance(sub.get("interval_seconds"), bool):
+            cfg["interval_seconds"] = max(60, int(sub["interval_seconds"]))
+        if str(sub.get("channel") or "").strip().lower() in ("main", "tag"):
+            cfg["channel"] = str(sub["channel"]).strip().lower()
+        if str(sub.get("remote") or "").strip():
+            cfg["remote"] = str(sub["remote"]).strip()
+        if "notify_feishu" in sub:
+            cfg["notify_feishu"] = bool(sub["notify_feishu"])
+    return cfg
+
+
+def load_runtime_auto_update_config(runtime: Path) -> dict[str, Any]:
+    """合并运行目录的共用配置与本机私有覆盖，解析最终生效的 auto_update 配置。"""
+    shared = read_json_dict(runtime / "gitlab-inbox.config.json", strict=False)
+    local = read_json_dict(runtime / "gitlab-inbox.local.json", strict=False)
+    merged: dict[str, Any] = {}
+    for src in (shared, local):
+        if isinstance(src.get("auto_update"), Mapping):
+            merged.update(src["auto_update"])
+    return resolve_auto_update_config({"auto_update": merged})
+
+
+def build_update_notification_markdown(
+    runtime: Path,
+    *,
+    tag: str,
+    prev_label: str,
+    runner: Callable[..., Any] = subprocess.run,
+) -> str:
+    notes = read_tag_notes(runtime, tag, runner=runner)
+    summary = extract_release_summary(notes)
+    lines = [f"**team-up 已自动升级至 {tag}**（上一版本：{prev_label or 'unknown'}）"]
+    if summary:
+        lines.extend(["", "本次更新要点：", summary])
+    lines.extend(["", "如需回滚，可在终端执行：`python3 ~/.hwf/scripts/update-runtime.py --rollback`"])
+    return "\n".join(lines)
+
+
 def inspect_status(
     runtime: Path,
     *,
-    remote: str = "origin",
+    remote: Optional[str] = None,
     fetch: bool = False,
     runner: Callable[..., Any] = subprocess.run,
 ) -> dict[str, Any]:
+    runtime = runtime.expanduser().resolve()
     if not (runtime / ".git").exists():
         raise UpdateError(f"{runtime} 不是有效的 Git 仓库")
+    au_cfg = load_runtime_auto_update_config(runtime)
+    eff_remote = (remote or au_cfg["remote"]).strip() or "origin"
     if fetch:
-        _must_git(runtime, "fetch", remote, "--tags", timeout=60, runner=runner)
+        _must_git(runtime, "fetch", eff_remote, "--tags", timeout=60, runner=runner)
     head_sha = _must_git(runtime, "rev-parse", "HEAD", runner=runner)
     branch = _current_branch(runtime, runner=runner)
     dirty = _dirty_tracked_files(runtime, runner=runner)
     tags = _tags_at(runtime, head_sha, runner=runner)
-    remote_main_res = _git(runtime, "rev-parse", f"{remote}/main", runner=runner)
+    ver_info = detect_runtime_version(runtime, runner=runner, use_cache=False)
+
+    latest_tag = pick_latest_semver_tag(runtime, runner=runner) or ""
+    latest_tag_sha = ""
+    tag_relation = "no_tag"
+    if latest_tag:
+        tr = _git(runtime, "rev-parse", f"{latest_tag}^{{commit}}", runner=runner)
+        latest_tag_sha = (tr.stdout or "").strip() if tr.returncode == 0 else ""
+        if latest_tag_sha == head_sha:
+            tag_relation = "up_to_date"
+        elif latest_tag_sha and _is_ancestor(runtime, latest_tag_sha, head_sha, runner=runner):
+            tag_relation = "ahead"
+        elif latest_tag_sha:
+            tag_relation = "behind"
+
+    remote_main_res = _git(runtime, "rev-parse", f"{eff_remote}/main", runner=runner)
     remote_main = (remote_main_res.stdout or "").strip() if remote_main_res.returncode == 0 else ""
     behind = 0
     if remote_main:
@@ -308,9 +378,17 @@ def inspect_status(
     hook_active = hook_path.is_file() and HOOK_MARKER in hook_path.read_text(encoding="utf-8", errors="replace")
     return {
         "runtime": str(runtime),
+        "version": ver_info["version"],
+        "version_display": ver_info["display"],
+        "channel": au_cfg["channel"],
+        "auto_update_enabled": au_cfg["enabled"],
+        "remote": eff_remote,
         "head_sha": head_sha,
         "branch": branch or "detached",
         "tags": tags,
+        "latest_tag": latest_tag,
+        "latest_tag_sha": latest_tag_sha,
+        "tag_relation": tag_relation,
         "dirty_tracked": dirty,
         "remote_main_sha": remote_main,
         "behind_remote_main": behind,
@@ -331,7 +409,7 @@ def _switch_worktree(
         if cur_branch == "main":
             _must_git(runtime, "merge", "--ff-only", target_sha, runner=runner)
             return "main"
-        # 从 detached HEAD（如 tag 回滚态）恢复跟踪 main 时，先确认原 main 分支不会丢失未合提交。
+        # 从 detached HEAD（如 tag 发版态或回滚态）恢复跟踪 main 时，先确认原 main 分支不会丢失未合提交。
         main_res = _git(runtime, "rev-parse", "--verify", "refs/heads/main", runner=runner)
         if main_res.returncode == 0:
             old_main = (main_res.stdout or "").strip()
@@ -351,8 +429,9 @@ def update_runtime(
     runtime: Path,
     *,
     ref: Optional[str] = None,
+    channel: Optional[str] = None,
     rollback: bool = False,
-    remote: str = "origin",
+    remote: Optional[str] = None,
     fetch: bool = True,
     skip_ci_check: bool = False,
     force_reinstall: bool = False,
@@ -372,18 +451,36 @@ def update_runtime(
             + "\n".join(f"  - {ln}" for ln in dirty[:20]),
             exit_code=2,
         )
+    au_cfg = load_runtime_auto_update_config(runtime)
+    eff_remote = (remote or au_cfg["remote"]).strip() or "origin"
+    eff_channel = (channel or au_cfg["channel"]).strip().lower()
+    if eff_channel not in ("tag", "main"):
+        eff_channel = "tag"
+
     if fetch and not rollback:
-        _must_git(runtime, "fetch", remote, "--tags", timeout=60, runner=runner)
+        _must_git(runtime, "fetch", eff_remote, "--tags", timeout=60, runner=runner)
     from_sha = _must_git(runtime, "rev-parse", "HEAD", runner=runner)
     from_branch = _current_branch(runtime, runner=runner)
     history_path = runtime / "state" / DEPLOY_HISTORY_FILENAME
     action = "rollback" if rollback else "update"
+    implicit_tag_channel = False
     if rollback:
         wanted_ref = pick_rollback_target(history_path, from_sha)
         track_main = False
+    elif ref:
+        wanted_ref = ref.strip()
+        track_main = wanted_ref in (f"{eff_remote}/main", "main")
+    elif eff_channel == "tag":
+        latest_tag = pick_latest_semver_tag(runtime, runner=runner)
+        if not latest_tag:
+            raise UpdateError("仓库中尚未发现正式 semver 发版 tag（如 2.1.0），可用 --ref origin/main 指定目标", exit_code=2)
+        wanted_ref = latest_tag
+        track_main = False
+        implicit_tag_channel = True
     else:
-        wanted_ref = (ref or f"{remote}/main").strip()
-        track_main = wanted_ref in (f"{remote}/main", "main")
+        wanted_ref = f"{eff_remote}/main"
+        track_main = True
+
     target_sha = _must_git(runtime, "rev-parse", f"{wanted_ref}^{{commit}}", runner=runner)
     if target_sha == from_sha and not force_reinstall:
         return {
@@ -399,12 +496,30 @@ def update_runtime(
             "reinstalled": False,
             "health_errors": [],
         }
+    if implicit_tag_channel and target_sha != from_sha and _is_ancestor(runtime, target_sha, from_sha, runner=runner):
+        # 当前版本领先最新正式 tag 时不静默回退；确需降级请显式传 --ref <tag>。
+        return {
+            "ok": True,
+            "action": action,
+            "changed": False,
+            "reason": "ahead_of_latest_tag",
+            "runtime": str(runtime),
+            "from_sha": from_sha,
+            "to_sha": from_sha,
+            "latest_tag": wanted_ref,
+            "latest_tag_sha": target_sha,
+            "ref": wanted_ref,
+            "branch": from_branch or "detached",
+            "ci": {"checked": False, "status": "ahead_of_latest_tag"},
+            "reinstalled": False,
+            "health_errors": [],
+        }
 
     ci_info: dict[str, Any]
     if skip_ci_check or rollback:
         ci_info = {"checked": False, "status": "rollback_skip_ci" if rollback else "skipped"}
     else:
-        ci_info = (ci_check_fn or (lambda r, s: check_gitlab_ci_success(r, s, remote=remote, runner=runner)))(
+        ci_info = (ci_check_fn or (lambda r, s: check_gitlab_ci_success(r, s, remote=eff_remote, runner=runner)))(
             runtime, target_sha
         )
 
@@ -416,7 +531,13 @@ def update_runtime(
 
     def _maybe_reinstall() -> bool:
         if do_reinstall and runtime == live_hwf and (runtime / "install.sh").is_file():
-            ir = _run(["sh", str(runtime / "install.sh")], cwd=runtime, timeout=60, runner=runner)
+            ir = _run(
+                ["sh", str(runtime / "install.sh")],
+                cwd=runtime,
+                env={**os.environ, "HWF_FROM_UPDATER": "1"},
+                timeout=60,
+                runner=runner,
+            )
             if ir.returncode != 0:
                 detail = (ir.stderr or ir.stdout or f"exit {ir.returncode}").strip()[:300]
                 raise UpdateError(f"刷新 install.sh 失败：{detail}")
@@ -487,21 +608,6 @@ def update_runtime(
     return result
 
 
-def resolve_auto_update_config(raw_config: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
-    cfg = dict(AUTO_UPDATE_DEFAULTS)
-    sub = raw_config.get("auto_update") if isinstance(raw_config, Mapping) else None
-    if isinstance(sub, Mapping):
-        if "enabled" in sub:
-            cfg["enabled"] = bool(sub["enabled"])
-        if isinstance(sub.get("interval_seconds"), (int, float)) and not isinstance(sub.get("interval_seconds"), bool):
-            cfg["interval_seconds"] = max(60, int(sub["interval_seconds"]))
-        if str(sub.get("channel") or "").strip().lower() in ("main", "tag"):
-            cfg["channel"] = str(sub["channel"]).strip().lower()
-        if str(sub.get("remote") or "").strip():
-            cfg["remote"] = str(sub["remote"]).strip()
-    return cfg
-
-
 def auto_update_tick(
     runtime: Path,
     *,
@@ -511,11 +617,12 @@ def auto_update_tick(
     runner: Callable[..., Any] = subprocess.run,
     health_fn: Optional[Callable[[Path], list[str]]] = None,
     ci_check_fn: Optional[Callable[[Path, str], dict[str, Any]]] = None,
+    notify_fn: Optional[Callable[[Path, str, str], dict[str, Any]]] = None,
     logger: Optional[Callable[[str], Any]] = None,
 ) -> dict[str, Any]:
-    """定时受控自动更新单步：检查冷却 -> 查脏 -> fetch -> 校验 CI 绿灯 -> 原子更新，失败自动回滚并熔断该 SHA。"""
+    """定时受控自动更新单步：检查冷却 -> 查脏 -> fetch -> 校验 CI 绿灯 -> 原子更新 -> 正式 tag 升级飞书提醒。"""
     runtime = runtime.expanduser().resolve()
-    cfg = resolve_auto_update_config(config)
+    cfg = resolve_auto_update_config(config) if config is not None else load_runtime_auto_update_config(runtime)
     if not cfg["enabled"] and not force:
         return {"status": "disabled"}
     cur_ts = time.time() if now_ts is None else float(now_ts)
@@ -565,6 +672,7 @@ def auto_update_tick(
                 target_ref = f"{remote}/main"
 
             from_sha = _must_git(runtime, "rev-parse", "HEAD", runner=runner)
+            prev_label = detect_runtime_version(runtime, runner=runner, use_cache=False)["display"]
             tr = _git(runtime, "rev-parse", f"{target_ref}^{{commit}}", runner=runner)
             if tr.returncode != 0:
                 st["last_status"] = "ref_missing"
@@ -575,6 +683,13 @@ def auto_update_tick(
                 st["last_status"] = "up_to_date"
                 _save()
                 return {"status": "up_to_date", "sha": from_sha, "ref": target_ref}
+
+            if channel == "tag" and _is_ancestor(runtime, target_sha, from_sha, runner=runner):
+                # 防止已处于比最新正式 tag 更新提交（如旧 main 通道过渡期）的机器被自动降级。
+                st["last_status"] = "ahead_of_latest_tag"
+                st["last_error"] = ""
+                _save()
+                return {"status": "ahead_of_latest_tag", "sha": from_sha, "ref": target_ref, "target_sha": target_sha}
 
             failed_shas = st.get("failed_shas") if isinstance(st.get("failed_shas"), dict) else {}
             if target_sha in failed_shas:
@@ -607,7 +722,6 @@ def auto_update_tick(
                 )
             except UpdateError as exc:
                 failed_shas[target_sha] = {"at": iso_local(cur_ts), "error": str(exc)[:240]}
-                # 仅保留最近 20 条熔断记录，防止状态文件无限增长。
                 if len(failed_shas) > 20:
                     for old_k in list(failed_shas)[:-20]:
                         failed_shas.pop(old_k, None)
@@ -624,9 +738,25 @@ def auto_update_tick(
             st["last_updated_at"] = iso_local(cur_ts)
             st["last_updated_sha"] = target_sha
             st["last_updated_ref"] = target_ref
+
+            notify_res: dict[str, Any] = {"sent": False, "skipped": True, "reason": "not_semver_tag"}
+            if cfg.get("notify_feishu", True) and parse_semver(target_ref) is not None and st.get("last_notified_tag") != target_ref:
+                md = build_update_notification_markdown(runtime, tag=target_ref, prev_label=prev_label, runner=runner)
+                ikey = f"hwf-update-{target_ref}-{target_sha[:12]}"
+                try:
+                    notify_res = (
+                        notify_fn or (lambda r, m, k: send_feishu_private_markdown(r, m, k, runner=runner))
+                    )(runtime, md, ikey)
+                except Exception as nerr:  # noqa: BLE001
+                    notify_res = {"sent": False, "skipped": False, "error": str(nerr)[:200]}
+                if notify_res.get("sent"):
+                    st["last_notified_tag"] = target_ref
+                elif not notify_res.get("skipped"):
+                    logger and logger(f"auto-update feishu notify failed ({target_ref}): {notify_res.get('error', '')}")
+
             _save()
             logger and logger(f"auto-update applied {from_sha[:12]} -> {target_sha[:12]} ({target_ref})")
-            return {"status": "updated", "ci": ci_info, **res}
+            return {"status": "updated", "ci": ci_info, "feishu_notify": notify_res, **res}
     except BlockingIOError:
         return {"status": "busy"}
 
@@ -672,13 +802,13 @@ class AutoUpdater:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--runtime", default=str(hwf_home()), help="线上运行目录（默认 HWF_HOME 或 ~/.hwf）")
-    p.add_argument("--remote", default="origin", help="远端名称（默认 origin）")
-    p.add_argument("--ref", default=None, help="更新或切换到指定 tag / commit SHA / 分支（默认 origin/main）")
+    p.add_argument("--remote", default=None, help="远端名称（默认读取配置或 origin）")
+    p.add_argument("--ref", default=None, help="更新或切换到指定 tag / commit SHA / 分支（显式指定时覆盖通道默认值）")
     p.add_argument("--rollback", action="store_true", help="回滚到 deploy-history.jsonl 记录的上一版本")
-    p.add_argument("--status", action="store_true", help="只读查看当前线上版本、落后提交数与部署历史")
+    p.add_argument("--status", action="store_true", help="只读查看当前线上版本、追踪通道、最新发版 tag 与部署历史")
     p.add_argument("--install-guard", action="store_true", help="安装运行目录只读 pre-commit 保护钩子")
     p.add_argument("--auto-tick", action="store_true", help="执行一次受控自动更新检查（CI 绿灯才更新，失败自动回滚）")
-    p.add_argument("--channel", choices=("main", "tag"), default=None, help="自动更新追踪通道（main 或正式 semver tag）")
+    p.add_argument("--channel", choices=("main", "tag"), default=None, help="临时覆盖更新追踪通道（默认按本机配置，全员默认 tag）")
     p.add_argument("--skip-ci-check", action="store_true", help="跳过 GitLab CI 绿灯校验（仅限应急使用）")
     p.add_argument("--no-fetch", action="store_true", help="跳过 git fetch（用于离线或本地预拉取场景）")
     p.add_argument("--reinstall", action="store_true", help="强制执行 install.sh 刷新软链接与 Hooks")
@@ -692,8 +822,18 @@ def _print_result(data: dict[str, Any], as_json: bool) -> None:
         return
     if "behind_remote_main" in data:
         tags_s = f" ({', '.join(data['tags'])})" if data.get("tags") else ""
+        au_state = "开启" if data.get("auto_update_enabled", True) else "已关闭"
         print(f"运行目录：{data['runtime']}")
-        print(f"当前版本：{data['head_sha'][:12]} [{data['branch']}]{tags_s}")
+        print(f"当前版本：{data.get('version_display') or data['head_sha'][:12]} | {data['head_sha'][:12]} [{data['branch']}]{tags_s}")
+        print(f"更新通道：{data.get('channel', 'tag')}（自动更新：{au_state}）")
+        if data.get("latest_tag"):
+            rel_map = {
+                "up_to_date": "已是最新正式版本",
+                "behind": "有新正式版本可升级",
+                "ahead": "当前领先最新正式版本",
+            }
+            rel_s = rel_map.get(str(data.get("tag_relation") or ""), "")
+            print(f"最新 tag：{data['latest_tag']} ({(data.get('latest_tag_sha') or '-')[:12]}){' — ' + rel_s if rel_s else ''}")
         print(f"远端 main：{(data.get('remote_main_sha') or '-')[:12]}（落后 {data['behind_remote_main']} 个提交）")
         print(f"只读钩子：{'已安装' if data.get('readonly_hook_installed') else '未安装'} | 已跟踪脏文件：{len(data.get('dirty_tracked') or ())}")
         return
@@ -704,6 +844,12 @@ def _print_result(data: dict[str, Any], as_json: bool) -> None:
         print(f"自动更新状态：{data['status']}" + (f"（{data['error']}）" if data.get("error") else ""))
         return
     if not data.get("changed"):
+        if data.get("reason") == "ahead_of_latest_tag":
+            print(
+                f"当前版本（{data['from_sha'][:12]}）已领先最新正式 tag {data.get('latest_tag')}，未自动降级；"
+                f"如需切回该版本请显式执行：python3 ~/.hwf/scripts/update-runtime.py --ref {data.get('latest_tag')}"
+            )
+            return
         print(f"线上已是最新版本：{data['to_sha'][:12]} [{data['branch']}]，无需更新。")
         return
     verb = "已回滚" if data.get("action") == "rollback" else "已更新"
@@ -721,12 +867,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif args.status:
             res = inspect_status(runtime, remote=args.remote, fetch=not args.no_fetch)
         elif args.auto_tick:
-            au_cfg = {"auto_update": {"remote": args.remote, **({"channel": args.channel} if args.channel else {})}}
-            res = auto_update_tick(runtime, config=au_cfg, force=True)
+            au_cfg = load_runtime_auto_update_config(runtime)
+            if args.remote:
+                au_cfg["remote"] = args.remote
+            if args.channel:
+                au_cfg["channel"] = args.channel
+            res = auto_update_tick(runtime, config={"auto_update": au_cfg}, force=True)
         else:
             res = update_runtime(
                 runtime,
                 ref=args.ref,
+                channel=args.channel,
                 rollback=args.rollback,
                 remote=args.remote,
                 fetch=not args.no_fetch,

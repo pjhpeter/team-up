@@ -1359,6 +1359,7 @@ class SecretaryAgent:
             if not already_open:
                 b.record_delivery(mid, src, {
                     "kind": "reopen", "project": proj, "iid": iid, "url": cu,
+                    "last_note_id": last_nid, "reopened_at": float(now),
                     **({"thread_root": linked} if reopened_thread else {}),
                 })
                 has_writes = True

@@ -2019,19 +2019,40 @@ def has_valid_gate_receipt(
     *,
     task_dir: Optional[Path] = None,
     state_root: Optional[str | Path] = None,
+    base_ref: str = "",
+    required_files: Optional[Sequence[str]] = None,
 ) -> tuple[bool, list[str]]:
-    """核验给定提交集合（或同 tree 提交）是否均具备 repo-gate.py exit=0 通过凭证。"""
+    """核验给定提交集合（或同 tree 提交）是否均具备覆盖真实检查范围的 repo-gate.py exit=0 通过凭证。"""
     bdir = base_dir_for(repo, state_root=state_root)
     rdir = bdir / "receipts"
-    valid_shas: set[str] = set()
-    valid_trees: set[str] = set()
+    by_sha: dict[str, list[dict[str, Any]]] = {}
+    by_tree: dict[str, list[dict[str, Any]]] = {}
+
+    def _is_empty_or_incomplete(rec: Mapping[str, Any]) -> bool:
+        if rec.get("empty_diff") is True or rec.get("complete") is False:
+            return True
+        ch = rec.get("changed_files")
+        cmds_n = int(rec.get("commands_count") or 0)
+        rules_n = int(rec.get("rules_evaluated") or 0)
+        # 兼容老格式未写 empty_diff 的零检查空差异凭证
+        if isinstance(ch, list) and len(ch) == 0 and cmds_n == 0 and rules_n == 0:
+            return True
+        if ch is None and cmds_n == 0 and rules_n == 0:
+            return True
+        return False
 
     def _ingest(rec: Mapping[str, Any]) -> None:
-        if rec.get("exit_code") == 0 and rec.get("status") == "passed":
-            if sha := str(rec.get("head_sha") or "").strip().lower():
-                valid_shas.add(sha)
-            if tree := str(rec.get("tree_sha") or "").strip().lower():
-                valid_trees.add(tree)
+        if not isinstance(rec, Mapping):
+            return
+        if rec.get("exit_code") != 0 or rec.get("status") != "passed":
+            return
+        if _is_empty_or_incomplete(rec):
+            return
+        item = dict(rec)
+        if sha := str(rec.get("head_sha") or "").strip().lower():
+            by_sha.setdefault(sha, []).append(item)
+        if tree := str(rec.get("tree_sha") or "").strip().lower():
+            by_tree.setdefault(tree, []).append(item)
 
     if rdir.is_dir():
         for rf in rdir.glob("*.json"):
@@ -2043,17 +2064,49 @@ def has_valid_gate_receipt(
         for sf in task_dir.glob("loop-*/**/repo-gate-*.json"):
             _ingest(read_json_dict(sf, strict=False))
 
+    resolved_base_sha = ""
+    if base_ref:
+        br = _git(repo, "rev-parse", "--verify", base_ref)
+        if br.returncode == 0:
+            resolved_base_sha = br.stdout.strip().lower()
+
+    def _covers_scope(rec: Mapping[str, Any], req_files: Optional[list[str]]) -> bool:
+        if req_files is None:
+            return True
+        if not req_files:
+            return True
+        rec_files = rec.get("changed_files")
+        if isinstance(rec_files, list):
+            return set(req_files).issubset({str(x) for x in rec_files})
+        # 旧格式凭证未记录 changed_files 时，仅在 base_sha 一致或无 base_ref 约束时放行
+        rec_base_sha = str(rec.get("base_sha") or "").strip().lower()
+        if resolved_base_sha and rec_base_sha:
+            return rec_base_sha == resolved_base_sha
+        return not bool(resolved_base_sha)
+
     missing: list[str] = []
     for c in commits:
         full = c.strip().lower()
         if not full:
             continue
-        if full in valid_shas:
+        req_files: Optional[list[str]] = None
+        if required_files is not None:
+            req_files = sorted({str(x) for x in required_files if str(x)})
+        elif base_ref:
+            try:
+                req_files = sorted(set(collect_changed_files(Path(repo), base_ref, full)))
+            except RuntimeError:
+                req_files = None
+        if req_files == []:
             continue
+
+        cands: list[dict[str, Any]] = list(by_sha.get(full, ()))
         tr = _git(repo, "rev-parse", f"{full}^{{tree}}")
-        if tr.returncode == 0 and tr.stdout.strip().lower() in valid_trees:
+        if tr.returncode == 0:
+            cands.extend(by_tree.get(tr.stdout.strip().lower(), ()))
+        # 仅认可当前提交本身或同文件树（tree_sha）且覆盖目标变更范围的完整凭证，不凭祖先关系或空差异伪凭证放行
+        if any(_covers_scope(rec, req_files) for rec in cands):
             continue
-        # 仅认可当前提交本身或同文件树（tree_sha），不再凭更新提交的祖先关系放行未经验证的历史版本
         missing.append(full[:12])
     return len(missing) == 0, missing
 

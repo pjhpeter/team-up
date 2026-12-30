@@ -35,7 +35,7 @@
 
 ### 发布入口
 
-新 issue 评论只用 `scripts/task-record.py note`，参数以 `--help` 为准；不直接 glab issue note/API 创建。类别：todo、risk、answer、step-done、delivery-done、stage、record；脚本在评论末尾附隐藏 `hwf-kind` 标记供秘书分流，record 仅作登记/存档备案（不 `@用户`、不伪装进度）。
+新 issue 评论只用 `scripts/task-record.py note --kind <todo|risk|answer|delivery-done|step-done|record>`，参数以 `--help` 为准；不直接 glab issue note/API 创建。大改动交接可生成 `task-record.py brief-html`。脚本在评论末尾附隐藏 `hwf-kind` 标记供秘书分流，record 仅作登记/存档备案（不 `@用户`、不伪装进度）。根 issue 沿用仓库 10 标签体系（类型：`需求`/`子任务`/`备忘`；进度仅用 6 个标准标签 `状态:待开始`/`状态:方案中`/`状态:开发中`/`状态:测试中`/`状态:待上线`/`状态:等你处理`，单 `状态:` 且禁自造非标标签；开关：`herdr-auto`；无关小问题按 `~/.agents/rules/topics/09-issue-writing.md` 建仅带 `备忘` 轻单），状态文档统一用 `task-record.py index-add / index-set / state-set / state-compact / split-plan / progress` 维护。
 
 - 脚本按 STATE 模式过滤，免打扰下 `stage` 直接返回 3（只记 STATE），`answer` 同时核对原 issue 水位，若上一条面向用户的回复之后无新用户留言同样返回 3 拦下（防止拿 `answer` 变相播报中间进度；拆单父单收到子单更新的 `delivery-done`/`step-done` 交卷后放行一次父单汇总 `answer`，发完后再度锁住防刷屏）；`step-done`、`delivery-done`（及宣告最终验收通过的交卷评论）强制核验折叠区外的固定 3 列「验收标准对账表」，缺表、藏进 `<details>`、非固定 3 列（如另拆附件直链列）、媒体未用 `<br>` 独立成行、编号跳漏、无故仅贴截图或缺播放器/时间段/`/-/project/<ID>/uploads/...` 直链均返回 3 拦下；`delivery-done` 同时执行「代码作者 ≠ 代码评审者 ≠ 真机验收者」独立性硬校验，缺独立角色或窗格/会话重合均返回 3 拦下；正文完全重复也不发。用 `state-set` 将任务切为等待用户或 `待上线` 时，脚本同步核对原 issue 是否存在晚于最近实质回复的未答用户留言，若有则返回 3 提示先补 `answer`。发 `todo`/`delivery-done` 以及交付期更新 `当前阶段`/`待用户事项` 后，脚本自动同步对应标准 `状态:` 与类型标签（失败不阻塞主流程）。成功须回读，免打扰下仅用户可见通知（todo、risk、answer、delivery-done）更新 STATE「最近用户通知」。编辑已有评论、MR 评论和 wrapup 收尾回执不走此入口。
 - 让用户批准后由 Agent 执行的动作，先用 note 的 `--will merge=<MR>`、`push=<项目>@<分支>`、`tag=<项目>@<tag>` 声明全部动作；只请用户自己操作用 `--will none`。先检查 MR 状态/冲突/合并权限和保护规则，做不了不发授权请求（退出3），改成请用户自己执行并写顺序；查不明权限按脚本提示如实注明。只查用 preflight。

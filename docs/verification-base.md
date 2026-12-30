@@ -122,3 +122,22 @@ python3 ~/.hwf/scripts/verify-bootstrap.py --repo ~/code/<仓库> --promote --ap
 ```
 
 禁止提议“往 `AGENTS.md` 再加一条纸条”。
+
+## 演进边界、受信独立裁判前置与三项验收标尺
+
+为防止验证基座与自进化链路陷入“靠假通过凑指标”或“无限堆补丁”，`team-up` 的自动化演进严格遵循三层边界（与 `agent-worker` 同口径）：
+
+1. **继续自动做（确定性、低风险、可回滚）**：
+   - 自动探测与棘轮定标（`verify-bootstrap.py`）、终版 SHA/改动集绑定凭证核验（`repo-gate.py`）；
+   - 在**严格隔离 detached worktree**（失败即中止、绝不退回业务主仓，命令仅走安全白名单 `shell=False`）下完成定向回归单测绑定、活跃门禁覆盖三分类（`already_covered` / `fixed_test_cmd` / `needs_repo_test`）与 `prune` 退场墓碑；
+   - 周期维护 5 项零打标副产品信号体检、原始失败原件索引采集、确定性记忆锚点自愈（`heal-memory`）与有明确证据的记忆反例记录。
+2. **达标再解锁（受信独立裁判前置）**：
+   - 在未建立**固定于受信基线提交（trusted commit）的独立裁判**（覆盖 `tests/`、`evals/` 与 `verification/`，阻断候选修改同时篡改裁判或删改基线期望）以及独立留出集（held-out set）成对重放前，不开放任何自动改写协议、自动调参或自动提仓补丁；
+   - 解锁后候选改法也仅输出供人工审阅的离线对比或 Draft MR 草稿，绝不跳过独立裁判自动落地。
+3. **永久红线（永不自动放权）**：
+   - 不自动降低或绕过验收对账表、红绿留证一致性、角色独立性、`repo-gate` 凭证、`semantic-lint` 安全红线（含免审路径 `skipped` 兜底核查）；
+   - 不自动改写 `jev-gates.json` 线上规则/阈值，不自动生成低信噪比单行正则或自动晋升高危域，不自动合并 `main`、自动关单或执行远程命令。
+4. **三项验收标尺（泛化 / 不退化 / 净收益）**：
+   - **泛化**：对独立留出样本或跨任务同类问题确实有效，而非针对单次个案打补丁；
+   - **不退化**：`role_config.py check`、全量 `unittest`、`verification/run_all.py` 36 条不变量与 `eval-harness.py run --compare evals/baseline.json`（含单用例摘要防篡改）零回退；
+   - **净收益**：真实降低漏检、返工轮次或无效耗时，扣除维护复杂度与误报成本后仍为正收益。

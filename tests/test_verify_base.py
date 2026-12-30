@@ -333,7 +333,7 @@ class TestVerifyBaseBootstrapAndGate(unittest.TestCase):
             repo1,
             task="team-r1-2",
             source="debug_fix",
-            test_cmd="python3 -c 'assert 2 + 2 == 4'",
+            test_cmd="python3 -m unittest tests/test_exporter.py",
             globs=["pkg/exporter/**"],
             message="exporter 回归验证",
             state_root=self.state,

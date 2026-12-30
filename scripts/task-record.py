@@ -533,7 +533,12 @@ def render_acceptance_table(data) -> str:
         crit = str(raw.get("criterion") or raw.get("title") or raw.get("standard") or "").strip()
         _req(bool(crit), f"第 {idx} 项验收证据缺少 criterion")
         col1 = _escape_table_cell(crit if _RX["ac"].match(_RX["lead"].sub("", crit)) else f"{num}. {crit}")
-        col2 = _escape_table_cell(str(raw.get("result") or raw.get("status") or "通过").strip() or "通过")
+        raw_res = raw.get("result") if "result" in raw else raw.get("status")
+        _req(
+            isinstance(raw_res, str) and bool(raw_res.strip()),
+            f"第 {idx} 项验收证据缺少明确的 result/status 字符串（严禁缺省默认通过）",
+        )
+        col2 = _escape_table_cell(raw_res.strip())
         ev_parts: list[str] = []
         if summary := str(raw.get("summary") or raw.get("note") or raw.get("evidence") or "").strip():
             ev_parts.append(_escape_table_cell(summary))
@@ -599,8 +604,23 @@ def acceptance_table_problems(body: str, *, kind: str, repo="", task="",
             seen.add(int(m["num"]))
         else:
             probs.append(f"{p}缺编号：{ir[:40]}")
-        not _RX["code"].sub("", row[rc]).strip(" -—") and probs.append(f"{p}结果为空")
+        res_clean = _RX["code"].sub("", row[rc]).strip(" -—")
+        if not res_clean:
+            probs.append(f"{p}结果为空")
         ev, cl, err = (e := " ".join(row[c] for c in ec).strip()), _RX["code"].sub("", e), ""
+        is_exempt_row = bool(
+            re.search(r"默认不验|不适用|\bN/?A\b", f"{res_clean} {cl}", re.I)
+            or (kind == "step-done" and re.search(r"归属步骤|见步骤|后续步骤", f"{res_clean} {cl}"))
+        )
+        if whole and res_clean and not is_exempt_row and re.search(
+            r"未通过|不通过|失败|无法判断|无法验证|证据不足|阻塞|待验证|未验证|待定|"
+            r"(?<![a-z])(?:fail|failed|blocked|cannot_verify|unknown|inconclusive|pending)(?![a-z])",
+            res_clean,
+            re.I,
+        ):
+            probs.append(
+                f"{p}结果为「{res_clean}」，必验项失败或无法判断时严禁宣告完成（请保留现场并用 --kind risk/todo 说明缺口与下一步）"
+            )
         if any((_RX["vm"].search(s) or _RX["im"].search(s)) and not (_RX["vm"].fullmatch(s) or _RX["im"].fullmatch(s))
                for s in (x.strip() for x in _RX["br"].split(cl))):
             probs.append(
@@ -802,8 +822,9 @@ def release_review_approval_problems(repo: str, release_ref: str, commits, *,
 
 
 def release_repo_gate_problems(repo: str, release_ref: str, commits, *,
-                               task=None, task_dir=None, prefix: str = "") -> list[str]:
-    """核验终版提交是否已过确定性验证基座门禁（含常规/极简/debug 全路径，无豁免）。"""
+                               task=None, task_dir=None, prefix: str = "",
+                               base_ref: str = "", required_files=None) -> list[str]:
+    """核验终版发布内容是否已过覆盖实际范围的确定性验证基座门禁（含常规/极简/debug 全路径，无豁免）。"""
     vb = _m("_VB")
     tdir = Path(task_dir) if task_dir is not None else (
         state_path(repo, normalize_task_id(repo, task)).parent if task else None)
@@ -820,21 +841,96 @@ def release_repo_gate_problems(repo: str, release_ref: str, commits, *,
     resolved = [f for c in commits if (f := _commit(repo, c))]
     if not resolved:
         return []
-    ok, missing = vb.has_valid_gate_receipt(repo, resolved, task_dir=tdir, state_root=_sdir())
+    ok, missing = vb.has_valid_gate_receipt(
+        repo,
+        resolved,
+        task_dir=tdir,
+        state_root=_sdir(),
+        base_ref=base_ref,
+        required_files=required_files,
+    )
     if ok:
         return []
-    return [f"{prefix}未通过确定性验证基座门禁 repo-gate.py（含极简/debug 全路径必过）：{', '.join(missing)}"]
+    return [f"{prefix}未通过覆盖当前改动范围的确定性验证基座门禁 repo-gate.py（含极简/debug 全路径必过）：{', '.join(missing)}"]
 
 
 def delivery_repo_gate_problems(body: str, *, repo="", task="", issue_url="") -> list[str]:
     if not (repo and task):
         return []
-    if not (ref := _find_rel(repo, task, issue_url)) or not (tips := _release_tip_commits(repo, ref)):
+    if not (ref := _find_rel(repo, task, issue_url)):
+        return []
+    base = next((c for c in ("origin/main", "main", "origin/master", "master")
+                 if _git(repo, "rev-parse", "--verify", c)), "")
+    rel_sha = _commit(repo, ref)
+    if rel_sha:
+        chg = _rev(repo, "diff", "--name-only", f"{base}..{rel_sha}") if base else None
+        targets = [rel_sha]
+    else:
+        targets = _release_tip_commits(repo, ref, base_ref=base)
+        chg = None
+    if not targets:
         return []
     return release_repo_gate_problems(
-        repo, ref, tips, task=task, task_dir=state_path(repo, task).parent,
-        prefix="终版 HEAD 确定性门禁拦截：",
+        repo, ref, targets, task=task, task_dir=state_path(repo, task).parent,
+        prefix="终版 HEAD 确定性门禁拦截：", base_ref=base, required_files=chg,
     )
+
+
+def delivery_semantic_lint_fallback_problems(body: str, *, repo="", task="", issue_url="", outer=None) -> list[str]:
+    """免审路径（极简/debug）若 semantic-lint 因 Jev 不可用跳过，须由已有独立角色补核三条安全红线。"""
+    if not (repo and task):
+        return []
+    tdir = state_path(repo, task).parent
+    if not tdir.is_dir():
+        return []
+    steps = read_progress_json(repo, task).get("steps") or ()
+    cl = _strip_folded_and_fences(body) if outer is None else outer
+    allow_tiny = not any(_isd(s) and s.get("child") for s in steps)
+    if not _is_debug_or_tiny_exempt(_read(tdir / "STATE.md"), cl, allow_tiny=allow_tiny):
+        return []
+
+    rel_sha = ""
+    if ref := _find_rel(repo, task, issue_url):
+        rel_sha = _commit(repo, ref)
+
+    lint_candidates: list[tuple[float, dict]] = []
+    for p in (*sorted(tdir.glob("semantic-lint*.json")), *sorted(tdir.glob("loop-*/**/semantic-lint*.json"))):
+        if p.name == "semantic-lint-cache.json":
+            cache = read_json_dict(p, strict=False)
+            for v in (cache.values() if isinstance(cache, dict) else ()):
+                if isinstance(v, dict) and v.get("status"):
+                    lint_candidates.append((p.stat().st_mtime, v))
+        else:
+            d = read_json_dict(p, strict=False)
+            if isinstance(d, dict) and d.get("status"):
+                lint_candidates.append((p.stat().st_mtime, d))
+    if not lint_candidates:
+        return []
+
+    matched = [
+        (mt, d) for mt, d in lint_candidates
+        if not rel_sha or not d.get("head") or str(d.get("head")).lower().startswith(rel_sha[:7].lower())
+        or rel_sha.lower().startswith(str(d.get("head")).lower()[:7])
+    ] or lint_candidates
+    matched.sort(key=lambda x: x[0])
+    latest = matched[-1][1]
+    if str(latest.get("status") or "").lower() != "skipped":
+        return []
+
+    # 检索正文、STATE 或独立测试/评审报告中是否已记录独立安全红线补核（密钥/远控/自动合 main）
+    redline_pat = re.compile(r"(?:三条红线|红线补核|安全红线|semantic[- ]?lint.*补核|密钥.*远控.*main)", re.I)
+    if redline_pat.search(body or "") or redline_pat.search(_read(tdir / "STATE.md")):
+        return []
+    for sub in (tdir / "testing", tdir / "reviews"):
+        if not sub.is_dir():
+            continue
+        for md in sub.rglob("*.md"):
+            if redline_pat.search(_read(md)):
+                return []
+    sha_hint = f"（{rel_sha[:8]}）" if rel_sha else ""
+    return [
+        f"免审路径语义安全预检（semantic-lint）为 skipped{sha_hint}，缺少独立角色补核三条安全红线（密钥/远程执行/自动合 main）的记录"
+    ]
 
 
 def delivery_review_approval_problems(body: str, *, repo="", task="", issue_url="", outer=None) -> list[str]:
@@ -962,6 +1058,8 @@ def note(repo: str, task: str, issue_url: str, kind: str, body: str, wills, *, j
         delivery_review_approval_problems(body, repo=repo, task=task, issue_url=issue_url, outer=out)
         if kind == "delivery-done" else [],
         delivery_repo_gate_problems(body, repo=repo, task=task, issue_url=issue_url)
+        if kind == "delivery-done" else [],
+        delivery_semantic_lint_fallback_problems(body, repo=repo, task=task, issue_url=issue_url, outer=out)
         if kind == "delivery-done" else [])
     if bad := next((p for p in gates if p), None):
         return EXIT_HELD, "\n".join(bad)
@@ -1066,7 +1164,8 @@ def release_check(repo: str, release_ref: str, base_ref: str, approved_commits, 
     probs += release_review_approval_problems(
         repo, rr, ap, task=task, task_dir=Path(task_dir) if task_dir else None)
     probs += release_repo_gate_problems(
-        repo, rr, ap, task=task, task_dir=Path(task_dir) if task_dir else None)
+        repo, rr, [rs], task=task, task_dir=Path(task_dir) if task_dir else None,
+        base_ref=bs, required_files=chg)
     same = len(ap) == 1 and _git(repo, "rev-parse", f"{ap[0]}^{{tree}}") == _git(repo, "rev-parse", f"{rs}^{{tree}}")
     return {
         "release_ref": rr, "release_sha": rs[:12], "base_ref": base_ref, "base_sha": bs[:12],

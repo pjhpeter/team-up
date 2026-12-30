@@ -247,16 +247,19 @@ def _prepare_worktree_deps(main_repo: Path, wt: Path) -> dict[str, Any]:
 
 @contextmanager
 def _noop_ctx(repo: Path):
-    yield repo, {"ref": "", "sha": "", "fetched_origin": False, "isolated_worktree": False}
+    yield repo, {"ref": "", "sha": "", "fetched_origin": False, "isolated_worktree": False, "isolation_failed": False}
 
 
 @contextmanager
 def _isolated_main_worktree(repo: Path, *, fetch: bool = True):
-    """保证读取与验证运行在干净的最新 origin/main 上；若主仓不在干净目标 SHA，则建临时 detached worktree 并在退出时销毁。"""
+    """保证读取与验证运行在干净的最新 origin/main 上；若主仓不在干净目标 SHA，则建临时 detached worktree 并在退出时销毁。
+
+    绝不在 worktree 隔离失败时静默退回业务主仓跑命令：失败时 yield (None, {..., isolation_failed: True})，由调用方安全中止。
+    """
     info = _resolve_latest_main_ref(repo, fetch=fetch)
     target_sha = info["sha"]
     if not target_sha or _repo_matches_clean_sha(repo, target_sha):
-        yield repo, {**info, "isolated_worktree": False, "deps_prepared": False}
+        yield repo, {**info, "isolated_worktree": False, "isolation_failed": False, "deps_prepared": False}
         return
 
     wt_parent = Path(tempfile.mkdtemp(prefix="hwf-ve-main-"))
@@ -264,15 +267,22 @@ def _isolated_main_worktree(repo: Path, *, fetch: bool = True):
     add_r = _git(repo, "worktree", "add", "--detach", str(wt_dir), target_sha, timeout=60)
     if add_r.returncode != 0:
         shutil.rmtree(wt_parent, ignore_errors=True)
-        yield repo, {
+        yield None, {
             **info,
             "isolated_worktree": False,
-            "worktree_error": (add_r.stderr or add_r.stdout).strip()[:200],
+            "isolation_failed": True,
+            "worktree_error": (add_r.stderr or add_r.stdout).strip()[:200] or "git worktree add failed",
             "deps_prepared": False,
         }
         return
 
-    meta = {**info, "isolated_worktree": True, "worktree_path": str(wt_dir), "deps_prepared": False}
+    meta = {
+        **info,
+        "isolated_worktree": True,
+        "isolation_failed": False,
+        "worktree_path": str(wt_dir),
+        "deps_prepared": False,
+    }
     try:
         yield wt_dir, meta
     finally:
@@ -282,12 +292,31 @@ def _isolated_main_worktree(repo: Path, *, fetch: bool = True):
             shutil.rmtree(wt_parent, ignore_errors=True)
 
 
+def _canon_cmd(cmd: str) -> str:
+    """规范化测试命令用于去重，同时保留引号内空格。"""
+    raw = str(cmd or "").strip()
+    if not raw:
+        return ""
+    try:
+        return shlex.join(shlex.split(raw))
+    except ValueError:
+        return " ".join(raw.split())
+
+
 def _run_cmd(cmd: str, cwd: Path, timeout_s: float = 60.0) -> tuple[int, str, float]:
+    """仅以 argv 列表（shell=False）执行已过安全白名单的只读测试命令，杜绝 shell 注入。"""
     t0 = time.perf_counter()
+    safe_ok, safe_err = is_safe_test_command(cmd)
+    if not safe_ok:
+        return 126, f"blocked unsafe test command: {safe_err}", 0.0
+    try:
+        argv = shlex.split(str(cmd or "").strip())
+    except ValueError as exc:
+        return 126, f"invalid test command syntax: {exc}", 0.0
     try:
         r = subprocess.run(
-            cmd,
-            shell=True,
+            argv,
+            shell=False,
             cwd=str(cwd),
             env=VB.build_command_env(cwd),
             capture_output=True,
@@ -297,6 +326,8 @@ def _run_cmd(cmd: str, cwd: Path, timeout_s: float = 60.0) -> tuple[int, str, fl
         )
         out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
         return r.returncode, out, round(time.perf_counter() - t0, 2)
+    except FileNotFoundError as exc:
+        return 127, f"command not found: {exc}", round(time.perf_counter() - t0, 2)
     except subprocess.TimeoutExpired:
         return 124, f"timeout after {timeout_s}s", round(time.perf_counter() - t0, 2)
 
@@ -501,7 +532,7 @@ def capture_learnings(
             rj = read_json_dict(run_f, strict=False)
             if rj.get("phase") == "green" and rj.get("test_exit_code") == 0 and rj.get("source_unchanged") is True:
                 cmd_val = rj.get("command") or rj.get("cmd")
-                cmd_str = " ".join(cmd_val) if isinstance(cmd_val, list) else str(cmd_val or "").strip()
+                cmd_str = shlex.join([str(x) for x in cmd_val]) if isinstance(cmd_val, list) else str(cmd_val or "").strip()
                 head_s = str(rj.get("head") or "").strip()
                 files = _commit_files(root, head_s) if head_s else []
                 prod_dirs = sorted({d for f in files if not VB.classify_file(f)[1] and (d := _dir_prefix(f))})
@@ -517,10 +548,20 @@ def capture_learnings(
                         "status": "pending",
                     })
 
-    # Parse 「验证沉淀：...」 lines from review/test markdown reports
+    # Parse 「验证沉淀：...」 lines from review/test markdown reports（按 run_dir 精确绑定对应返修版本对）
     default_bad, default_good = (bounce_pairs[-1][0], bounce_pairs[-1][1]) if bounce_pairs else (bad_sha, good_sha)
+    pair_by_run_dir: dict[Path, tuple[str, str]] = {}
+    for b_s, g_s, rdir_s in bounce_pairs:
+        if rdir_s:
+            with suppress(OSError):
+                pair_by_run_dir[Path(rdir_s).expanduser().resolve()] = (b_s, g_s)
     for src_kind, fp in md_files:
         txt = fp.read_text(encoding="utf-8", errors="replace")
+        r_bad, r_good = default_bad, default_good
+        with suppress(OSError):
+            fp_parent = fp.parent.resolve()
+            if fp_parent in pair_by_run_dir:
+                r_bad, r_good = pair_by_run_dir[fp_parent]
         for item in _parse_sediment_lines(txt):
             _queue({
                 "task": task,
@@ -529,8 +570,8 @@ def capture_learnings(
                 "kind": item["kind"],
                 "globs": item["globs"],
                 "pattern": item["pattern"],
-                "bad_sha": default_bad,
-                "good_sha": default_good,
+                "bad_sha": r_bad,
+                "good_sha": r_good,
                 "report_file": VB.portable_report_path(fp, main_root),
                 "prod_dirs": sorted({d for g in item["globs"] if (d := _dir_prefix(g.replace("*", "x")))}),
                 "status": "pending",
@@ -637,6 +678,24 @@ def evolve_repository(
     has_pending = any(isinstance(x, Mapping) and str(x.get("status") or "pending") == "pending" for x in pre_learnings)
 
     with (_isolated_main_worktree(root, fetch=fetch_origin) if has_pending else _noop_ctx(root)) as (eval_root, base_meta):
+        if base_meta.get("isolation_failed") or eval_root is None:
+            return {
+                "ok": False,
+                "repo_id": ident["repo_id"],
+                "base_dir": str(bdir),
+                "base_ref": base_meta.get("ref") or "",
+                "base_sha": (base_meta.get("sha") or "")[:12],
+                "fetched_origin": bool(base_meta.get("fetched_origin")),
+                "isolated_worktree": False,
+                "isolation_failed": True,
+                "error": "isolation_failed",
+                "worktree_error": base_meta.get("worktree_error") or "failed to create isolated worktree",
+                "activated_rules": [],
+                "bound_tests": [],
+                "promoted_domains": [],
+                "retired_rules": [],
+                "pending_for_review": [],
+            }
         deps_done = False
 
         def _run_in_main(cmd_str: str) -> tuple[int, str, float]:
@@ -662,12 +721,13 @@ def evolve_repository(
             existing_rule_ids = {str(r.get("id") or "") for r in rules_list if isinstance(r, Mapping)}
             existing_rule_pats = {str(r.get("pattern") or "") for r in rules_list if isinstance(r, Mapping) and r.get("status") == "enforced"}
             existing_pending_ids = {str(r.get("learning_id") or "") for r in pending_list if isinstance(r, Mapping)}
-            existing_cmds = {" ".join(str(g.get("cmd") or "").split()) for g in (*on_paths, *(manifest.get("always") or ())) if isinstance(g, Mapping)}
+            existing_cmds = {_canon_cmd(str(g.get("cmd") or "")) for g in (*on_paths, *(manifest.get("always") or ())) if isinstance(g, Mapping)}
             retired_gates_map = dict(manifest.get("retired_gates") or {}) if isinstance(manifest.get("retired_gates"), Mapping) else {}
-            retired_cmds = _retired_cmd_set(manifest)
+            retired_cmds = {_canon_cmd(c) for c in _retired_cmd_set(manifest)}
 
             learnings = read_jsonl(learnings_p)
             processed_ids: set[str] = set()
+            pending_added = False
 
             for lrn in learnings:
                 if not isinstance(lrn, Mapping):
@@ -677,7 +737,8 @@ def evolve_repository(
                     continue
 
                 # 1. Bind proven targeted regression test command into on_paths
-                tcmd = " ".join(str(lrn.get("test_cmd") or "").split())
+                raw_tcmd = str(lrn.get("test_cmd") or "").strip()
+                tcmd = _canon_cmd(raw_tcmd)
                 if tcmd and tcmd in retired_cmds:
                     processed_ids.add(lid)
                 elif tcmd and tcmd not in existing_cmds:
@@ -686,29 +747,45 @@ def evolve_repository(
                         raw_globs = [f"{d}/**" for d in (lrn.get("prod_dirs") or ()) if d]
                     narrow_globs = [g for g in raw_globs if not _is_overly_broad_test_glob(g)]
                     gid = _slug_id("evolved_test", f"{lrn.get('task') or ''}_{tcmd}")
+                    safe_ok, safe_err = is_safe_test_command(raw_tcmd)
                     if gid in retired_gates_map:
+                        processed_ids.add(lid)
+                    elif not safe_ok:
+                        if lid not in existing_pending_ids:
+                            pending_list.append({
+                                "learning_id": lid,
+                                "kind": "test_bind_failed",
+                                "summary": lrn.get("summary") or raw_tcmd,
+                                "test_cmd": raw_tcmd,
+                                "globs": raw_globs,
+                                "reason": f"回归测试命令未通过安全白名单：{safe_err}",
+                                "at": now_s,
+                            })
+                            existing_pending_ids.add(lid)
+                            pending_added = True
                         processed_ids.add(lid)
                     elif not narrow_globs:
                         if lid not in existing_pending_ids:
                             pending_list.append({
                                 "learning_id": lid,
                                 "kind": "test_bind_failed",
-                                "summary": lrn.get("summary") or tcmd,
-                                "test_cmd": tcmd,
+                                "summary": lrn.get("summary") or raw_tcmd,
+                                "test_cmd": raw_tcmd,
                                 "globs": raw_globs,
                                 "reason": "回归单测触发路径过宽（整仓或整应用通配），已转入待核查限定模块目录",
                                 "at": now_s,
                             })
                             existing_pending_ids.add(lid)
+                            pending_added = True
                         processed_ids.add(lid)
                     else:
-                        rc, out, dur_s = _run_in_main(tcmd)
+                        rc, out, dur_s = _run_in_main(raw_tcmd)
                         tdiag = _extract_test_diagnostics(out, cwd=eval_root)
                         if rc == 0 and dur_s <= 60.0 and not tdiag["zero_tests"]:
                             gate_entry = {
                                 "id": gid,
                                 "paths": narrow_globs,
-                                "cmd": tcmd,
+                                "cmd": raw_tcmd,
                                 "timeout_s": 90,
                                 "source": f"auto-evolved:{lrn.get('task') or lid}",
                                 "fix_hint": f"回归测试失败（来源：{lrn.get('summary') or lid}）",
@@ -725,8 +802,8 @@ def evolve_repository(
                                 pending_list.append({
                                     "learning_id": lid,
                                     "kind": "test_bind_failed",
-                                    "summary": lrn.get("summary") or tcmd,
-                                    "test_cmd": tcmd,
+                                    "summary": lrn.get("summary") or raw_tcmd,
+                                    "test_cmd": raw_tcmd,
                                     "reason": f"回归命令试跑失败（{fail_kind}）{err_hint}"[:260],
                                     "test_error_excerpt": tdiag["first_error"],
                                     "test_cwd": tdiag["cwd_label"],
@@ -734,6 +811,7 @@ def evolve_repository(
                                     "at": now_s,
                                 })
                                 existing_pending_ids.add(lid)
+                                pending_added = True
                             processed_ids.add(lid)
 
                 # 2. Candidate declarative rule -> 4-gate sandbox verify (Decision 2A)
@@ -844,13 +922,13 @@ def evolve_repository(
                     r["retired_reason"] = f"auto_retired_zero_hits({ev} evals in {age_days:.0f}d)"
                     retired_rules.append({"id": r["id"], "reason": r["retired_reason"]})
 
-            mutated = bool(activated_rules or bound_tests or promoted_domains or retired_rules or pending_review_rules)
+            mutated = bool(activated_rules or bound_tests or promoted_domains or retired_rules or pending_review_rules or pending_added)
             if mutated:
                 manifest["on_paths"] = on_paths
                 manifest["high_risk_domains"] = high_risk
                 manifest["updated_at"] = now_s
                 rules_doc["rules"] = rules_list
-                rules_doc["pending_candidates"] = pending_list[-50:]
+                rules_doc["pending_candidates"] = pending_list[-200:]
                 rules_doc["updated_at"] = now_s
                 VB.dump_yaml(manifest_p, manifest)
                 VB.dump_yaml(rules_p, rules_doc)
@@ -883,7 +961,7 @@ def evolve_repository(
                     updated_lines.append(json.dumps(lrn, ensure_ascii=False))
                 atomic_write_text(learnings_p, "\n".join(updated_lines) + "\n")
 
-    if activated_rules or bound_tests or promoted_domains or retired_rules or pending_review_rules or processed_ids:
+    if activated_rules or bound_tests or promoted_domains or retired_rules or pending_review_rules or pending_added or processed_ids:
         VB.try_sync_push(state_root=state_root, reason=f"evolve: {ident['repo_id']}")
 
     return {
@@ -1712,7 +1790,7 @@ def migrate_base(
             dst_manifest["high_risk_domains"] = dst_high_risk
             dst_manifest["updated_at"] = now_s
             dst_rules_doc["rules"] = dst_rules
-            dst_rules_doc["pending_candidates"] = dst_pending[-50:]
+            dst_rules_doc["pending_candidates"] = dst_pending[-200:]
             dst_rules_doc["updated_at"] = now_s
 
             VB.dump_yaml(dst_bdir / "manifest.yaml", dst_manifest)
@@ -1776,15 +1854,15 @@ def migrate_base(
 
 
 def is_safe_test_command(cmd: str) -> tuple[bool, str]:
-    """校验合成器给出的回归测试命令是否满足只读测试安全白名单（防命令注入与副作用）。"""
-    norm = " ".join(str(cmd or "").split())
-    if not norm or len(norm) > 600:
+    """校验合成器给出的回归测试命令是否满足只读测试安全白名单（防命令注入与副作用，保留引号内空格）。"""
+    raw = str(cmd or "").strip()
+    if not raw or len(raw) > 600:
         return False, "命令为空或超长"
     for bad in _UNSAFE_SHELL_TOKENS:
-        if bad in norm:
+        if bad in raw:
             return False, f"禁止包含 shell 控制符 {bad!r}"
     try:
-        tokens = shlex.split(norm)
+        tokens = shlex.split(raw)
     except ValueError as exc:
         return False, f"命令分词失败：{exc}"
     if not tokens:
@@ -1839,6 +1917,70 @@ def _extract_json_object(raw: str) -> Optional[dict[str, Any]]:
     except ValueError:
         return None
     return obj if isinstance(obj, dict) else None
+
+
+def _sample_path_for_glob(glob_pat: str) -> str:
+    """将常见目录通配 glob 转为代表性文件路径，供判定现有 on_paths 门禁是否覆盖该模块。"""
+    g = str(glob_pat or "").strip().replace("\\", "/").lstrip("./")
+    if not g:
+        return ""
+    if g.endswith("/**"):
+        return f"{g[:-3]}/__sample__.ts"
+    if g.endswith("/*"):
+        return f"{g[:-2]}/__sample__.ts"
+    if "*" not in g and "?" not in g:
+        return g
+    return g.replace("**", "sub").replace("*", "sample")
+
+
+def _monorepo_pkg_prefix(path_or_glob: str) -> str:
+    parts = [p for p in str(path_or_glob or "").strip().replace("\\", "/").lstrip("./").split("/") if p]
+    if len(parts) >= 2 and parts[0] in _MONOREPO_ROOTS and "*" not in parts[1]:
+        return f"{parts[0]}/{parts[1]}"
+    return ""
+
+
+def _gate_paths_cover_globs(gate_paths: Sequence[str], target_globs: Sequence[str]) -> bool:
+    """判断单个 on_paths 门禁的 paths 是否覆盖目标全部窄路径。"""
+    gpaths = [str(p).strip() for p in gate_paths if str(p).strip()]
+    tglobs = [str(g).strip() for g in target_globs if str(g).strip()]
+    if not gpaths or not tglobs:
+        return False
+    for tg in tglobs:
+        sample = _sample_path_for_glob(tg)
+        if not any(gp == tg or VB.match_glob(sample, gp) for gp in gpaths):
+            return False
+    return True
+
+
+def _active_gate_coverage_issue(
+    manifest: Mapping[str, Any],
+    evidence_files: Sequence[str],
+    cand_globs: Sequence[str],
+) -> str:
+    """核验 already_covered 是否真的被当前活跃（非 degraded）交付门禁覆盖，防跨模块或已降级测试误归档。"""
+    always_gates = [g for g in (manifest.get("always") or ()) if isinstance(g, Mapping) and str(g.get("cmd") or "").strip()]
+    on_path_gates = [g for g in (manifest.get("on_paths") or ()) if isinstance(g, Mapping) and str(g.get("cmd") or "").strip()]
+    degraded_gates = [g for g in (manifest.get("degraded") or ()) if isinstance(g, Mapping) and str(g.get("cmd") or "").strip()]
+    if not always_gates and not on_path_gates:
+        return "当前基座无任何活跃交付门禁（always/on_paths 均为空），不能判为 already_covered"
+    if always_gates:
+        return ""
+    all_on_paths = [str(p).strip() for g in on_path_gates for p in (g.get("paths") or ()) if str(p).strip()]
+    norm_globs = [str(g).strip() for g in cand_globs if str(g).strip()]
+    if norm_globs:
+        samples = [_sample_path_for_glob(g) for g in norm_globs]
+        if not any(VB.match_glob(sp, gp) for sp in samples for gp in all_on_paths):
+            return f"活跃 on_paths 门禁未覆盖候选路径（{', '.join(norm_globs[:3])}），请改选 fixed_test_cmd 绑定窄路径单测"
+    ev_pkgs = {pkg for ef in evidence_files if (pkg := _monorepo_pkg_prefix(ef))}
+    if ev_pkgs:
+        covered_pkgs = {pkg for gp in all_on_paths if (pkg := _monorepo_pkg_prefix(gp))}
+        ev_matched = any(VB.match_glob(ef, gp) for ef in evidence_files for gp in all_on_paths)
+        if not ev_matched and not (ev_pkgs & covered_pkgs):
+            deg_hit = any(pkg in str(dg.get("cmd") or "") or pkg in str(dg.get("id") or "") for pkg in ev_pkgs for dg in degraded_gates)
+            hint = "对应子包全量门禁已降级（degraded）" if deg_hit else "无活跃子包门禁覆盖该路径"
+            return f"证据文件所在子包（{', '.join(sorted(ev_pkgs))}）{hint}，请改选 fixed_test_cmd 绑定窄路径单测"
+    return ""
 
 
 def _verify_evidence_files(eval_root: Path, raw_files: Any) -> list[str]:
@@ -2064,13 +2206,13 @@ def synthesize_pending_candidates(
     existing_rule_ids = {str(r.get("id") or "") for r in existing_rules}
     existing_rule_pats = {str(r.get("pattern") or "") for r in existing_rules if r.get("status") == "enforced"}
     on_paths = [dict(g) for g in (manifest.get("on_paths") or ()) if isinstance(g, Mapping)]
-    existing_cmds = {
-        " ".join(str(g.get("cmd") or "").split())
-        for g in (*on_paths, *(manifest.get("always") or ()))
-        if isinstance(g, Mapping)
+    always_cmds = {
+        _canon_cmd(str(g.get("cmd") or ""))
+        for g in (manifest.get("always") or ())
+        if isinstance(g, Mapping) and str(g.get("cmd") or "").strip()
     }
     retired_gates_map = dict(manifest.get("retired_gates") or {}) if isinstance(manifest.get("retired_gates"), Mapping) else {}
-    retired_cmds = _retired_cmd_set(manifest)
+    retired_cmds = {_canon_cmd(c) for c in _retired_cmd_set(manifest)}
     used_label = ""
     processed_count = 0
 
@@ -2081,6 +2223,16 @@ def synthesize_pending_candidates(
             "fetched_origin": bool(base_meta.get("fetched_origin")),
             "isolated_worktree": bool(base_meta.get("isolated_worktree")),
         }
+        if base_meta.get("isolation_failed") or eval_root is None:
+            return {
+                "ok": False,
+                "repo_id": ident["repo_id"],
+                "dry_run": dry_run,
+                **base_fields,
+                "isolation_failed": True,
+                "error": "isolation_failed",
+                "diag": base_meta.get("worktree_error") or "failed to create isolated worktree",
+            }
         deps_done = False
 
         for chunk in chunks:
@@ -2145,6 +2297,20 @@ def synthesize_pending_candidates(
                             "synth_at": now_s,
                         }
                         rejected.append({"learning_id": lid, "reason": rej_msg})
+                        continue
+                    cov_err = _active_gate_coverage_issue(
+                        {**manifest, "on_paths": on_paths},
+                        ev_files,
+                        prop.get("globs") or cand.get("globs") or (),
+                    )
+                    if cov_err:
+                        updated_pending_meta[lid] = {
+                            "synth_attempts": att_next,
+                            "synth_status": "sandbox_rejected",
+                            "synth_reason": cov_err,
+                            "synth_at": now_s,
+                        }
+                        rejected.append({"learning_id": lid, "reason": cov_err})
                         continue
                     promoted_lids.add(lid)
                     rec = {
@@ -2242,22 +2408,23 @@ def synthesize_pending_candidates(
                     continue
 
                 if action == "fixed_test_cmd":
-                    tcmd = " ".join(str(prop.get("test_cmd") or "").split())
-                    safe_ok, safe_err = is_safe_test_command(tcmd)
+                    raw_tcmd = str(prop.get("test_cmd") or "").strip()
+                    tcmd = _canon_cmd(raw_tcmd)
+                    safe_ok, safe_err = is_safe_test_command(raw_tcmd)
                     if not safe_ok:
                         reason = safe_err or "测试命令不在安全白名单中"
                         updated_pending_meta[lid] = {
                             "synth_attempts": att_next, "synth_status": "sandbox_rejected",
                             "synth_reason": reason, "synth_at": now_s,
                         }
-                        rejected.append({"learning_id": lid, "test_cmd": tcmd, "reason": reason})
+                        rejected.append({"learning_id": lid, "test_cmd": raw_tcmd, "reason": reason})
                         continue
                     if tcmd in retired_cmds:
                         promoted_lids.add(lid)
                         rec = {
                             **cand,
                             "decision": "auto_dismissed",
-                            "resolved_reason": f"对应回归命令此前已明确退场，不再重复绑定：{tcmd}",
+                            "resolved_reason": f"对应回归命令此前已明确退场，不再重复绑定：{raw_tcmd}",
                             "resolved_at": now_s,
                             "resolved_by": used_label,
                         }
@@ -2268,13 +2435,14 @@ def synthesize_pending_candidates(
                             "reason": rec["resolved_reason"],
                         })
                         continue
-                    if tcmd in existing_cmds:
-                        # 对应回归命令已在基座绑定中，直接自动归档出队
+                    raw_globs = [str(g).strip() for g in (prop.get("globs") or cand.get("globs") or ()) if str(g).strip()]
+                    narrow_globs = [g for g in raw_globs if not _is_overly_broad_test_glob(g)]
+                    if tcmd in always_cmds:
                         promoted_lids.add(lid)
                         rec = {
                             **cand,
                             "decision": "auto_already_covered",
-                            "resolved_reason": f"对应回归命令已绑定在基座门禁中：{tcmd}",
+                            "resolved_reason": f"对应回归命令已在 always 门禁中全量覆盖：{raw_tcmd}",
                             "resolved_at": now_s,
                             "resolved_by": used_label,
                         }
@@ -2285,22 +2453,47 @@ def synthesize_pending_candidates(
                             "reason": rec["resolved_reason"],
                         })
                         continue
-                    raw_globs = [str(g).strip() for g in (prop.get("globs") or cand.get("globs") or ()) if str(g).strip()]
-                    narrow_globs = [g for g in raw_globs if not _is_overly_broad_test_glob(g)]
+                    same_cmd_gates = [g for g in on_paths if _canon_cmd(str(g.get("cmd") or "")) == tcmd]
+                    if same_cmd_gates and narrow_globs and any(_gate_paths_cover_globs(g.get("paths") or (), narrow_globs) for g in same_cmd_gates):
+                        # 对应回归命令已在基座绑定中且 paths 覆盖当前候选模块，直接自动归档出队
+                        promoted_lids.add(lid)
+                        rec = {
+                            **cand,
+                            "decision": "auto_already_covered",
+                            "resolved_reason": f"对应回归命令已绑定在基座门禁中并覆盖当前路径：{raw_tcmd}",
+                            "resolved_at": now_s,
+                            "resolved_by": used_label,
+                        }
+                        archived_records[lid] = rec
+                        auto_archived.append({
+                            "learning_id": lid,
+                            "decision": "auto_already_covered",
+                            "reason": rec["resolved_reason"],
+                        })
+                        continue
                     if not narrow_globs:
                         reason = "路径范围过宽（禁止 **/* 或 apps/<pkg>/** 等整应用通配），请限定到具体模块子目录"
                         updated_pending_meta[lid] = {
                             "synth_attempts": att_next, "synth_status": "sandbox_rejected",
-                            "synth_reason": reason, "synth_test_cmd": tcmd, "synth_at": now_s,
+                            "synth_reason": reason, "synth_test_cmd": raw_tcmd, "synth_at": now_s,
                         }
-                        rejected.append({"learning_id": lid, "test_cmd": tcmd, "reason": reason})
+                        rejected.append({"learning_id": lid, "test_cmd": raw_tcmd, "reason": reason})
                         continue
                     if base_meta.get("isolated_worktree") and not deps_done and run_fn is _run_cmd:
                         _prepare_worktree_deps(root, eval_root)
                         deps_done = True
-                    rc, test_out, dur_s = run_fn(tcmd, eval_root, 60.0)
+                    rc, test_out, dur_s = run_fn(raw_tcmd, eval_root, 60.0)
                     tdiag = _extract_test_diagnostics(test_out, cwd=eval_root)
                     if rc == 0 and dur_s <= 60.0 and not tdiag["zero_tests"]:
+                        if same_cmd_gates:
+                            # 同命令已有门禁但未覆盖当前模块路径：合并扩展其 paths，不重复建第二条同命令门禁
+                            target_g = same_cmd_gates[0]
+                            merged_paths = list(dict.fromkeys([*(str(p) for p in (target_g.get("paths") or ())), *narrow_globs]))
+                            target_g["paths"] = merged_paths
+                            target_g["_paths_extended"] = True
+                            promoted_lids.add(lid)
+                            bound_tests.append({"id": str(target_g.get("id") or ""), "learning_id": lid, "cmd": raw_tcmd, "paths": merged_paths})
+                            continue
                         gid = _slug_id("evolved_test", f"synth_{lid}_{tcmd}")
                         if gid in retired_gates_map:
                             promoted_lids.add(lid)
@@ -2317,16 +2510,15 @@ def synthesize_pending_candidates(
                         gate_entry = {
                             "id": gid,
                             "paths": narrow_globs,
-                            "cmd": tcmd,
+                            "cmd": raw_tcmd,
                             "timeout_s": 90,
                             "source": f"auto-evolved:synth:{lid}",
                             "fix_hint": f"回归测试失败（来源：{cand.get('summary') or lid}）",
                             "baseline_duration_s": dur_s,
                         }
                         on_paths.append(gate_entry)
-                        existing_cmds.add(tcmd)
                         promoted_lids.add(lid)
-                        bound_tests.append({"id": gid, "learning_id": lid, "cmd": tcmd, "paths": narrow_globs})
+                        bound_tests.append({"id": gid, "learning_id": lid, "cmd": raw_tcmd, "paths": narrow_globs})
                     else:
                         fail_kind = "未执行任何用例" if (rc == 0 and tdiag["zero_tests"]) else f"rc={rc}，耗时 {dur_s}s"
                         err_hint = f"：{tdiag['first_error']}" if tdiag["first_error"] else ""
@@ -2335,7 +2527,7 @@ def synthesize_pending_candidates(
                             "synth_attempts": att_next,
                             "synth_status": "sandbox_rejected",
                             "synth_reason": reason,
-                            "synth_test_cmd": tcmd,
+                            "synth_test_cmd": raw_tcmd,
                             "test_error_excerpt": tdiag["first_error"],
                             "test_cwd": tdiag["cwd_label"],
                             "synth_at": now_s,
@@ -2345,7 +2537,7 @@ def synthesize_pending_candidates(
                         updated_pending_meta[lid] = meta_fail
                         rejected.append({
                             "learning_id": lid,
-                            "test_cmd": tcmd,
+                            "test_cmd": raw_tcmd,
                             "reason": reason,
                             "test_error_excerpt": tdiag["first_error"],
                         })
@@ -2378,13 +2570,19 @@ def synthesize_pending_candidates(
             )
             before_m, before_r = VB.clone_plain(m_cur), VB.clone_plain(r_cur)
             if bound_tests:
-                cur_on = list(m_cur.get("on_paths") or ())
-                cur_cmds = {" ".join(str(g.get("cmd") or "").split()) for g in cur_on if isinstance(g, Mapping)}
+                cur_on = [dict(g) for g in (m_cur.get("on_paths") or ()) if isinstance(g, Mapping)]
+                cur_by_cmd = {_canon_cmd(str(g.get("cmd") or "")): g for g in cur_on}
                 for g in on_paths:
-                    c_norm = " ".join(str(g.get("cmd") or "").split())
-                    if str(g.get("source") or "").startswith("auto-evolved:synth:") and c_norm not in cur_cmds:
-                        cur_on.append(g)
-                        cur_cmds.add(c_norm)
+                    c_norm = _canon_cmd(str(g.get("cmd") or ""))
+                    if g.get("_paths_extended") and c_norm in cur_by_cmd:
+                        cur_by_cmd[c_norm]["paths"] = list(dict.fromkeys([
+                            *(str(p) for p in (cur_by_cmd[c_norm].get("paths") or ())),
+                            *(str(p) for p in (g.get("paths") or ())),
+                        ]))
+                    elif str(g.get("source") or "").startswith("auto-evolved:synth:") and c_norm not in cur_by_cmd:
+                        clean_g = {k: v for k, v in g.items() if not str(k).startswith("_")}
+                        cur_on.append(clean_g)
+                        cur_by_cmd[c_norm] = clean_g
                 m_cur["on_paths"] = cur_on
                 m_cur["updated_at"] = now_s
                 VB.dump_yaml(manifest_p, m_cur)
@@ -2415,7 +2613,7 @@ def synthesize_pending_candidates(
                         resolved_by_id[aid] = len(resolved_hist)
                         resolved_hist.append(rec)
             r_cur["rules"] = cur_rules
-            r_cur["pending_candidates"] = new_pending[-50:]
+            r_cur["pending_candidates"] = new_pending[-200:]
             r_cur["resolved_candidates"] = resolved_hist[-200:]
             r_cur["updated_at"] = now_s
             VB.dump_yaml(rules_p, r_cur)

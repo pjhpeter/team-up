@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from contextlib import suppress
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -411,6 +412,7 @@ def run_repo_gate(
 
     head_sha = _git_rev(root, head)
     tree_sha = _git_rev(root, f"{head}^{{tree}}")
+    base_sha = _git_rev(root, base)
     if not head_sha:
         return {
             "exit_code": VB.EXIT_ENV_ERROR,
@@ -448,11 +450,16 @@ def run_repo_gate(
             "status": "passed",
             "repo_id": ident["repo_id"],
             "base": base,
+            "base_sha": base_sha,
             "head_sha": head_sha,
             "tree_sha": tree_sha,
             "base_dir": str(bdir),
             "bootstrapped": bootstrapped,
+            "empty_diff": True,
+            "complete": False,
             "changed_files": [],
+            "changed_files_digest": "",
+            "rules_digest": "",
             "high_risk_touched": [],
             "commands": [],
             "declarative": {"violations": [], "hits_by_rule": {}, "lines_scanned": 0, "rules_evaluated": 0, "duration_ms": 0.0},
@@ -515,17 +522,28 @@ def run_repo_gate(
         exit_code, status = VB.EXIT_OK, "passed"
 
     dur_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    sorted_files = sorted(str(f) for f in changed_files if str(f))
+    changed_files_digest = hashlib.sha256("\n".join(sorted_files).encode("utf-8")).hexdigest()[:16]
+    rules_sig_src = "\n".join(
+        sorted(f"{r.get('id') or ''}:{r.get('pattern') or ''}" for r in (eff["rules"] or ()) if isinstance(r, Mapping))
+    )
+    rules_digest = hashlib.sha256(rules_sig_src.encode("utf-8")).hexdigest()[:16]
     rep = {
         "exit_code": exit_code,
         "status": status,
         "repo_id": ident["repo_id"],
         "slug": ident["slug"],
         "base": base,
+        "base_sha": base_sha,
         "head_sha": head_sha,
         "tree_sha": tree_sha,
         "base_dir": str(bdir),
         "bootstrapped": bootstrapped,
-        "changed_files": changed_files,
+        "empty_diff": False,
+        "complete": exit_code == VB.EXIT_OK,
+        "changed_files": sorted_files,
+        "changed_files_digest": changed_files_digest,
+        "rules_digest": rules_digest,
         "high_risk_touched": high_risk_touched,
         "commands": cmd_results,
         "declarative": decl,
@@ -576,18 +594,26 @@ def _persist_result(root: Path, ident: Mapping[str, str], bdir: Path, rep: Mappi
         "schema_version": VB.SCHEMA_VERSION,
         "repo_id": ident["repo_id"],
         "base": rep.get("base"),
+        "base_sha": rep.get("base_sha") or "",
         "head_sha": rep.get("head_sha"),
         "tree_sha": rep.get("tree_sha"),
         "task": task,
         "exit_code": rep.get("exit_code"),
         "status": rep.get("status"),
-        "commands_count": len(rep.get("commands") or ()),
+        "empty_diff": bool(rep.get("empty_diff")),
+        "complete": bool(rep.get("complete", rep.get("exit_code") == VB.EXIT_OK and not rep.get("empty_diff"))),
+        "changed_files": list(rep.get("changed_files") or ()),
+        "changed_files_digest": str(rep.get("changed_files_digest") or ""),
+        "commands_ids": [str(c.get("id") or "") for c in cmds_list if c.get("id")],
+        "commands_count": len(cmds_list),
         "rules_evaluated": (rep.get("declarative") or {}).get("rules_evaluated", 0),
+        "rules_digest": str(rep.get("rules_digest") or ""),
         "high_risk_touched": rep.get("high_risk_touched") or [],
         "duration_ms": rep.get("duration_ms", 0.0),
         "at": rep.get("at") or iso_local(),
     }
-    if rep.get("exit_code") == VB.EXIT_OK and rep.get("head_sha"):
+    # 空差异零检查绝不落盘到共享 receipts/ 缓存，防止换基线后伪凭证放行实际非空改动。
+    if rep.get("exit_code") == VB.EXIT_OK and rep.get("head_sha") and not rep.get("empty_diff"):
         rpath = bdir / "receipts" / f"{str(rep['head_sha']).lower()}.json"
         atomic_write_json(rpath, receipt)
     if task:

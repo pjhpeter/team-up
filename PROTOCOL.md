@@ -45,7 +45,7 @@
 
 ### 门槛 2：独立把关（防偷懒、防作弊；脚本自动核验）
 - **角色独立与终版过审（硬校验）**：常规需求严格执行 **写代码 ≠ 审代码 ≠ 真机验收**；极简与 `debug` 免审但**写代码 ≠ 真机验收**依然硬校验。`member-start.py` 自动落账角色流水，`task-record.py` 在 `release-check` / `delivery-done` 自动核验角色不重合（父子拆单跨子单联查，子单绝不因「极简」免审）、**待上线终版 HEAD 已独立过审**（认可 `dev-review-loop.py` 闭环 `approved` 或带对应 SHA 且有独立评审流水的手工稿），并拦截同版本重复 `delivery-done`。
-- **通用验证基座与红线预检（全路径必过，含极简/`debug`）**：冻结 diff 放行前必跑 `repo-gate.py`（缺基座自动探测定标、老仓存量走单向棘轮，全跑 `always` + 命中 `on_paths` + 通用/演进反垃圾规则）与 `semantic-lint.py`（仅检密钥/远控/自动合 `main` 三条红线，若 `skipped` 由独立评审兜底核查）；退出码 `2` 直接退回 `dev` 自修，终版 SHA 凭证由 `release-check` / `delivery-done` 硬核验（详参 `docs/verification-base.md`）。
+- **通用验证基座与红线预检（全路径必过，含极简/`debug`）**：冻结 diff 放行前必跑 `repo-gate.py`（缺基座自动探测定标、老仓存量走单向棘轮，全跑 `always` + 命中 `on_paths` + 通用/演进反垃圾规则）与 `semantic-lint.py`（仅检密钥/远控/自动合 `main` 三条红线，若 `skipped`：常规单由独立评审兜底，极简/`debug` 免审单须独立补核三条红线并留记录）；退出码 `2` 直接退回 `dev` 自修，终版 SHA 凭证由 `release-check` / `delivery-done` 硬核验（详参 `docs/verification-base.md`）。
 - **极简中途升级防线与双角色制衡**：`dev` 拥有**范围异议权**——动手后若发现超简单局部范围或新冒出不可逆风险/方案取舍，可立即提出升级；你须在 `STATE.md` 标明「已升级为常规交付」并补独立 `code-review`（必要时请 `arch` 裁决或发 `todo`），禁硬走免评审。`code-review` 拥有**独立升级权**——遇越界、未授权灰度开关、契约争议、不可逆风险或连续无进展僵局可直接标明升级 `arch`。
 - **非作者代码审查（常规/复杂）**：`dev` 交可运行代码 + 真实单测（含解冲突收口改动），独立 `code-review` 审冻结 diff，重点查：① 逻辑、主流程回归、未授权灰度开关与高危域不变量；② **单测真实性（防 mock 核心逻辑或永真断言凑绿灯）**；③ 越界或不可逆风险（纯文风/废话注释仅提非严重建议，不阻断）。**无越界且无不可逆风险时通过即放行，不机械拉 `arch` 复签**。
 - **测试先行留证边界**：仅 **`debug` 修 bug**、**不可逆高危核心切片**（资金/迁移/鉴权/持久化状态机）及 `code-review` 怀疑假单测要求反证时走 `test-evidence.py` 先红后绿，其余不强制拍红跑快照。
@@ -94,16 +94,11 @@
 
 ## 四、运行底座速查（基础设施必须走脚本）
 
-底座脚本位于 `~/.hwf/scripts/`（完整参数看各脚本 `--help`），`agy` 与 `omp` 调度者均有硬守卫兜底：
+底座脚本位于 `~/.hwf/scripts/`（参数见各脚本 `--help`，目录细则与 10 标签/评论参数速查见 [protocol/worktrees.md](protocol/worktrees.md) 与 [protocol/communication.md](protocol/communication.md)），`agy` 与 `omp` 调度者均有硬守卫兜底：
 
-- **身份与目录**：登记名 `delivery-scheduler-<terminal_handle>`（已以此名启动时仅 `hc get --json $HC_TERMINAL_ID` 回读核对，不改名）→ `name-tab.py <编号|-> <短标题>` → `clean-tmp.py <主仓库>`；worktree 放 `~/.herdr/worktrees/<仓库>/<任务>-<用途>/`，任务记录与证据放 `<主仓库>/.hwf/tmp/<任务>/`（大包拆检放 `/tmp/hwf-inspect-<编号>/` 用完即删）。
-- **状态、标签与评论（禁手改 `INDEX.md`）**：
-  - `task-record.py index-add / index-set / state-set / state-compact / split-plan / progress` 维护 `INDEX.md`、`STATE.md`（写清身份、验收清单、分支/SHA、活跃成员与待用户事项，确保压缩或 `/clear` 后可完整恢复）及拆单进度。
-  - 根 issue 沿用仓库 10 标签体系（类型：`需求`/`子任务`/`备忘`；进度仅用 6 个标准标签 `状态:待开始`/`状态:方案中`/`状态:开发中`/`状态:测试中`/`状态:待上线`/`状态:等你处理`，单 `状态:` 且禁自造非标标签；开关：`herdr-auto`）；开工、`note`（`todo`/`delivery-done`）与交付期 `state-set` 自动同步。无关小问题按 `~/.agents/rules/topics/09-issue-writing.md` 建仅带 `备忘` 轻单。
-  - `task-record.py note --kind <todo|risk|answer|delivery-done|step-done|record>` 发 GitLab 评论（Agent 代执行加 `--will ...`，用户自办加 `--will none`）；大改动交接可生成 `task-record.py brief-html`。
-- **派活、自动闭环与收稿（禁裸 `hc wait` / `hc send --wait`，单条 prompt ≤2500 字，禁终端弹 `ask_question` 或私开写/通用子代理；`agy` 调度者仅允许 `invoke_subagent TypeName=research` 只读探索）**：
-  - **常规开发+评审闭环**：`dev-review-loop.py`（后台挂起：`agy` 用 `WaitMsBeforeAsync: 500, IsDaemon: false`，`omp` 用 `bash async: true`），可与单步评审自由切换。默认收敛预算 4 轮，连打回耗尽或触发实质升级即熔断退出 `3`，凭 `--arch-ruling <裁定文件>`（核验 `role-ledger` 含 `arch`，最多解锁 2 轮封闭核验）或 `--user-ruling <评论链接>` 解锁；阻塞/鉴权退出 `5` 交用户。
-  - **单步派活与回收**：`member-start.py <role> --task <任务> --cwd <目录>`（长上下文写 `.hwf/tmp/<任务>/dispatch-<角色>.md` 传路径，只写目标、范围、验收与交付路径）→ 同轮必挂 `member-wait.py <成员> --repo <主仓库> --task <任务>`（后台挂起；退出 `3` 续挂、`4` 换会话重派、`5` 报阻塞）→ `member-settle.py <成员> <落盘路径>` 收稿（校验 `finished: yes` 且非 `screen`；终端回复收至 `*-terminal.md`，撞名先恢复原会话）→ `member-release.py --issue <编号> --all-idle` 释放空闲成员。
-- **测试、门禁与收尾脚本**（各阶段要求见门槛 2–4）：`test-account.py`、`wait-pipeline.py`、`test-electron.py`、`verify-bootstrap.py`、`repo-gate.py`、`verify-evolve.py`、`semantic-lint.py`、`upload-media.py`、`task-record.py release-check`、`stop-test-services.py`、`wrapup.py`（仅用户明说关单加 `--close-request`）。
-- **记忆沉淀**：收到用户纠正、通用偏好、关键拍板或有跨会话价值的避坑根因时，按 `~/.agents/rules/topics/11-memory.md` 写入 `~/.agents/memory/<项目>/`，并用 `python3 ~/.agents/memory/memory-sync.py -m "<说明>"` 体检推送。
-- **终态/阻塞止步**：需要用户介入或整项交卷时，先完成 GitLab 评论回读与 `STATE.md` 更新再停下。进行中且 `待用户事项：无` 时，严禁零活跃成员、零后台等待静默结束回合。
+- **身份与状态（禁手改 `INDEX.md`）**：沿用 `delivery-scheduler-<handle>` 登记名（已就位只 `hc get` 回读，不重复改名）→ `name-tab.py` → `clean-tmp.py`；统一经 `task-record.py`（`index-add`/`index-set`/`state-set`/`split-plan`/`progress`）维护状态文档与 6 个标准 `状态:` 标签；发评论统一走 `task-record.py note`（先核权限再声明 `--will`）。
+- **派活、自动闭环与收稿（禁裸 `hc wait` / `hc send --wait`，单条 prompt ≤2500 字，禁弹 `ask_question` 或私开写/通用子代理；`agy` 调度者仅允许只读 `research` 子代理）**：
+  - **开发+评审闭环**：`dev-review-loop.py`（后台挂起：`agy` 用 `WaitMsBeforeAsync: 500, IsDaemon: false`，`omp` 用 `bash async: true`），默认收敛预算 4 轮，连打回耗尽或触发实质升级即熔断退出 `3`，凭 `--arch-ruling`（核验 `role-ledger` 含 `arch`，最多解锁 2 轮封闭核验）或 `--user-ruling` 解锁；阻塞/鉴权退出 `5` 交用户。
+  - **单步派活与回收**：`member-start.py`（长上下文落盘传路径）→ 同轮后台必挂 `member-wait.py`（退出 `3` 续挂、`4` 换会话重派、`5` 报阻塞）→ `member-settle.py` 收稿（校验 `finished: yes` 且非 `screen`）→ `member-release.py --all-idle` 释放空闲成员。
+- **测试、门禁、记忆与收尾**：真机/门禁/收尾统一走 `test-account.py`、`wait-pipeline.py`、`test-electron.py`、`verify-bootstrap.py`、`repo-gate.py`、`verify-evolve.py`、`semantic-lint.py`、`upload-media.py`、`task-record.py release-check`、`stop-test-services.py`、`wrapup.py`（仅用户明说关单加 `--close-request`）；长期避坑与用户纠正按 `~/.agents/rules/topics/11-memory.md` 写入 `~/.agents/memory/<项目>/` 并用 `memory-sync.py` 同步。
+- **终态/阻塞止步**：需要用户介入或整项交卷时，先完成 GitLab 评论回读与 `STATE.md` 更新再停下；进行中且 `待用户事项：无` 时，严禁零活跃成员、零后台等待静默结束回合。

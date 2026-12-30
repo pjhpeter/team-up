@@ -12,6 +12,7 @@ if (_SD := str(Path(__file__).resolve().parent)) not in sys.path:
     sys.path.insert(0, _SD)
 
 import gitlab_projects as GP, jev_gates as JG, role_config as RC
+from hwf_core.evidence import summarize_red_green_evidence
 from hwf_core.html_page import esc, render_page, table as html_table, tag
 from hwf_core.io import (
     append_jsonl, atomic_write_json, fmt_local, iso_local, load_script, parse_iso_ts,
@@ -188,42 +189,51 @@ def _extract_real_bounce_lines(text, *, top, fn):
 
 
 def _collect_task_dir(td, since, now):
-    hrs, trs, bnc, envl, seen_bnc, hi, lo, mx, rev, dev = set(), set(), [], [], set(), now + 60.0, float("inf"), -1.0, 0, 0
-    te_red = te_green = 0
+    hrs, trs, bnc, envl, fail_arts, seen_bnc, hi, lo, mx, rev, dev = (
+        set(), set(), [], [], [], set(), now + 60.0, float("inf"), -1.0, 0, 0,
+    )
     for rt, ds, fs in os.walk(td):
         ds[:] = [d for d in ds if not d.startswith(".")]
         rel = () if rt == str(td) else Path(rt).relative_to(td).parts
         top = rel[0] if rel else ""
+        is_loop_dir = top.startswith("loop-")
         for fn in fs:
             mt = None if fn.startswith(".") else _try(lambda p=os.path.join(rt, fn): os.lstat(p).st_mtime)
             if mt is None or not (since <= mt <= hi):
                 continue
             lo, mx, dev = min(lo, mt), max(mx, mt), dev + (top == "development")
             hrs.add(int(mt // 3600))
-            if fn == "run.json":
-                rj = _try(lambda p=Path(rt, fn): json.loads(_rtxt(p)), None)
-                if _isd(rj):
-                    ph = str(rj.get("phase") or "")
-                    ec = rj.get("test_exit_code")
-                    if ph == "red" and ec not in (0, None):
-                        te_red += 1
-                    elif ph == "green" and ec == 0 and rj.get("source_unchanged") is True:
-                        te_green += 1
-            if top in ("reviews", "testing"):
-                rev += top == "reviews"
+            if top in ("reviews", "testing") or (is_loop_dir and fn.lower().startswith("review-r") and fn.lower().endswith(".md")):
+                eff_top = "reviews" if (top == "reviews" or is_loop_dir) else top
+                rev += eff_top == "reviews"
                 top == "testing" and trs.add(rel[1] if len(rel) >= 2 else fn)
                 if fn.lower().endswith(".md") and (len(bnc) < 4 or len(envl) < 2):
-                    rb, re_lim = _extract_real_bounce_lines(_rtxt(Path(rt, fn)), top=top, fn=fn)
+                    fp = Path(rt, fn)
+                    rb, re_lim = _extract_real_bounce_lines(_rtxt(fp), top=eff_top, fn=fn)
+                    if rb and len(fail_arts) < 4:
+                        fail_arts.append(str(fp))
+                    rel_label = "/".join((*rel, fn)) if rel else fn
                     for item in rb:
                         key = re.sub(r"\s+", " ", item)[:100]
                         if key not in seen_bnc and len(bnc) < 4:
                             seen_bnc.add(key)
-                            bnc.append(f"{td.name}/{top}/{fn}: {item}")
+                            bnc.append(f"{td.name}/{rel_label}: {item}")
                     for item in re_lim:
                         if len(envl) < 2:
-                            envl.append(f"{td.name}/{top}/{fn}: {item}")
+                            envl.append(f"{td.name}/{rel_label}: {item}")
+            elif is_loop_dir and fn.startswith("repo-gate-") and fn.endswith(".json") and len(fail_arts) < 4:
+                fp = Path(rt, fn)
+                gj = _try(lambda p=fp: json.loads(_rtxt(p)), None)
+                if _isd(gj) and str(gj.get("status") or "") in ("violation", "env_error"):
+                    fail_arts.append(str(fp))
     if mx < 0:
         return None
+    ev_sum = summarize_red_green_evidence([td], since_ts=since, until_ts=hi)
+    te_red = int(ev_sum["red_count"])
+    te_green = int(ev_sum["green_count"])
+    env_err_cnt = len(ev_sum.get("env_error_red_cases") or ())
+    inv_cnt = len(ev_sum.get("invalid_runs") or ())
+    total_ev_runs = te_red + te_green + inv_cnt
     sf = td / "STATE.md"
     rs = _rtxt(sf) if sf.is_file() else ""
     ti, sh, ah = (read_state_top(rs) if rs else {}), round((mx - lo) / 3600.0, 2), len(hrs)
@@ -232,6 +242,7 @@ def _collect_task_dir(td, since, now):
         if '"at"' in ln and _isd(r := _try(lambda s=ln: json.loads(s)))
         and (ts := parse_any_ts(r.get("at"))) is not None and since <= ts <= hi
     )
+    ev_required = bool(re.search(r"debug|修\s*bug|高危", rs, re.I) or total_ev_runs > 0)
     return dict(
         task_id=td.name, path=str(td), state_path=str(sf) if rs else "", active_hours=ah,
         window_span_hours=sh, idle_or_wait_hours_est=round(max(0.0, sh - ah), 2),
@@ -241,8 +252,12 @@ def _collect_task_dir(td, since, now):
         notes_in_window=sum(nbk.values()), notes_by_kind=dict(nbk), reviews_touched=rev,
         testing_rounds_touched=len(trs), dev_artifacts_touched=dev, bounce_samples=bnc[:4],
         env_limited_samples=envl[:2],
+        failure_artifacts=fail_arts[:4],
         test_evidence_red=te_red, test_evidence_green=te_green,
-        red_green_proven=bool(te_red > 0 and te_green > 0),
+        test_evidence_env_errors=env_err_cnt,
+        test_evidence_invalid=inv_cnt,
+        red_green_required=ev_required,
+        red_green_proven=bool(ev_sum["proven"]),
     )
 
 
@@ -693,18 +708,32 @@ def _detect_low_usage_scripts(hwf_home: Path) -> list[str]:
 def _collect_workflow_health(hwf_home, projs, inb, since, jsum, *, mem_health=None, vb_summary=None,
                              uncovered_gap=None, sweep_errors=()):
     rp = (hwf_home / "PROTOCOL.md").read_bytes() if (hwf_home / "PROTOCOL.md").is_file() else b""
-    pb, pw, bt, ulk, vc = len(rp), len(rp) > PROTOCOL_SIZE_WARN_BYTES, 0, 0, Counter()
+    pb, pw, bt, ulk, esc_n, arch_ulk, user_ulk, vc = len(rp), len(rp) > PROTOCOL_SIZE_WARN_BYTES, 0, 0, 0, 0, 0, Counter()
+    esc_files: list[str] = []
     low_scripts = _detect_low_usage_scripts(Path(hwf_home))
     ok = lambda v: (t := parse_any_ts(v)) is None or t >= since
     for tmp in {Path(r).expanduser().resolve() / ".hwf/tmp" for r in projs.values() if r}:
         for ch in (tmp.iterdir() if tmp.is_dir() else ()):
-            wts = (read_json(ch / "review-budget.json", {}) or {}).get("worktrees") if ch.is_dir() else None
+            rb_path = ch / "review-budget.json"
+            wts = (read_json(rb_path, {}) or {}).get("worktrees") if ch.is_dir() else None
             ins = [v for v in wts.values() if _isd(v)] if _isd(wts) else ()
-            hs = [str(h.get("verdict") or "") for i in ins for h in (i.get("history") or ())
-                  if _isd(h) and ok(h.get("at"))]
-            us = sum(_isd(u) and bool(u.get("consumed")) and ok(u.get("consumed_at"))
-                     for i in ins for u in (i.get("arch_ruling_unlocks") or ()))
+            hrows = [h for i in ins for h in (i.get("history") or ()) if _isd(h) and ok(h.get("at"))]
+            hs = [str(h.get("verdict") or "") for h in hrows]
+            es_here = sum(1 for h in hrows if bool(h.get("escalate")))
+            urows = [u for i in ins for u in (i.get("arch_ruling_unlocks") or ())
+                     if _isd(u) and bool(u.get("consumed")) and ok(u.get("consumed_at"))]
+            uu_here = sum(
+                1 for u in urows
+                if str(u.get("kind") or "") == "user_ruling" or (not u.get("kind") and bool(u.get("url")))
+            )
+            au_here = len(urows) - uu_here
+            us = len(urows)
             vc.update(hs)
+            esc_n += es_here
+            arch_ulk += au_here
+            user_ulk += uu_here
+            if (es_here > 0 or us > 0) and len(esc_files) < 8:
+                esc_files.append(str(rb_path))
             ulk, bt = ulk + us, bt + bool(hs or us)
     acr = Counter(next((k for k in ("turns", "dispatches", "session_size", "age") if f"{k}=" in l), "other")
                   for l in inb if "auto-cleared long scheduler" in l)
@@ -730,8 +759,12 @@ def _collect_workflow_health(hwf_home, projs, inb, since, jsum, *, mem_health=No
                       lines=rp.count(b"\n") + int(bool(rp) and not rp.endswith(b"\n")),
                       warn_threshold_kb=round(PROTOCOL_SIZE_WARN_BYTES / 1024.0, 1)),
         low_usage_scripts=low_scripts,
-        review_budget=dict(tasks=bt, pass_rounds=vc["pass"], needs_fix_rounds=vc["needs_fix"],
-                           unclear_rounds=vc["unclear"], unlock_count=ulk),
+        review_budget=dict(
+            tasks=bt, pass_rounds=vc["pass"], needs_fix_rounds=vc["needs_fix"],
+            unclear_rounds=vc["unclear"], escalate_rounds=esc_n,
+            arch_unlocks=arch_ulk, user_unlocks=user_ulk, unlock_count=ulk,
+            raw_verdicts=dict(vc), escalation_files=esc_files,
+        ),
         auto_clear=dict(cleared=sum(acr.values()), by_reason=dict(acr),
                         deferred=sum("defer auto-clear" in l for l in inb),
                         idle_rotated=sum("rotated oversized idle scheduler" in l for l in inb)),
@@ -860,8 +893,11 @@ def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
         hwf_home, projs, inb, since_ts, jsum, mem_health=mhealth, vb_summary=vbsum,
         uncovered_gap=uncovered_gap, sweep_errors=sweep_errors,
     )
-    # 最小可行 RSI · 5 项零人工打标高可信副产品信号
+    # 最小可行 RSI · 5 项零人工打标高可信副产品信号 + 原始失败原件索引（供架构师直接按需读原文）
     proven_tids = [t["task_id"] for t in tasks if t.get("red_green_proven")]
+    req_tids = [t["task_id"] for t in tasks if t.get("red_green_required")]
+    env_red_runs = sum(int(t.get("test_evidence_env_errors") or 0) for t in tasks)
+    inv_ev_runs = sum(int(t.get("test_evidence_invalid") or 0) for t in tasks)
     vbsed = vbsum.get("sedimentation") if _isd(vbsum.get("sedimentation")) else {}
     hotspots: list[dict[str, Any]] = []
     flaky_list: list[dict[str, str]] = []
@@ -888,11 +924,18 @@ def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
     hotspots.sort(key=lambda x: x["total_s"], reverse=True)
     wfr_m = wf_health.get("review_budget") if _isd(wf_health.get("review_budget")) else {}
     wfs_m = wf_health.get("soft_rules") if _isd(wf_health.get("soft_rules")) else {}
+    failure_artifact_index = list(dict.fromkeys([
+        *[p for t in tasks for p in (t.get("failure_artifacts") or ())],
+        *list(wfr_m.get("escalation_files") or ()),
+    ]))[:20]
     maintenance_signals = {
         "red_green_proven": {
             "proven_tasks": len(proven_tids),
+            "required_tasks": len(req_tids),
             "active_tasks": len(tasks),
             "proven_task_ids": proven_tids[:10],
+            "env_error_red_runs": env_red_runs,
+            "invalid_evidence_runs": inv_ev_runs,
         },
         "independent_catches": {
             "gate_blocks": int(vbsed.get("gate_blocks_in_window") or 0),
@@ -911,6 +954,7 @@ def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
             "needs_fix_rounds": int(wfr_m.get("needs_fix_rounds") or 0),
             "escalate_rounds": int(wfr_m.get("escalate_rounds") or 0),
             "arch_unlocks": int(wfr_m.get("arch_unlocks") or 0),
+            "user_unlocks": int(wfr_m.get("user_unlocks") or 0),
             "high_friction_rules": list(wfs_m.get("high_friction_rules") or ())[:6],
         },
     }
@@ -918,6 +962,7 @@ def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
         window=win_doc,
         hwf_home=str(hwf_home), jev_gates=jsum, verify_bases=vbsum, memory_health=mhealth,
         maintenance_signals=maintenance_signals,
+        failure_artifact_index=failure_artifact_index,
         workflow_health=wf_health, delivery=dict(
             active_tasks_count=len(tasks), active_tasks=tasks, watch_guard_events_count=len(wg),
             watch_guard_samples=wg[-10:], scheduler_omp_sessions=_collect_omp_sessions(omp, since_ts),
@@ -967,7 +1012,7 @@ ANALYSIS_PROMPT_TEMPLATE = """你是研发交付体系的周期维护复盘架�
    - 核查 `verify_bases.sedimentation`（已下线自动单行正则与自动晋升高危域，聚焦活跃/降级门禁实际覆盖与缺失单测缺口；严禁要求用户逐条核对代码细节，`test_gap_repos` 按仓汇总大白话业务影响即可）。
 
 只读查证方式（按需深读，不设 3 次硬限，受 600 秒外层超时兜底）：
-- 先读当前目录 `digest-input.json` 与 `~/.agents/memory/team-up/MEMORY.md`，再针对暴露的异常、耗时热点或可疑条款按需只读查阅 `{hwf_home}/scripts/`、`{hwf_home}/PROTOCOL.md` 或相关任务 `STATE.md` 核实事实；聚焦相关文件，避免无目的全仓泛扫。
+- 先读当前目录 `digest-input.json` 与 `~/.agents/memory/team-up/MEMORY.md`，再针对暴露的异常、耗时热点、原始失败原件索引（`failure_artifact_index`）或可疑条款按需只读查阅 `{hwf_home}/scripts/`、`{hwf_home}/PROTOCOL.md`、失败评审/门禁原件或相关任务 `STATE.md` 核实事实；聚焦相关文件，避免无目的全仓泛扫。
 
 核查与去重铁律：
 1. 对照 `dedup_context.recent_hwf_commits_in_window` 与 `previous_review_item_titles`：本周期已提交修复且未再复发的旧问题不重复列入；用户已拍板保留的人工把关不建议取消。
@@ -1001,6 +1046,8 @@ JSON 结构要求：
       "symptom_and_evidence": "具体现象 + 本周期数据/issue/日志证据",
       "root_cause": "一句话根因（指明脚本/规则具体位置）",
       "action": "具体可执行改法（改哪里、怎么改、预期效果）",
+      "verification": "可证伪验证法（怎么证明改完真的有效且没退化）",
+      "side_effects": "潜在副作用或需要留意的边界风险（无则写无）",
       "effort": "小"
     }}
   ],
@@ -1027,7 +1074,10 @@ def parse_analysis_json(raw):
             priority=p if p in {"P1", "P2", "P3"} else "P2", title=ti, symptom_and_evidence=sy,
             area=pk(it, "area", _VALID_AREAS, "交付流程"), action=ac,
             category=pk(it, "category", {"松绑减负", "修缺陷提效", "守底线加固", "新增规则"}, "修缺陷提效"),
-            root_cause=_s(it.get("root_cause")) or "见证据", effort=pk(it, "effort", {"小", "中", "大"}, "小")))
+            root_cause=_s(it.get("root_cause")) or "见证据",
+            verification=_s(it.get("verification")),
+            side_effects=_s(it.get("side_effects")),
+            effort=pk(it, "effort", {"小", "中", "大"}, "小")))
     out.sort(key=lambda x: {"P1": 0, "P2": 1, "P3": 2}.get(x["priority"], 9))
     rgu, rb, reff = d.get("gate_updates"), d.get("balance_check"), d.get("effectiveness_check")
     return {
@@ -1308,7 +1358,9 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
         (f"优化点（{len(items)}｜{e(csum)}）", ban, ["P", "环节", "问题", "建议", "拍板"], [
             [f"#{i}{tag(it['priority'])}", f"{tag(it['area'])} {e(it.get('category') or '修缺陷提效')}",
              f"<b>{e(it['title'])}</b> {e(it['symptom_and_evidence'])}",
-             f"{e(it['action'])}",
+             f"{e(it['action'])}"
+             + (f"<div class='gap-det'>验证：{e(it['verification'])}</div>" if _s(it.get("verification")) else "")
+             + (f"<div class='gap-det'>副作用：{e(it['side_effects'])}</div>" if _s(it.get("side_effects")) and _s(it.get("side_effects")) != "无" else ""),
              btns(i)]
             for i, it in enumerate(items, 1)
         ] or [["—", "—", "平稳", "", ""]]), ("Jev 关卡本轮演进记录", "", ["状态", "动作", "变更", "原因"], [
@@ -1611,7 +1663,9 @@ class Retrospect:
             now_ts=now_ts, verify_fn=verify_gates_fn,
             auto_git_sync=bool(notify and c.get("git_sync_gates", False)), git_runner=self.run,
         ) if do_e and an.get("gate_updates") else {
-            "applied": [], "rejected": [], "verified": True, "git": {"committed": False}})
+            "applied": [], "rejected": [], "verified": True, "git": {"committed": False},
+            **({"skipped_unapplied": list(an["gate_updates"])} if (not do_e and an.get("gate_updates")) else {}),
+        })
         if evo.get("applied"):
             dg["jev_gates"] = JG.summarize_gate_telemetry(f.dir, self.hwf_home, since_ts, now_ts)
         f.reports_dir.mkdir(parents=True, exist_ok=True)
@@ -1683,7 +1737,7 @@ def main(argv=None):
         p = sub.add_parser(nm)
         p.add_argument("--days", type=float, default=3.5)
         nm == "run" and [p.add_argument(f, action="store_true")
-                         for f in ("--no-notify", "--no-apply-gates", "--open")]
+                         for f in ("--no-notify", "--no-apply-gates", "--apply-gates", "--open")]
     sub.add_parser("tick")
     args, now = ap.parse_args(argv), time.time()
     cp = HWF_HOME / "gitlab-inbox.config.json"
@@ -1700,9 +1754,11 @@ def main(argv=None):
         (out := retro.files.cwd / "digest-input.json").write_text(json.dumps(dg, ensure_ascii=False, indent=2))
         print(_jd({"digest_path": str(out), "active_tasks": dg["delivery"]["active_tasks_count"]}))
     elif args.cmd == "run":
+        # 手动 run 与定时任务保持一致：默认禁止自动改写 Jev 规则（仅显式 --apply-gates 且未传 --no-apply-gates 时启用）
         res = retro.execute_review(
             now - float(args.days) * 86400.0, now,
-            notify=not args.no_notify, apply_gates=not args.no_apply_gates)
+            notify=not args.no_notify,
+            apply_gates=bool(args.apply_gates and not args.no_apply_gates))
         retro.files.save_state(retro.state)
         args.open and webbrowser.open(Path(res["report_path"]).as_uri())
         print(_jd({"report_path": res["report_path"], "item_count": len(res["analysis"]["items"])}))

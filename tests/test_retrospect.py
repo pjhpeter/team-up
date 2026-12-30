@@ -658,10 +658,16 @@ class RetrospectTests(unittest.TestCase):
         (tdir / "test-evidence" / "red").mkdir(parents=True, exist_ok=True)
         (tdir / "test-evidence" / "green").mkdir(parents=True, exist_ok=True)
         (tdir / "test-evidence" / "red" / "run.json").write_text(
-            json.dumps({"phase": "red", "test_exit_code": 1, "source_unchanged": True}), encoding="utf-8"
+            json.dumps({
+                "phase": "red", "case": "case-811", "head": "1" * 40,
+                "dirty_count": 0, "test_exit_code": 1, "source_unchanged": True,
+            }), encoding="utf-8"
         )
         (tdir / "test-evidence" / "green" / "run.json").write_text(
-            json.dumps({"phase": "green", "test_exit_code": 0, "source_unchanged": True}), encoding="utf-8"
+            json.dumps({
+                "phase": "green", "case": "case-811", "head": "2" * 40,
+                "dirty_count": 0, "test_exit_code": 0, "source_unchanged": True,
+            }), encoding="utf-8"
         )
         for p in tdir.rglob("run.json"):
             os.utime(p, (now_ts - 120, now_ts - 120))

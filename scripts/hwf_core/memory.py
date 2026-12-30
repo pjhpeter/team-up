@@ -945,3 +945,104 @@ def rollback_memory_change(item: dict[str, Any]) -> tuple[bool, str]:
     action_label = {"created": "删除刚才新建的记忆", "updated": "恢复更新前的记忆内容", "deleted": "恢复刚才删除的记忆"}.get(op, "回滚记忆变更")
     suffix = f"（{sync_warning}）" if sync_warning else ""
     return True, f"记忆 `{proj}/{fn}`：已自动{action_label}。{suffix}"
+
+
+def record_memory_counterexample(
+    root: Path | None,
+    *,
+    project: str,
+    filename: str,
+    evidence: str,
+    reason: str,
+    author: str = "retrospect",
+    sync: bool = True,
+) -> dict[str, Any]:
+    """仅在收到明确纠偏/返工/撤回证据且指向该条记忆时，追加一条带证据的反例边界（不因低提及次数自动删改记忆）。"""
+    if not is_available(root):
+        return unavailable_result(root)
+    assert root is not None
+    proj, err = _validate_project(project)
+    if err or not proj:
+        return {"ok": False, "available": True, "error": "invalid_project", "detail": err}
+    fn, err = _validate_filename(filename)
+    if err or not fn:
+        return {"ok": False, "available": True, "error": "invalid_filename", "detail": err}
+    ev_clean = " ".join(str(evidence or "").split()).strip()[:200]
+    rsn_clean = " ".join(str(reason or "").split()).strip()[:240]
+    if not ev_clean or not rsn_clean:
+        return {
+            "ok": False,
+            "available": True,
+            "error": "missing_evidence",
+            "detail": "记录记忆反例必须同时提供具体证据（如 issue/commit/撤回标识）与反例原因。",
+        }
+
+    pdir = root / proj
+    fp = _safe_child(pdir, fn)
+    if not pdir.is_dir() or not fp or not fp.is_file():
+        return {"ok": False, "available": True, "error": "not_found", "detail": f"未找到记忆条目 {proj}/{fn}。"}
+
+    date_s = time.strftime("%Y-%m-%d")
+    bullet = f"- {date_s} [{ev_clean}] {rsn_clean}"
+    section_hdr = "## 反例与适用边界"
+
+    lock = _acquire_write_lock(root)
+    try:
+        prev_raw = fp.read_text(encoding="utf-8")
+        if ev_clean in prev_raw and rsn_clean in prev_raw:
+            return {"ok": True, "available": True, "action": "unchanged", "project": proj, "file": fn}
+        if section_hdr in prev_raw:
+            new_raw = prev_raw.rstrip() + "\n" + bullet + "\n"
+        else:
+            new_raw = prev_raw.rstrip() + f"\n\n{section_hdr}\n\n{bullet}\n"
+        norm_author = normalize_author(author)
+        new_raw = re.sub(
+            r"(?m)^(\s*updated_by:\s*).+$",
+            rf"\g<1>{norm_author}",
+            new_raw,
+            count=1,
+        )
+        size_bytes = len(new_raw.encode("utf-8"))
+        if size_bytes > ERR_ENTRY_BYTES:
+            return {
+                "ok": False,
+                "available": True,
+                "error": "entry_too_large",
+                "detail": f"追加反例后超过 {ERR_ENTRY_BYTES} 字节上限（{size_bytes}B），请先整理压缩该记忆条目。",
+            }
+        _atomic_write_text(fp, new_raw)
+    finally:
+        _release_lock(lock)
+
+    lint_ok, lint_errs, lint_warns = _run_lint_project(root, proj)
+    if not lint_ok:
+        lock = _acquire_write_lock(root)
+        try:
+            _atomic_write_text(fp, prev_raw)
+        finally:
+            _release_lock(lock)
+        return {
+            "ok": False,
+            "available": True,
+            "error": "lint_failed",
+            "errors": lint_errs,
+            "detail": f"追加反例后记忆体检未通过，已回滚：{'；'.join(lint_errs[:3])}",
+        }
+
+    synced, sync_detail, sync_warning = (
+        _sync_paths(root, [f"{proj}/{fn}"], f"docs({proj}): 记录记忆反例边界 {fn[:-3]}")
+        if sync else (False, "", "")
+    )
+    return {
+        "ok": True,
+        "available": True,
+        "action": "counterexample_added",
+        "project": proj,
+        "file": fn,
+        "bullet": bullet,
+        "bytes": size_bytes,
+        "synced": synced,
+        **({"sync_detail": sync_detail} if sync_detail else {}),
+        **({"sync_warning": sync_warning} if sync_warning else {}),
+        **({"warnings": lint_warns} if lint_warns else {}),
+    }

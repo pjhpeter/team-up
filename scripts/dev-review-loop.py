@@ -11,6 +11,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 import active_locks as AL, herdr_runtime as HR
+from hwf_core.evidence import has_valid_red_green_for_head
 from hwf_core.io import (
     atomic_write_json, atomic_write_text, locked_json, read_json_dict, read_jsonl, sha256_bytes, state_dir,
 )
@@ -395,8 +396,9 @@ def _build_review_prompt_file(
     lreason = str((lint_report or {}).get("reason") or "").strip()
     ladv = (lint_report or {}).get("advisory") or ()
     ex = [ln for c, ln in (
-        (round_no > 1 and prev_sha and prev_review, f"- 增量：`{prev_sha}..{head_sha}`；上次：`{prev_review}`"),
-        (bool(dev_report_path and Path(dev_report_path).is_file()), f"- 开发：`{dev_report_path}`"),
+        (True, "- **盲评优先**：先对照验收清单与冻结 diff（`git diff base...head`）独立审查行为、单测真实性与边界风险，形成判断后再按需对照作者开发报告，避免先入为主。"),
+        (round_no > 1 and prev_sha and prev_review, f"- 增量：`{prev_sha}..{head_sha}`；上次：`{prev_review}`（先看本轮真实增量 diff 与单测，再核上次问题是否关闭）"),
+        (bool(dev_report_path and Path(dev_report_path).is_file()), f"- 开发报告（先独立看 diff 后按需查阅）：`{dev_report_path}`"),
         (bool(gate_json_path), f"- 确定性验证基座（repo-gate）已通过：`{gate_json_path}`（聚焦业务逻辑、单测真实性与边界风险，遇可自动化防护的真缺口附 1 行 `验证沉淀：`）"),
         (lstatus == "skipped", f"- **语义安全预检未执行（skipped）**：原因 `{lreason or 'Jev unavailable'}`；请独立核查凭据泄露、远程执行、自动合 `main` 与未授权功能开关。"),
         (bool(ladv and lint_json_path), f"- 语义预检提示（advisory，{len(ladv)} 项）：`{lint_json_path}`（请回读源码独立判断，不盲从拦截）"),
@@ -407,6 +409,8 @@ def _build_review_prompt_file(
         (not arch_ruling_path and bool(user_ruling_url), f"- 拍板：{user_ruling_url}"),
     ) if c]
     fmd = "\n".join(f"- `{f}`" for f in changed_files[:80])
+    if len(changed_files) > 80:
+        fmd += f"\n- … 仅列前 80 / 共 {len(changed_files)} 项，完整文件清单请跑 `git diff --stat {base}...{head_sha}`"
     return _wp(
         path,
         f"# 评审 r{round_no}\n- 验收：`{acceptance_file}`\n- `{worktree}` | `{base}...{head_sha}`\n"
@@ -417,12 +421,9 @@ def _build_review_prompt_file(
 
 
 def _has_green_evidence(repo, task, worktree, sha):
-    roots = dict.fromkeys((Path(repo).resolve() / ".hwf/tmp" / task, Path(worktree).resolve() / ".hwf/tmp" / task))
-    return any(
-        r.get("phase") == "green" and r.get("source_unchanged") is True and r.get("test_exit_code") == 0
-        and (not sha or not r.get("head") or str(r.get("head")) == sha)
-        for root in roots if root.is_dir() for r in (read_json_dict(rf) for rf in root.rglob("run.json"))
-    )
+    roots = list(dict.fromkeys((Path(repo).resolve() / ".hwf/tmp" / task, Path(worktree).resolve() / ".hwf/tmp" / task)))
+    ok, _reason = has_valid_red_green_for_head(roots, sha, require_paired_red=True)
+    return ok
 
 
 def _run_body(cfg, act, stag):
@@ -493,8 +494,11 @@ def _run_body(cfg, act, stag):
             st["h"], st["ch"] = hr.stdout.strip(), [ln.strip() for ln in dr.stdout.splitlines() if ln.strip()]
             if not st["ch"]:
                 return fin(EXIT_ESCALATE, "empty_diff", f"{cfg.base}...HEAD 无改动")
-            if cfg.require_test_evidence and not _has_green_evidence(cfg.repo, cfg.task, cfg.worktree, st["h"]):
-                return fin(EXIT_ESCALATE, "missing_test_evidence", f"无 {st['h'][:8]} green run.json")
+            if cfg.require_test_evidence:
+                ev_roots = list(dict.fromkeys((Path(cfg.repo).resolve() / ".hwf/tmp" / cfg.task, Path(cfg.worktree).resolve() / ".hwf/tmp" / cfg.task)))
+                ev_ok, ev_reason = has_valid_red_green_for_head(ev_roots, st["h"], require_paired_red=True)
+                if not ev_ok:
+                    return fin(EXIT_ESCALATE, "missing_test_evidence", ev_reason)
             if hasattr(act, "repo_gate"):
                 st["gn"] += 1
                 set_st(f"repo-gate #{st['gn']}")

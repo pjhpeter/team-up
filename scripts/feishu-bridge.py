@@ -532,12 +532,97 @@ class Bridge:
             log(f"rolled back recalled note {p}#{i}#note_{nid} and notified scheduler (direct={notified})")
             return f"[{ref}]({u})：已删除对应评论，因调度者已开始读取，已通知调度者忽略。"
         if item["kind"] == "reopen":
-            try:
-                self.api(_ip(p, f"/{i}"), "PUT", {"state_event": "close"}, as_user=True)
-            except BridgeError as e:
-                if not GP.is_gitlab_not_found_error(e):
-                    log(f"close recalled reopened issue {p}#{i} failed: {e}")
-                    return None
+            reopen_ts = float(item.get("reopened_at") or ent.get("ts") or 0.0)
+            base_nid = int(item.get("last_note_id") or 0)
+            tid_r = f"{p.replace('/', '-')}-{i}"
+            conflict_reason = ""
+            # 1) 核查收件箱是否已在重开后新启动或接手该任务的调度者
+            launched_map = inb.get("launched_at") if isinstance(inb.get("launched_at"), dict) else {}
+            launched_ts = max(
+                float(launched_map.get(cu) or 0.0),
+                float(launched_map.get(tid_r) or 0.0),
+            )
+            if reopen_ts > 0 and launched_ts > reopen_ts:
+                conflict_reason = "收件箱已重新拉起调度者接手该任务"
+            if not conflict_reason:
+                origins_map = inb.get("origins") if isinstance(inb.get("origins"), dict) else {}
+                for ok_k, ov in origins_map.items():
+                    if canon(str(ok_k)) == cu and isinstance(ov, dict):
+                        ov_ts = max(
+                            float(ov.get("reopened_at") or 0.0),
+                            float(ov.get("launched_at") or 0.0),
+                            float(ov.get("updated_at") or 0.0),
+                        )
+                        if reopen_ts > 0 and ov_ts > reopen_ts:
+                            conflict_reason = "任务已重新进入活跃调度跟踪"
+                            break
+            # 2) 关单前现查 GitLab 当前状态与新增评论/独立重开事件（瞬时 API 失败则留待下轮重试，避免盲关）
+            already_closed = False
+            if not conflict_reason:
+                try:
+                    cur_iss = self.api(_ip(p, f"/{i}"))
+                except BridgeError as e:
+                    if GP.is_gitlab_not_found_error(e):
+                        already_closed = True
+                    else:
+                        log(f"check recalled reopened issue {p}#{i} before close failed: {e}")
+                        return None
+                else:
+                    if isinstance(cur_iss, dict) and cur_iss.get("state") == "closed":
+                        already_closed = True
+            if not conflict_reason and not already_closed:
+                try:
+                    recent_notes = self.api(_ip(p, f"/{i}/notes?sort=desc&per_page=20"))
+                except BridgeError as e:
+                    if not GP.is_gitlab_not_found_error(e):
+                        log(f"check notes of recalled reopened issue {p}#{i} before close failed: {e}")
+                        return None
+                    recent_notes = []
+                own_nids = {
+                    int(x["note_id"])
+                    for x in (ent.get("items") or ())
+                    if isinstance(x, dict) and x.get("kind") == "note"
+                    and x.get("project") == p and int(x.get("iid") or 0) == i and x.get("note_id")
+                }
+                for n in (recent_notes if isinstance(recent_notes, list) else ()):
+                    if not isinstance(n, dict):
+                        continue
+                    nid_n = int(n.get("id") or 0)
+                    body_n = str(n.get("body") or "")
+                    if nid_n in own_nids or _RECALL_NOTE_TAG in body_n:
+                        continue
+                    nts = parse_iso_ts(str(n.get("created_at") or ""))
+                    is_newer_id = base_nid > 0 and nid_n > base_nid
+                    is_newer_ts = nts is not None and reopen_ts > 0 and nts > reopen_ts + 0.5
+                    if not (is_newer_id or is_newer_ts):
+                        continue
+                    if not n.get("system"):
+                        who = str((n.get("author") or {}).get("username") or (n.get("author") or {}).get("name") or "他人")
+                        conflict_reason = f"期间出现新评论（{who}）"
+                        break
+                    if re.search(r"\breopened\b|重新打开|\bassigned\b", body_n, re.I):
+                        # 若为系统自动补记且无更新的时间戳超过 3 秒、或由其他用户触发，则视为新的独立重开/接手
+                        author_u = str((n.get("author") or {}).get("username") or "")
+                        our_user = str((self.cfg.get("users") or {}).get(ent.get("sender_id") or "") or "")
+                        same_self_just_now = (
+                            not is_newer_id
+                            and bool(our_user and author_u == our_user)
+                            and nts is not None
+                            and abs(nts - reopen_ts) <= 3.0
+                        )
+                        if not same_self_just_now:
+                            conflict_reason = f"期间存在新的独立重开或指派变更（{author_u or '系统'}）"
+                            break
+            if conflict_reason:
+                log(f"keep recalled reopened issue {p}#{i} open due to concurrent activity: {conflict_reason}")
+                return f"[{ref}]({u})：撤回期间检测到新的独立活动（{conflict_reason}），为避免误关他人重开或已接手任务，已保留打开状态，请按需手动处理。"
+            if not already_closed:
+                try:
+                    self.api(_ip(p, f"/{i}"), "PUT", {"state_event": "close"}, as_user=True)
+                except BridgeError as e:
+                    if not GP.is_gitlab_not_found_error(e):
+                        log(f"close recalled reopened issue {p}#{i} failed: {e}")
+                        return None
             if (tr := item.get("thread_root")) and tr in self.state["threads"]:
                 self._close_th(tr, self.state["threads"][tr])
             stub = {"chat_id": ent.get("chat_id", ""), "sender_id": ent.get("sender_id") or "", "thread_id": ent.get("thread_id") or ""}
@@ -584,13 +669,26 @@ class Bridge:
             return []
         ent["recalled"] = True
         lines, pending = list(ent.get("done_lines") or ()), False
-        # 同条消息同时包含重开与评论时，先回滚评论再把 issue 关回原状，避免删评或撤回通知晚于关单。
+        # 同条消息同时包含重开与评论时，先回滚评论再把 issue 关回原状；
+        # 同一任务的删评失败时跳过该任务的关单并留待重试（不阻断批内其他任务），防止评论残留却把 issue 关回。
         ordered = sorted(ent.get("items") or (), key=lambda x: 1 if x.get("kind") == "reopen" else 0)
+        failed_issues: set[tuple[str, int]] = set()
         for it in ordered:
             if it.get("rolled_back"):
                 continue
+            ikey = (
+                (str(it.get("project") or ""), int(it.get("iid") or 0))
+                if (it.get("project") and it.get("iid"))
+                else None
+            )
+            if it.get("kind") == "reopen" and ikey and ikey in failed_issues:
+                log(f"defer reopen rollback for {ikey[0]}#{ikey[1]} because note rollback failed")
+                pending = True
+                continue
             if (ln := self._rollback_item(mid, ent, it)) is None:
                 pending = True
+                if ikey:
+                    failed_issues.add(ikey)
             else:
                 it["rolled_back"] = True
                 lines.append(ln)

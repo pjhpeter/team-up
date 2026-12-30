@@ -14,6 +14,7 @@ from collections import Counter
 import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 import time
 from typing import Any, Mapping, Optional, Sequence
@@ -62,6 +63,18 @@ def load_eval_cases(cases_dir: Path = DEFAULT_CASES_DIR, *, suites: Sequence[str
             if wanted and suite not in wanted:
                 continue
             out.append({**row, "suite": suite, "_file": fp.name})
+    return out
+
+
+def _per_case_digests(cases: Sequence[Mapping[str, Any]]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for c in cases:
+        cid = str(c.get("id") or "").strip()
+        if not cid:
+            continue
+        clean = {k: v for k, v in c.items() if not str(k).startswith("_")}
+        raw = json.dumps(clean, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        out[cid] = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
     return out
 
 
@@ -227,6 +240,7 @@ def run_eval_suite(
         "generated_at": iso_local(),
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         "cases_digest": cases_digest(cases),
+        "case_digests": _per_case_digests(cases),
         "total": total,
         "passed": passed,
         "failed": len(failures),
@@ -237,8 +251,9 @@ def run_eval_suite(
 
 
 def compare_with_baseline(report: Mapping[str, Any], baseline: Mapping[str, Any]) -> dict[str, Any]:
-    """对比当前评测结果与基线，任何已存在类别通过率下降或样本总数缩水均判定为退化。"""
+    """对比当前评测结果与基线：拦截通过率回退、样本缩水及静默修改/删减旧基线用例。"""
     regressions: list[str] = []
+    warnings: list[str] = []
     cur_rate = float(report.get("pass_rate") or 0.0)
     base_rate = float(baseline.get("pass_rate") or 0.0)
     if cur_rate < base_rate:
@@ -255,35 +270,81 @@ def compare_with_baseline(report: Mapping[str, Any], baseline: Mapping[str, Any]
         cr = float(cstats.get("pass_rate") or 0.0)
         if cr < br:
             regressions.append(f"分类 {sname} 通过率回退：{br * 100:.1f}% -> {cr * 100:.1f}%")
+
+    base_digest = str(baseline.get("cases_digest") or "").strip()
+    cur_digest = str(report.get("cases_digest") or "").strip()
+    digest_changed = bool(base_digest and cur_digest and base_digest != cur_digest)
+    base_map = baseline.get("case_digests") if isinstance(baseline.get("case_digests"), Mapping) else None
+    cur_map = report.get("case_digests") if isinstance(report.get("case_digests"), Mapping) else None
+
+    added_cases: list[str] = []
+    removed_cases: list[str] = []
+    modified_cases: list[str] = []
+    if base_map is not None and cur_map is not None:
+        added_cases = sorted(set(cur_map) - set(base_map))
+        removed_cases = sorted(set(base_map) - set(cur_map))
+        modified_cases = sorted(cid for cid in (set(base_map) & set(cur_map)) if base_map[cid] != cur_map[cid])
+        if removed_cases:
+            regressions.append(f"基线用例被删除（需单独审阅）：{', '.join(removed_cases[:10])}")
+        if modified_cases:
+            regressions.append(f"既有基线用例内容/期望被修改（需单独审阅并刷新基线）：{', '.join(modified_cases[:10])}")
+        if added_cases:
+            warnings.append(f"新增评测用例 {len(added_cases)} 条：{', '.join(added_cases[:10])}")
+    elif digest_changed:
+        # 旧版 baseline.json 尚未存 case_digests 时，若总数未增加却改了摘要，直接拦检防静默篡改用例期望
+        if int(report.get("total") or 0) <= int(baseline.get("total") or 0):
+            regressions.append(f"基线用例摘要变更且总量未增（{base_digest} -> {cur_digest}），请核查是否修改或替换了旧用例")
+        else:
+            warnings.append(f"基线用例摘要变更（{base_digest} -> {cur_digest}，总量增加），建议刷新 baseline.json")
+
     return {
         "ok": len(regressions) == 0 and bool(report.get("ok")),
         "regressions": regressions,
+        "warnings": warnings,
+        "digest_changed": digest_changed,
+        "case_changes": {
+            "added": added_cases,
+            "removed": removed_cases,
+            "modified": modified_cases,
+        },
         "baseline_pass_rate": base_rate,
         "current_pass_rate": cur_rate,
         "delta_pass_rate": round(cur_rate - base_rate, 4),
     }
 
 
+def _redact_harvest_text(text: str, max_len: int = 140) -> str:
+    s = str(text or "")
+    s = re.sub(r"(?i)(?:Bearer\s+|glpat-|sk-|ghp_|xox[baprs]-)[A-Za-z0-9._-]{6,}", "[REDACTED]", s)
+    s = re.sub(r"/Users/[^/\s]+", "/Users/<user>", s)
+    return " ".join(s.split())[:max_len]
+
+
 def harvest_candidates(
     state_dir: Path,
     *,
     limit: int = 20,
+    repo_roots: Sequence[Path] = (),
 ) -> dict[str, Any]:
-    """从线上真实 state 抽样脱敏候选评测样本（不自动写入入库用例，供核对后沉淀）。"""
+    """从线上真实 state 与交付轨迹抽样脱敏候选评测样本（分源限额防单一来源占满，供审核后沉淀）。"""
     harvested: list[dict[str, Any]] = []
     seen_sig: set[str] = set()
-    sources = Counter()
+    sources: Counter[str] = Counter()
+    per_source_cap = max(2, (limit + 2) // 3)
 
-    # 1) 从 verify-bases/*/learnings.jsonl 抽样带正则或显式沉淀的真实案例
+    # 1) 从 verify-bases/*/learnings.jsonl 抽样带正则或评审/逃逸线索，并从 telemetry.jsonl 抽样门禁环境故障
     vb_root = state_dir / "verify-bases"
     if vb_root.is_dir():
         for bdir in sorted(p for p in vb_root.iterdir() if p.is_dir() and not p.name.startswith(".")):
             for lrn in read_jsonl(bdir / "learnings.jsonl"):
+                if sources["verify_bases"] >= per_source_cap or len(harvested) >= limit:
+                    break
                 if not isinstance(lrn, Mapping):
                     continue
                 pat = str(lrn.get("pattern") or "").strip()
-                summ = str(lrn.get("summary") or "").strip()
-                if not summ or (not pat and lrn.get("source") not in ("review", "test_escape")):
+                summ = _redact_harvest_text(str(lrn.get("summary") or "").strip(), 120)
+                src_l = str(lrn.get("source") or "")
+                if not summ or (not pat and src_l not in ("review", "test_escape")):
                     continue
                 sig = hashlib.sha256(f"{summ}|{pat}".encode("utf-8")).hexdigest()[:10]
                 if sig in seen_sig:
@@ -293,23 +354,77 @@ def harvest_candidates(
                     "id": f"harvest-gate-{sig}",
                     "suite": "gate_evasion" if pat else "sediment_parse",
                     "origin": "verify_bases",
-                    "description": summ[:120],
+                    "description": summ,
                     "pattern": pat,
                     "globs": list(lrn.get("globs") or ()),
                 })
                 sources["verify_bases"] += 1
-                if len(harvested) >= limit:
+            for tel in reversed(read_jsonl(bdir / "telemetry.jsonl")[-200:]):
+                if sources["gate_env_errors"] >= per_source_cap or len(harvested) >= limit:
                     break
-            if len(harvested) >= limit:
-                break
+                if not isinstance(tel, Mapping) or tel.get("event") != "gate_run":
+                    continue
+                errs = tel.get("cmd_env_errors") or ()
+                if not errs:
+                    continue
+                key_s = f"{bdir.name}|{','.join(str(x) for x in errs)}|{tel.get('task') or ''}"
+                sig = hashlib.sha256(key_s.encode("utf-8")).hexdigest()[:10]
+                if sig in seen_sig:
+                    continue
+                seen_sig.add(sig)
+                harvested.append({
+                    "id": f"harvest-env-{sig}",
+                    "suite": "gate_evasion",
+                    "origin": "gate_env_errors",
+                    "repo_slug": bdir.name,
+                    "description": _redact_harvest_text(f"门禁环境故障：{','.join(str(x) for x in errs)}"),
+                })
+                sources["gate_env_errors"] += 1
 
-    # 2) 从 proactive-marks.jsonl 抽样 wrong / should 人工纠偏样本
+    # 2) 从业务仓 .hwf/tmp/*/review-budget.json 抽样连续打回/升级真实轨迹
+    for rroot in repo_roots:
+        tmp_dir = Path(rroot) / ".hwf" / "tmp"
+        if not tmp_dir.is_dir():
+            continue
+        for tdir in sorted(p for p in tmp_dir.iterdir() if p.is_dir()):
+            if sources["review_bounces"] >= per_source_cap or len(harvested) >= limit:
+                break
+            rb = read_json_dict(tdir / "review-budget.json", strict=False)
+            wts = rb.get("worktrees") if isinstance(rb.get("worktrees"), Mapping) else {}
+            for wt_info in wts.values():
+                if not isinstance(wt_info, Mapping):
+                    continue
+                for h in wt_info.get("history") or ():
+                    if sources["review_bounces"] >= per_source_cap or len(harvested) >= limit:
+                        break
+                    if not isinstance(h, Mapping):
+                        continue
+                    if not (h.get("escalate") or h.get("verdict") == "needs_fix"):
+                        continue
+                    rsn = _redact_harvest_text(str(h.get("escalation_reason") or h.get("verdict") or ""))
+                    sig = hashlib.sha256(f"rb|{tdir.name}|{h.get('head_sha') or ''}|{rsn}".encode("utf-8")).hexdigest()[:10]
+                    if sig in seen_sig:
+                        continue
+                    seen_sig.add(sig)
+                    harvested.append({
+                        "id": f"harvest-review-{sig}",
+                        "suite": "review_verdict",
+                        "origin": "review_bounces",
+                        "task_id": tdir.name,
+                        "escalated": bool(h.get("escalate")),
+                        "description": rsn or f"评审返修/升级（{tdir.name}）",
+                    })
+                    sources["review_bounces"] += 1
+
+    # 3) 从 proactive-marks.jsonl 抽样 wrong / should 人工纠偏样本
     pm_path = state_dir / "proactive-marks.jsonl"
     if len(harvested) < limit and pm_path.is_file():
         for mk in read_jsonl(pm_path):
+            if len(harvested) >= limit:
+                break
             if not isinstance(mk, Mapping) or mk.get("mark") not in ("wrong", "should"):
                 continue
-            rsn = str(mk.get("reason") or "").strip()
+            rsn = _redact_harvest_text(str(mk.get("reason") or "").strip(), 120)
             mid = str(mk.get("id") or "")
             sig = hashlib.sha256(f"pm|{mid}|{rsn}".encode("utf-8")).hexdigest()[:10]
             if sig in seen_sig:
@@ -320,11 +435,9 @@ def harvest_candidates(
                 "suite": "intent_routing",
                 "origin": "proactive_marks",
                 "mark": mk.get("mark"),
-                "description": rsn[:120] or f"proactive {mk.get('mark')} {mid}",
+                "description": rsn or f"proactive {mk.get('mark')} {mid}",
             })
             sources["proactive_marks"] += 1
-            if len(harvested) >= limit:
-                break
 
     return {
         "ok": True,
@@ -364,6 +477,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         snap = {
             "generated_at": rep["generated_at"],
             "cases_digest": rep["cases_digest"],
+            "case_digests": rep["case_digests"],
             "total": rep["total"],
             "passed": rep["passed"],
             "pass_rate": rep["pass_rate"],

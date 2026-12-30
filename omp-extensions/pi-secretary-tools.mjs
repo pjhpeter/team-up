@@ -100,6 +100,19 @@ const TOOL_SPECS = [
     },
   },
   {
+    name: "reopen_task",
+    label: "重新打开已关闭的 GitLab 任务",
+    description: "将指定已关闭的 GitLab issue 重新打开并恢复跟踪（仅当用户明确要求重新打开/重开该任务时调用；若用户同时交代了要处理的问题或指令，重开后再调 relay_to_task 转交）。",
+    parameters: {
+      type: "object",
+      properties: {
+        iid: { type: "integer", description: "要重新打开的 GitLab issue 编号" },
+        project: { type: "string", description: "可选，GitLab 项目路径（如 frontend/web-mono）" },
+      },
+      required: ["iid"],
+    },
+  },
+  {
     name: "create_task",
     label: "新建 GitLab 需求单",
     description: "新建 GitLab 需求单。mode 仅在用户明确开工时用 deliver、明确修 bug 时用 debug，默认 analyze。",

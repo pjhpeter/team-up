@@ -36,7 +36,7 @@ READ_ONLY_TOOLS = frozenset({
     "list_direct_agents", "inspect_direct_session",
 })
 WRITE_TOOLS = frozenset({
-    "set_patrol_tasks", "untrack_tasks", "set_quiet_mode", "relay_to_task", "create_task",
+    "set_patrol_tasks", "untrack_tasks", "set_quiet_mode", "relay_to_task", "reopen_task", "create_task",
     "save_memory", "delete_memory", "run_direct_agent", "clear_direct_session", "close_direct_session",
 })
 ALL_TOOLS = READ_ONLY_TOOLS | WRITE_TOOLS
@@ -89,34 +89,37 @@ AGENT_SYSTEM_PROMPT = """你是用户的私人研发秘书，通过飞书帮他�
 6. relay_to_task
    args: {"iid": int, "message": str, "project": str(可选), "mode": "analyze" | "deliver" | "debug"(默认 "analyze")}
    作用：把用户原话/指令/答复转交给指定任务的调度者。多任务分拆时各写给该目标的那部分指令，不要混入其他任务的指令。
-7. create_task
+7. reopen_task
+   args: {"iid": int, "project": str(可选)}
+   作用：将指定的已关闭 GitLab issue 重新打开并恢复跟踪。仅在用户明确要求重新打开/重开该任务时调用，绝不擅自重开用户未要求重开的已关闭任务；若用户一句话同时要求重开并交代了新问题或指令，先调用 reopen_task 再调用 relay_to_task 转交。
+8. create_task
    args: {"title": str(不超过30字的中文短语概括需求对象), "description": str(可选，默认自动带上用户原话与话题/引用前文), "mode": "analyze" | "deliver" | "debug"(默认 "analyze")}
    作用：新建 GitLab 需求单。
-8. list_memory
+9. list_memory
    args: {"project": str(可选，如 "_global" 或项目目录名), "query": str(可选，按关键词检索)}
    作用：检查环境是否已接入共用长期记忆库，列出已有记忆项目、单项目索引条目或按关键词搜索。只读。
-9. read_memory
+10. read_memory
    args: {"project": str, "file": str(如 "build-cache-rule.md")}
    作用：读取某条长期记忆的完整元数据与正文（用于回答记忆查询，或在更新旧条目时避免丢失原有要点）。只读。
-10. save_memory
+11. save_memory
    args: {"project": str("_global" 或项目目录名), "file": str(英文短横线文件名如 "build-cache-rule.md"), "title": str(索引短标题), "summary": str(索引一句话说明，≤80字), "content": str(精简 Markdown 正文，不含 frontmatter，建议 ≤2KB), "description": str(可选，默认同 summary), "type": "user" | "feedback" | "project" | "reference"(默认 "feedback"), "anchors": [str](可选，绑定的仓库相对路径), "create_project": bool(可选，仅确需新建项目目录时传 true)}
    作用：新增或更新一条长期记忆并自动维护 MEMORY.md、跑静态体检与 Git 同步推送。
-11. delete_memory
+12. delete_memory
    args: {"project": str, "file": str}
    作用：删除单条长期记忆并同步清理索引与推送。
-12. list_direct_agents
+13. list_direct_agents
    args: {}
    作用：查看当前已配置的直连 Agent 预设（来自 roles.yaml / roles.local.yaml 的 direct_agents）、已识别本地工作区与存活直连会话。只读，仅私聊可用。
-13. run_direct_agent
+14. run_direct_agent
    args: {"workspace": str(可选，本地仓库名/别名如 "team-up" / "web-monorepo" / "hwf"；留空则使用默认通用目录，支持日常问答或跨仓任务), "instruction": str(给直连 Agent 的消息或任务说明), "agent": str(可选，预设名，留空用默认 direct), "session_id": str(可选，续聊指定存活会话如 "d1"), "new_session": bool(可选，默认 false)}
    作用：不建 GitLab issue、不跑交付流程，直接在本机指定仓库拉起（或复用同工作区空闲的）独立 Herdr 交互式 Agent 终端执行任务；完成后飞书桥自动把结果推回私聊。仅私聊可用。
-14. inspect_direct_session
+15. inspect_direct_session
    args: {"session_id": str(可选), "workspace": str(可选), "lines": int(可选，默认 40)}
    作用：查看直连 Agent 终端的当前状态（运行中/空闲/等待确认/报错）与最近屏幕输出。只读，仅私聊可用。
-15. clear_direct_session
+16. clear_direct_session
    args: {"session_id": str(可选，如 "d1"), "workspace": str(可选)}
    作用：原地清空指定存活直连会话的对话上下文（类似 CLI 的 /clear 或 /new，保留原 Herdr 窗口与会话 ID）；用户说「清空 d1 上下文」「给 XX 直连窗口清脑/重置对话」时使用。仅私聊可用。
-16. close_direct_session
+17. close_direct_session
    args: {"session_id": str("d1" 或 "all", 可选), "workspace": str(可选)}
    作用：关闭指定或全部直连 Agent 终端会话。仅私聊可用。
 
@@ -130,7 +133,7 @@ AGENT_SYSTEM_PROMPT = """你是用户的私人研发秘书，通过飞书帮他�
 2. 对话连贯、直截了当：结合 recent_chat 理解「是」「好」「刚才那个」「顺便把 733 也停了」等承接语；用户在回复秘书上一句提问时直接承接秘书上一句，不要错路由到别的待办任务。工具能直接办完的事（如静音到明早9点、暂停多个任务）直接调工具执行，不要多此一举反复求确认；做不到的事直接如实说明，绝不反问一个没有工具能执行的确认项。
 3. 现状现查、判断转交：问任务客观进度/状态/卡点/在等谁时，先调 get_task_detail 或 get_overview 看真实数据再答复，不编造、不替调度者猜原因；问原因、方案取舍、质疑结论或任何指令/补充/对调度者提问的答复，一律调 relay_to_task 原文转交（问停工或异常原因时可顺便先查状态，在最终回复里附一句现状）。
 4. 长期记忆读写：用户要求「记住/记下来/写进记忆库/更新或删除某条记忆」或查询过往记忆时，调用记忆工具处理，不要误当成新建 GitLab 需求单（若同时含具体任务执行指令，可同轮组合调用）。写入前先调 list_memory 确认记忆系统可用、核对真实项目目录名与相似条目（更新旧条目须先 read_memory）；归属项目明确且唯一匹配时直接 save_memory 落盘，归属不明确时先列出候选项目向用户确认，不要瞎猜乱建新目录。若任意记忆工具返回 memory_unavailable，直接如实回复「当前环境未接入可用的长期记忆系统，无法读取或保存长期记忆」，绝不假装已记住。写正文控制在 2KB 内、日期用绝对日期（按 now 推算），落盘后明确告知写入位置（项目/文件名）、摘要与同步状态。
-5. 开工授权底线：relay_to_task / create_task 的 mode 只有用户本次原话明确要求开始实现/改代码才用 "deliver"，明确要求修 bug/修复故障才用 "debug"；普通诉求、只读分析、暂停、继续测试、回复「同意/允许/可以」、或引用他人发言一律 "analyze"，拿不准一律 "analyze"。
+5. 开工授权与重开底线：relay_to_task / create_task 的 mode 只有用户本次原话明确要求开始实现/改代码才用 "deliver"，明确要求修 bug/修复故障才用 "debug"；普通诉求、只读分析、暂停、继续测试、回复「同意/允许/可以」、或引用他人发言一律 "analyze"，拿不准一律 "analyze"。reopen_task 仅当用户明确要求重新打开/重开已关闭任务时调用，绝不擅自重开未要求重开的已关闭任务；若用户同时要求重开并交代了问题/指令，先 reopen_task 再 relay_to_task。
 6. 直连本地 Agent 与 GitLab 交付单分流（仅私聊）：
    - 优先用 run_direct_agent：用户明确说「直连/直接拉起 agent/不走流程/直接改一下」、或在做打 tag/发版/运维/修改 ~/.hwf 配置/脚本调整/按周期复盘优化（针对 direct_workspaces 中的本地仓库），或承接 direct_sessions 中已有直连会话的追问（查状态用 inspect_direct_session，清空上下文用 clear_direct_session，收尾关闭用 close_direct_session）。
    - 走 GitLab 任务流（relay_to_task / create_task）：指向已有 GitLab 任务编号或常规业务产品功能/bug 需求且未要求直连。
@@ -161,7 +164,7 @@ AGENT_NATIVE_SYSTEM_PROMPT = """你是用户的私人研发秘书，通过飞书
 2. 对话连贯、直截了当：结合 recent_chat 理解承接语；工具能直接办完的事直接调用执行，不反复反问确认；做不到的事如实说明。
 3. 现状现查、判断转交：问客观进度/状态/卡点先调 get_task_detail 或 get_overview 看真实数据再答；问原因、方案取舍、质疑结论或任何指令/答复一律调 relay_to_task 原文转交。
 4. 长期记忆读写：记住/更新/删除/查询长期记忆时调用记忆工具（写入前先 list_memory 确认可用与项目目录，更新前先 read_memory）；返回 memory_unavailable 时如实说明，绝不假装已记住。
-5. 开工授权底线：relay_to_task / create_task 的 mode 只有用户本次原话明确要求开始实现/改代码才用 "deliver"，明确要求修 bug 才用 "debug"；普通诉求、只读分析、暂停、继续测试、回复「同意/允许/可以」或引用他人发言一律 "analyze"。
+5. 开工授权与重开底线：relay_to_task / create_task 的 mode 只有用户本次原话明确要求开始实现/改代码才用 "deliver"，明确要求修 bug 才用 "debug"；普通诉求、只读分析、暂停、继续测试、回复「同意/允许/可以」或引用他人发言一律 "analyze"。reopen_task 仅在用户明确要求重新打开/重开已关闭任务时调用，绝不擅自重开；若用户同时要求重开并交代了问题/指令，先调 reopen_task 再调 relay_to_task。
 6. 直连本地 Agent 与 GitLab 交付单分流（仅私聊）：明确要求直连/不走流程/打 tag/发版/运维/改本机配置或承接已有直连会话用 run_direct_agent；指向已有 GitLab 任务或常规业务需求走 relay_to_task / create_task；拿不准归属时简短确认；群聊不支持直连。
 7. 歧义与未核实引用：多张任务 waiting_user=true 且用户只回「同意/允许」未指定对象时列出候选请用户选；unresolved_task_reference=true 且未明说「独立新需求」时不建单，请用户补充任务编号或链接。
 8. 说话简明扼要、说人话，先说结论再说细节；提到具体任务编号一律带项目路径（优先使用任务目录或工具返回的 ref）；不编造未执行的操作结果。
@@ -875,6 +878,7 @@ class SecretaryAgent:
         patrol_any_paused = False
         has_writes = False
         had_closed_rejection_url: str | None = None
+        closed_projects_by_iid: dict[int, set[str]] = {}
         had_relay_failure = False
         read_only_targets: list[str] = []
         delivered_targets_this_turn: set[tuple[str, int]] = set()
@@ -1195,12 +1199,16 @@ class SecretaryAgent:
                 if plan_ent is not None:
                     plan_ent.update(status="skipped_closed", error="closed")
                 had_closed_rejection_url = cu
+                closed_projects_by_iid.setdefault(iid, set()).add(proj)
                 # 从本轮候选中立即移除已关闭旧单，方便模型同轮改建新单
                 cands[:] = [c for c in cands if (b._pj(c), c.get("iid")) != (proj, iid)]
                 return {
                     "ok": False, "error": "closed", "project": proj, "iid": iid,
                     "ref": ref, "url": url, "title": str(iss.get("title") or ""),
-                    "detail": f"{ref}（{iss.get('title', '')}）已关闭，未转交。若是新需求可直接新建，或询问用户确认。",
+                    "detail": (
+                        f"{ref}（{iss.get('title', '')}）已关闭，未转交。"
+                        "若用户明确要求重开该任务，可先调用 reopen_task 再转交；否则若是新需求可直接新建，或询问用户确认。"
+                    ),
                 }
 
             # 群话题绑定目标：走原生 follow_up（保持群话题裸 /go 协议与自动解除归档）
@@ -1271,6 +1279,102 @@ class SecretaryAgent:
                                if plan_ent.get("status") == "unknown"
                                else f"向 {ref} 写入评论失败：{str(exc)[:120]}"),
                 }
+
+        def tool_reopen_task(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal has_writes, had_closed_rejection_url
+            b.ensure_not_recalled(mid)
+            raw_i = args.get("iid", args.get("issue"))
+            iid = int(raw_i) if isinstance(raw_i, int) or (isinstance(raw_i, str) and raw_i.isdigit()) else None
+            if not _is_int_id(iid):
+                return {"ok": False, "error": "invalid_iid", "detail": "缺少合法的任务编号 iid"}
+            eff_lpbi = dict(lpbi)
+            for ci, ps in closed_projects_by_iid.items():
+                if ci not in eff_lpbi and len(ps) == 1:
+                    eff_lpbi[ci] = next(iter(ps))
+            proj, err = self._resolve_project(iid, args.get("project"), cands, li, lp, eff_lpbi)
+            if err or not proj:
+                return err or {"ok": False, "error": "project_unknown"}
+            if not in_group_scope(proj, iid):
+                return {"ok": False, "error": "out_of_scope", "detail": f"{b.issue_ref(proj, iid)} 不属于当前群聊范围，请写明完整编号或链接"}
+            if src.get("unresolved_task_reference") and iid not in explicit_iids and (proj, iid) not in cand_keys:
+                return {
+                    "ok": False, "error": "unresolved_task_reference",
+                    "detail": "引用的任务无法核实所属项目，尚未重新打开。请直接写明任务编号或完整链接。",
+                }
+            ref, url = b.issue_ref(proj, iid), b.issue_url(proj, iid)
+            cu = s._canon(url)
+            try:
+                iss = b.api(_ip(proj, f"/{iid}"))
+            except Exception as exc:
+                if GP.is_gitlab_not_found_error(exc):
+                    return {"ok": False, "error": "not_found", "ref": ref,
+                            "detail": f"没找到 {ref}，请确认任务编号或贴出完整链接。"}
+                return {"ok": False, "error": "api_failed", "ref": ref, "detail": f"查询 {ref} 失败：{str(exc)[:120]}"}
+            if not iss or iss.get("iid") != iid:
+                return {"ok": False, "error": "not_found", "ref": ref, "detail": f"没找到 {ref}"}
+
+            already_open = iss.get("state") != "closed"
+            reopened_iss = iss
+            if not already_open:
+                b.ensure_not_recalled(mid)
+                try:
+                    updated = b.api(_ip(proj, f"/{iid}"), "PUT", {"state_event": "reopen"}, as_user=True)
+                except Exception as exc:
+                    return {"ok": False, "error": "reopen_failed", "ref": ref,
+                            "detail": f"重新打开 {ref} 失败：{str(exc)[:120]}"}
+                reopened_iss = updated if isinstance(updated, dict) and updated.get("iid") == iid else {**iss, "state": "opened"}
+                if reopened_iss.get("state") == "closed":
+                    return {"ok": False, "error": "reopen_failed", "ref": ref,
+                            "detail": f"{ref} 重开后状态仍为已关闭，请检查 GitLab 权限。"}
+
+            # 同步恢复飞书跟踪与群话题状态，并设置最新评论水位避免倒灌历史评论
+            ns = b._tapi(_ip(proj, f"/{iid}/notes?sort=desc&per_page=1")) or []
+            last_nid = int(ns[0]["id"]) if (isinstance(ns, list) and ns and isinstance(ns[0], dict) and ns[0].get("id")) else 0
+            s.retrack(cu)
+            reopened_thread = False
+            if linked and linked in b.state["threads"]:
+                th = b.state["threads"][linked]
+                if (b._pj(th), int(th["iid"])) == (proj, iid):
+                    if th.get("closed"):
+                        reopened_thread = True
+                        th["closed"] = False
+                        th.pop("archived_stale", None)
+                    th["last_active_at"] = int(now)
+                    if last_nid > int(th.get("last_note") or 0):
+                        th["last_note"] = last_nid
+            if private:
+                s.follow(cu, {**reopened_iss, "project": proj, "state": "opened"}, last_note=last_nid, origin_mid=mid)
+            b.remember_target(msg, {**reopened_iss, "project": proj, "state": "opened"})
+
+            # 刷新本轮候选与计划状态，使同轮后续 relay_to_task 可直接转交
+            cands[:] = [c for c in cands if (b._pj(c), c.get("iid")) != (proj, iid)]
+            cands.append({**reopened_iss, "project": proj, "state": "opened"})
+            cand_keys.add((proj, iid))
+            if had_closed_rejection_url == cu:
+                had_closed_rejection_url = None
+            if (pe := plan_by_key.get((proj, iid))) and pe.get("status") == "skipped_closed":
+                pe["status"] = "pending"
+                pe.pop("error", None)
+
+            if not already_open:
+                b.record_delivery(mid, src, {
+                    "kind": "reopen", "project": proj, "iid": iid, "url": cu,
+                    **({"thread_root": linked} if reopened_thread else {}),
+                })
+                has_writes = True
+                action_notes.append(f"重开 {ref}")
+            remember_url(cu)
+            return {
+                "ok": True,
+                "reopened": not already_open,
+                "already_open": already_open,
+                "project": proj,
+                "iid": iid,
+                "ref": ref,
+                "url": url,
+                "title": str(reopened_iss.get("title") or ""),
+                "state": str(reopened_iss.get("state") or "opened"),
+            }
 
         def tool_create_task(args: dict[str, Any]) -> dict[str, Any]:
             nonlocal has_writes
@@ -1470,6 +1574,7 @@ class SecretaryAgent:
             "untrack_tasks": tool_untrack_tasks,
             "set_quiet_mode": tool_set_quiet_mode,
             "relay_to_task": tool_relay_to_task,
+            "reopen_task": tool_reopen_task,
             "create_task": tool_create_task,
             "list_memory": tool_list_memory,
             "read_memory": tool_read_memory,
@@ -1743,6 +1848,10 @@ class SecretaryAgent:
     def _fallback_summary(self, tool_trace: list[dict[str, Any]], *, patrol_any_paused: bool = False) -> str:
         """当工具已执行但模型未能给出收口文本时，基于真实工具结果生成如实回执。"""
         has_created = any(s["call"]["name"] == "create_task" and s["result"].get("ok") for s in tool_trace)
+        reopened_keys = {
+            (s["result"].get("project"), s["result"].get("iid"))
+            for s in tool_trace if s["call"]["name"] == "reopen_task" and s["result"].get("ok")
+        }
         has_memory_write = any(
             s["call"]["name"] in ("save_memory", "delete_memory") and s["result"].get("ok") for s in tool_trace
         )
@@ -1765,8 +1874,17 @@ class SecretaryAgent:
                     ref, u, ttl = res["ref"], res["url"], res.get("title", "")
                     suffix = "（已自动恢复巡检）" if res.get("patrol_resumed") else ""
                     lines.append(f"已转给 [{ref}]({u}){' ' + ttl if ttl else ''}。{suffix}")
-                elif not (has_created and res.get("error") == "closed"):
+                elif not ((has_created or (res.get("project"), res.get("iid")) in reopened_keys) and res.get("error") == "closed"):
                     lines.append(res.get("detail") or f"转交失败：{res.get('error')}")
+            elif name == "reopen_task":
+                if res.get("ok"):
+                    ref, u, ttl = res["ref"], res["url"], res.get("title", "")
+                    if res.get("already_open"):
+                        lines.append(f"[{ref}]({u}){' ' + ttl if ttl else ''} 本来就是打开状态。")
+                    else:
+                        lines.append(f"已重新打开 [{ref}]({u}){' ' + ttl if ttl else ''}。")
+                else:
+                    lines.append(res.get("detail") or f"重开失败：{res.get('error')}")
             elif name == "create_task":
                 if res.get("ok"):
                     m = res.get("mode", "analyze")

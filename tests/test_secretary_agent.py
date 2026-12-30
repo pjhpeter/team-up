@@ -697,6 +697,127 @@ class SecretaryAgentTest(unittest.TestCase):
         self.assertTrue(any("pi-secretary-tools.mjs" in x for x in cmd0))
         self.assertIn("已查完实时总览", self.w.replies[-1]["text"])
 
+    def test_reopen_task_and_relay_in_one_turn_with_recall_rollback(self) -> None:
+        """私聊一句话要求重开已关闭 issue 并转交新问题：先重开、恢复跟踪、再转交；3 分钟内撤回先删评再恢复关闭且保留原标签。"""
+        self.w.issues[116] = {
+            "iid": 116, "title": "画布导出尺寸上限限制调整",
+            "state": "closed", "labels": ["herdr-auto"], "notes": [
+                {"id": 50, "body": "此前已收尾关闭", "system": False,
+                 "author": {"username": "pjhagent"}, "created_at": "2026-12-15T10:00:00Z"},
+            ],
+        }
+        url116 = "https://git.example.com/frontend/web-v1/-/issues/116"
+        self.w.respond({
+            "tool_calls": [
+                {"name": "reopen_task", "args": {"iid": 116}},
+                {"name": "relay_to_task", "args": {
+                    "iid": 116,
+                    "message": "有个问题要处理：这里多了行上限，只要原图那个，输入超过原图大小就变成原图大小",
+                    "mode": "analyze",
+                }},
+            ],
+        })
+        self.b.handle(msg("om_reopen_116", "转告 116：重新打开 issue，有个问题要处理：这里多了行上限，只要原图那个"))
+        self.assertEqual(self.w.issues[116]["state"], "opened")
+        self.assertTrue(self.sec.is_tracking(url116))
+        self.assertEqual(len(self.w.issues[116]["notes"]), 2)
+        self.assertIn("@pjhagent", self.w.issues[116]["notes"][-1]["body"])
+        self.assertIn("这里多了行上限", self.w.issues[116]["notes"][-1]["body"])
+        reply = self.w.replies[-1]["text"]
+        self.assertIn("已重新打开", reply)
+        self.assertIn("已转给", reply)
+        self.assertIn("116", reply)
+
+        # 3 分钟内用户在飞书撤回原消息：先删评，再恢复关闭状态，且保留原有 herdr-auto 标签
+        self.w.deleted_messages.add("om_reopen_116")
+        self.b.next_recall_poll = 0.0
+        recalled = self.b.poll_recalls()
+        self.assertEqual(recalled, ["om_reopen_116"])
+        self.assertEqual(self.w.issues[116]["state"], "closed")
+        self.assertIn("herdr-auto", self.w.issues[116]["labels"])
+        self.assertEqual(len(self.w.issues[116]["notes"]), 1)
+        self.assertFalse(self.sec.is_tracking(url116))
+        rollback_reply = self.w.sent[-1]["text"]
+        self.assertIn("已删除对应评论", rollback_reply)
+        self.assertIn("已自动恢复关闭状态", rollback_reply)
+
+    def test_reopen_after_closed_rejection_hash_prefix_and_already_open_idempotency(self) -> None:
+        """覆盖：① 跨项目先 relay 撞关单再 reopen + relay；② #编号 开头带「重新打开」走秘书；③ 已打开任务重开幂等且撤回不误关。"""
+        # 1) 跨项目先 relay 被拒 closed → 同轮 reopen 仍能精准定位跨项目 → 再 relay 成功
+        self.w.extra_issues[("frontend/web-mono", 88)] = {
+            "iid": 88, "title": "官网旧活动单", "state": "closed", "labels": ["herdr-auto"], "notes": [],
+        }
+        self.w.respond_seq(
+            {"tool_calls": [{"name": "relay_to_task", "args": {"project": "frontend/web-mono", "iid": 88, "message": "重新打开并处理图片尺寸"}}]},
+            {"tool_calls": [
+                {"name": "reopen_task", "args": {"iid": 88}},
+                {"name": "relay_to_task", "args": {"iid": 88, "message": "处理图片尺寸问题", "mode": "analyze"}},
+            ]},
+        )
+        self.b.handle(msg("om_xreopen", "重新打开 frontend/web-mono#88 并处理图片尺寸问题"))
+        self.assertEqual(self.w.extra_issues[("frontend/web-mono", 88)]["state"], "opened")
+        self.assertEqual(len(self.w.extra_issues[("frontend/web-mono", 88)]["notes"]), 1)
+        reply_x = self.w.replies[-1]["text"]
+        self.assertIn("已重新打开", reply_x)
+        self.assertIn("已转给", reply_x)
+        self.assertNotIn("未转交", reply_x)
+
+        # 2) 私聊以「#116 重新打开...」开头不掉入旧 bind 盲写评论，而是走秘书重开并转交
+        self.w.issues[116] = {
+            "iid": 116, "title": "导出尺寸", "state": "closed", "labels": ["herdr-auto"], "notes": [],
+        }
+        self.w.respond({
+            "tool_calls": [
+                {"name": "reopen_task", "args": {"iid": 116}},
+                {"name": "relay_to_task", "args": {"iid": 116, "message": "看下导出上限问题", "mode": "analyze"}},
+            ],
+        })
+        self.b.handle(msg("om_hash_reopen", "#116 重新打开，看下导出上限问题"))
+        self.assertEqual(self.w.issues[116]["state"], "opened")
+        self.assertEqual(len(self.w.issues[116]["notes"]), 1)
+
+        # 3) 对已经打开的 #740 调用 reopen_task：幂等返回 already_open，不登记撤回关单
+        puts_before = sum(1 for row in self.w.writes if row[0] == "PUT" and "/issues/740" in row[1])
+        self.w.respond({"tool_calls": [{"name": "reopen_task", "args": {"iid": 740}}]})
+        self.b.handle(msg("om_reopen_open", "重新打开 740"))
+        puts_after = sum(1 for row in self.w.writes if row[0] == "PUT" and "/issues/740" in row[1])
+        self.assertEqual(puts_after, puts_before)
+        self.assertIn("本来就是打开状态", self.w.replies[-1]["text"])
+        self.assertNotIn("om_reopen_open", self.state.get("recent_deliveries") or {})
+
+    def test_reopen_task_in_closed_group_thread_and_native_tool_spec_parity(self) -> None:
+        """群聊已关闭话题中重开同步恢复话题状态，且 pi 原生工具扩展清单与 Python ALL_TOOLS 严格一致。"""
+        # 1) 校验 pi-secretary-tools.mjs 工具名集合与 Python ALL_TOOLS 一致
+        import re as _re
+        ext_src = (Path(__file__).resolve().parents[1] / "omp-extensions/pi-secretary-tools.mjs").read_text(encoding="utf-8")
+        js_names = set(_re.findall(r'name:\s*"([a-z_]+)"', ext_src))
+        self.assertEqual(js_names, set(SA.ALL_TOOLS))
+
+        # 2) 群聊已关联话题因关单被标 closed=True 后，@机器人 要求重开并继续讨论可同步恢复话题
+        self.w.issues[116] = {
+            "iid": 116, "title": "群聊任务", "state": "closed", "labels": ["herdr-auto"], "notes": [],
+        }
+        self.state["threads"]["om_grp_root"] = {
+            "project": "frontend/web-v1", "iid": 116, "title": "群聊任务",
+            "chat_id": "oc_grp", "last_note": 0, "closed": True, "bound": True,
+        }
+        self.state["thread_ids"]["omt_grp_116"] = "om_grp_root"
+        self.state["group_chats"].append("oc_grp")
+        self.w.respond({
+            "tool_calls": [
+                {"name": "reopen_task", "args": {"iid": 116}},
+                {"name": "relay_to_task", "args": {"iid": 116, "message": "继续排查这个问题", "mode": "analyze"}},
+            ],
+        })
+        grp_msg = msg("om_grp_reopen", "@_user_1 重新打开这个 issue，继续排查这个问题",
+                      chat="oc_grp", chat_type="group", root="om_grp_root", thread="omt_grp_116",
+                      mentions=[{"id": TFB.BOT}])
+        self.b.handle(grp_msg)
+        self.assertEqual(self.w.issues[116]["state"], "opened")
+        self.assertFalse(self.state["threads"]["om_grp_root"]["closed"])
+        self.assertEqual(len(self.w.issues[116]["notes"]), 1)
+        self.assertIn("已重新打开", self.w.replies[-1]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

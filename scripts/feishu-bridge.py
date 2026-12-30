@@ -531,6 +531,23 @@ class Bridge:
                     return f"[{ref}]({u})：已删除对应评论，但调度者已开始读取且补发撤回通知失败，请手动告知调度者忽略。"
             log(f"rolled back recalled note {p}#{i}#note_{nid} and notified scheduler (direct={notified})")
             return f"[{ref}]({u})：已删除对应评论，因调度者已开始读取，已通知调度者忽略。"
+        if item["kind"] == "reopen":
+            try:
+                self.api(_ip(p, f"/{i}"), "PUT", {"state_event": "close"}, as_user=True)
+            except BridgeError as e:
+                if not GP.is_gitlab_not_found_error(e):
+                    log(f"close recalled reopened issue {p}#{i} failed: {e}")
+                    return None
+            if (tr := item.get("thread_root")) and tr in self.state["threads"]:
+                self._close_th(tr, self.state["threads"][tr])
+            stub = {"chat_id": ent.get("chat_id", ""), "sender_id": ent.get("sender_id") or "", "thread_id": ent.get("thread_id") or ""}
+            self._forget_closed(stub, p, i)
+            sm = self.secretary.state.get("msgs") or {}
+            for rid in (mid, *(ent.get("reply_ids") or ())):
+                if rid in sm and canon(sm[rid]) == cu:
+                    sm.pop(rid, None)
+            log(f"rolled back recalled reopen {p}#{i}")
+            return f"[{ref}]({u})：已自动恢复关闭状态。"
         tid = f"{p.replace('/', '-')}-{i}"
         _is_launched = lambda d: (
             any(canon(str(k)) == cu for k in (d.get("origins") or ()))
@@ -567,7 +584,9 @@ class Bridge:
             return []
         ent["recalled"] = True
         lines, pending = list(ent.get("done_lines") or ()), False
-        for it in ent.get("items") or ():
+        # 同条消息同时包含重开与评论时，先回滚评论再把 issue 关回原状，避免删评或撤回通知晚于关单。
+        ordered = sorted(ent.get("items") or (), key=lambda x: 1 if x.get("kind") == "reopen" else 0)
+        for it in ordered:
             if it.get("rolled_back"):
                 continue
             if (ln := self._rollback_item(mid, ent, it)) is None:
@@ -728,7 +747,8 @@ class Bridge:
                             or (not cand[m.end():].strip() and secretary_agent_module().has_unconsumed_clarification(
                                 self.state, self.intent_scope(msg), now=float(self.now())))
                             or len(set(_INUM_RE.findall(cmd))) > 1
-                            or any(tok in cand[m.end():] for tok in secretary_module().PATROL_NATURAL_HINTS)):
+                            or any(tok in cand[m.end():] for tok in secretary_module().PATROL_NATURAL_HINTS)
+                            or any(tok in cand[m.end():] for tok in secretary_module().REOPEN_NATURAL_HINTS)):
             return self.natural_entry(msg, text, user, linked=lk, target=self._rtgt(msg, lk, tg))
         if m:
             eth, bp = bool(lk or in_th or not priv), None

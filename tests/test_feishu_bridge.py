@@ -156,6 +156,8 @@ class World:
                 if len(tail_parts) == 1 and method == "PUT":
                     if fields.get("state_event") == "close":
                         issue["state"] = "closed"
+                    elif fields.get("state_event") == "reopen":
+                        issue["state"] = "opened"
                     if rm := fields.get("remove_labels"):
                         rm_set = {x.strip() for x in rm.split(",") if x.strip()}
                         issue["labels"] = [l for l in issue.get("labels", []) if l not in rm_set]

@@ -30,6 +30,7 @@ PATROL_NATURAL_HINTS = (
     "移出清单", "踢出清单", "恢复跟踪", "停止跟进", "不再跟进", "取消跟进",
     "不再跟踪", "别再跟踪", "不要再跟踪", "别跟踪", "不用跟踪", "不用再巡查", "不再巡查",
 )
+REOPEN_NATURAL_HINTS = ("重新打开", "重开", "再次打开", "重新开启")
 _NO_RES_CMD = frozenset("/status /免打扰 /quiet /详尽 /verbose".split())
 _PMARK = ("半小时巡检", "已暂停巡检", "移出巡检", "暂停巡检", "恢复巡检")
 _ST_TX = {"working": "正在干活", "idle": "空闲", "done": "空闲", "blocked": "卡在确认界面", "error": "报错停住", "unknown": "状态不明"}

@@ -19,7 +19,7 @@ from hwf_core.proc import find_executable as _find_exec
 _YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
 ROLES_FILENAME, LOCAL_ROLES_FILENAME = "roles.yaml", "roles.local.yaml"
-_TOP_KEYS = frozenset({"default_profile", "team", "services"})
+_TOP_KEYS = frozenset({"default_profile", "team", "services", "direct_agents"})
 TEAM_TOOLS = frozenset({"codex", "agy", "omp", "claude", "droid", "pi"})
 HEADLESS_TOOLS = frozenset({"omp", "droid", "codex", "agy", "claude", "pi"})
 SERVICE_TOOLS = HEADLESS_TOOLS | frozenset({"typesafe"})
@@ -152,12 +152,14 @@ def _sec_map(raw: Mapping[str, Any], sec: str, label: str) -> Mapping[str, Any]:
 def validate_roles_data(data: Any) -> dict[str, Any]:
     _check_top(data, "roles.yaml")
     out: dict[str, Any] = {}
-    for sec, allowed in (("team", TEAM_TOOLS), ("services", SERVICE_TOOLS)):
+    for sec, allowed in (("team", TEAM_TOOLS), ("services", SERVICE_TOOLS), ("direct_agents", TEAM_TOOLS)):
         clean = {}
         for name, spec in _sec_map(data, sec, "roles.yaml").items():
             _req(isinstance(spec, Mapping), f"{sec}.{name} 必须是对象")
             _req((tool := _s(spec.get("tool")).lower()) in allowed, f"{sec}.{name} 的 tool={tool!r} 不支持")
-            skip_m = sec == "team" and (str(name) == "scheduler" or bool(_s(spec.get("settings_file"))))
+            skip_m = (sec == "team" and str(name) == "scheduler") or (
+                sec in ("team", "direct_agents") and bool(_s(spec.get("settings_file")))
+            )
             _req(bool(_s(spec.get("model"))) or skip_m, f"{sec}.{name} 缺少必填字段 model")
             bad_th = any(
                 (tv := _s(spec.get(tk))) and tv not in THINKING_LEVELS for tk in ("thinking", "reasoning_effort")
@@ -189,12 +191,12 @@ def validate_roles_data(data: Any) -> dict[str, Any]:
 
 def merge_roles_data(base_raw: Any, local_raw: Any) -> tuple[dict[str, Any], dict[str, set[str]]]:
     _check_top(base_raw, "roles.yaml")
-    sources: dict[str, set[str]] = {"team": set(), "services": set()}
+    sources: dict[str, set[str]] = {"team": set(), "services": set(), "direct_agents": set()}
     if local_raw is None:
         return validate_roles_data(base_raw), sources
     _check_top(local_raw, "roles.local.yaml")
     secs: dict[str, Any] = {}
-    for sec in ("team", "services"):
+    for sec in ("team", "services", "direct_agents"):
         comb = {str(k): v for k, v in _sec_map(base_raw, sec, "roles.yaml").items()}
         for name, lspec in _sec_map(local_raw, sec, "roles.local.yaml").items():
             _req(isinstance(lspec, Mapping), f"roles.local.yaml 的 {sec}.{name} 必须是对象")
@@ -340,6 +342,58 @@ def sync_local_herdr_config(hwf_home: Any = None, *, check_only: bool = False) -
 def resolve_team_role(role_name: str, **kw: Any) -> dict[str, Any] | None:
     spec = (load_roles_optional(**kw) or {}).get("team", {}).get(role_name)
     return dict(spec) if isinstance(spec, Mapping) else None
+
+
+_DEFAULT_DIRECT_AGENT: dict[str, Any] = {
+    "tool": "agy",
+    "model": "gemini-4-neon-xhigh",
+    "thinking": "xhigh",
+    "yolo": True,
+    "description": "默认直连 Agent",
+}
+
+
+def resolve_direct_agents(**kw: Any) -> dict[str, dict[str, Any]]:
+    """返回 roles.yaml 与 roles.local.yaml 合并后的全部直连 Agent 预设（未配置时提供内置 direct 默认）。"""
+    data = load_roles_optional(**kw) or {}
+    raw = data.get("direct_agents")
+    out = {str(k): dict(v) for k, v in raw.items() if isinstance(v, Mapping)} if isinstance(raw, Mapping) else {}
+    if not out:
+        sched = data.get("team", {}).get("scheduler") if isinstance(data.get("team"), Mapping) else None
+        fb = dict(_DEFAULT_DIRECT_AGENT)
+        if isinstance(sched, Mapping) and _s(sched.get("tool")) and _s(sched.get("model")):
+            fb.update({k: v for k, v in sched.items() if k in ("tool", "model", "thinking", "reasoning_effort", "yolo", "extra_args")})
+        out["direct"] = fb
+    return out
+
+
+def resolve_direct_agent(agent_name: str = "", **kw: Any) -> tuple[str, dict[str, Any]] | None:
+    """按名称解析直连 Agent 预设；agent_name 留空时优先取 direct，否则取首个已定义预设。"""
+    agents = resolve_direct_agents(**kw)
+    want = _s(agent_name)
+    if not want:
+        key = "direct" if "direct" in agents else next(iter(agents), "")
+        return (key, dict(agents[key])) if key else None
+    if want in agents:
+        return want, dict(agents[want])
+    lo = want.lower()
+    for k, v in agents.items():
+        if k.lower() == lo:
+            return k, dict(v)
+    return None
+
+
+def compile_direct_agent(
+    name: str, spec: Mapping[str, Any], *, cwd: str = "", repo: Any = None, hwf_home: Any = None,
+) -> dict[str, Any]:
+    """将直连 Agent 预设编译为 Herdr 交互终端启动参数（自动注入 agy trustedWorkspaces 与 queuedMessages）。"""
+    comp = compile_team_profile(
+        f"direct-{name}", spec, hwf_home=hwf_home, write_settings=True, settings_subdir="state",
+    )
+    args = prepare_agy_trusted_args(
+        str(comp["kind"]), list(comp["args"]), cwd, Path(repo) if repo else (Path(cwd) if cwd else None),
+    )
+    return {"kind": str(comp["kind"]), "args": args}
 
 
 def resolve_service_role(
@@ -689,7 +743,7 @@ def format_roles_table(hwf_home: Any = None) -> str:
     data, src = loaded  # type: ignore[misc]
     home, hdr = (Path(hwf_home) if hwf_home is not None else HWF_HOME), [f"默认配置文件：{roles_path(hwf_home)}"]
     if (lcfg := local_roles_path(hwf_home)) is not None:
-        cnt = len(src["team"]) + len(src["services"])
+        cnt = len(src["team"]) + len(src["services"]) + len(src.get("direct_agents") or ())
         st = "未创建" if not lcfg.is_file() else (f"已生效，覆盖 {cnt} 个角色" if cnt else "已创建")
         hdr.append(f"本机覆盖文件：{lcfg}（{st}）")
     t_rows = [
@@ -703,7 +757,16 @@ def format_roles_table(hwf_home: Any = None) -> str:
         f"tool={s['tool']:<8} model={_s(s.get('model')):<22}"
         for n, s in data["services"].items()
     ]
-    return "\n".join([*hdr, "", "[交付团队 team]", *t_rows, "", "[外围服务 services]", *s_rows])
+    d_rows = [
+        f"  {n:<12} [{'local  ' if n in (src.get('direct_agents') or ()) else 'default'}] tool={c['kind']:<6} "
+        f"model={(_s(s.get('model')) or '(默认)'):<22} args={' '.join(c['args'])}"
+        for n, s in (data.get("direct_agents") or {}).items()
+        for c in (compile_team_profile(f"direct-{n}", s, hwf_home=home, write_settings=False, settings_subdir="state"),)
+    ]
+    return "\n".join([
+        *hdr, "", "[交付团队 team]", *t_rows, "", "[外围服务 services]", *s_rows,
+        *(["", "[直连代理 direct_agents]", *d_rows] if d_rows else []),
+    ])
 
 
 def main(argv: Sequence[str] | None = None) -> int:

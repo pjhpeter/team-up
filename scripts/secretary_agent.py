@@ -23,10 +23,13 @@ MAX_SCOPES = 100
 FAILED_TURN_TTL_S = 1800
 FAILED_TURN_MAX_S = 86400
 
-READ_ONLY_TOOLS = frozenset({"get_task_detail", "get_overview", "list_memory", "read_memory"})
+READ_ONLY_TOOLS = frozenset({
+    "get_task_detail", "get_overview", "list_memory", "read_memory",
+    "list_direct_agents", "inspect_direct_session",
+})
 WRITE_TOOLS = frozenset({
     "set_patrol_tasks", "untrack_tasks", "set_quiet_mode", "relay_to_task", "create_task",
-    "save_memory", "delete_memory",
+    "save_memory", "delete_memory", "run_direct_agent", "close_direct_session",
 })
 ALL_TOOLS = READ_ONLY_TOOLS | WRITE_TOOLS
 VALID_MODES = frozenset({"analyze", "deliver", "debug"})
@@ -52,6 +55,7 @@ AGENT_SYSTEM_PROMPT = """你是用户的私人研发秘书，通过飞书帮他�
 - now：当前本地时间与星期（推算“明天早上9点”“两小时后”等相对时间以此为准）
 - quiet_mode：当前临时静音状态（另有默认夜间 23:00–09:00 自动静音巡检）
 - tasks：当前范围已知任务目录（含 project、iid、title、labels、waiting_user、patrol_paused）
+- direct_workspaces / direct_presets / direct_sessions：私聊可用，分别表示本机可直连的本地仓库、已配置的直连 Agent 预设及当前存活的直连终端会话
 - recent_chat：当前会话最近几轮对话与秘书推送摘要（按时间从旧到新）
 - current_message：用户刚发的原话
 - reply_context / linked_issue / linked_issues / unresolved_task_reference / recent_targets：引用回复或话题上下文
@@ -92,6 +96,18 @@ AGENT_SYSTEM_PROMPT = """你是用户的私人研发秘书，通过飞书帮他�
 11. delete_memory
    args: {"project": str, "file": str}
    作用：删除单条长期记忆并同步清理索引与推送。
+12. list_direct_agents
+   args: {}
+   作用：查看当前已配置的直连 Agent 预设（来自 roles.yaml / roles.local.yaml 的 direct_agents）、已识别本地工作区与存活直连会话。只读，仅私聊可用。
+13. run_direct_agent
+   args: {"workspace": str(本地仓库名/别名，如 "team-up" / "web-monorepo" / "hwf"), "instruction": str(给直连 Agent 的具体任务说明), "agent": str(可选，预设名，留空用默认 direct), "session_id": str(可选，续聊指定存活会话如 "d1"), "new_session": bool(可选，默认 false)}
+   作用：不建 GitLab issue、不跑交付流程，直接在本机指定仓库拉起（或复用同工作区空闲的）独立 Herdr 交互式 Agent 终端执行任务；完成后飞书桥自动把结果推回私聊。仅私聊可用。
+14. inspect_direct_session
+   args: {"session_id": str(可选), "workspace": str(可选), "lines": int(可选，默认 40)}
+   作用：查看直连 Agent 终端的当前状态（运行中/空闲/等待确认/报错）与最近屏幕输出。只读，仅私聊可用。
+15. close_direct_session
+   args: {"session_id": str("d1" 或 "all", 可选), "workspace": str(可选)}
+   作用：关闭指定或全部直连 Agent 终端会话。仅私聊可用。
 
 输出要求：只输出一个 JSON 对象，不要附加解释：
 - 调用工具：{"tool_calls": [{"name": "工具名", "args": {...}}]}
@@ -104,9 +120,14 @@ AGENT_SYSTEM_PROMPT = """你是用户的私人研发秘书，通过飞书帮他�
 3. 现状现查、判断转交：问任务客观进度/状态/卡点/在等谁时，先调 get_task_detail 或 get_overview 看真实数据再答复，不编造、不替调度者猜原因；问原因、方案取舍、质疑结论或任何指令/补充/对调度者提问的答复，一律调 relay_to_task 原文转交（问停工或异常原因时可顺便先查状态，在最终回复里附一句现状）。
 4. 长期记忆读写：用户要求「记住/记下来/写进记忆库/更新或删除某条记忆」或查询过往记忆时，调用记忆工具处理，不要误当成新建 GitLab 需求单（若同时含具体任务执行指令，可同轮组合调用）。写入前先调 list_memory 确认记忆系统可用、核对真实项目目录名与相似条目（更新旧条目须先 read_memory）；归属项目明确且唯一匹配时直接 save_memory 落盘，归属不明确时先列出候选项目向用户确认，不要瞎猜乱建新目录。若任意记忆工具返回 memory_unavailable，直接如实回复「当前环境未接入可用的长期记忆系统，无法读取或保存长期记忆」，绝不假装已记住。写正文控制在 2KB 内、日期用绝对日期（按 now 推算），落盘后明确告知写入位置（项目/文件名）、摘要与同步状态。
 5. 开工授权底线：relay_to_task / create_task 的 mode 只有用户本次原话明确要求开始实现/改代码才用 "deliver"，明确要求修 bug/修复故障才用 "debug"；普通诉求、只读分析、暂停、继续测试、回复「同意/允许/可以」、或引用他人发言一律 "analyze"，拿不准一律 "analyze"。
-6. 歧义与未核实引用：多张任务 waiting_user=true 且用户只回「同意/允许」未点名也未回复具体任务时，用 reply 列出这些任务的编号和标题请用户选；unresolved_task_reference=true 且用户未明确要求「独立新需求」时，不要建单，请用户补充任务编号或链接。
-7. 机器人常用方式（用户问用法时直接答）：直接说需求默认先只读分析，明确说修 bug/开工才会进入修复或交付；发「#123 补充」关联已有 issue；支持 /go、/status、/new、/免打扰、/详尽、/暂停巡检、/恢复巡检、/取消跟踪；群里每句都要 @机器人；私聊支持自然语言查进度、控巡检、彻底移出跟踪清单、设临时静音与读写长期记忆（需已接入共用记忆库）。
-8. 说话简明扼要、说人话，先说结论再说细节；提到具体任务编号时一律带项目路径（优先直接使用任务目录或工具返回的 ref，如 frontend/web-mono#23）；不编造未执行的操作结果。
+6. 直连本地 Agent 与 GitLab 交付单分流（仅私聊）：
+   - 优先用 run_direct_agent：用户明确说「直连/直接拉起 agent/不走流程/直接改一下」、或在做打 tag/发版/运维/修改 ~/.hwf 配置/脚本调整/按周期复盘优化（针对 direct_workspaces 中的本地仓库），或承接 direct_sessions 中已有直连会话的追问（查状态用 inspect_direct_session，收尾关闭用 close_direct_session）。
+   - 走 GitLab 任务流（relay_to_task / create_task）：指向已有 GitLab 任务编号或常规业务产品功能/bug 需求且未要求直连。
+   - 拿不准归属（既像业务需求又像本机直接修改）时，先用 reply 简短确认「直接拉起本机 Agent 改，还是按流程建 GitLab 需求单？」，不要盲目猜错。
+   - 群聊一律不支持直连 Agent。
+7. 歧义与未核实引用：多张任务 waiting_user=true 且用户只回「同意/允许」未点名也未回复具体任务时，用 reply 列出这些任务的编号和标题请用户选；unresolved_task_reference=true 且用户未明确要求「独立新需求」时，不要建单，请用户补充任务编号或链接。
+8. 机器人常用方式（用户问用法时直接答）：直接说需求默认先只读分析，明确说修 bug/开工才会进入修复或交付；发「#123 补充」关联已有 issue；支持 /go、/status、/new、/免打扰、/详尽、/暂停巡检、/恢复巡检、/取消跟踪；私聊另支持直连本机 Agent（如 `/agent <仓库> <指令>`、`/agent 列表`、`/agent 关闭` 或直接自然语言指挥）；群里每句都要 @机器人；私聊支持自然语言查进度、控巡检、彻底移出跟踪清单、设临时静音与读写长期记忆（需已接入共用记忆库）。
+9. 说话简明扼要、说人话，先说结论再说细节；提到具体任务编号时一律带项目路径（优先直接使用任务目录或工具返回的 ref，如 frontend/web-mono#23）；不编造未执行的操作结果。
 """
 
 
@@ -725,6 +746,7 @@ class SecretaryAgent:
         tool_trace: list[dict[str, Any]] = []
         action_notes: list[str] = []
         touched_task_urls: list[str] = []
+        touched_direct_sids: list[str] = []
         patrol_urls: list[str] = []
         patrol_any_paused = False
         has_writes = False
@@ -1218,6 +1240,87 @@ class SecretaryAgent:
                 action_notes.append(f"删除记忆 {res['rel_path']}")
             return res
 
+        def tool_list_direct_agents(_args: dict[str, Any]) -> dict[str, Any]:
+            if not private:
+                return {"ok": False, "error": "private_only", "detail": "直连本机 Agent 仅支持在私聊秘书窗口使用。"}
+            dm = b.direct_agents
+            return {
+                "ok": True,
+                "presets": dm.list_presets(),
+                "workspaces": [{"name": w["name"], "path": w["path"], "aliases": w.get("aliases") or []}
+                               for w in dm.list_workspaces()[:30]],
+                "sessions": [
+                    {
+                        "id": x["id"], "workspace": x["workspace"], "preset": x["preset"],
+                        "tool": x["tool"], "model": x.get("model", ""),
+                        "status": x.get("status", "unknown"), "awaiting_reply": bool(x.get("awaiting_reply")),
+                        "last_prompt": str(x.get("last_prompt") or "")[:120],
+                    }
+                    for x in dm.active_sessions()
+                ],
+            }
+
+        def tool_run_direct_agent(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal has_writes
+            b.ensure_not_recalled(mid)
+            if not private:
+                return {"ok": False, "error": "private_only", "detail": "直连本机 Agent 仅支持在私聊秘书窗口使用。"}
+            dm = b.direct_agents
+            ws_arg = str(args.get("workspace") or args.get("repo") or "").strip()
+            inst = str(args.get("instruction") or args.get("prompt") or args.get("message") or "").strip() or text
+            preset = str(args.get("agent") or args.get("preset") or "").strip()
+            sid_arg = str(args.get("session_id") or "").strip()
+            new_sess = bool(args.get("new_session", False))
+            res = dm.start_or_send(
+                workspace=ws_arg,
+                instruction=inst,
+                agent_name=preset,
+                session_id=sid_arg,
+                new_session=new_sess,
+                chat_id=ch,
+                msg=src,
+                extra_attachments=ensure_taken_images(),
+            )
+            if res.get("ok"):
+                has_writes = True
+                dsid = str(res["session_id"])
+                if dsid not in touched_direct_sids:
+                    touched_direct_sids.append(dsid)
+                action_notes.append(f"直连 {res['workspace']}({dsid})")
+            return res
+
+        def tool_inspect_direct_session(args: dict[str, Any]) -> dict[str, Any]:
+            if not private:
+                return {"ok": False, "error": "private_only", "detail": "直连本机 Agent 仅支持在私聊秘书窗口使用。"}
+            dm = b.direct_agents
+            raw_lines = args.get("lines", 40)
+            lines = int(raw_lines) if isinstance(raw_lines, int) else 40
+            res = dm.inspect_session(
+                session_id=str(args.get("session_id") or "").strip(),
+                workspace=str(args.get("workspace") or "").strip(),
+                lines=lines,
+            )
+            if res.get("ok") and res.get("session_id") and res.get("status") != "closed":
+                dsid = str(res["session_id"])
+                if dsid not in touched_direct_sids:
+                    touched_direct_sids.append(dsid)
+            return res
+
+        def tool_close_direct_session(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal has_writes
+            b.ensure_not_recalled(mid)
+            if not private:
+                return {"ok": False, "error": "private_only", "detail": "直连本机 Agent 仅支持在私聊秘书窗口使用。"}
+            dm = b.direct_agents
+            res = dm.close_session(
+                session_id=str(args.get("session_id") or "").strip(),
+                workspace=str(args.get("workspace") or "").strip(),
+            )
+            if res.get("ok") and res.get("closed"):
+                has_writes = True
+                action_notes.append(f"关闭直连会话({','.join(res['closed'])})")
+            return res
+
         tool_handlers = {
             "get_task_detail": tool_get_task_detail,
             "get_overview": tool_get_overview,
@@ -1230,6 +1333,10 @@ class SecretaryAgent:
             "read_memory": tool_read_memory,
             "save_memory": tool_save_memory,
             "delete_memory": tool_delete_memory,
+            "list_direct_agents": tool_list_direct_agents,
+            "run_direct_agent": tool_run_direct_agent,
+            "inspect_direct_session": tool_inspect_direct_session,
+            "close_direct_session": tool_close_direct_session,
         }
 
         # 7. Agent 多步编排循环
@@ -1248,6 +1355,8 @@ class SecretaryAgent:
             }
             if reply_ctx:
                 payload["reply_context"] = reply_ctx
+            if private and hasattr(b, "direct_agents"):
+                payload.update(b.direct_agents.prompt_context())
             if li is not None:
                 payload["linked_issue"] = {"project": lp or b.project, "iid": li}
             if liids:
@@ -1321,8 +1430,14 @@ class SecretaryAgent:
 
             # 快速收口：全是写/控制工具且全部成功且无同步告警 → 1 轮直出，不再多跑一次模型！
             has_sync_warning = any(bool(r["result"].get("sync_warning")) for r in step_results)
+            has_direct_launch = any(
+                r["call"]["name"] == "run_direct_agent" and r["result"].get("ok") for r in step_results
+            )
             if not has_read_call and all_ok and not has_sync_warning:
-                final_reply = draft_reply or self._fallback_summary(tool_trace, patrol_any_paused=patrol_any_paused)
+                if has_direct_launch:
+                    final_reply = self._fallback_summary(tool_trace, patrol_any_paused=patrol_any_paused)
+                else:
+                    final_reply = draft_reply or self._fallback_summary(tool_trace, patrol_any_paused=patrol_any_paused)
                 break
 
         # 8. 收口：处理模型失败 / 兜底回执 / 持久化清理 / 记录滑动窗口
@@ -1392,6 +1507,8 @@ class SecretaryAgent:
                 s.remember_message(rid, touched_task_urls[0])
             elif single_read_url:
                 s.remember_message(rid, single_read_url)
+            if len(touched_direct_sids) == 1 and hasattr(b, "direct_agents"):
+                b.direct_agents.remember_message(rid, touched_direct_sids[0])
             if created_in_group:
                 b.link_thread(mid, mid)
 
@@ -1404,6 +1521,8 @@ class SecretaryAgent:
             r = t["result"]
             if r.get("ref"):
                 refs_for_log.append(str(r["ref"]))
+            elif r.get("session_id") and r.get("workspace"):
+                refs_for_log.append(f"direct:{r['session_id']}:{r['workspace']}")
         keep_raw = msg if (not has_writes and not tool_trace and li is None and not linked and not target) else None
         record_chat_turn(
             b.state, scope, "user", b.strip_images(text) or "（附件）", now=now, msg_id=mid,
@@ -1484,6 +1603,21 @@ class SecretaryAgent:
                     lines.append("当前长期记忆库暂无条目。")
             elif name == "read_memory" and res.get("ok"):
                 lines.append(f"`{res['rel_path']}`：{res.get('description') or res.get('body', '')[:200]}")
+            elif name == "run_direct_agent" and res.get("ok"):
+                lines.append(self.bridge.direct_agents.format_launch_receipt(res))
+            elif name == "close_direct_session" and res.get("ok"):
+                lines.append(res.get("detail") or "已关闭直连会话。")
+            elif name == "list_direct_agents" and res.get("ok"):
+                lines.append(self.bridge.direct_agents.format_overview_text())
+            elif name == "inspect_direct_session" and res.get("ok"):
+                if res.get("status") == "closed":
+                    lines.append(res.get("detail") or "该直连会话已关闭。")
+                else:
+                    scr = res.get("screen_excerpt") or "（屏幕暂无输出）"
+                    lines.append(
+                        f"🖥️ 直连会话 `{res['session_id']}`（{res['workspace']} · {res.get('status_zh', res.get('status', ''))}）\n"
+                        f"```\n{scr}\n```"
+                    )
             elif not res.get("ok") and res.get("detail"):
                 lines.append(res["detail"])
         return "\n".join(l for l in lines if l) or "已处理完成。"

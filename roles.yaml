@@ -4,7 +4,7 @@
 #   - 编辑不入库的 `~/.hwf/roles.local.yaml`，只需写你想覆盖的那几个角色，不会脏 git 或推到远端：
 #       * 换 tool（如 codex -> agy / pi）时整条角色替换，不继承旧工具专属参数；
 #       * 同 tool 或省略 tool 时逐字段覆盖（例如单改 thinking 或 model）。
-#   - 10 个交付成员与 4 个外围服务改完免重启自动热生效；改动 scheduler 后运行一次 `role_config.py sync`
+#   - 10 个交付成员、4 个外围服务与直连 Agent（direct_agents）改完免重启自动热生效；改动 scheduler 后运行一次 `role_config.py sync`
 #     刷新不入库的 `herdr/config.local.yaml`（不会改动入库的 `herdr/config.yaml`）。
 #
 # 调整团队默认配置（需同步推送给所有人）：
@@ -148,3 +148,14 @@ services:
   typesafe:
     tool: typesafe
     model: jev-1.14.0
+
+# 飞书秘书直连 Agent 预设：不建 GitLab issue、不跑交付流程，直接在指定本地仓库拉起独立 Herdr 交互终端干活。
+# 本机覆盖或新增多个命名预设（如 codex-fast / opus-deep），直接写进不入库的 ~/.hwf/roles.local.yaml，免重启热生效。
+direct_agents:
+  # 默认直连 Agent（未指定 @预设名 时使用）
+  direct:
+    tool: agy
+    model: gemini-4-neon-xhigh
+    thinking: xhigh
+    yolo: true
+    description: 默认直连 Agent：适合轻量修改、按周期复盘优化、打 tag 与日常本机运维操作

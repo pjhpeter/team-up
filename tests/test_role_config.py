@@ -80,8 +80,10 @@ class RepoConsistencyTests(unittest.TestCase):
         self.assertEqual(res_show.returncode, 0, res_show.stderr)
         self.assertIn("[交付团队 team]", res_show.stdout)
         self.assertIn("[外围服务 services]", res_show.stdout)
+        self.assertIn("[直连代理 direct_agents]", res_show.stdout)
         self.assertIn("secretary", res_show.stdout)
         self.assertIn("retrospect", res_show.stdout)
+        self.assertIn("direct", res_show.stdout)
 
     def test_gitlab_inbox_config_no_duplicate_model_fields(self) -> None:
         cfg = json.loads((HWF_ROOT / "gitlab-inbox.config.json").read_text(encoding="utf-8"))
@@ -1216,6 +1218,93 @@ team:
                 RC.clear_cache()
                 self.assertIsNone(RC.local_roles_path())
                 self.assertEqual(RC.resolve_team_role("dev")["model"], "only-standalone")
+
+    def test_direct_agents_validation_merge_and_compile(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hwf-direct-roles-") as tmp:
+            home = Path(tmp)
+            _write_roles(
+                home,
+                """
+default_profile: scheduler
+team:
+  scheduler:
+    tool: agy
+    model: gemini-4-neon-medium
+services: {}
+direct_agents:
+  direct:
+    tool: agy
+    model: gemini-4-neon-medium
+    thinking: medium
+    yolo: true
+    description: 默认直连
+  fast:
+    tool: codex
+    model: gpt-5.4-mini
+    thinking: low
+    yolo: true
+""".strip() + "\n",
+            )
+            RC.clear_cache()
+            # 1. 默认预设与解析
+            all_da = RC.resolve_direct_agents(hwf_home=home)
+            self.assertEqual(list(all_da.keys()), ["direct", "fast"])
+            pname, pspec = RC.resolve_direct_agent("", hwf_home=home)
+            self.assertEqual(pname, "direct")
+            self.assertEqual(pspec["tool"], "agy")
+            self.assertIsNone(RC.resolve_direct_agent("missing", hwf_home=home))
+
+            # 2. 编译 agy 时自动注入 trustedWorkspaces 与 queuedMessages
+            comp_agy = RC.compile_direct_agent("direct", pspec, cwd="/tmp/my-repo", hwf_home=home)
+            self.assertEqual(comp_agy["kind"], "agy")
+            self.assertIn("--settings", comp_agy["args"])
+            settings_payload = json.loads(comp_agy["args"][comp_agy["args"].index("--settings") + 1])
+            self.assertIn("/tmp/my-repo", settings_payload["trustedWorkspaces"])
+
+            # 3. roles.local.yaml 稀疏覆盖 + 换工具整体替换 + 新增个人预设，热生效且不污染 herdr/config.yaml
+            RC.sync_herdr_config(home, check_only=False)
+            tracked_before = (home / "herdr" / "config.yaml").read_text(encoding="utf-8")
+            self._write_local(
+                home,
+                """
+direct_agents:
+  direct:
+    thinking: high
+  fast:
+    tool: claude
+    model: claude-sonnet-4-6
+    thinking: medium
+  tagger:
+    tool: droid
+    model: gemini-4-carbon
+    thinking: high
+    yolo: true
+    description: 专门打 tag
+""".strip() + "\n",
+            )
+            all_merged = RC.resolve_direct_agents(hwf_home=home)
+            # 稀疏覆盖保留原 tool/model
+            self.assertEqual(all_merged["direct"]["tool"], "agy")
+            self.assertEqual(all_merged["direct"]["model"], "gemini-4-neon-medium")
+            self.assertEqual(all_merged["direct"]["thinking"], "high")
+            # 换工具整体替换，不混入旧 codex 字段
+            self.assertEqual(all_merged["fast"]["tool"], "claude")
+            self.assertEqual(all_merged["fast"]["model"], "claude-sonnet-4-6")
+            # 新增 droid 预设编译到 state/ 而非 herdr/
+            comp_droid = RC.compile_direct_agent("tagger", all_merged["tagger"], cwd="/tmp/my-repo", hwf_home=home)
+            self.assertEqual(comp_droid["kind"], "droid")
+            self.assertTrue((home / "state" / "droid-direct-tagger.json").is_file())
+            self.assertFalse((home / "herdr" / "droid-direct-tagger.json").exists())
+
+            in_sync, _ = RC.sync_herdr_config(home, check_only=True)
+            self.assertTrue(in_sync)
+            self.assertEqual((home / "herdr" / "config.yaml").read_text(encoding="utf-8"), tracked_before)
+
+            # 4. 非法 direct_agents 校验拦截
+            with self.assertRaises(RC.RoleConfigError):
+                RC.validate_roles_data({"direct_agents": {"bad": {"tool": "typesafe", "model": "x"}}})
+            with self.assertRaises(RC.RoleConfigError):
+                RC.validate_roles_data({"direct_agents": {"bad": {"tool": "codex"}}})
 
 
 if __name__ == "__main__":

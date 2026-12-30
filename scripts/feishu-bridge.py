@@ -58,10 +58,11 @@ HELP_TEXT = (
     "1. 直接说要做什么（或「需求：<要做的事>」）→ 默认先分析；明确说修 bug 进入修复\n"
     "2. 发「#123 补充」→ 关联已有 issue 并同步评论；支持 /go、/status、/new、/免打扰、/详尽\n"
     "3. 私聊即智能秘书：自然对话即可查进度、转达调度者、暂停/恢复巡检、设临时静音（如「停止巡查到明早9点」）或读写长期记忆，也支持 /暂停巡检、/恢复巡检\n"
+    "4. 私聊直连本机 Agent（不建单不跑流程）：发 `/agent <仓库> <指令>`、`/agent @<预设> <仓库> <指令>`、`/agent 列表`、`/agent 关闭`，或直接点名仓库让秘书拉起\n"
     "群里每句话（含话题内）都要 @我"
 )
 _HELP_W = frozenset("帮助 用法 /help help".split())
-_ELOG, _DCACHE, _SEC, _SA, CHILDREN = None, {}, None, None, []
+_ELOG, _DCACHE, _SEC, _SA, _DA, CHILDREN = None, {}, None, None, None, []
 
 
 class BridgeError(Exception):
@@ -133,6 +134,7 @@ def _fms(ct):
 
 class Bridge:
     help_text, log, strip_images = HELP_TEXT, staticmethod(log), staticmethod(strip_attachments)
+    find_attachments = staticmethod(find_attachments)
     intent_scope = staticmethod(
         lambda m: json.dumps([m.get("chat_id", ""), m.get("sender_id"), m.get("thread_id") or "main"])
     )
@@ -206,7 +208,8 @@ class Bridge:
                  upload=None, media_dir=MEDIA_DIR, persist=None):
         [state.setdefault(k, {}) for k in (
             "threads", "chats", "history_seen", "help_sent", "thread_ids",
-            "pending_images", "pending_intents", "recent_targets", "recent_deliveries", "secretary_chat")]
+            "pending_images", "pending_intents", "recent_targets", "recent_deliveries", "secretary_chat",
+            "direct_sessions", "direct_msgs")]
         [state.setdefault(k, []) for k in ("seen", "posted_notes", "group_chats")]
         state.setdefault("history_cursors", {f"chat:{c}": ms for c, ms in state["chats"].items()})
         pc = GP.ProjectActivityCache()
@@ -214,9 +217,9 @@ class Bridge:
         self.__dict__.update(
             cfg=config, state=state, run=run, now=now, sleep=time.sleep, log=log, upload=upload or self.http_upload,
             persist=persist or (lambda: None), media_dir=media_dir, relay_summary=None, _secretary=None, _agent=None,
-            _bot_app_id=None, delivered=None, _current_mid="", host=config["gitlab_host"], project=config["default_project"],
-            label=config.get("label", "herdr-auto"), users=dict(config["users"]), user_token=user_token,
-            project_cache=pc, _seen_idx=BoundedListIndex(state["seen"], SEEN_CAP),
+            _direct_agents=None, _bot_app_id=None, delivered=None, _current_mid="", host=config["gitlab_host"],
+            project=config["default_project"], label=config.get("label", "herdr-auto"), users=dict(config["users"]),
+            user_token=user_token, project_cache=pc, _seen_idx=BoundedListIndex(state["seen"], SEEN_CAP),
             _posted_idx=BoundedListIndex(state["posted_notes"], SEEN_CAP),
             history_requested=threading.Event(), next_history_poll=0.0, next_recall_poll=0.0,
             _history_tracker=PB.PollFailureTracker(heartbeat_every=0, label="catch-up"))
@@ -233,6 +236,18 @@ class Bridge:
         if self._agent is None:
             self._agent = secretary_agent_module().SecretaryAgent(self)
         return self._agent
+
+    @property
+    def direct_agents(self):
+        if self._direct_agents is None:
+            home = getattr(self._secretary, "home", HWF_HOME) if self._secretary is not None else HWF_HOME
+            self._direct_agents = direct_agent_module().DirectAgentManager(self, home=home)
+        return self._direct_agents
+
+    def poll_direct_sessions(self, *, force=False):
+        if not self.state.get("direct_sessions"):
+            return 0
+        return self.direct_agents.poll(force=force)
 
     def _exec(self, cmd, fn, timeout=CMD_TIMEOUT_S):
         pfx = " ".join(cmd[:4])
@@ -696,6 +711,11 @@ class Bridge:
         tg = s.target(msg) if priv else None
         tg = tg if tg and (pu := self._purl(tg)) and self.is_project_allowed(pu[0]) else None
         cmd = self.strip_images(text)
+        dsid = self.direct_agents.target_session(msg) if priv else None
+        if self.direct_agents.handle_command(msg, cmd, private=priv, replied_sid=dsid):
+            return
+        if dsid and not lk:
+            return self.direct_agents.handle_reply_to_session(dsid, msg, text)
         if (pc := self._parse_patrol_command(cmd)) is not None:
             return None if self.handle_patrol_command(msg, *pc, linked=lk, target=tg, private=priv) else (
                 self.natural_entry(msg, text, user, linked=lk, target=self._rtgt(msg, lk, tg)))
@@ -1469,6 +1489,12 @@ def secretary_agent_module():
     return _SA
 
 
+def direct_agent_module():
+    global _DA
+    _DA = _DA or load_script("direct_agent.py")
+    return _DA
+
+
 normalize_event = lambda e: dict(
     message_id=e.get("message_id") or e.get("id"), chat_id=e.get("chat_id"), chat_type=e.get("chat_type"),
     sender_id=e.get("sender_id"), sender_name=e.get("sender_name") or "", sender_type=e.get("sender_type"),
@@ -1495,7 +1521,7 @@ def watched_scripts(bd=None):
     root = bd or Path(__file__).resolve().parent
     core = tuple(sorted((root / "hwf_core").glob("*.py"))) if (root / "hwf_core").is_dir() else ()
     return tuple(root / n for n in (
-        "feishu-bridge.py active_locks.py gitlab_projects.py secretary.py secretary_agent.py task_intent.py "
+        "feishu-bridge.py active_locks.py direct_agent.py gitlab_projects.py secretary.py secretary_agent.py task_intent.py "
         "jev_client.py jev_gates.py poll_backoff.py role_config.py"
     ).split()) + core
 def _term_kids(*_):
@@ -1513,6 +1539,7 @@ def reload_targets(bd=None) -> tuple[tuple[Path, tuple[str, ...]], ...]:
         )),
         (root / "secretary.py", ("Secretary.poll", "Secretary.patrol", "Secretary.watched")),
         (root / "secretary_agent.py", ("SecretaryAgent.run",)),
+        (root / "direct_agent.py", ("DirectAgentManager.start_or_send", "DirectAgentManager.poll")),
         (root / "task_intent.py", ("validate_intent",)),
     )
 
@@ -1587,6 +1614,8 @@ def main(argv=None):
             save_json(STATE_PATH, st)
         _try(br.poll_history)
         if _try(br.poll_recalls):
+            save_json(STATE_PATH, st)
+        if _try(br.poll_direct_sessions):
             save_json(STATE_PATH, st)
         if time.time() < npoll:
             continue

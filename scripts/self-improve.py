@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""L3 受控自改与自动 MR 引擎（Self-Improvement Engine）。
+"""确定性低风险维护脚手架（Maintenance Scaffold）。
 
-安全铁律（硬编码不可绕过）：
-  1. 严禁直接修改线上只读目录 ~/.hwf 或在 main/master 分支直接提交；
-  2. 所有代码改动必须在独立临时 git worktree 与 `self-improve/<slug>-<ts>` 分支执行；
-  3. 必须通过全套硬裁判（role_config check + 全量 unittest + 形式化验证 36 项 + 翻车评测集零退化）才允许留存或推送；
-  4. 推送后仅通过 `glab mr create` 创建待人工审阅的 MR（绝不开启自动合并），失败自动销毁临时 worktree。
+核心日常定位（明确停止无人值守 L3 自动改仓扩张）：
+  - `verify-gate`：一键运行全套本地硬裁判（role_config check + unittest + 36 项形式化验证 + 32 条离线评测基线）；
+  - `heal-memory`：确定性追踪 git rename，自动修复共用记忆库中因文件移动/改名导致的失效代码锚点；
+  - `propose`（可选辅助）：在独立临时 worktree 验证人工/受控补丁并按需创建待审 MR（绝不碰 ~/.hwf、绝不自动合并）。
 """
 
 from __future__ import annotations
@@ -544,7 +543,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    pv = sub.add_parser("verify-gate", help="在指定开发仓一键运行全套 L3 硬裁判")
+    pv = sub.add_parser("verify-gate", help="在指定开发仓一键运行全套验证门禁（配置/单测/形式化/离线评测）")
     pv.add_argument("--repo", type=Path, default=REPO_ROOT)
     pv.add_argument("--with-bench", action="store_true")
     pv.add_argument("--json", action="store_true")
@@ -555,11 +554,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     pm.add_argument("--apply", action="store_true", help="写入修复并跑 memory-lint.py 校验（默认仅预览）")
     pm.add_argument("--json", action="store_true")
 
-    pl = sub.add_parser("list-proposals", help="查看最近一次周期复盘的可执行提案清单")
+    pl = sub.add_parser("list-proposals", help="查看最近一次周期复盘的维护建议清单")
     pl.add_argument("--state-dir", type=Path, default=HWF_HOME / "state")
     pl.add_argument("--slot", default="")
 
-    pp = sub.add_parser("propose", help="在独立 worktree 实施受控自改、跑全套硬裁判并按需提交非自动合并 MR")
+    pp = sub.add_parser("propose", help="（可选）在独立 worktree 验证指定补丁并按需创建待人工审阅 MR")
     pp.add_argument("--repo", type=Path, default=REPO_ROOT)
     pp.add_argument("--from-retrospect", default="", help="复盘槽位 ID（传 latest 取最新一次）")
     pp.add_argument("--item", type=int, default=1, help="复盘建议序号（1-based）")

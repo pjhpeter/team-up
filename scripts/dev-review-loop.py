@@ -19,7 +19,7 @@ from hwf_core.state_docs import ROLE_LEDGER_INDEX, strip_fences
 HC = os.environ.get("HC_BIN") or os.environ.get("HERDR_BIN") or os.environ.get("HERDR_DISCOVERY_BIN") or "hc"
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_ESCALATE, EXIT_NEED_USER = 0, 1, 2, 3, 5
 DEV_ROLES, DEFAULT_REVIEW_ROLE = ("dev", "dev-fe", "dev-be"), "code-review"
-HARD_BASE_REVIEW_BUDGET, DEFAULT_MAX_WAIT_CHUNKS = 2, 6
+HARD_BASE_REVIEW_BUDGET, ARCH_RULING_MAX_ROUNDS, DEFAULT_MAX_WAIT_CHUNKS = 4, 2, 6
 UNCLEAR_VERDICT_NUDGE = "请单行输出 `常规评审通过` 或 `常规评审需修改`，附「是否需要升级架构师：是/否 + 理由」。"
 _USER_URL_RE = re.compile(r"^https?://[^/\s]+/\S+/(?:issues|work_items|merge_requests)/\d+/?#note_\d+$", re.I)
 _BOGUS_HOSTS = frozenset({"localhost", "127.0.0.1", "0.0.0.0", "::1"})
@@ -54,7 +54,7 @@ _dc = lambda nm, req, opt, ns=None: make_dataclass(
 
 LoopConfig = _dc("LoopConfig", "repo task worktree base", {
     "dev_role": "dev", "review_role": DEFAULT_REVIEW_ROLE, "dispatch_file": None, "acceptance_file": None,
-    "dev_member": None, "skip_initial_dev": False, "max_lint_retries": 2, "max_review_rounds": 2,
+    "dev_member": None, "skip_initial_dev": False, "max_lint_retries": 2, "max_review_rounds": HARD_BASE_REVIEW_BUDGET,
     "max_wait_chunks": DEFAULT_MAX_WAIT_CHUNKS, "stage_tag": None, "require_test_evidence": False,
     "release_mode": "auto", "arch_ruling_file": None, "user_ruling_url": None,
 })
@@ -185,7 +185,7 @@ def evaluate_review_budget(repo, task, worktree, requested_max_rounds, arch_ruli
         sha = sha256_bytes(body.encode())
         if any(str(u.get("sha256") or "") == sha for u in consumed):
             return deny(EXIT_ESCALATE, "escalate", "arch_ruling_already_consumed", f"已消费：{rp}")
-        return allow(1, 0, rp, sha)
+        return allow(max(1, min(int(requested_max_rounds), ARCH_RULING_MAX_ROUNDS)), 0, rp, sha)
     if user_ruling_url:
         raw_u = user_ruling_url.strip()
         ps = urlsplit(raw_u)
@@ -391,12 +391,18 @@ def _build_review_prompt_file(
     require_test_evidence=False, arch_ruling_path=None, user_ruling_url="",
 ):
     hr = (gate_report or {}).get("high_risk_touched") or ()
+    lstatus = str((lint_report or {}).get("status") or "")
+    lreason = str((lint_report or {}).get("reason") or "").strip()
+    ladv = (lint_report or {}).get("advisory") or ()
     ex = [ln for c, ln in (
         (round_no > 1 and prev_sha and prev_review, f"- 增量：`{prev_sha}..{head_sha}`；上次：`{prev_review}`"),
         (bool(dev_report_path and Path(dev_report_path).is_file()), f"- 开发：`{dev_report_path}`"),
-        (bool(gate_json_path), f"- 确定性验证基座（repo-gate）已通过：`{gate_json_path}`（聚焦业务逻辑、单测真实性与边界风险，遇可机械化坏模式附 1 行 `验证沉淀：`）"),
+        (bool(gate_json_path), f"- 确定性验证基座（repo-gate）已通过：`{gate_json_path}`（聚焦业务逻辑、单测真实性与边界风险，遇可自动化防护的真缺口附 1 行 `验证沉淀：`）"),
+        (lstatus == "skipped", f"- **语义安全预检未执行（skipped）**：原因 `{lreason or 'Jev unavailable'}`；请独立核查凭据泄露、远程执行、自动合 `main` 与未授权功能开关。"),
+        (bool(ladv and lint_json_path), f"- 语义预检提示（advisory，{len(ladv)} 项）：`{lint_json_path}`（请回读源码独立判断，不盲从拦截）"),
         (bool(hr), f"- **高危核心域提醒**：本次改动命中 `{'、'.join(hr)}`，重点核对核心不变量与回归测试覆盖。"),
         (require_test_evidence, "- 核对 `test-evidence.py` 留证。"),
+        (round_no >= 2 and not arch_ruling_path, "- **收敛检查**：若回改正在明显收敛且无方向分歧/越界/不可逆风险，勿单纯因轮次要求升级架构师；仅在方向冲突、越界、不可逆风险或连续无进展时标明升级 `arch`。"),
         (bool(arch_ruling_path), f"- 裁定：`{arch_ruling_path}`（封闭核验硬约束：仅核对裁定项）"),
         (not arch_ruling_path and bool(user_ruling_url), f"- 拍板：{user_ruling_url}"),
     ) if c]
@@ -584,6 +590,7 @@ def _run_body(cfg, act, stag):
             rpf = _build_review_prompt_file(
                 rd / f"prompt-review-r{rno}.md", round_no=rno, acceptance_file=ap, worktree=cfg.worktree,
                 base=cfg.base, head_sha=sha, changed_files=st["ch"], dev_report_path=st["ld"],
+                lint_json_path=arts.get("latest_lint_json"), lint_report=arts.get("latest_lint_report"),
                 gate_json_path=arts.get("latest_gate_json"), gate_report=arts.get("latest_gate_report"),
                 prev_sha=prev_sha, prev_review=prev_rev, require_test_evidence=cfg.require_test_evidence,
                 arch_ruling_path=arch_p, user_ruling_url=user_url,
@@ -652,11 +659,12 @@ def run_loop(cfg, runner=None):
 
 
 def format_stdout_summary(res):
+    lint_disp = f"{res.lint_status}（未检查）" if res.lint_status == "skipped" else (res.lint_status or "-")
     return "\n".join([
         f"dev-review-loop: {res.outcome} (exit={res.exit_code}, reason={res.reason})", f"next: {res.next_action}",
         f"members: dev={res.dev_member or '-'} | review={res.review_member or '-'}",
         f"version: {res.base}..{res.final_sha[:12] if res.final_sha else '-'} ({len(res.changed_files)} files)",
-        f"checks: gate={res.gate_status or '-'} ({res.gate_attempts} runs) | lint={res.lint_status or '-'} ({res.lint_attempts} runs) | review_rounds={res.review_rounds}",
+        f"checks: gate={res.gate_status or '-'} ({res.gate_attempts} runs) | lint={lint_disp} ({res.lint_attempts} runs) | review_rounds={res.review_rounds}",
         f"summary: {res.run_dir}/summary.md",
         *([f"last_review: {res.artifacts['review_reports'][-1]}"] if res.artifacts.get("review_reports") else ()),
         *([f"peer_chat: {res.peer_chat_count} ({res.peer_chat_escalated} escalated) -> {res.peer_chat_file}"]
@@ -670,7 +678,7 @@ def build_parser():
         *(("--" + k, {"required": True}) for k in ("repo", "task", "worktree", "base")),
         *(("--" + k, {}) for k in ("dispatch-file", "acceptance-file", "dev-member", "stage-tag", "arch-ruling", "user-ruling")),
         *(("--" + k, {"action": "store_true"}) for k in ("skip-initial-dev", "require-test-evidence", "json")),
-        ("--max-lint-retries", {"type": int, "default": 2}), ("--max-review-rounds", {"type": int, "default": 2}),
+        ("--max-lint-retries", {"type": int, "default": 2}), ("--max-review-rounds", {"type": int, "default": HARD_BASE_REVIEW_BUDGET}),
         ("--max-wait-chunks", {"type": int, "default": DEFAULT_MAX_WAIT_CHUNKS}),
         ("--dev-role", {"default": "dev", "choices": DEV_ROLES}), ("--review-role", {"default": DEFAULT_REVIEW_ROLE}),
         ("--release-mode", {"default": "auto", "choices": ("auto", "standard", "shared", "independent")}),

@@ -4,10 +4,18 @@ from __future__ import annotations
 
 from contextlib import suppress
 from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler
 import json
+import os
 import re
+import secrets
+import shutil
+import socketserver
+import subprocess
+import tempfile
+import threading
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote
 
 import gitlab_projects as GP
@@ -132,6 +140,119 @@ AGENT_SYSTEM_PROMPT = """你是用户的私人研发秘书，通过飞书帮他�
 8. 机器人常用方式（用户问用法时直接答）：直接说需求默认先只读分析，明确说修 bug/开工才会进入修复或交付；发「#123 补充」关联已有 issue；支持 /go、/status、/new、/免打扰、/详尽、/暂停巡检、/恢复巡检、/取消跟踪；私聊另支持直连本机 Agent（如 `/agent <仓库> <指令>`、`/agent 列表`、`/agent 关闭` 或直接自然语言指挥）；群里每句都要 @机器人；私聊支持自然语言查进度、控巡检、彻底移出跟踪清单、设临时静音与读写长期记忆（需已接入共用记忆库）。
 9. 说话简明扼要、说人话，先说结论再说细节；提到具体任务编号时一律带项目路径（优先直接使用任务目录或工具返回的 ref，如 frontend/web-mono#23）；不编造未执行的操作结果。
 """
+
+
+AGENT_NATIVE_SYSTEM_PROMPT = """你是用户的私人研发秘书，通过飞书帮他管理多张 GitLab 研发任务与巡检。
+
+【执行方式】本环境已通过原生工具向你开放受控的秘书原子工具。需要查询或执行操作时，直接调用对应的原生工具（可同轮并行调用多个，也可先查再写多步组合）；完成后直接输出简洁通俗的中文最终回复（不要包裹 JSON）。
+
+你会收到一个 JSON 上下文：
+- now：当前本地时间与星期（推算相对时间以此为准）
+- quiet_mode：当前临时静音状态（另有默认夜间 23:00–09:00 自动静音巡检）
+- tasks：当前范围已知任务目录（含 project、iid、title、labels、waiting_user、patrol_paused）
+- direct_workspaces / direct_presets / direct_sessions：私聊可用，本机可直连仓库、预设与存活会话
+- recent_chat：当前会话最近几轮对话与秘书推送摘要
+- current_message：用户刚发的原话
+- reply_context / linked_issue / linked_issues / unresolved_task_reference / recent_targets：引用或话题上下文
+- pending_retry：若上一条请求因故障挂起，这里保留原消息与逐项状态（sent 已成功不要重发）
+
+核心原则与底线：
+1. 精准定位、绝不漏单：按任务本身的 iid（及 project）匹配，绝不把子单标题里的「[父 ...#733]」错当成 #733；一句话含多个目标或多种操作时全部调齐，不漏项。数量/尺寸/错误码不是任务编号。
+2. 对话连贯、直截了当：结合 recent_chat 理解承接语；工具能直接办完的事直接调用执行，不反复反问确认；做不到的事如实说明。
+3. 现状现查、判断转交：问客观进度/状态/卡点先调 get_task_detail 或 get_overview 看真实数据再答；问原因、方案取舍、质疑结论或任何指令/答复一律调 relay_to_task 原文转交。
+4. 长期记忆读写：记住/更新/删除/查询长期记忆时调用记忆工具（写入前先 list_memory 确认可用与项目目录，更新前先 read_memory）；返回 memory_unavailable 时如实说明，绝不假装已记住。
+5. 开工授权底线：relay_to_task / create_task 的 mode 只有用户本次原话明确要求开始实现/改代码才用 "deliver"，明确要求修 bug 才用 "debug"；普通诉求、只读分析、暂停、继续测试、回复「同意/允许/可以」或引用他人发言一律 "analyze"。
+6. 直连本地 Agent 与 GitLab 交付单分流（仅私聊）：明确要求直连/不走流程/打 tag/发版/运维/改本机配置或承接已有直连会话用 run_direct_agent；指向已有 GitLab 任务或常规业务需求走 relay_to_task / create_task；拿不准归属时简短确认；群聊不支持直连。
+7. 歧义与未核实引用：多张任务 waiting_user=true 且用户只回「同意/允许」未指定对象时列出候选请用户选；unresolved_task_reference=true 且未明说「独立新需求」时不建单，请用户补充任务编号或链接。
+8. 说话简明扼要、说人话，先说结论再说细节；提到具体任务编号一律带项目路径（优先使用任务目录或工具返回的 ref）；不编造未执行的操作结果。
+"""
+
+
+class _SecretaryToolBridgeServer:
+    """单轮受控本地 Unix Socket 工具桥：把 pi 原生工具调用串行安全分发回 Python tool_handlers。"""
+
+    def __init__(self, dispatch_fn: Callable[[str, dict[str, Any]], dict[str, Any]]) -> None:
+        self._dispatch = dispatch_fn
+        self._tmp_dir = ""
+        self.socket_path = ""
+        self.token = secrets.token_hex(24)
+        self.recalled_exc: Exception | None = None
+        self._server: socketserver.UnixStreamServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def __enter__(self) -> "_SecretaryToolBridgeServer":
+        self._tmp_dir = tempfile.mkdtemp(prefix="hwf-sec-tools-")
+        os.chmod(self._tmp_dir, 0o700)
+        self.socket_path = os.path.join(self._tmp_dir, "tools.sock")
+        bridge = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _send(self, code: int, payload: dict[str, Any]) -> None:
+                raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self) -> None:  # noqa: N802
+                if self.path != "/tool":
+                    self._send(404, {"ok": False, "error": "not_found"})
+                    return
+                if self.headers.get("Authorization") != f"Bearer {bridge.token}":
+                    self._send(403, {"ok": False, "error": "forbidden"})
+                    return
+                try:
+                    n = int(self.headers.get("Content-Length") or "0")
+                    body = json.loads(self.rfile.read(n).decode("utf-8")) if n > 0 else {}
+                except (ValueError, UnicodeDecodeError):
+                    self._send(400, {"ok": False, "error": "invalid_json"})
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, {"ok": False, "error": "invalid_payload"})
+                    return
+                name = str(body.get("name") or "").strip()
+                args = body.get("args") if isinstance(body.get("args"), dict) else {}
+                if name not in ALL_TOOLS:
+                    self._send(400, {"ok": False, "error": "unknown_tool", "detail": f"未知工具：{name}"})
+                    return
+                if bridge.recalled_exc is not None:
+                    self._send(409, {"ok": False, "error": "recalled", "detail": "用户已撤回消息，立即停止执行"})
+                    return
+                try:
+                    res = bridge._dispatch(name, args)
+                except Exception as exc:  # noqa: BLE001
+                    if type(exc).__name__ == "RecalledMessageError":
+                        bridge.recalled_exc = exc
+                        self._send(409, {"ok": False, "error": "recalled", "detail": "用户已撤回消息，立即停止执行"})
+                        return
+                    self._send(500, {"ok": False, "error": "tool_exception", "detail": str(exc)[:200]})
+                    return
+                self._send(200, res if isinstance(res, dict) else {"ok": True, "result": res})
+
+        self._server = socketserver.UnixStreamServer(self.socket_path, _Handler)
+        os.chmod(self.socket_path, 0o600)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        if self._server is not None:
+            with suppress(Exception):
+                self._server.shutdown()
+            with suppress(Exception):
+                self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            with suppress(Exception):
+                self._thread.join(timeout=2.0)
+            self._thread = None
+        if self._tmp_dir:
+            shutil.rmtree(self._tmp_dir, ignore_errors=True)
+            self._tmp_dir = ""
 
 
 def _ip(project: str, tail: str = "") -> str:
@@ -1361,13 +1482,12 @@ class SecretaryAgent:
             "close_direct_session": tool_close_direct_session,
         }
 
-        # 7. Agent 多步编排循环
+        # 7. Agent 编排执行（pi 生产环境走受控原生工具调用；其他 CLI 或旧文本模拟走 JSON 文本循环）
         final_reply = ""
         model_failed = False
 
-        for _step in range(MAX_AGENT_STEPS):
-            # 同步更新 tasks_index（如果上一步工具剔除了已关闭旧单，本轮立刻反映）
-            payload: dict[str, Any] = {
+        def _build_payload() -> dict[str, Any]:
+            p: dict[str, Any] = {
                 "now": format_local_now(now),
                 "chat_type": "private" if private else "group",
                 "quiet_mode": s.quiet_mode_summary(now),
@@ -1376,91 +1496,154 @@ class SecretaryAgent:
                 "current_message": text,
             }
             if reply_ctx:
-                payload["reply_context"] = reply_ctx
+                p["reply_context"] = reply_ctx
             if private and hasattr(b, "direct_agents"):
-                payload.update(b.direct_agents.prompt_context())
+                p.update(b.direct_agents.prompt_context())
             if li is not None:
-                payload["linked_issue"] = {"project": lp or b.project, "iid": li}
+                p["linked_issue"] = {"project": lp or b.project, "iid": li}
             if liids:
-                payload["linked_issues"] = [{"project": lpbi.get(i, b.project), "iid": i} for i in sorted(liids)]
+                p["linked_issues"] = [{"project": lpbi.get(i, b.project), "iid": i} for i in sorted(liids)]
             if src.get("unresolved_task_reference"):
-                payload["unresolved_task_reference"] = True
+                p["unresolved_task_reference"] = True
             if rec:
-                payload["recent_targets"] = [
+                p["recent_targets"] = [
                     {"project": b._pj(r), "iid": r.get("iid"), "title": r.get("title", "")}
                     for r in rec if _is_int_id(r.get("iid"))
                 ]
             if prev:
-                payload["pending_retry"] = {
+                p["pending_retry"] = {
                     "earlier_messages": [b.clean_text(m) for m in (prev.get("messages") or ()) if isinstance(m, dict)],
                     "relay_plan": relay_plan,
                     **({"rejected_closed_url": prev["rejected_closed_url"]} if prev.get("rejected_closed_url") else {}),
                 }
-            if tool_trace:
-                payload["tool_trace"] = tool_trace
+            return p
 
-            parsed = None
-            sys_prompt = AGENT_SYSTEM_PROMPT
-            for parse_attempt in range(2):
-                if parse_attempt > 0:
-                    b.ensure_not_recalled(mid)
-                raw_resp = s.run_agent_turn(
-                    json.dumps(payload, ensure_ascii=False),
-                    system_prompt=sys_prompt,
-                    before_retry=lambda: b.ensure_not_recalled(mid),
-                )
-                b.ensure_not_recalled(mid)
-                if raw_resp is None:
-                    if parse_attempt == 0 and _is_safe_retryable_tool_used(s):
-                        sys_prompt = AGENT_SYSTEM_PROMPT + _TOOL_USED_RETRY_HINT
-                        continue
-                    break
-                parsed = parse_agent_response(raw_resp)
-                if parsed is not None:
-                    break
-                s.intent_error = "invalid_json"
-                s._log(
-                    f"secretary_agent invalid response (attempt {parse_attempt + 1}/2): "
-                    f"{str(raw_resp)[:240]!r}"
-                )
-            if parsed is None:
-                model_failed = True
-                break
+        ext_path = s.native_tools_extension_path() if hasattr(s, "native_tools_extension_path") else None
+        native_flag = getattr(b, "native_tools_enabled", None)
+        use_native_tools = bool(
+            ext_path is not None
+            and native_flag is not False
+            and (native_flag is True or getattr(b, "run", None) is subprocess.run)
+        )
 
-            calls = parsed["tool_calls"]
-            draft_reply = parsed["reply"]
-            if not calls:
-                final_reply = draft_reply
-                break
-
-            step_results: list[dict[str, Any]] = []
-            has_read_call = False
-            all_ok = True
-            relay_calls_in_step = sum(1 for c in calls if c["name"] == "relay_to_task")
-            for call in calls:
-                cname, cargs = call["name"], call["args"]
-                if cname in READ_ONLY_TOOLS:
-                    has_read_call = True
+        if use_native_tools and ext_path is not None:
+            def _dispatch_native_tool(cname: str, cargs: dict[str, Any]) -> dict[str, Any]:
                 if cname == "relay_to_task":
-                    res = tool_relay_to_task(cargs, with_marker=(relay_calls_in_step >= 2 or bool(prev and prev.get("relay_plan"))))
+                    prior_relays = sum(1 for t in tool_trace if t["call"]["name"] == "relay_to_task")
+                    res = tool_relay_to_task(
+                        cargs, with_marker=(prior_relays >= 1 or bool(prev and prev.get("relay_plan")))
+                    )
                 else:
                     res = tool_handlers[cname](cargs)
-                if not res.get("ok"):
-                    all_ok = False
-                step_results.append({"call": call, "result": res})
-                tool_trace.append({"call": call, "result": res})
+                tool_trace.append({"call": {"name": cname, "args": dict(cargs)}, "result": res})
+                return res
 
-            # 快速收口：全是写/控制工具且全部成功且无同步告警 → 1 轮直出，不再多跑一次模型！
-            has_sync_warning = any(bool(r["result"].get("sync_warning")) for r in step_results)
-            has_direct_launch = any(
-                r["call"]["name"] == "run_direct_agent" and r["result"].get("ok") for r in step_results
-            )
-            if not has_read_call and all_ok and not has_sync_warning:
-                if has_direct_launch:
-                    final_reply = self._fallback_summary(tool_trace, patrol_any_paused=patrol_any_paused)
-                else:
-                    final_reply = draft_reply or self._fallback_summary(tool_trace, patrol_any_paused=patrol_any_paused)
-                break
+            with _SecretaryToolBridgeServer(_dispatch_native_tool) as srv:
+                nat_env = {
+                    "HWF_SECRETARY_TOOL_SOCK": srv.socket_path,
+                    "HWF_SECRETARY_TOOL_TOKEN": srv.token,
+                    "HWF_SECRETARY_CHAT_TYPE": "private" if private else "group",
+                }
+                raw_resp = None
+                for attempt in range(2):
+                    if attempt > 0:
+                        b.ensure_not_recalled(mid)
+                    raw_resp = s.run_agent_turn(
+                        json.dumps(_build_payload(), ensure_ascii=False),
+                        system_prompt=AGENT_NATIVE_SYSTEM_PROMPT,
+                        retry=False,
+                        mode="secretary_native",
+                        forbid_tools=False,
+                        extra_args=("-e", str(ext_path)),
+                        extra_env=nat_env,
+                    )
+                    if srv.recalled_exc is not None:
+                        raise srv.recalled_exc
+                    b.ensure_not_recalled(mid)
+                    if raw_resp is not None or tool_trace:
+                        break
+                    if getattr(s, "intent_error", None) not in getattr(s, "_RETRYABLE_AGENT_ERRORS", ()):
+                        break
+            if raw_resp:
+                has_direct_launch = any(
+                    t["call"]["name"] == "run_direct_agent" and t["result"].get("ok") for t in tool_trace
+                )
+                final_reply = (
+                    self._fallback_summary(tool_trace, patrol_any_paused=patrol_any_paused)
+                    if has_direct_launch
+                    else str(raw_resp).strip()
+                )
+            elif not tool_trace:
+                model_failed = True
+        else:
+            for _step in range(MAX_AGENT_STEPS):
+                # 同步更新 tasks_index（如果上一步工具剔除了已关闭旧单，本轮立刻反映）
+                payload = _build_payload()
+                if tool_trace:
+                    payload["tool_trace"] = tool_trace
+
+                parsed = None
+                sys_prompt = AGENT_SYSTEM_PROMPT
+                for parse_attempt in range(2):
+                    if parse_attempt > 0:
+                        b.ensure_not_recalled(mid)
+                    raw_resp = s.run_agent_turn(
+                        json.dumps(payload, ensure_ascii=False),
+                        system_prompt=sys_prompt,
+                        before_retry=lambda: b.ensure_not_recalled(mid),
+                    )
+                    b.ensure_not_recalled(mid)
+                    if raw_resp is None:
+                        if parse_attempt == 0 and _is_safe_retryable_tool_used(s):
+                            sys_prompt = AGENT_SYSTEM_PROMPT + _TOOL_USED_RETRY_HINT
+                            continue
+                        break
+                    parsed = parse_agent_response(raw_resp)
+                    if parsed is not None:
+                        break
+                    s.intent_error = "invalid_json"
+                    s._log(
+                        f"secretary_agent invalid response (attempt {parse_attempt + 1}/2): "
+                        f"{str(raw_resp)[:240]!r}"
+                    )
+                if parsed is None:
+                    model_failed = True
+                    break
+
+                calls = parsed["tool_calls"]
+                draft_reply = parsed["reply"]
+                if not calls:
+                    final_reply = draft_reply
+                    break
+
+                step_results: list[dict[str, Any]] = []
+                has_read_call = False
+                all_ok = True
+                relay_calls_in_step = sum(1 for c in calls if c["name"] == "relay_to_task")
+                for call in calls:
+                    cname, cargs = call["name"], call["args"]
+                    if cname in READ_ONLY_TOOLS:
+                        has_read_call = True
+                    if cname == "relay_to_task":
+                        res = tool_relay_to_task(cargs, with_marker=(relay_calls_in_step >= 2 or bool(prev and prev.get("relay_plan"))))
+                    else:
+                        res = tool_handlers[cname](cargs)
+                    if not res.get("ok"):
+                        all_ok = False
+                    step_results.append({"call": call, "result": res})
+                    tool_trace.append({"call": call, "result": res})
+
+                # 快速收口：全是写/控制工具且全部成功且无同步告警 → 1 轮直出，不再多跑一次模型！
+                has_sync_warning = any(bool(r["result"].get("sync_warning")) for r in step_results)
+                has_direct_launch = any(
+                    r["call"]["name"] == "run_direct_agent" and r["result"].get("ok") for r in step_results
+                )
+                if not has_read_call and all_ok and not has_sync_warning:
+                    if has_direct_launch:
+                        final_reply = self._fallback_summary(tool_trace, patrol_any_paused=patrol_any_paused)
+                    else:
+                        final_reply = draft_reply or self._fallback_summary(tool_trace, patrol_any_paused=patrol_any_paused)
+                    break
 
         # 8. 收口：处理模型失败 / 兜底回执 / 持久化清理 / 记录滑动窗口
         if not final_reply:

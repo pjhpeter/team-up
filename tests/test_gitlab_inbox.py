@@ -966,7 +966,7 @@ class InboxTests(unittest.TestCase):
         make(world, state).poll()
         self.assertIn("对话模式", world.prompts[0])
         self.assertIn("/go", world.prompts[0])
-        self.assertIn("轻读摸底", world.prompts[0])
+        self.assertIn("自主只读分析", world.prompts[0])
         self.assertIn("升级 arch", world.prompts[0])
 
     def test_go_switches_to_delivery_with_extra_instructions(self) -> None:
@@ -1092,7 +1092,7 @@ class InboxTests(unittest.TestCase):
         world = FakeWorld([], notes=[note(6) | {"body": "/go 这个不要走debug"}])
         make(world, state).poll()
         self.assertIn("按 ~/.hwf/PROTOCOL.md 进入自由交付", world.prompts[0])
-        self.assertIn("局部简单单进入极简短路径，免等用户确认验收条件直接自动推进", world.prompts[0])
+        self.assertIn("局部简单单走极简短路径免等确认自动推进", world.prompts[0])
 
     def test_minimal_commands_skip_acceptance_confirmation_and_auto_advance(self) -> None:
         for body in ("/go 极简", "极简模式", "minimal"):
@@ -2397,36 +2397,34 @@ class NaturalGoTest(unittest.TestCase):
         self.assertIn("state_docs.py", names)
 
     def test_high_confidence_natural_go_switches_chat_to_deliver_and_preserves_full_text(self) -> None:
+        # 自然语言开工已收口到带上下文的主模型/调度者，收件箱不再用 Jev 概率脚本擅自切 DELIVER，原文透传给调度者
         state = self._chat_state()
         world = FakeWorld([], notes=[note(5), note(6, body="方案没问题，按这个开始写代码交付吧")])
         jev = FakeInboxJev(go_prob=0.95, flow="standard")
         INBOX.Inbox(CONFIG, state, run=world, jev=jev).poll()
-        self.assertEqual(jev.calls, 1)
-        self.assertEqual(state["origins"][URL]["mode"], INBOX.DELIVER)
+        self.assertEqual(jev.calls, 0)
+        self.assertEqual(state["origins"][URL]["mode"], INBOX.CHAT)
         self.assertEqual(len(world.prompts), 1)
-        self.assertIn("明确开工指令：从对话模式切换到交付流程", world.prompts[0])
-        self.assertIn("按 ~/.hwf/PROTOCOL.md 进入自由交付", world.prompts[0])
-        self.assertIn("用户补充：方案没问题，按这个开始写代码交付吧", world.prompts[0])
+        self.assertIn("方案没问题，按这个开始写代码交付吧", world.prompts[0])
 
     def test_natural_debug_go_switches_to_debug_flow(self) -> None:
+        # 非显式命令不走 Jev 概率切流，原话透传；显式 /go debug 才由收件箱确定性切 debug
         state = self._chat_state()
         world = FakeWorld([], notes=[note(5), note(6, body="直接按 debug 模式把这个线上小 bug 修掉")])
         jev = FakeInboxJev(go_prob=0.94, flow="debug", flow_prob=0.91)
         INBOX.Inbox(CONFIG, state, run=world, jev=jev).poll()
-        self.assertEqual(state["origins"][URL]["mode"], INBOX.DELIVER)
-        self.assertIn("用户明确要求 debug 模式", world.prompts[0])
-        self.assertIn("免等待用户确认验收条件", world.prompts[0])
-        self.assertIn("用户补充：直接按 debug 模式把这个线上小 bug 修掉", world.prompts[0])
+        self.assertEqual(jev.calls, 0)
+        self.assertEqual(state["origins"][URL]["mode"], INBOX.CHAT)
+        self.assertIn("直接按 debug 模式把这个线上小 bug 修掉", world.prompts[0])
 
     def test_natural_minimal_go_switches_to_minimal_flow(self) -> None:
         state = self._chat_state()
         world = FakeWorld([], notes=[note(5), note(6, body="按极简模式直接推进吧")])
         jev = FakeInboxJev(go_prob=0.95, flow="minimal", flow_prob=0.92)
         INBOX.Inbox(CONFIG, state, run=world, jev=jev).poll()
-        self.assertEqual(state["origins"][URL]["mode"], INBOX.DELIVER)
-        self.assertIn("用户明确要求极简模式", world.prompts[0])
-        self.assertIn("免等待用户确认验收条件", world.prompts[0])
-        self.assertIn("用户补充：按极简模式直接推进吧", world.prompts[0])
+        self.assertEqual(jev.calls, 0)
+        self.assertEqual(state["origins"][URL]["mode"], INBOX.CHAT)
+        self.assertIn("按极简模式直接推进吧", world.prompts[0])
 
     def test_discussion_or_jev_unavailable_stays_in_chat_mode(self) -> None:
         for name, jev in (
@@ -2450,7 +2448,7 @@ class NaturalGoTest(unittest.TestCase):
         self.assertEqual(jev.calls, 0)
 
     def test_natural_go_passes_previous_agent_message_for_approval_reply(self) -> None:
-        # #640 回归：用户对验收卡确认请求仅回复「同意」时，透传上一条机器人实质留言给 Jev（跳过纯收件回执）。
+        # 去掉 Jev 自然语言开工后，用户回复「同意」直接透传给已有上下文的调度者，不调 Jev 概率分类
         followed_url = "https://git.example/frontend/web-v1/-/issues/640"
         state = {
             "follow_since": SINCE,
@@ -2470,12 +2468,9 @@ class NaturalGoTest(unittest.TestCase):
         }]
         jev = FakeInboxJev(go_prob=0.95, flow="standard")
         INBOX.Inbox(CONFIG, state, run=world, jev=jev).poll()
-        self.assertEqual(jev.calls, 1)
-        self.assertEqual(jev.last_state["comment_body"], "同意")
-        self.assertIn("确认选项 B 验收清单并授权开工", jev.last_state.get("previous_agent_message", ""))
-        self.assertNotIn("hwf-kind", jev.last_state.get("previous_agent_message", ""))
-        self.assertEqual(state["origins"][followed_url]["mode"], INBOX.DELIVER)
-        self.assertIn("projects/10/issues/640?add_labels=需求,状态:待开始", world.label_updates)
+        self.assertEqual(jev.calls, 0)
+        self.assertEqual(len(world.prompts), 1)
+        self.assertIn("同意", world.prompts[0])
 
     def test_promote_followed_delivery_issue_to_origin_and_sync_labels(self) -> None:
         # #640 兜底回归：即便曾绕过 handle_go（如 Jev 离线），只要本地 STATE.md 已切入交付且未收尾，

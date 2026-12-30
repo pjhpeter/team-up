@@ -614,6 +614,89 @@ class SecretaryAgentTest(unittest.TestCase):
         self.assertFalse(second["tool_trace"][0]["result"]["ok"])
         self.assertEqual(second["tool_trace"][0]["result"]["error"], "all_not_allowed")
 
+    def test_native_pi_tool_bridge_auth_dispatch_and_recall_abort(self) -> None:
+        """pi 原生受控工具调用：验证 Unix Socket 令牌鉴权、端到端命令标志、工具回传及撤回中止。"""
+        import http.client
+        import socket
+        import subprocess
+
+        class _UnixConn(http.client.HTTPConnection):
+            def __init__(self, sock_path: str) -> None:
+                super().__init__("localhost")
+                self._sock_path = sock_path
+
+            def connect(self) -> None:
+                self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.sock.connect(self._sock_path)
+
+        def post_tool(sock_path: str, token: str, payload: dict) -> tuple[int, dict]:
+            conn = _UnixConn(sock_path)
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            conn.request(
+                "POST", "/tool", body=raw,
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+            )
+            resp = conn.getresponse()
+            data = json.loads(resp.read().decode("utf-8"))
+            conn.close()
+            return resp.status, data
+
+        # 1) 测试 _SecretaryToolBridgeServer 鉴权与撤回传播
+        recalled_calls = 0
+
+        def fake_dispatch(name: str, args: dict) -> dict:
+            nonlocal recalled_calls
+            if name == "set_quiet_mode":
+                recalled_calls += 1
+                raise TFB.FB.RecalledMessageError("recalled")
+            return {"ok": True, "tool": name, "args": args}
+
+        with SA._SecretaryToolBridgeServer(fake_dispatch) as srv:
+            st_bad, _ = post_tool(srv.socket_path, "wrong-token", {"name": "get_overview", "args": {}})
+            self.assertEqual(st_bad, 403)
+            st_ok, d_ok = post_tool(srv.socket_path, srv.token, {"name": "get_overview", "args": {"include_paused": True}})
+            self.assertEqual(st_ok, 200)
+            self.assertTrue(d_ok["ok"])
+            st_rec, d_rec = post_tool(srv.socket_path, srv.token, {"name": "set_quiet_mode", "args": {"action": "mute"}})
+            self.assertEqual(st_rec, 409)
+            self.assertEqual(d_rec["error"], "recalled")
+            self.assertIsNotNone(srv.recalled_exc)
+            # 撤回后后续调用直接 409 拦截，不再触发业务 handler
+            st_rec2, _ = post_tool(srv.socket_path, srv.token, {"name": "set_quiet_mode", "args": {"action": "mute"}})
+            self.assertEqual(st_rec2, 409)
+            self.assertEqual(recalled_calls, 1)
+
+        # 2) 端到端验证 SecretaryAgent 在 native_tools_enabled=True 时调用 pi --no-builtin-tools -e pi-secretary-tools.mjs
+        captured_cmds: list[list[str]] = []
+        orig_run = self.b.run
+
+        def fake_native_run(cmd, **kwargs):
+            if cmd and Path(cmd[0]).name == "pi":
+                captured_cmds.append(list(cmd))
+                env = kwargs.get("env") or {}
+                st, res = post_tool(
+                    env["HWF_SECRETARY_TOOL_SOCK"],
+                    env["HWF_SECRETARY_TOOL_TOKEN"],
+                    {"name": "get_overview", "args": {}},
+                )
+                assert st == 200 and res["ok"], res
+                ev = {
+                    "type": "turn_end",
+                    "message": {"stopReason": "stop", "content": [{"type": "text", "text": "已查完实时总览，当前任务正常推进。"}]},
+                }
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(ev, ensure_ascii=False) + "\n", stderr="")
+            return orig_run(cmd, **kwargs)
+
+        self.b.run = fake_native_run
+        self.b.native_tools_enabled = True
+        self.b.handle(msg("om_native_1", "现在任务总览怎么样"))
+        self.assertEqual(len(captured_cmds), 1)
+        cmd0 = captured_cmds[0]
+        self.assertIn("--no-builtin-tools", cmd0)
+        self.assertIn("-e", cmd0)
+        self.assertTrue(any("pi-secretary-tools.mjs" in x for x in cmd0))
+        self.assertIn("已查完实时总览", self.w.replies[-1]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

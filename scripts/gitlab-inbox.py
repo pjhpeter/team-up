@@ -86,7 +86,7 @@ _C = {
     "go": {
         "debug": f"用户明确要求 debug 模式：{_GO_PRE}debug {_GO_TAIL}",
         "minimal": f"用户明确要求极简模式：{_GO_PRE}极简{_GO_TAIL}；超界升常规评审",
-        "standard": "按 ~/.hwf/PROTOCOL.md 进入自由交付（轻读摸底：局部简单单进入极简短路径，免等用户确认验收条件直接自动推进；常规单确认验收卡后推进）",
+        "standard": "按 ~/.hwf/PROTOCOL.md 进入自由交付（既有约束内可自主只读深读分析与起草验收卡，局部简单单走极简短路径免等确认自动推进；命中升级边界再请 arch 裁决）",
     },
     "ghint": {
         "debug": "（debug 模式：免确认验收条件，保留单测，develop 自动化验收后开 release MR）",
@@ -397,38 +397,9 @@ def _task_has_user_todo(repo: str, url: str, where) -> bool:
     return False
 
 
+# 自然语言开工统一收口到带完整上下文的主模型/调度者判断，不再由无上下文单点 Jev 擅自切换交付模式。
 def _detect_natural_go(b, clean: str, where, before_id: int, recent_notes):
-    if b.jev is None or not clean.strip():
-        return None
-    ns = recent_notes if recent_notes is not None else (
-        _try_api(b, f"{_ep(where)}/notes?sort=desc&per_page=10", [], polling=True)
-        if where.get("project_id") is not None and where.get("iid") is not None else [])
-    cand = sorted((n for n in (ns if isinstance(ns, list) else ()) if _isd(n) and int(n.get("id") or 0) < before_id),
-                  key=lambda n: int(n.get("id") or 0), reverse=True)
-    prev = next((
-        strip_kind_tag(bd).strip() for it in cand
-        if not it.get("system") and b.me and _s(_d(it.get("author")), "username") == b.me
-        and (bd := _s(it, "body").strip())
-        and not ((t := _RX["kind"].search(bd)) and t[1] in ("record", "stage"))
-        and not any(s in bd for s in _C["rcpt"])), "")
-    qs = {
-        "go_authorized": JC.Noul("In CHAT mode, does comment_body authorize coding/fixing now?", {"true": "Yes.", "false": "No."}),
-        "flow": JC.Choice("Workflow?", {"standard": "Normal", "debug": "Debug", "minimal": "Minimal"})}
-    res = _guard(lambda: b.jev.decide(
-        state={"comment_body": clean[:2000], **({"previous_agent_message": prev[:2000]} if prev else {})},
-        questions=qs), exc=JC.JevUnavailableError)
-    if res is None:
-        return None
-    gmin, dmin = JG.threshold_of("inbox_natural_go_min", 0.90), JG.threshold_of("inbox_debug_flow_min", 0.80)
-    if (gp := res.noul("go_authorized")) < gmin:
-        JG.record_gate_event("gate3_inbox_go", "stay_chat", rules_evaluated=["go_authorized"],
-                             near_misses={"go_authorized": gp} if gmin - 0.15 <= gp < gmin else None)
-        return None
-    fl, _, ps = res.choice("flow")
-    ch = fl if (fl in ("minimal", "debug") and ps.get(fl, 0.0) >= dmin) else "standard"
-    JG.record_gate_event("gate3_inbox_go", f"go_{ch}", rules_evaluated=["go_authorized"],
-                         rules_triggered={"go_authorized": gp})
-    return ch
+    return None
 
 
 def _handle_choice(b, url: str, orig: dict, user: str, num: int) -> bool:
@@ -523,7 +494,7 @@ def _start_origin(b, todo, *, body_mention: bool) -> None:
         proj, iss["project_id"], iss["iid"], repo, init,
         mode=CHAT, model=model, thinking=thinking, last_note_id=notes[0]["id"] if notes else 0)
     why = f"@{actor} 正文@机器人" if body_mention else f"@{actor} 指派"
-    task = f"{CHAT_TAG}{url}（{why}，@{init}；只读，轻读摸底、按需升级 arch）"
+    task = f"{CHAT_TAG}{url}（{why}，@{init}；只读，自主只读分析、按边界按需升级 arch）"
     try:
         ok = b.launch(repo, task, url, url)
     except InboxError:
@@ -1574,7 +1545,7 @@ class Inbox:
 
     message = lambda self, url, note, origin, *, authorized=True: (
         f"[GitLab 收件箱] {'发起 issue 的回复' if origin else ('@提及' if f'@{self.me}'.lower() in note['body'].lower() else '本账号参与的 issue 下的回复')}"
-        f"（{'交付模式' if _mode(self, url) == DELIVER else '对话模式（只读，轻读摸底、按需升级 arch；/go 或明确开工才交付）'}）："
+        f"（{'交付模式' if _mode(self, url) == DELIVER else '对话模式（只读，自主只读分析、按边界按需升级 arch；/go 或明确开工才交付）'}）："
         f"@{note['author']['username']} 在 {url}#note_{note['id']}：\n{note['body']}"
         + ("" if authorized else "\n[权限] 非本人，仅只读分析，禁止视作 /go 或合并授权。"))
     remember = lambda self, note_id: self._fwd_idx.add(self.state["forwarded"], note_id) and None

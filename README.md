@@ -66,11 +66,11 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 | `scripts/herdr_runtime.py` | `herdr-core`（`hc`）统一运行时底座：封装终端启停、标签、状态轮询、发送前清理 `agy` 可关弹层（如 `/usage`）与发后启动核验、布局文档读写（优先 `herdr-app`，未运行时自动回退至 `hc` 原生 `doc.get`/`doc.set` 同步标签页与子成员显示名并随关闭自动清理，兼容 Alma）与多工具会话文件反查 |
 | `scripts/hwf_core/` | Python 3.9+ 标准库零依赖共享正交底座（`io.py`、`proc.py`、`state_docs.py`、`html_page.py`、`cli.py`、`accounts.py`、`cdp.py`、`memory.py`）：统一收口原子读写与文件锁、子进程/Git 探测、核心状态文档读写、单文件浅色 HTML 渲染、CLI 包装、测试账号多格式解析、本地 CDP 通信与共用长期记忆库受控读写 |
 | `scripts/` | 全部核心自动化脚本（详见下节分类速查） |
-| `omp-extensions/` 与 `scripts/agy-scheduler-guard.py` | 调度者双工具硬守卫：`agy-scheduler-guard.py` 挂载至 `~/.gemini/config/hooks.json`（仅对 `delivery-scheduler-*` 生效），拦截手改 `INDEX.md`、直改业务代码/解冲突、在 `.hwf/tmp` 或 `/tmp` 下建 worktree、裸发评论、裸等待、超 2500 字派活、终端弹框、内置子代理代干活与静默躺平；`omp-extensions/` 兼容 `omp` 调度者 |
-| `gitlab-inbox.config.json` / `jev-gates.json` / `proactive-rules.md` | 收件箱共用配置、Jev 五道决策关卡与红线基线清单（运行时自动叠加不入库的 `state/jev-gates.override.json` 并按 mtime 热加载）、GitLab 主动接活规则 |
+| `omp-extensions/` 与 `scripts/agy-scheduler-guard.py` | 调度者双工具硬守卫与秘书工具扩展：`agy-scheduler-guard.py` 挂载至 `~/.gemini/config/hooks.json`（仅对 `delivery-scheduler-*` 生效），拦截手改 `INDEX.md`、直改业务代码/解冲突、在 `.hwf/tmp` 或 `/tmp` 下建 worktree、裸发评论、裸等待、超 2500 字派活、终端弹框、写/通用子代理（放行只读 `research` 子代理）与静默躺平；`omp-extensions/pi-secretary-tools.mjs` 为 `pi` 飞书秘书提供受控原生工具调用；其余扩展兼容 `omp` 调度者 |
+| `gitlab-inbox.config.json` / `jev-gates.json` / `proactive-rules.md` | 收件箱共用配置、精简 Jev 安全与初筛基线清单（仅保留免打扰过滤、主动初筛与密钥/远控/自动合 `main` 安全兜底，默认停止自动造规调阈值）、GitLab 主动接活规则 |
 | `templates/project/` | `init-project.py` 写入目标业务仓库的配置与说明模板 |
 | `tests/` | 全量单元测试与全历史 Bug 属性测试（`tests/property/`，CI 每次推送自动运行） |
-| `evals/` | 离线可回放「翻车评测集」（`evals/cases/*.jsonl` 与 `evals/baseline.json`），覆盖门禁反垃圾、评审结论防劫持、意图路由边界与验证沉淀解析，由 `scripts/eval-harness.py` 在 CI 与 L3 自改门禁自动防退化 |
+| `evals/` | 32 条低维护离线可回放评测集（`evals/cases/*.jsonl` 与 `evals/baseline.json`），覆盖门禁反垃圾、评审结论防劫持、意图路由边界与验证沉淀解析，由 `scripts/eval-harness.py` 在 CI 与本地门禁自动防退化 |
 | `benchmarks/` | 16 项全隔离可复现性能基准套件（`benchmarks/bench_suite.py` 与基线 `baseline.json`，含输出 SHA-256 摘要校验） |
 | `verification/` | 36 条核心隐式不变量形式化验证套件与一键回归入口（`verification/run_all.py`，已接入 CI 硬门禁） |
 
@@ -90,27 +90,28 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 
 ### 1. 飞书提需求与私聊秘书（可选）
 - 私聊机器人或群里 `@机器人` 直接用大白话提需求、追问进度或转发指令（如「让 484 先停止测试」「画布同步那个先别测了」），不必记住固定前缀；群聊按话题隔离，私聊统一走秘书主窗口不乱开话题。
-- 私聊秘书内置工具化智能 Agent（按需查单/总览、批量暂停/恢复巡检、彻底移出跟踪清单并联动 GitLab 收件箱退跟、定时静音至指定时间、转达/建单、共用长期记忆读写及**私聊直连本机 Agent**自由组合：支持自然语言或 `/agent <工作区> <指令>` 按 `roles.yaml` / `roles.local.yaml` 的 `direct_agents` 预设在目标本地仓库拉起独立 Herdr 交互终端，不建 GitLab issue，完成后自动推回回复并支持引用续聊；未接入记忆系统时自动返回未接入提示；已转发评论持久化去重并对异常/异源 `gitlab-inbox.json` 自动保护状态；瞬时失败自动重试并记录诊断日志，配固定预算滑动对话窗口防上下文膨胀），复用 `roles.yaml` / `roles.local.yaml` 的 `services.secretary`；默认免打扰（仅即时推送待办、风险、实质答复与整项交卷；暂停巡检不截断实时评论转发且父单发指令自动联动恢复子单；拆单无论同仓或跨仓均在父单统一汇总验收），白天（09:00–23:00）每半小时巡检一次、每 5 分钟快检调度者空转与异常中断（排除 `agy` 后台命令与等子单父单；停工先直接催调度者一次，催不动再告警）。
+- 私聊秘书内置工具化智能 Agent（使用 `pi` 时通过受控原生工具扩展 `omp-extensions/pi-secretary-tools.mjs` + 单轮本地 Unix Socket 桥接直接调用白名单原子工具，其他 CLI 自动回退 JSON 文本循环；支持按需查单/总览、批量暂停/恢复巡检、彻底移出跟踪清单并联动 GitLab 收件箱退跟、定时静音至指定时间、转达/建单、共用长期记忆读写及**私聊直连本机 Agent**自由组合；未接入记忆系统时自动返回未接入提示；已转发评论持久化去重并对异常/异源 `gitlab-inbox.json` 自动保护状态；瞬时失败自动重试并记录诊断日志，配固定预算滑动对话窗口防上下文膨胀），复用 `roles.yaml` / `roles.local.yaml` 的 `services.secretary`；默认免打扰（仅即时推送待办、风险、实质答复与整项交卷；暂停巡检不截断实时评论转发且父单发指令自动联动恢复子单；拆单无论同仓或跨仓均在父单统一汇总验收），白天（09:00–23:00）每半小时巡检一次、每 5 分钟快检调度者空转与异常中断（排除 `agy` 后台命令与等子单父单；停工先直接催调度者一次，催不动再告警）。
 - 详细用法、接入步骤与排障见 [飞书接入与秘书指南](docs/feishu-setup.md)。
 
 ### 2. GitLab 主动接活（`auto` 只读分析）
 - 收件箱每 10 分钟扫描全部非归档项目，对指派/`@` 本人或机器人且满 2 小时未处理的 issue（自动忽略 `备忘` 轻单）以及本人/机器人触发或合并的 `main` / `release-*` 失败流水线，先经 Jev 初筛再由 `services.proactive` 研判；命中 `auto` 后自动按需克隆仓库、只读排查并写回中文评论，同时由收件箱自动纳入评论跟踪（改代码仍严格等 `/go`，直接回复即可无需 `@机器人`）。
 - 报告与标注命令：`proactive.py report` / `mark` / `replay` / `tick`，详见 [GitLab 主动接活指南](docs/proactive.md)。
 
-### 3. 周期复盘与受控自进化（每周二、周五 12:00）
-- 由常驻收件箱自动触发（合盖休眠 72 小时内唤醒自动补跑），调用 `services.retrospect`（默认 `agy` + `gemini-4-neon-high`，`high`，支持 `fallbacks` 自动降级至 `codex` 或本机覆盖为 `pi`；连续失败满重试上限时强制发飞书告警杜绝静默停摆）围绕「松绑但不放纵，反对纯打补丁」产出双向体检，并同步评估**共用记忆库有效性**（代码锚点失真、结构错误、条目膨胀、整理间隔与任务引用率）与**验证沉淀有效性**（沉淀产出、自动化转化漏斗、主干核实自动归档、缺失单测缺口、门禁实战拦截与热修逃逸），同时对 Jev 关卡执行受保护自动演进（结果落盘至 `~/.hwf/state/jev-gates.override.json`），并在分析前先对各仓触发 `verify-evolve.py synthesize` 受控核查合成（查最新 `origin/main` 代码与测试，自动生效过审规则、绑定单测并归档已覆盖/过时项，仅将确认真缺单测的按仓库打包成 1 条高层提案，绝不把逐条代码细节甩给用户拍板）。
-- 完后推送飞书私聊（有在线 HTML 直链时仅发极简一句话结论 + 统计 + 链接，不在飞书刷长文），并生成本机浅色单文件交互报告 `~/.hwf/state/retrospect-latest.html`（附 L3 受控自改 MR 命令）。
+### 3. 周期维护体检与最小可行 RSI（每周二、周五 12:00）
+- 由常驻收件箱自动触发（合盖休眠 72 小时内唤醒自动补跑，长停机按最大回看跨度覆盖并显式报告缺口），调用 `services.retrospect`（默认 `agy` + `gemini-4-neon-high`，`high`，支持 `fallbacks` 自动降级；连续失败满重试上限时强制发飞书告警）围绕 **5 项零人工打标副产品信号**（红绿留证闭环、演进门禁独立建功与热修逃逸、门禁耗时热点、同 SHA 抖动/环境故障、评审收敛与误伤摩擦）产出「松绑但不放纵」双向维护体检，同步评估**共用记忆库有效性**与**验证基座覆盖有效性**。明确停止自动造 Jev 规则/自动调阈值与 L3 自动改仓扩张，`verify-evolve.py synthesize` 仅按活跃/降级门禁实际覆盖做三分类并支持 `prune` 退场墓碑；`self-improve.py` 收敛为确定性低风险维护脚手架（`verify-gate` 与 `heal-memory`）。
+- 完后推送飞书私聊（有在线 HTML 直链时仅发极简一句话结论 + 统计 + 链接，不在飞书刷长文），并生成本机浅色单文件交互报告 `~/.hwf/state/retrospect-latest.html`。
 
-| 复盘、评测与受控自改常用命令 | 说明 |
+| 复盘、评测与维护常用命令 | 说明 |
 | --- | --- |
-| `open ~/.hwf/state/retrospect-latest.html` | 打开最近一期交互式复盘报告 |
-| `python3 ~/.hwf/scripts/jev_gates.py stats --days 3.5` | 查看 Jev 五道关卡近期命中与淘汰候选 |
+| `open ~/.hwf/state/retrospect-latest.html` | 打开最近一期交互式维护体检报告 |
+| `python3 ~/.hwf/scripts/jev_gates.py stats --days 3.5` | 查看精简 Jev 关卡近期命中统计 |
 | `python3 ~/.hwf/scripts/retrospect.py run --days 3.5 --no-notify --open` | 手动跑一次并打开本地报告（不发通知） |
-| `python3 ~/.hwf/scripts/verify-evolve.py synthesize --repo ~/code/<仓库> --dry-run` | 预览/消化验证沉淀：核查最新主干测试覆盖，自动生效规则、绑定单测或归档已覆盖项 |
+| `python3 ~/.hwf/scripts/verify-evolve.py synthesize --repo ~/code/<仓库> --dry-run` | 预览/消化验证沉淀：按活跃/降级门禁实际覆盖三分类（已覆盖归档 / 补挂窄路径单测 / 真缺口打包） |
+| `python3 ~/.hwf/scripts/verify-evolve.py prune --repo <仓库或slug> --retire-gate <id> --retire-domain <glob> --reason "..."` | 退场冗余演进测试或脏高危域并写退场墓碑（跨机同步防复活、可回滚） |
 | `python3 ~/.hwf/scripts/verify-evolve.py resolve --repo <仓库或slug> --all-gaps --decision promoted_to_repo_test` | 业务仓 Agent 核实或补齐缺失单测后一键归档销账（可回滚、自动同步共享仓） |
-| `python3 ~/.hwf/scripts/eval-harness.py run --compare ~/.hwf/evals/baseline.json` | 运行离线翻车评测集并拦截任何分类得分回退 |
+| `python3 ~/.hwf/scripts/eval-harness.py run --compare ~/.hwf/evals/baseline.json` | 运行 32 条离线评测集并拦截任何分类得分回退 |
 | `python3 ~/.hwf/scripts/self-improve.py heal-memory [--apply]` | 确定性追踪并修复共用记忆库中因文件重命名导致的失效代码锚点 |
-| `python3 ~/.hwf/scripts/self-improve.py propose --repo ~/code/team-up --from-retrospect latest --item 1 --patch-file <diff> --push --create-mr` | 在独立 worktree 实施受控自改、跑完单测+形式化验证+翻车评测集后创建待审 MR（绝不自动合并） |
+| `python3 ~/.hwf/scripts/self-improve.py verify-gate --repo ~/code/team-up` | 一键运行开发仓全套本地硬裁判（配置/单测/形式化/离线评测） |
 
 ### 4. 通用验证护栏与远程共享仓（本机自动建，远程同步可选）
 - **零配置自动护栏**：任意业务仓库首次跑 `init-project.py --apply` 或交付门禁 `repo-gate.py` 时，`verify-bootstrap.py` 会自动扫描语言、CI、构建/lint/测试与 Monorepo 子包，在基线分支实跑定标，生成确定性验证基座并存放在 `~/.hwf/state/verify-bases/`（零污染业务仓）；老仓历史旧债套单向棘轮冻结只拦新增，后续评审打回、真机漏网与热修教训经四道沙盒校验自动沉淀为新规则。

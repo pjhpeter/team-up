@@ -377,7 +377,7 @@ class TestDevReviewLoopProperties(unittest.TestCase):
                     sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
                     ev_arch = DRL.evaluate_review_budget(str(repo), task, str(wt), 2, arch_ruling_file=str(rf))
                     self.assertTrue(ev_arch["allowed"])
-                    self.assertEqual(ev_arch["effective_max_rounds"], 1)
+                    self.assertEqual(ev_arch["effective_max_rounds"], min(2, DRL.ARCH_RULING_MAX_ROUNDS))
                     _, got_cons = DRL.record_review_budget_round(
                         str(repo), task, str(wt),
                         stage_tag=stage_tag, run_dir=run_dir, head_sha=f"sha{step_idx}",

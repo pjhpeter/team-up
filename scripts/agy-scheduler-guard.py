@@ -129,9 +129,14 @@ def _unsafe_worktree_add_reason(toks) -> str | None:
 
 def pre_tool_violation(tool_name: str, args):
     lo = (name := (tool_name or "").strip()).lower()
-    if lo in _T["ask"] or lo in _T["sub"]:
-        return ("禁交互提问框；用 task-record.py note --kind todo。"
-                if lo in _T["ask"] else f"禁内置子代理 `{name}`；用 member-start.py。")
+    if lo in _T["ask"]:
+        return "禁交互提问框；用 task-record.py note --kind todo。"
+    if lo in _T["sub"]:
+        if lo == "invoke_subagent" and isinstance(args, dict):
+            tn = str(args.get("TypeName") or args.get("typeName") or args.get("type_name") or "").strip().lower()
+            if tn == "research":
+                return None
+        return f"禁写/通用内置子代理 `{name}`（仅允许 invoke_subagent TypeName=research 只读探索）；派发成员用 member-start.py。"
     if lo in _T["sh"]:
         cmd = next((v for k in ("CommandLine", "commandLine", "command", "cmd")
                     if isinstance(v := args.get(k), str) and v), "")

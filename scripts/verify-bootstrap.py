@@ -240,18 +240,33 @@ def bootstrap_repository(
             "env_errors": env_degraded_count,
         }
 
+    # Preserve retired tombstones so refreshes never resurrect retired gates or domains
+    retired_gates: dict[str, Any] = (
+        dict(existing_manifest.get("retired_gates"))
+        if isinstance(existing_manifest.get("retired_gates"), Mapping)
+        else {}
+    )
+    retired_domains: dict[str, Any] = (
+        dict(existing_manifest.get("retired_high_risk_domains"))
+        if isinstance(existing_manifest.get("retired_high_risk_domains"), Mapping)
+        else {}
+    )
+    if retired_gates:
+        always_final = [g for g in always_final if str(g.get("id") or "") not in retired_gates]
+        on_paths_final = [g for g in on_paths_final if str(g.get("id") or "") not in retired_gates]
+
     # Preserve previously auto-evolved / migrated on_paths / high_risk_domains across incremental refreshes!
     seen_ids = {g["id"] for g in (*always_final, *on_paths_final)}
     for prev in existing_manifest.get("on_paths") or ():
         if isinstance(prev, Mapping) and str(prev.get("source") or "").startswith(("auto-evolved", "migrated")):
             pid = str(prev.get("id") or "")
-            if pid and pid not in seen_ids:
+            if pid and pid not in seen_ids and pid not in retired_gates:
                 on_paths_final.append(dict(prev))
                 seen_ids.add(pid)
     for prev in existing_manifest.get("always") or ():
         if isinstance(prev, Mapping) and str(prev.get("source") or "").startswith(("auto-evolved", "migrated")):
             pid = str(prev.get("id") or "")
-            if pid and pid not in seen_ids:
+            if pid and pid not in seen_ids and pid not in retired_gates:
                 always_final.append(dict(prev))
                 seen_ids.add(pid)
 
@@ -263,12 +278,15 @@ def bootstrap_repository(
     }
     cmd_baselines = {gid: rec for gid, rec in cmd_baselines.items() if gid in active_ratchet_ids}
 
-    high_risk = list(dict.fromkeys([
-        *(probe["high_risk_domains"]),
-        *(g for g in (existing_manifest.get("high_risk_domains") or ()) if VB.is_valid_glob(str(g))),
-    ]))
+    high_risk = [
+        g for g in dict.fromkeys([
+            *(probe["high_risk_domains"]),
+            *(g for g in (existing_manifest.get("high_risk_domains") or ()) if VB.is_valid_glob(str(g))),
+        ])
+        if g not in retired_domains
+    ]
     now_s = iso_local()
-    new_manifest = {
+    new_manifest: dict[str, Any] = {
         "schema_version": VB.SCHEMA_VERSION,
         "repo_id": probe["repo_id"],
         "slug": probe["slug"],
@@ -282,6 +300,10 @@ def bootstrap_repository(
         "created_at": existing_manifest.get("created_at") or now_s,
         "updated_at": now_s,
     }
+    if retired_gates:
+        new_manifest["retired_gates"] = retired_gates
+    if retired_domains:
+        new_manifest["retired_high_risk_domains"] = retired_domains
     new_rules = existing_rules if isinstance(existing_rules, Mapping) and existing_rules.get("rules") is not None else {
         "schema_version": VB.SCHEMA_VERSION,
         "rules": [],

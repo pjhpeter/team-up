@@ -144,7 +144,10 @@ def _is_hwf_script(pid, table):
 
 
 def _is_system_or_desktop_app(cmd):
-    return (cmd or "").lstrip().startswith(_SYSTEM_APP_PREFIXES)
+    s = (cmd or "").lstrip()
+    if s.startswith("/Applications/Xcode.app/Contents/Developer/"):
+        return False
+    return s.startswith(_SYSTEM_APP_PREFIXES)
 
 
 def ancestors(start_pid, table):

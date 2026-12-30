@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""将测试录屏（.mp4）或截图上传为 GitLab 项目附件，经 Jev 视觉门禁把关并回读核验 SHA-256。"""
+"""将测试录屏（.mp4）或截图上传为 GitLab 项目附件，经 Jev 辅助视觉防露密（视频仅抽第 1 秒单帧）并回读核验 SHA-256。"""
 
 import argparse, json, re, shutil, subprocess, sys, tempfile
 from contextlib import suppress
@@ -62,6 +62,7 @@ def validate_local_media(file, max_mb):
 
 
 def _extract_keyframe(video, out_png):
+    # 辅助抽样：仅截第 1 秒单帧（失败回退首帧）供视觉防露密初筛，不能替代录制环境本身隔离凭据
     if not (ff := shutil.which("ffmpeg")):
         return False
     for seek in ("00:00:01", "00:00:00"):

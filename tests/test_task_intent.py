@@ -429,40 +429,36 @@ class TaskIntentTest(unittest.TestCase):
 
         cands = [{"iid": 484, "title": "支持透明背景导出"}, {"iid": 488, "title": "修复登录弹窗报错"}]
 
-        # 显式编号快转，不拉起 omp
-        self.sec.jev = make_jev("relay", "484", "analyze", 0.04)
+        # 已下线旧 Jev 快转通道：即使存在 jev 客户端，classify_intent 也统一走带上下文的主模型，不走 Jev 快转
+        jev_calls: list[dict] = []
+        self.sec.jev = SEC._JC.JevClient(
+            {"api_key": "ts-test"},
+            transport=lambda url, body, headers, timeout_s: (jev_calls.append(body) or {"model": "jev", "answers": {}}),
+            sleep_fn=lambda _: None,
+        )
+
+        # 显式编号由主模型结合证据门禁返回
+        expected_484 = {"action": "relay", "issue": 484, "mode": "analyze", "reply": "",
+                        "reference": "explicit", "evidence": "484"}
+        self.model.respond(expected_484)
         res = self.sec.classify_intent("484 进度怎么样？", candidates=cands)
-        self.assertEqual(res, {"action": "relay", "issue": 484, "mode": "analyze", "reply": "",
-                               "reference": "explicit", "evidence": "484"})
-        self.assertEqual(self.model.calls, [])
+        self.assertEqual(res, expected_484)
+        self.assertEqual(jev_calls, [])
 
         # 引用回复 + 明确授权开工 -> mode=deliver
-        self.sec.jev = make_jev("relay", "484", "deliver", 0.93)
+        expected_deliver = {"action": "relay", "issue": 484, "mode": "deliver", "reply": "",
+                            "reference": "linked", "evidence": "按方案 A 开始实现"}
+        self.model.respond(expected_deliver)
         res = self.sec.classify_intent("按方案 A 开始实现", candidates=cands, linked_issue=484)
-        self.assertEqual(res, {"action": "relay", "issue": 484, "mode": "deliver", "reply": "",
-                               "reference": "linked", "evidence": "按方案 A 开始实现"})
+        self.assertEqual(res, expected_deliver)
 
-        # auth_now 不够高时强制降回 analyze，绝不误发开工指令
-        self.sec.jev = make_jev("relay", "488", "debug", 0.40)
-        res = self.sec.classify_intent("为什么还是报错？", "引用：请立即修复", candidates=cands, linked_issue=488)
-        self.assertEqual(res, {"action": "relay", "issue": 488, "mode": "analyze", "reply": "",
-                               "reference": "linked", "evidence": "为什么还是报错？"})
-
-        # 唯一任务名称快转
-        self.sec.jev = make_jev("relay", "484", "analyze", 0.02)
-        res = self.sec.classify_intent("透明背景导出先暂停测试", candidates=cands)
-        self.assertEqual(res, {"action": "relay", "issue": 484, "mode": "analyze", "reply": "",
-                               "reference": "name", "evidence": "透明背景导出"})
-        self.assertEqual(self.model.calls, [])
-
-        # 数量词“484个样本”即便假模型错给 484，证据门禁也会挡下并回退 omp 建单
-        self.sec.jev = make_jev("relay", "484", "deliver", 0.95)
+        # 数量词“484个样本”建单由主模型正确处理且不触发 Jev 快转
         expected_create = {"action": "create", "issue": None, "mode": "deliver", "reply": "增加测试样本",
                            "reference": "new", "evidence": "484个测试样本"}
         self.model.respond(expected_create)
         res = self.sec.classify_intent("请增加484个测试样本", candidates=[{"iid": 484, "title": "导出"}])
         self.assertEqual(res, expected_create)
-        self.assertEqual(len(self.model.calls), 1)
+        self.assertEqual(jev_calls, [])
 
     def test_short_answer_targets_only_the_single_task_awaiting_user(self) -> None:
         validate = SEC._INTENT.validate_intent

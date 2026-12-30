@@ -1365,41 +1365,27 @@ class SecretaryTest(unittest.TestCase):
         f_cands_explicit, _, _ = self.sec._prepare_routing_candidates("帮我看下 #466 之前的结论", candidates, None, recent)
         self.assertIn(466, [c["iid"] for c in f_cands_explicit])
 
-        # 3. 动态读取已生效的直转阈值：略高于阈值命中 Jev 直转，略低于阈值回退 omp；且 auth_now 低于 0.85 仍强制降级 analyze。
-        fast_min = SEC._JG.threshold_of("secretary_fast_relay_min", 0.72, self.home)
-        captured_payloads: list[dict] = []
+        # 3. 已砍掉旧 Jev 快转通道：即使配置了 Jev 客户端，classify_intent 也统一走带上下文的主模型，不调 Jev 快转。
+        jev_calls: list[dict] = []
 
-        def make_jev(action_p: float, target_p: float, mode: str = "analyze", auth_p: float = 0.2):
-            def transport(url, body, headers, timeout_s):
-                captured_payloads.append(body)
-                return {
-                    "model": "jev-1.14.0",
-                    "answers": {
-                        "action": {"type": "choice", "choice": "relay", "probabilities": {"relay": action_p, "clarify": 1 - action_p}},
-                        "target": {"type": "choice", "choice": "502", "probabilities": {"502": target_p, "ambiguous": 1 - target_p}},
-                        "mode": {"type": "choice", "choice": mode, "probabilities": {mode: 0.90}},
-                        "auth_now": {"type": "noul", "noul": auth_p},
-                    },
-                    "usage": {},
-                }
-            return SEC._JC.JevClient({"api_key": "ts-test"}, transport=transport, sleep_fn=lambda _: None)
+        def transport(url, body, headers, timeout_s):
+            jev_calls.append(body)
+            return {"model": "jev-1.14.0", "answers": {}, "usage": {}}
 
-        above = min(0.99, round(fast_min + 0.02, 2))
-        below = max(0.01, round(fast_min - 0.04, 2))
-        self.sec.jev = make_jev(above, above, mode="deliver", auth_p=0.80)
+        self.sec.jev = SEC._JC.JevClient({"api_key": "ts-test"}, transport=transport, sleep_fn=lambda _: None)
+        self.w.respond({"action": "relay", "issue": 502, "mode": "analyze", "reply": "", "reference": "name", "evidence": "支付卡失败弹窗"})
         res = self.sec.classify_intent("支付卡失败弹窗继续按刚才方案看下", candidates=candidates, recent=recent)
         self.assertIsNotNone(res)
         self.assertEqual(res["action"], "relay")
         self.assertEqual(res["issue"], 502)
-        # auth_now=0.80 < 0.85 红线，必须降级为 analyze 保护不开工红线
         self.assertEqual(res["mode"], "analyze")
+        self.assertEqual(jev_calls, [])
 
-        # 低于当前 fast_min 门槛时，应回退 omp
-        self.sec.jev = make_jev(below, below)
         self.w.respond({"action": "clarify", "issue": None, "mode": "analyze", "reply": "请问指哪个？", "reference": "none", "evidence": ""})
         res_low = self.sec.classify_intent("支付卡失败弹窗怎么样了", candidates=candidates, recent=recent)
         self.assertIsNotNone(res_low)
         self.assertEqual(res_low["action"], "clarify")
+        self.assertEqual(jev_calls, [])
 
     def test_standby_overridden_when_followed_or_live_scheduler_exists(self) -> None:
         # 1. 收件箱里仍残留 standby，但已在 followed 中 -> watched() 直接视作非 standby

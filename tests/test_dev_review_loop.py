@@ -584,15 +584,15 @@ class DevReviewLoopFlowTests(unittest.TestCase):
         self.assertNotEqual(t1, t2)
         self.assertEqual(t3, "web-v1-fe")
 
-    def test_review_budget_blocks_stage_tag_bypass_and_unlocks_single_arch_ruling_round(self) -> None:
+    def test_review_budget_blocks_stage_tag_bypass_and_unlocks_arch_ruling_rounds(self) -> None:
         def on_prompt_reject(target: str, _text: str, turn: int) -> None:
-            if turn in (1, 3):
+            if turn % 2 == 1:
                 self._commit_change("app.py", f"def greet():\n    return 'v{turn}'\n", f"feat: v{turn}")
                 runner1.set_next_reply(target, "改完了。\n")
             else:
                 runner1.set_next_reply(target, "仍有缺陷。\n常规评审需修改\n是否需要升级架构师：否\n")
 
-        # 1) 跑满 2 轮未收敛，review-budget.json 记录 used_rounds=2
+        # 1) 跑满基础收敛预算（4 轮）未收敛，review-budget.json 记录 used_rounds=4
         runner1 = FakeLoopRunner(on_prompt=on_prompt_reject)
         cfg1 = LOOP.LoopConfig(
             repo=str(self.repo),
@@ -601,14 +601,14 @@ class DevReviewLoopFlowTests(unittest.TestCase):
             base="release-484",
             dispatch_file=str(self.dispatch),
             stage_tag="web-v1-r1",
-            max_review_rounds=2,
+            max_review_rounds=LOOP.HARD_BASE_REVIEW_BUDGET,
         )
         res1 = LOOP.run_loop(cfg1, runner=runner1)
         self.assertEqual(res1.exit_code, LOOP.EXIT_ESCALATE)
         self.assertEqual(res1.reason, "max_review_rounds_reached")
-        self.assertEqual(res1.cumulative_review_rounds, 2)
+        self.assertEqual(res1.cumulative_review_rounds, LOOP.HARD_BASE_REVIEW_BUDGET)
 
-        # 2) 试图复现 #549 换 --stage-tag 绕过 2 轮上限 -> 立即硬拒退出 3，且 0 次派发成员
+        # 2) 试图换 --stage-tag 绕过基础轮数上限 -> 立即硬拒退出 3，且 0 次派发成员
         runner_bypass = FakeLoopRunner(on_prompt=lambda *_a: None)
         cfg_bypass = LOOP.LoopConfig(
             repo=str(self.repo),
@@ -643,12 +643,18 @@ class DevReviewLoopFlowTests(unittest.TestCase):
         self.assertEqual(res_tiny.exit_code, LOOP.EXIT_ERROR)
         self.assertEqual(res_tiny.reason, "invalid_arch_ruling_file")
 
-        # 4) 传入有效 arch-ruling.md -> 解锁唯一 1 轮按裁定封闭核验（即便 max_review_rounds=5 也只给 1 轮）
+        # 4) 传入有效 arch-ruling.md -> 最多解锁 ARCH_RULING_MAX_ROUNDS(2) 轮按裁定封闭核验
         ruling_file = self.repo / ".hwf/tmp/demo-549/arch-ruling.md"
         ruling_file.write_text(
             "# 架构师最终裁定\n1. 国际 PC 唯一选券口径统一使用 yearly-discount-60。\n2. 仅核对本条与回归单测。\n",
             encoding="utf-8",
         )
+        ev_arch = LOOP.evaluate_review_budget(
+            str(self.repo), "demo-549", str(self.wt), 5, arch_ruling_file=str(ruling_file)
+        )
+        self.assertTrue(ev_arch["allowed"])
+        self.assertEqual(ev_arch["effective_max_rounds"], LOOP.ARCH_RULING_MAX_ROUNDS)
+
         captured_prompts: list[str] = []
 
         def on_prompt_ruling(target: str, text: str, turn: int) -> None:
@@ -675,7 +681,7 @@ class DevReviewLoopFlowTests(unittest.TestCase):
         )
         self.assertEqual(res_ruling.exit_code, LOOP.EXIT_OK)
         self.assertEqual(res_ruling.review_rounds, 1)
-        self.assertEqual(res_ruling.cumulative_review_rounds, 3)
+        self.assertEqual(res_ruling.cumulative_review_rounds, LOOP.HARD_BASE_REVIEW_BUDGET + 1)
         self.assertIn(str(ruling_file.resolve()), captured_prompts[1])
         rev_prompt_file = Path(res_ruling.run_dir) / "prompt-review-r1.md"
         self.assertIn("封闭核验硬约束", rev_prompt_file.read_text(encoding="utf-8"))
@@ -855,9 +861,9 @@ class DevReviewLoopFlowTests(unittest.TestCase):
         self.assertEqual(res2.consecutive_rejects, 0)
 
     def test_arch_ruling_requires_arch_ledger_and_user_ruling_unlocks_once(self) -> None:
-        """连续打回 2 轮熔断后：无 arch 流水拒收自写裁定书；用户拍板链接 --user-ruling 可解锁且防重复复用。"""
+        """连续打回耗尽收敛预算熔断后：无 arch 流水拒收自写裁定书；用户拍板链接 --user-ruling 可解锁且防重复复用。"""
         def on_prompt_fail(target: str, _text: str, turn: int) -> None:
-            if turn in (1, 3):
+            if turn % 2 == 1:
                 self._commit_change("app.py", f"def greet():\n    return 'fail-{turn}'\n", f"feat: fail {turn}")
                 runner1.set_next_reply(target, "提交。\n")
             else:
@@ -875,7 +881,7 @@ class DevReviewLoopFlowTests(unittest.TestCase):
             runner=runner1,
         )
         self.assertEqual(res1.exit_code, LOOP.EXIT_ESCALATE)
-        self.assertEqual(res1.consecutive_rejects, 2)
+        self.assertEqual(res1.consecutive_rejects, LOOP.HARD_BASE_REVIEW_BUDGET)
 
         # 写入仅含 dev + code-review 的 role-ledger（无 arch 记录），调度者自写 20 字假裁定必须被拦
         ledger = self.state_dir / "role-ledger.jsonl"
@@ -1160,6 +1166,33 @@ class DevReviewLoopFlowTests(unittest.TestCase):
         self.assertEqual(res.gate_attempts, 2)
         self.assertEqual(res.review_rounds, 1)
         self.assertEqual(res.outcome, "approved")
+
+    def test_semantic_lint_skipped_warns_reviewer_and_marks_summary(self) -> None:
+        self._commit_change("app.py", "def greet():\n    return 'hi'\n", "feat: greet")
+
+        def on_prompt(target: str, _text: str, _turn: int) -> None:
+            runner.set_next_reply(target, "核查安全红线通过。\n常规评审通过\n是否需要升级架构师：否\n")
+
+        runner = FakeLoopRunner(
+            on_prompt=on_prompt,
+            lint_results=[(0, {"status": "skipped", "reason": "Jev API unreachable", "critical": [], "advisory": []}, "")],
+        )
+        res = LOOP.run_loop(
+            LOOP.LoopConfig(
+                repo=str(self.repo),
+                task="demo-484",
+                worktree=str(self.wt),
+                base="release-484",
+                acceptance_file=str(self.dispatch),
+                skip_initial_dev=True,
+            ),
+            runner=runner,
+        )
+        self.assertEqual(res.exit_code, LOOP.EXIT_OK, res)
+        rev_prompt = (Path(res.run_dir) / "prompt-review-r1.md").read_text(encoding="utf-8")
+        self.assertIn("语义安全预检未执行（skipped）", rev_prompt)
+        self.assertIn("Jev API unreachable", rev_prompt)
+        self.assertIn("skipped（未检查）", LOOP.format_stdout_summary(res))
 
 
 if __name__ == "__main__":

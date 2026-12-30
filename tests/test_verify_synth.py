@@ -185,38 +185,35 @@ class VerifySynthTests(unittest.TestCase):
             executed_cmds.append(cmd)
             return 0, "1 passed", 0.42
 
-        # 1) dry_run 不修改磁盘
+        # 1) dry_run 不修改磁盘；regex_rule 已下线不再激活正则，仅绑定安全窄路径 fixed_test_cmd
         dry = VE.synthesize_pending_candidates(
             self.repo, state_root=self.state_dir, dry_run=True, model_fn=fake_model, run_fn=fake_run,
         )
         self.assertTrue(dry["ok"])
-        self.assertEqual(len(dry["activated_rules"]), 1)
+        self.assertEqual(len(dry["activated_rules"]), 0)
         self.assertEqual(len(dry["bound_tests"]), 1)
         self.assertEqual(len(VB.load_yaml(rules_p, default={}).get("rules") or ()), 0)
 
-        # 2) 真实执行
+        # 2) 真实执行：2 条 regex_rule 与 1 条危险命令均被拒，1 条 fixed_test_cmd 绑定，1 条 keep_manual 保留
         res = VE.synthesize_pending_candidates(
             self.repo, state_root=self.state_dir, dry_run=False, model_fn=fake_model, run_fn=fake_run,
         )
         self.assertTrue(res["ok"])
-        self.assertEqual(len(res["activated_rules"]), 1)
+        self.assertEqual(len(res["activated_rules"]), 0)
         self.assertEqual(len(res["bound_tests"]), 1)
         self.assertEqual(len(res["kept_manual"]), 1)
-        self.assertEqual(len(res["rejected"]), 2)
+        self.assertEqual(len(res["rejected"]), 3)
         # 危险命令绝不得被执行
         self.assertEqual(executed_cmds, ["pytest tests/test_fixed.py -q", "pytest tests/test_fixed.py -q"])
 
-        # 校验落盘状态：规则已生效、回归测试已绑定、晋升项移出 pending、keep_manual 与 rejected 保留状态
+        # 校验落盘状态：零自动生成正则、回归测试已绑定、已下线正则被拒原因清晰
         after_rules = VB.load_yaml(rules_p, default={})
-        self.assertEqual(len(after_rules["rules"]), 1)
-        self.assertEqual(after_rules["rules"][0]["status"], "enforced")
-        self.assertEqual(after_rules["rules"][0]["pattern"], r"evalSyncDangerous\s*\(")
+        self.assertEqual(len(after_rules["rules"]), 0)
         pending_by_id = {p["learning_id"]: p for p in after_rules["pending_candidates"]}
-        self.assertNotIn("lrn-rule-good", pending_by_id)
         self.assertNotIn("lrn-test-fix", pending_by_id)
         self.assertEqual(pending_by_id["lrn-keep-manual"]["synth_status"], "keep_manual")
-        self.assertEqual(pending_by_id["lrn-rule-noisy"]["synth_status"], "sandbox_rejected")
-        self.assertIn("历史提交回放误报", pending_by_id["lrn-rule-noisy"]["synth_reason"])
+        self.assertEqual(pending_by_id["lrn-rule-good"]["synth_status"], "sandbox_rejected")
+        self.assertIn("已下线自动生成单行正则规则", pending_by_id["lrn-rule-good"]["synth_reason"])
         self.assertEqual(pending_by_id["lrn-test-evil"]["synth_status"], "sandbox_rejected")
 
         after_manifest = VB.load_yaml(self.bdir / "manifest.yaml", default={})
@@ -224,11 +221,11 @@ class VerifySynthTests(unittest.TestCase):
             any(g.get("cmd") == "pytest tests/test_fixed.py -q" for g in after_manifest.get("on_paths") or ())
         )
 
-        # 3) 再次运行：第 2 次仍会重试未满 2 次的 rejected，满 2 次后彻底不再调模型
+        # 3) 再次运行：第 2 次重试未满 2 次的 3 条 rejected，满 2 次后彻底不再调模型
         res2 = VE.synthesize_pending_candidates(
             self.repo, state_root=self.state_dir, dry_run=False, model_fn=fake_model, run_fn=fake_run,
         )
-        self.assertEqual(res2["processed"], 2)  # 只剩 lrn-rule-noisy 和 lrn-test-evil，跳过 keep_manual
+        self.assertEqual(res2["processed"], 3)
         calls_before = model_calls
         res3 = VE.synthesize_pending_candidates(
             self.repo, state_root=self.state_dir, dry_run=False, model_fn=fake_model, run_fn=fake_run,
@@ -610,12 +607,12 @@ class VerifySynthTests(unittest.TestCase):
         self.assertEqual(len(seen_prompts), 2)
         self.assertIn("lrn-t87-a", seen_prompts[1])
         self.assertIn("lrn-t87-b", seen_prompts[1])
-        # 提示词必须透传 rejected_patterns 与 backtest_samples
-        self.assertIn("rejected_patterns", seen_prompts[0])
-        self.assertIn("backtest_samples", seen_prompts[0])
-        # 重复输出已拒正则必须被直接拦截并写入原因与证据指纹
+        # 提示词明确下线自动正则并列出活跃与降级门禁供三分类判断
+        self.assertIn("已下线自动生成单行正则规则", seen_prompts[0])
+        self.assertIn("当前已降级/未执行的门禁", seen_prompts[0])
+        # 模型仍输出 regex_rule 时必须被拦截并写入证据指纹
         self.assertEqual(len(res1["rejected"]), 1)
-        self.assertIn("重复输出已被沙盒拒绝的正则", res1["rejected"][0]["reason"])
+        self.assertIn("已下线自动生成单行正则规则", res1["rejected"][0]["reason"])
 
         # 第二次运行：无新样本证据时，rule_sandbox_rejected 已尝试 1 次失败即自动跳过，零额外模型调用
         calls_before = len(seen_prompts)
@@ -632,6 +629,93 @@ class VerifySynthTests(unittest.TestCase):
             self.repo, state_root=self.state_dir, max_items=10, batch_size=2, model_fn=fake_model,
         )
         self.assertEqual(res3["processed"], 1)
+
+    def test_prune_retires_gates_and_domains_with_tombstones_blocks_broad_globs_and_excludes_env_error_from_catches(self) -> None:
+        """prune 退场门禁与高危域写墓碑防复活并支持回滚；拒绝整应用过宽路径；env_error 不得计入演进单测抓虫收益。"""
+        mp = self.bdir / "manifest.yaml"
+        mdoc = VB.load_yaml(mp, default={})
+        mdoc["on_paths"] = [
+            {"id": "evolved_test_dup_1", "paths": ["apps/studio/**"], "cmd": "pnpm test scripts/ci/a.test.mjs", "source": "auto-evolved:t1"},
+            {"id": "evolved_test_keep_1", "paths": ["apps/studio/**"], "cmd": "pnpm --dir apps/studio test:vitest tests/a.test.ts", "source": "auto-evolved:t2"},
+        ]
+        mdoc["high_risk_domains"] = ["apps/studio/**", "apps/studio/src/payment/**"]
+        VB.dump_yaml(mp, mdoc)
+
+        # 1) prune 退场冗余门禁和脏高危域，同时收窄保留门禁路径
+        pr = VE.retire_manifest_items(
+            self.repo,
+            gate_ids=["evolved_test_dup_1"],
+            domains=["apps/studio/**"],
+            narrow_gates={"evolved_test_keep_1": ["apps/studio/src/canvas-v2/**"]},
+            reason="清理冗余",
+            state_root=self.state_dir,
+        )
+        self.assertEqual([g["id"] for g in pr["retired_gates"]], ["evolved_test_dup_1"])
+        self.assertEqual(pr["retired_domains"], ["apps/studio/**"])
+        after_m = VB.load_yaml(mp, default={})
+        self.assertEqual([g["id"] for g in after_m["on_paths"]], ["evolved_test_keep_1"])
+        self.assertEqual(after_m["on_paths"][0]["paths"], ["apps/studio/src/canvas-v2/**"])
+        self.assertEqual(after_m["high_risk_domains"], ["apps/studio/src/payment/**"])
+        self.assertIn("evolved_test_dup_1", after_m["retired_gates"])
+        self.assertIn("apps/studio/**", after_m["retired_high_risk_domains"])
+
+        # bootstrap 刷新保留墓碑，绝不复活已退场的门禁与高危域
+        BOOT.bootstrap_repository(self.repo, state_root=self.state_dir, force=True, skip_calibration=True)
+        after_ref = VB.load_yaml(mp, default={})
+        self.assertNotIn("evolved_test_dup_1", [g["id"] for g in after_ref["on_paths"]])
+        self.assertNotIn("apps/studio/**", after_ref["high_risk_domains"])
+        self.assertIn("evolved_test_dup_1", after_ref.get("retired_gates") or {})
+
+        # 2) synthesize 拒绝整应用过宽路径，且对已退场命令自动归档不再复活
+        rules_p = self.bdir / "rules.yaml"
+        rdoc = VB.load_yaml(rules_p, default={})
+        rdoc["pending_candidates"] = [
+            {"learning_id": "lrn-broad", "kind": "manual_guard_candidate", "summary": "过宽路径测试"},
+            {"learning_id": "lrn-retired-cmd", "kind": "manual_guard_candidate", "summary": "已退场命令"},
+        ]
+        VB.dump_yaml(rules_p, rdoc)
+
+        def fake_model(_prompt: str, _cwd: Path):
+            return json.dumps({
+                "proposals": [
+                    {"learning_id": "lrn-broad", "action": "fixed_test_cmd", "test_cmd": "pytest tests/x.py", "globs": ["apps/studio/**"]},
+                    {"learning_id": "lrn-retired-cmd", "action": "fixed_test_cmd", "test_cmd": "pnpm test scripts/ci/a.test.mjs", "globs": ["scripts/ci/**"]},
+                ]
+            }, ensure_ascii=False), None, ""
+
+        sres = VE.synthesize_pending_candidates(
+            self.repo, state_root=self.state_dir, model_fn=fake_model, run_fn=lambda *_: (0, "1 passed", 0.2),
+        )
+        self.assertEqual(len(sres["bound_tests"]), 0)
+        self.assertTrue(any("路径范围过宽" in r["reason"] for r in sres["rejected"]))
+        self.assertEqual([a["learning_id"] for a in sres["auto_archived"]], ["lrn-retired-cmd"])
+
+        # 3) telemetry 中 env_error 不得计入 evolved_test_catches_in_window，真正 violation 才计数
+        (self.bdir / "telemetry.jsonl").write_text(
+            "\n".join(json.dumps(x, ensure_ascii=False) for x in (
+                {
+                    "at": "2026-12-30T10:00:00+08:00", "event": "gate_run", "head_sha": "sha111",
+                    "exit_code": 1, "status": "env_error", "cmd_failures": ["evolved_test_keep_1"],
+                    "cmd_env_errors": ["evolved_test_keep_1"], "cmd_durations_ms": {"evolved_test_keep_1": 1500.0},
+                },
+                {
+                    "at": "2026-12-30T10:05:00+08:00", "event": "gate_run", "head_sha": "sha111",
+                    "exit_code": 0, "status": "passed", "cmd_failures": [], "cmd_durations_ms": {"evolved_test_keep_1": 1200.0},
+                },
+                {
+                    "at": "2026-12-30T10:10:00+08:00", "event": "gate_run", "head_sha": "sha222",
+                    "exit_code": 2, "status": "violation", "cmd_failures": ["evolved_test_keep_1"],
+                    "cmd_durations_ms": {"evolved_test_keep_1": 2300.0}, "rule_hits": {},
+                },
+            )) + "\n",
+            encoding="utf-8",
+        )
+        stat = VE.summarize_repo_base(self.repo, state_root=self.state_dir)["sedimentation"]
+        self.assertEqual(stat["evolved_test_catches_in_window"], 1)
+        self.assertEqual(stat["evolved_test_independent_catches_in_window"], 1)
+        self.assertEqual(stat["flaky_shas_in_window"], ["sha111"])
+        self.assertEqual(stat["cmd_env_errors"]["evolved_test_keep_1"], 1)
+        self.assertEqual(stat["cmd_hotspots"][0]["cmd_id"], "evolved_test_keep_1")
 
 
 if __name__ == "__main__":

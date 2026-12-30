@@ -43,34 +43,39 @@ _TEAM_FLAGS = {
     "droid": (None, None, None, ("--auto", "high")),
     "pi": ("--model", "--thinking", None, ("--approve",)),
 }
-_MODES = ("no_tools", "readonly", "retrospect")
+_MODES = ("no_tools", "readonly", "retrospect", "secretary_native")
 _OMP_ISO = ("--no-context-files", "--no-skills", "--no-rules", "--no-extensions", "--no-lsp")
 _PI_ISO = ("--no-extensions", "--no-skills", "--no-context-files", "--no-mcp")
 _CL_RO = ("--tools", "Read,Grep,Glob,LS", "--permission-mode", "plan")
 _H_SPECS = {
     "omp": (("omp", "-p", "--model"), "--thinking", "{}", ("--no-session", "--mode", "json"), (
         ("--tools", "read", *_OMP_ISO), ("--tools", "read,grep,glob", *_OMP_ISO), ("--tools", "read,grep,glob"),
+        ("--tools", "read", *_OMP_ISO),
     ), None, "--system-prompt", (), False),
     "pi": (("pi", "-p", "--model"), "--thinking", "{}", ("--no-session", "--mode", "json"), (
         ("--no-tools", *_PI_ISO),
         ("--tools", "read,grep,find,ls", *_PI_ISO),
         ("--tools", "read,grep,find,ls", "--no-extensions", "--no-skills", "--no-mcp"),
+        ("--no-builtin-tools", *_PI_ISO),
     ), None, "--system-prompt", (), False),
     "droid": (("droid", "exec", "-m"), "-r", "{}", (), (
         ("-o", "stream-json", "--only-tools", "Read", "--disable-builtin-skills"),
         ("--only-tools", "Read,Grep,Glob,LS"), (),
+        ("-o", "stream-json", "--only-tools", "Read", "--disable-builtin-skills"),
     ), "--cwd", "--append-system-prompt", (), False),
     "claude": (("claude", "-p", "--model"), "--effort", "{}", ("--no-session-persistence", "--output-format", "json"), (
         ("--tools", "", "--disable-slash-commands"), _CL_RO, _CL_RO,
+        ("--tools", "", "--disable-slash-commands"),
     ), None, "--system-prompt", (), False),
     "codex": (("codex", "exec", "-m"), "-c", "model_reasoning_effort={}", (
         "-s", "read-only", "--ephemeral", "--skip-git-repo-check",
-    ), ((), (), ()), "-C", None, ("--json",), True),
+    ), ((), (), (), ()), "-C", None, ("--json",), True),
     # agy 的 -p/--print 接受紧跟其后的 prompt 作为参数值，必须放在所有选项末尾
     "agy": (("agy", "--model"), "--effort", "{}", (), (
         ("--disable-slash-commands", "--output-format", "stream-json"),
         ("--mode", "plan", "--output-format", "text"),
         ("--mode", "plan", "--output-format", "text"),
+        ("--disable-slash-commands", "--output-format", "stream-json"),
     ), None, None, (), True),
 }
 
@@ -630,18 +635,23 @@ def _run_headless_single(
     cfg: Mapping[str, Any], *, prompt: str = "", prompt_file: Any = None, system_prompt: str = "",
     mode: str = "no_tools", forbid_tools: bool | None = None, cwd: Any = None,
     timeout_s: float | None = None, run: Any = None,
+    extra_args: Sequence[str] = (), extra_env: Mapping[str, str] | None = None,
 ) -> tuple[str | None, int, str | None, str]:
     tool = _s(cfg.get("tool")) or "omp"
     eff_to = float(cfg.get("timeout_s") or 120 if timeout_s is None else timeout_s)
+    merged_extra = [*(cfg.get("extra_args") or ()), *(str(a) for a in extra_args)]
     cmd = build_headless_command(
         tool, model=_s(cfg.get("model")), thinking=_s(cfg.get("thinking") or cfg.get("reasoning_effort")),
         prompt=prompt, prompt_file=prompt_file, system_prompt=system_prompt, mode=mode, cwd=cwd,
-        extra_args=cfg.get("extra_args") or (),
+        extra_args=merged_extra,
     )
+    eff_env = headless_env()
+    if extra_env:
+        eff_env.update({str(k): str(v) for k, v in extra_env.items()})
     try:
         proc = (subprocess.run if run is None else run)(
             cmd, capture_output=True, text=True, timeout=eff_to,
-            cwd=str(cwd) if cwd is not None else None, env=headless_env(), check=False,
+            cwd=str(cwd) if cwd is not None else None, env=eff_env, check=False,
         )
     except subprocess.TimeoutExpired:
         return None, 0, "timeout", f"timeout>{eff_to:g}s"
@@ -729,11 +739,13 @@ def run_headless(
     service_name: str, *, prompt: str = "", prompt_file: Any = None, system_prompt: str = "",
     mode: str = "no_tools", forbid_tools: bool | None = None, cwd: Any = None, overrides: Any = None,
     defaults: Any = None, hwf_home: Any = None, timeout_s: float | None = None, run: Any = None,
+    extra_args: Sequence[str] = (), extra_env: Mapping[str, str] | None = None,
 ) -> tuple[str | None, int, str | None, str]:
     cfg = resolve_service_role(service_name, overrides=overrides, defaults=defaults, hwf_home=hwf_home)
     return _run_headless_single(
         cfg, prompt=prompt, prompt_file=prompt_file, system_prompt=system_prompt,
         mode=mode, forbid_tools=forbid_tools, cwd=cwd, timeout_s=timeout_s, run=run,
+        extra_args=extra_args, extra_env=extra_env,
     )
 
 

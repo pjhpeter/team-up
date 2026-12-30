@@ -577,6 +577,14 @@ class ResetAndStartSchedulerAgyTests(unittest.TestCase):
             mock_close3.assert_called_once_with("t2s9")
             self.assertNotIn("t2s9", json.loads(claims_file.read_text(encoding="utf-8")))
 
+    def test_pre_tool_allows_readonly_research_subagent_but_blocks_write_subagents(self) -> None:
+        self.assertIsNone(GUARD.pre_tool_violation("invoke_subagent", {"TypeName": "research", "Prompt": "读代码"}))
+        self.assertIsNone(GUARD.pre_tool_violation("invoke_subagent", {"typeName": "Research", "Prompt": "只读"}))
+        self.assertIsNotNone(GUARD.pre_tool_violation("invoke_subagent", {"TypeName": "self", "Prompt": "改代码"}))
+        self.assertIsNotNone(GUARD.pre_tool_violation("invoke_subagent", {"Prompt": "未指定类型"}))
+        self.assertIsNotNone(GUARD.pre_tool_violation("define_subagent", {"Name": "custom"}))
+        self.assertIsNotNone(GUARD.pre_tool_violation("run_workflow", {"Script": "pass"}))
+
 
 if __name__ == "__main__":
     unittest.main()

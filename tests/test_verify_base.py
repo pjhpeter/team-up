@@ -345,7 +345,8 @@ class TestVerifyBaseBootstrapAndGate(unittest.TestCase):
 
         ev = EVOLVE.evolve_repository(repo1, state_root=self.state)
         self.assertEqual(len(ev["bound_tests"]), 1)
-        self.assertIn("pkg/exporter/**", ev["promoted_domains"])
+        # 已下线“2单打回自动晋升高危域”，高危域不再自动膨胀
+        self.assertEqual(ev["promoted_domains"], [])
 
         # Cross-repo candidate detection: same enforced pattern in repo1 & repo2
         repo2 = _init_git_repo(self.root / "r2", remote="git@git.example.com:team/r2.git")
@@ -998,7 +999,8 @@ class TestVerifyBaseBootstrapAndGate(unittest.TestCase):
             EVOLVE.capture_learnings(repo, task=task, state_root=self.state)
 
         ev = EVOLVE.evolve_repository(repo, state_root=self.state)
-        self.assertIn("src/mod/**", ev["promoted_domains"])
+        # 已下线自动晋升高危域，且捕获与展开均不产生破损花括号目录
+        self.assertEqual(ev["promoted_domains"], [])
         self.assertFalse(any("{" in d or "}" in d for d in ev["promoted_domains"]))
 
         # 模拟历史已污染的 manifest.yaml，确认刷新时自动剔除破损花括号项并保留合法高危域
@@ -1093,6 +1095,40 @@ class TestVerifyBaseBootstrapAndGate(unittest.TestCase):
         self.assertTrue(any("未实跑校准" in w for w in sed["warnings"]))
         self.assertTrue(any("自动化转化率偏低" in w for w in sed["warnings"]))
         self.assertTrue(any("全部 0 命中" in w for w in sed["warnings"]))
+
+    def test_gate_receipt_rejects_ancestor_after_new_commit_but_accepts_same_tree_and_fixes_env_error_classifier(self) -> None:
+        """回归保护缺口：旧祖先提交凭证不得放行新代码提交（仅认精确 head_sha 或同 tree_sha）；测试断言日志含 ENOENT 不误判 env_error。"""
+        # 1) Vitest/pytest 真实失败日志中包含被测逻辑模拟的 ENOENT / Cannot find module -> 绝不误判为 env_error
+        vitest_fail = (
+            "FAIL tests/canvas-v2/assetResolver.test.ts > falls back when file missing\n"
+            "AssertionError: expected ENOENT: no such file or directory to be caught\n"
+            "Tests  1 failed | 12 passed (13)\n"
+        )
+        self.assertFalse(VB.is_environment_error(1, vitest_fail))
+        self.assertTrue(VB.is_environment_error(127, "zsh: command not found: vitest"))
+        self.assertTrue(VB.is_environment_error(1, "spawnSync /tmp/pnpm ENOEXEC"))
+
+        # 2) has_valid_gate_receipt 不再接受祖先提交凭证，但接受相同 tree_sha（如 amend 提交信息或无内容变基）
+        repo = _init_git_repo(self.root / "receipt-strict", remote="git@git.example.com:team/receipt-strict.git")
+        _commit_file(repo, "app.py", "def ok():\n    return 1\n", "init")
+        BOOT.bootstrap_repository(repo, state_root=self.state, skip_calibration=True)
+        _git(repo, "checkout", "-b", "feat-r")
+        sha1 = _commit_file(repo, "app.py", "def ok():\n    return 2\n", "feat: step 1")
+        rep1 = GATE.run_repo_gate(repo, "main", task="team-rc-1", state_root=self.state)
+        self.assertEqual(rep1["exit_code"], VB.EXIT_OK)
+
+        # 仅改 commit message（相同 tree_sha，新 head_sha）-> 同树凭证有效
+        _git(repo, "commit", "--amend", "-m", "feat: step 1 reword")
+        sha1_reword = _git(repo, "rev-parse", "HEAD")
+        self.assertNotEqual(sha1, sha1_reword)
+        ok_tree, _ = VB.has_valid_gate_receipt(repo, [sha1_reword], state_root=self.state)
+        self.assertTrue(ok_tree)
+
+        # 在已过审提交后追加新代码提交 -> 旧祖先凭证不得放行新提交！
+        sha2 = _commit_file(repo, "app.py", "def ok():\n    return 3\n", "feat: unverified step 2")
+        ok_anc, missing = VB.has_valid_gate_receipt(repo, [sha2], state_root=self.state)
+        self.assertFalse(ok_anc)
+        self.assertIn(sha2[:12], missing)
 
 
 if __name__ == "__main__":

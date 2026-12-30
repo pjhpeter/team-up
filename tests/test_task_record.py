@@ -2636,6 +2636,46 @@ class StageLabelSyncTests(Case):
         self.assertIn("- [ ] 1. **等你处理**｜前端降档 → #38（子 issue）", self.glab.issue_description)
         self.assertIn("- [ ] 2. **待上线**｜后端小图 → https://git.example.com/backend/media/-/issues/3（跨仓子 issue）", self.glab.issue_description)
 
+    def test_render_acceptance_table_and_cli_evidence_json_pass_table_validator(self) -> None:
+        ev = {
+            "items": [
+                {
+                    "id": 1,
+                    "criterion": "导出按钮点击后正常下载",
+                    "result": "通过",
+                    "summary": "develop 站点实测通过（SHA abc12345）",
+                    "media": [
+                        {
+                            "label": "导出主流程",
+                            "time_range": "00:00-00:18",
+                            "alt": "AC1 导出主流程",
+                            "markdown_path": "/uploads/0123456789abcdef0123456789abcdef/ac1.mp4",
+                            "web_url": "https://git.example.com/-/project/42/uploads/0123456789abcdef0123456789abcdef/ac1.mp4",
+                        }
+                    ],
+                },
+                {
+                    "criterion": "后端单测覆盖边界错误",
+                    "result": "通过",
+                    "summary": "纯后端接口变更无前端页面，已通过 pytest 28/28 单元测试与接口实测",
+                },
+            ]
+        }
+        tbl = TR.render_acceptance_table(ev)
+        self.assertEqual(TR.acceptance_table_problems(tbl, kind="delivery-done"), [])
+        body = TR._inject_evidence_table("## 交付结论\n已完成。\n\n<details><summary>详情</summary>ok</details>\n", ev)
+        self.assertLess(body.index("| 验收标准 |"), body.index("<details>"))
+        self.assertEqual(TR.acceptance_table_problems(body, kind="delivery-done"), [])
+
+        # CLI render-table 正常输出
+        ev_file = Path(self.repo) / ".hwf/tmp/ev.json"
+        ev_file.parent.mkdir(parents=True, exist_ok=True)
+        ev_file.write_text(json.dumps(ev, ensure_ascii=False), encoding="utf-8")
+        out_md = Path(self.repo) / ".hwf/tmp/tbl.md"
+        rc = TR.main(["render-table", "--evidence-json", str(ev_file), "--out", str(out_md)])
+        self.assertEqual(rc, TR.EXIT_OK)
+        self.assertEqual(TR.acceptance_table_problems(out_md.read_text(encoding="utf-8"), kind="delivery-done"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

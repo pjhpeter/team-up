@@ -1665,8 +1665,6 @@ class Secretary:
             text, list(self.known_tasks().values()) if candidates is None else candidates, linked_issue, recent or [])
         amb = self._ambiguous_iids(cands)
         aw = {it["iid"] for it in idents if it.get("waiting_user") and type(it.get("iid")) is int}
-        if (fast := self._fast_jev(text, context, cands, idents, linked_issue, recent, amb, linked_issues)) is not None:
-            return fast
         pay = dict(current_message=text, context=context, candidates=idents, linked_issue=linked_issue,
                    recent=recent, **({"linked_issues": sorted(linked_issues)} if linked_issues else {}))
         if (resp := self.ask_model(json.dumps(pay, ensure_ascii=False))) is None:
@@ -1680,55 +1678,35 @@ class Secretary:
         self.intent_error = "invalid_intent" if res is None else None
         return res
 
-    def _fast_jev(self, text, ctx, cands, idents, li, rec, amb, lis):
-        if (self.jev is None or not text.strip() or amb or lis or "同一次待澄清请求的用户原话：\n" in text
-                or "本次转告的逐项状态" in ctx or "引用的任务无法核实" in ctx or any(t in text for t in PATROL_NATURAL_HINTS)):
-            return None
-        opts = {
-            str(i): f"#{i}: {it.get('title') or ''}" + (
-                f" [{','.join(ts)}]" if (ts := [t for t in ("waiting_user", "recent_question") if it.get(t)]) else "")
-            for it in idents if type(i := it.get("iid")) is int and i > 0}
-        type(li) is int and li > 0 and opts.setdefault(str(li), f"#{li}")
-        if not opts:
-            return None
-        opts.update(ambiguous="Multi.", none="None.")
-        jc, jg = _mod("_JC"), _mod("_JG")
-        try:
-            res = self.jev.decide(dict(
-                current_message=text, linked_issue=li, candidate_tasks=idents, context_excerpt=ctx[:2000],
-                recent_tasks=[{"iid": r.get("iid"), "title": r.get("title", "")} for r in rec],
-            ), dict(
-                action=jc.Choice("Intent", dict(
-                    relay="Reply", scheduler_question="Ask", status_query="Status", patrol_control="Patrol",
-                    batch="2+", create="New", overview_or_help="Help", clarify="Unclear")),
-                target=jc.Choice("Task", opts),
-                mode=jc.Choice("Mode", dict(analyze="Read", deliver="Impl", debug="Fix")),
-                auth_now=jc.Noul("Authorize now?", {"true": "Yes", "false": "No"})))
-            (act, _, ap), (tgt, _, tp), (mode, mc, _), auth_p = (
-                res.choice("action"), res.choice("target"), res.choice("mode"), res.noul("auth_now"))
-        except jc.JevUnavailableError:
-            return None
-        rm, am = jg.threshold_of("secretary_fast_relay_min", 0.76, self.home), jg.threshold_of("secretary_auth_now_min", 0.85, self.home)
-        rp, tpb = ap.get("relay", 0.0), tp.get(tgt, 0.0)
-        if act != "relay" or rp < rm or not tgt.isdigit() or tpb < rm:
-            bt = act == "relay" and rp >= rm
-            jg.record_gate_event(
-                "gate2_secretary_relay", "fallback_omp", rules_evaluated=["fast_relay"],
-                near_misses=({"target": tpb} if tgt.isdigit() and rm - 0.15 <= tpb < rm else None)
-                if bt else ({"fast_relay": rp} if rm - 0.15 <= rp < rm else None),
-                meta={"action": "target_uncertain" if bt else act})
-            return None
-        mode = "analyze" if mode in ("deliver", "debug") and (auth_p < am or mc < 0.70) else mode
-        blt = _mod("_INTENT").build_verified_relay_intent(text, int(tgt), mode, cands, li, rec)
-        jg.record_gate_event(
-            "gate2_secretary_relay", "fast_relay" if blt is not None else "rejected_by_validator",
-            rules_evaluated=["fast_relay"], rules_triggered={"fast_relay": min(rp, tpb)} if blt is not None else None,
-            meta={"mode": mode})
-        return blt
-
     _RETRYABLE_AGENT_ERRORS = frozenset({"timeout", "process_exit", "process_error", "empty_response", "interrupted_turn"})
 
-    def run_agent_turn(self, material, *, system_prompt="", before_retry=None, retry=True):
+    def native_tools_extension_path(self):
+        """定位飞书秘书 pi 原生受控工具扩展路径（仅当 tool=pi 且扩展文件存在时返回）。"""
+        if str(self._mcfg().get("tool") or "").strip().lower() != "pi":
+            return None
+        for cand in (
+            Path(self.home) / "omp-extensions/pi-secretary-tools.mjs",
+            Path(__file__).resolve().parents[1] / "omp-extensions/pi-secretary-tools.mjs",
+        ):
+            if cand.is_file():
+                return cand
+        return None
+
+    def supports_native_tools(self):
+        return self.native_tools_extension_path() is not None
+
+    def run_agent_turn(
+        self,
+        material,
+        *,
+        system_prompt="",
+        before_retry=None,
+        retry=True,
+        mode="no_tools",
+        forbid_tools=True,
+        extra_args=(),
+        extra_env=None,
+    ):
         self.intent_error, self.intent_diag, rc, cfg = None, "", _mod("_RC"), self._mcfg()
         model = str(cfg.get("model") or "")
         delays = tuple(getattr(self, "agent_retry_delays", self.AGENT_RETRY_DELAYS)) if retry else ()
@@ -1743,9 +1721,10 @@ class Secretary:
             t0 = time.monotonic()
             try:
                 rep, _, err, diag = rc.run_headless(
-                    "secretary", prompt=material, system_prompt=system_prompt, mode="no_tools",
-                    forbid_tools=True, overrides=cfg, defaults=_DEF_MDL, hwf_home=self.home,
+                    "secretary", prompt=material, system_prompt=system_prompt, mode=mode,
+                    forbid_tools=forbid_tools, overrides=cfg, defaults=_DEF_MDL, hwf_home=self.home,
                     timeout_s=int(cfg["timeout_s"]),
+                    extra_args=extra_args, extra_env=extra_env,
                     run=lambda *a, **kw: self.bridge.run(*a, stdin=subprocess.DEVNULL, **kw))
             except rc.RoleConfigError as e:
                 self.intent_error, self.intent_diag = "start_error", str(e)[:300]

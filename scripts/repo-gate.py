@@ -548,6 +548,7 @@ def _persist_result(root: Path, ident: Mapping[str, str], bdir: Path, rep: Mappi
             if row.get("event") == "gate_run" and row.get("task") == task:
                 first_try = False
                 break
+    cmds_list = [c for c in (rep.get("commands") or ()) if isinstance(c, Mapping)]
     append_jsonl(
         tel_path,
         {
@@ -558,8 +559,13 @@ def _persist_result(root: Path, ident: Mapping[str, str], bdir: Path, rep: Mappi
             "exit_code": rep.get("exit_code"),
             "status": rep.get("status"),
             "first_try": first_try,
-            "commands_count": len(rep.get("commands") or ()),
-            "cmd_failures": [c["id"] for c in (rep.get("commands") or ()) if not c.get("passed")],
+            "commands_count": len(cmds_list),
+            "cmd_failures": [c["id"] for c in cmds_list if not c.get("passed") and not c.get("env_error")],
+            "cmd_env_errors": [c["id"] for c in cmds_list if c.get("env_error")],
+            "cmd_durations_ms": {
+                str(c["id"]): round(float(c.get("duration_ms") or 0.0), 1)
+                for c in cmds_list if c.get("id")
+            },
             "rule_hits": (rep.get("declarative") or {}).get("hits_by_rule") or {},
             "high_risk_touched": rep.get("high_risk_touched") or [],
             "duration_ms": rep.get("duration_ms", 0.0),

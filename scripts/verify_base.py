@@ -98,6 +98,19 @@ _ENV_ERROR_RE = re.compile(
     + r")",
     re.I,
 )
+_HARD_ENV_LAUNCH_RE = re.compile(
+    r"(?:command not found|not recognized as an internal|ENOEXEC|Failed to switch pnpm to|"
+    r"executable file not found|is not installed|"
+    + _CI_ONLY_ENV_ERROR_RE.pattern
+    + r")",
+    re.I,
+)
+_TEST_FAILURE_MARKER_RE = re.compile(
+    r"(?:AssertionError\b|---\s+FAIL:|^\s*FAIL\s+\S|^\s*❯\s+\S+:\d+|^\s*E\s+assert\b|"
+    r"\bFAILED\s*\((?:failures|errors)=|\bExpected\b.*\n\s*\bReceived\b|"
+    r"\bTest Files\s+\d+\s+failed\b|\bTests\s+\d+\s+failed\b)",
+    re.M,
+)
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\r")
 _FP_NOISE_RE = re.compile(
     r"^(?:\$\s+|>\s+\S+|\[?ELIFECYCLE\]?\b|npm\s+(?:ERR!|warn|notice)\b|"
@@ -1546,12 +1559,15 @@ def has_broken_ratchet_baseline(baselines: Mapping[str, Any]) -> bool:
 
 
 def is_environment_error(returncode: int, output: str) -> bool:
-    """严格区分工具/环境故障与真实代码违规。"""
+    """严格区分工具/环境故障与真实代码/单测违规，防止单测日志模拟 ENOENT 等错误触发误判。"""
     if returncode in (126, 127):
         return True
-    if returncode != 0 and _ENV_ERROR_RE.search(output or ""):
-        # 若输出同时包含明确源码路径错误（如 TS/Go 编译错），仍按代码违规处理
-        if _ISSUE_LINE_RE.search(output or ""):
+    text = output or ""
+    if returncode != 0 and _ENV_ERROR_RE.search(text):
+        # 明确源码编译错或单测运行器已执行并产出真实断言失败时，按代码违规处理（启动器硬故障除外）
+        if _ISSUE_LINE_RE.search(text):
+            return False
+        if _TEST_FAILURE_MARKER_RE.search(text) and not _HARD_ENV_LAUNCH_RE.search(text):
             return False
         return True
     return False
@@ -2037,9 +2053,7 @@ def has_valid_gate_receipt(
         tr = _git(repo, "rev-parse", f"{full}^{{tree}}")
         if tr.returncode == 0 and tr.stdout.strip().lower() in valid_trees:
             continue
-        # Also accept ancestor of a later passed commit in the same repo
-        if any(_git(repo, "merge-base", "--is-ancestor", full, vs).returncode == 0 for vs in valid_shas):
-            continue
+        # 仅认可当前提交本身或同文件树（tree_sha），不再凭更新提交的祖先关系放行未经验证的历史版本
         missing.append(full[:12])
     return len(missing) == 0, missing
 

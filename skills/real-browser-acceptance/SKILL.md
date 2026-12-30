@@ -60,7 +60,14 @@ description: 在真实浏览器或 Electron 窗口按验收点做端到端自动
 
 ## 交付与对账表契约（含脚本解析标记）
 
-- **统一固定 3 列「验收标准对账表」**（`gitlab-inbox.py` 依赖该标题，严禁拆第 4 列撑坏播放器；每段视频/补图用 `<br>` 独占一行且不包反引号，`web_url` 裸链前后留空格）：
+- **统一固定 3 列「验收标准对账表」**（`gitlab-inbox.py` 依赖该标题，严禁拆第 4 列撑坏播放器；**优先用结构化渲染生成**，避免手拼 `<br>` 出错）：
+  ```bash
+  # 将结构化验收证据 JSON（含 criterion/result/summary/media[{label,time_range,alt,markdown_path,web_url}]）渲染为标准 3 列对账表：
+  python3 ~/.hwf/scripts/task-record.py render-table --evidence-json <证据.json>
+  # 调度者发交卷评论时也可直接传 --evidence-json 自动注入折叠区外，无需手拼 Markdown：
+  python3 ~/.hwf/scripts/task-record.py note --repo <主仓库> --task <任务> --issue <URL> --kind delivery-done --body-file <正文.md> --evidence-json <证据.json>
+  ```
+  标准渲染格式如下（每段视频/补图用 `<br>` 独占一行且不包反引号，`web_url` 裸链前后留空格）：
   ```markdown
   | 验收标准 | 结果 | 过程录屏与时间段 / 验证证据 |
   | --- | --- | --- |

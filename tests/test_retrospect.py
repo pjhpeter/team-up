@@ -367,7 +367,7 @@ class RetrospectTests(unittest.TestCase):
                     {
                         "op": "retire_rule",
                         "target": "gate4_semantic_lint",
-                        "rule_id": "feature_flag",
+                        "rule_id": "remote_exec",
                         "reason": "测试试图淘汰受保护红线规则",
                     },
                 ],
@@ -401,18 +401,30 @@ class RetrospectTests(unittest.TestCase):
             now=lambda: now,
             hwf_home=self.root,
         )
+        # 默认关闭 auto_evolve_gates（不自动加规/调阈值）
+        res_default = retro.execute_review(
+            since,
+            now,
+            slot_id="2026-11-24-12:00-def",
+            notify=False,
+            verify_gates_fn=lambda _: (True, "ok"),
+        )
+        self.assertEqual(res_default["gate_evolution"]["applied"], [])
+
+        # 显式开启 apply_gates=True 时，仍保留受保护红线拦检与运行态覆盖隔离能力
         res = retro.execute_review(
             since,
             now,
             slot_id="2026-11-24-12:00",
             notify=True,
+            apply_gates=True,
             verify_gates_fn=lambda _: (True, "ok"),
         )
 
         evo = res["gate_evolution"]
         self.assertEqual(len(evo["applied"]), 2)
         self.assertEqual(len(evo["rejected"]), 1)
-        self.assertEqual(evo["rejected"][0]["rule_id"], "feature_flag")
+        self.assertEqual(evo["rejected"][0]["rule_id"], "remote_exec")
         self.assertFalse(evo["git"]["committed"])
         self.assertFalse(any(op in c for c in git_cmds for op in ("add", "commit", "push")))
 
@@ -424,7 +436,7 @@ class RetrospectTests(unittest.TestCase):
         updated_cfg = retro_mod.JG.load_gates_config(self.root, state_dir=self.files.dir)
         g4_ids = {r["rule_id"] for r in updated_cfg["gate4_semantic_lint"]}
         self.assertIn("hardcoded_localhost_prod", g4_ids)
-        self.assertIn("feature_flag", g4_ids)
+        self.assertIn("remote_exec", g4_ids)
         self.assertAlmostEqual(updated_cfg["thresholds"]["proactive_same_as_min"]["value"], 0.78)
 
         self.assertEqual(len(feishu_msgs), 1)
@@ -432,7 +444,9 @@ class RetrospectTests(unittest.TestCase):
         self.assertIn("hardcoded_localhost_prod", feishu_msgs[0])
 
         html_doc = self.files.latest_report.read_text(encoding="utf-8")
-        self.assertIn("Jev 关卡本轮自动演进记录", html_doc)
+        self.assertIn("Jev 关卡本轮演进记录", html_doc)
+        self.assertIn("最小可行 RSI · 5 项零打标维护信号", html_doc)
+        self.assertNotIn("self-improve.py propose", html_doc)
         self.assertIn("hardcoded_localhost_prod", html_doc)
         self.assertIn("护栏拦截", html_doc)
         self.assertIn("复制待办指令给 Agent", html_doc)
@@ -628,18 +642,61 @@ class RetrospectTests(unittest.TestCase):
         md = retro_mod.format_feishu_markdown(digest, analysis, self.root / "r.html")
         self.assertIn("流程健康度提醒", md)
 
+    def test_minimal_rsi_five_signals_uncovered_gap_and_real_low_usage_scripts(self) -> None:
+        """最小可行 RSI：真实零引用脚本统计、长停机窗口缺口报告、扫尾异常上浮与 5 项零打标维护信号聚合。"""
+        fake_hwf = self.root / "hwf_rsi"
+        (fake_hwf / "scripts").mkdir(parents=True, exist_ok=True)
+        (fake_hwf / "PROTOCOL.md").write_text("# 协议\n使用 task-record.py\n", encoding="utf-8")
+        (fake_hwf / "scripts" / "task-record.py").write_text("# used\n", encoding="utf-8")
+        (fake_hwf / "scripts" / "orphan-tool.py").write_text("# unused\n", encoding="utf-8")
+        self.assertEqual(retro_mod._detect_low_usage_scripts(fake_hwf), ["orphan-tool.py"])
+
+        # 造一个带先红后绿 test-evidence 留证的任务目录
+        now_ts = ts_of(2026, 11, 24, 12, 0)
+        since_ts = now_ts - 3600
+        tdir = self.repo_dir / ".hwf" / "tmp" / "frontend-web-v1-811"
+        (tdir / "test-evidence" / "red").mkdir(parents=True, exist_ok=True)
+        (tdir / "test-evidence" / "green").mkdir(parents=True, exist_ok=True)
+        (tdir / "test-evidence" / "red" / "run.json").write_text(
+            json.dumps({"phase": "red", "test_exit_code": 1, "source_unchanged": True}), encoding="utf-8"
+        )
+        (tdir / "test-evidence" / "green" / "run.json").write_text(
+            json.dumps({"phase": "green", "test_exit_code": 0, "source_unchanged": True}), encoding="utf-8"
+        )
+        for p in tdir.rglob("run.json"):
+            os.utime(p, (now_ts - 120, now_ts - 120))
+
+        gap = {"from": "2026-10-01T12:00:00+08:00", "to": "2026-11-03T12:00:00+08:00", "gap_hours": 792.0}
+        sw_err = [{"repo": "frontend/web-v1", "stage": "synthesize", "error": "timeout"}]
+        dg = retro_mod.collect_digest(
+            self.cfg, self.files, since_ts, now_ts,
+            run=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=""),
+            hwf_home=fake_hwf, uncovered_gap=gap, sweep_errors=sw_err,
+        )
+        self.assertEqual(dg["window"]["uncovered_gap"]["gap_hours"], 792.0)
+        self.assertEqual(dg["verify_bases"]["sweep_errors"], sw_err)
+        self.assertEqual(dg["workflow_health"]["low_usage_scripts"], ["orphan-tool.py"])
+        self.assertTrue(any("回看窗口被截断" in w for w in dg["workflow_health"]["warnings"]))
+        self.assertTrue(any("执行异常" in w for w in dg["workflow_health"]["warnings"]))
+        ms = dg["maintenance_signals"]
+        self.assertEqual(ms["red_green_proven"]["proven_tasks"], 1)
+        self.assertEqual(ms["red_green_proven"]["proven_task_ids"], ["frontend-web-v1-811"])
+        self.assertIn("independent_catches", ms)
+        self.assertIn("gate_duration_hotspots", ms)
+        self.assertIn("flaky_or_env_instability", ms)
+        self.assertIn("review_convergence_and_fp", ms)
+
     def test_balance_check_anti_patch_prompt_high_friction_and_light_html(self) -> None:
         """周期复盘体现「松绑但不放纵、反纯打补丁」：识别高豁免软规则、解析 balance_check/category、渲染双向体检与仅加法提醒。"""
-        # 1) Prompt 明确包含松绑但不放纵、反打补丁审查、禁把单仓业务规则塞进全局 jev-gates.json
+        # 1) Prompt 体现最小可行 RSI（5 项零打标信号、松绑但不放纵、停止自动造规则、放开 3 次只读硬限）
         prompt = retro_mod.ANALYSIS_PROMPT_TEMPLATE
         self.assertIn("松绑但不放纵", prompt)
-        self.assertIn("反打补丁审查", prompt)
-        self.assertIn("严禁把单个业务仓特有的框架/文案/业务规则塞进全局", prompt)
+        self.assertIn("停止自动造规则", prompt)
+        self.assertIn("maintenance_signals", prompt)
         self.assertIn("balance_check", prompt)
         self.assertIn('"松绑减负"', prompt)
-        self.assertIn("最多只允许调用 3 次", prompt)
-        self.assertIn("protected: true", prompt)
-        self.assertIn("tune_threshold", prompt)
+        self.assertIn("不设 3 次硬限", prompt)
+        self.assertNotIn("最多只允许调用 3 次", prompt)
         self.assertIn("MEMORY.md", prompt)
 
         # 2) _collect_workflow_health 识别高豁免软规则与高频 unclear

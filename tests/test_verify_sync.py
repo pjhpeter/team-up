@@ -465,6 +465,39 @@ class TestVerifySync(unittest.TestCase):
         self.assertTrue(pull_res["ok"] and not pull_res.get("changed"), pull_res)
         self.assertEqual(list(json.loads((bdir / "baselines.json").read_text(encoding="utf-8"))["commands"]), ["guard-a"])
 
+    def test_merge_manifest_tombstones_prevent_resurrection_of_retired_gates_and_domains(self) -> None:
+        """多机语义合并时，一方已写入退场墓碑的演进门禁与脏高危域绝不得被另一台旧机复活。"""
+        old_machine = {
+            "schema_version": 1,
+            "repo_id": "git.example.com/fe/mono",
+            "always": [],
+            "on_paths": [
+                {"id": "evolved_dup", "paths": ["apps/studio/**"], "cmd": "pnpm test dup", "source": "auto-evolved:t1"},
+                {"id": "evolved_alive", "paths": ["apps/studio/src/a/**"], "cmd": "pnpm test alive", "source": "auto-evolved:t2"},
+            ],
+            "high_risk_domains": ["apps/studio/**", "packages/subscribe/**"],
+            "updated_at": "2026-12-30T10:00:00+08:00",
+        }
+        pruned_machine = {
+            "schema_version": 1,
+            "repo_id": "git.example.com/fe/mono",
+            "always": [],
+            "on_paths": [
+                {"id": "evolved_alive", "paths": ["apps/studio/src/a/**"], "cmd": "pnpm test alive", "source": "auto-evolved:t2"},
+            ],
+            "high_risk_domains": ["packages/subscribe/**"],
+            "retired_gates": {"evolved_dup": {"retired_at": "2026-12-30T12:00:00+08:00", "reason": "redundant"}},
+            "retired_high_risk_domains": {"apps/studio/**": {"retired_at": "2026-12-30T12:00:00+08:00", "reason": "polluted"}},
+            "updated_at": "2026-12-30T12:00:00+08:00",
+        }
+        merged_ab = SYNC._merge_manifest_docs(old_machine, pruned_machine)
+        merged_ba = SYNC._merge_manifest_docs(pruned_machine, old_machine)
+        for m in (merged_ab, merged_ba):
+            self.assertEqual([g["id"] for g in m["on_paths"]], ["evolved_alive"])
+            self.assertEqual(m["high_risk_domains"], ["packages/subscribe/**"])
+            self.assertIn("evolved_dup", m["retired_gates"])
+            self.assertIn("apps/studio/**", m["retired_high_risk_domains"])
+
 
 if __name__ == "__main__":
     unittest.main()

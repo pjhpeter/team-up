@@ -307,13 +307,44 @@ def _slug_id(prefix: str, text: str) -> str:
     return f"{prefix}_{core}_{h}" if core else f"{prefix}_{h}"
 
 
+_MONOREPO_ROOTS = frozenset({"apps", "packages", "layers", "services"})
+
+
 def _dir_prefix(path: str, depth: int = 2) -> str:
     if "{" in path or "}" in path:
         return ""
     parts = [p for p in path.replace("\\", "/").lstrip("./").split("/") if p]
     if len(parts) <= 1:
         return ""
-    return "/".join(parts[: min(depth, len(parts) - 1)])
+    eff_depth = depth
+    if parts[0] in _MONOREPO_ROOTS and len(parts) >= 4:
+        # Monorepo 下避免 apps/studio/src/canvas-v2/foo.ts 被截断为整个 apps/studio
+        eff_depth = 4 if (len(parts) >= 5 and parts[2] == "src") else 3
+    return "/".join(parts[: min(eff_depth, len(parts) - 1)])
+
+
+def _is_overly_broad_test_glob(glob: str) -> bool:
+    """拦截指向整仓或整个 monorepo 应用根的过宽路径（如 **/*、apps/studio/**），避免定向回归单测泛触发。"""
+    norm = str(glob or "").strip().replace("\\", "/").lstrip("./").rstrip("/")
+    if not norm or norm in ("*", "**", "**/*"):
+        return True
+    parts = [p for p in norm.split("/") if p]
+    if len(parts) == 2 and parts[0] in _MONOREPO_ROOTS and parts[1] in ("*", "**"):
+        return True
+    if len(parts) == 3 and parts[0] in _MONOREPO_ROOTS and parts[2] in ("*", "**"):
+        return True
+    return False
+
+
+def _retired_cmd_set(manifest: Mapping[str, Any]) -> set[str]:
+    rg = manifest.get("retired_gates")
+    if not isinstance(rg, Mapping):
+        return set()
+    return {
+        " ".join(str(v.get("cmd") or "").split())
+        for v in rg.values()
+        if isinstance(v, Mapping) and str(v.get("cmd") or "").strip()
+    }
 
 
 def _parse_sediment_lines(text: str) -> list[dict[str, Any]]:
@@ -576,11 +607,10 @@ def evolve_repository(
     fetch_origin: bool = True,
 ) -> dict[str, Any]:
     """
-    执行单仓库自动迭代（决策 2A）：
-      1. 绑定验证通过的回归/不变量测试到 on_paths（自动在干净最新 origin/main 隔离 worktree 试跑）；
-      2. 把高频打回/逃逸目录（>=2 次不同任务）晋升为 high_risk_domains；
-      3. 对含正则模式的候选规则执行四道沙盒校验：全过即自动生效，未过退回 pending_candidates 待周复盘拍板；
-      4. 自动退场误报 >=2 次或满 30 天零命中的旧演进规则。
+    执行单仓库受控迭代：
+      1. 绑定验证通过的定向回归测试到 on_paths（拒绝整仓/整应用过宽路径，跳过已退场门禁，在干净最新 origin/main 隔离 worktree 试跑）；
+      2. 对显式传入正则模式的候选规则执行四道沙盒校验（不再自动晋升高危域，高危域仅由初始探测/仓库契约/显式维护）；
+      3. 自动退场误报 >=2 次或满 30 天零命中的旧演进规则，以及已被非演进活跃门禁重复覆盖的旧演进测试。
     """
     root = Path(repo).expanduser().resolve()
     ident = VB.repo_identity(root)
@@ -633,63 +663,78 @@ def evolve_repository(
             existing_rule_pats = {str(r.get("pattern") or "") for r in rules_list if isinstance(r, Mapping) and r.get("status") == "enforced"}
             existing_pending_ids = {str(r.get("learning_id") or "") for r in pending_list if isinstance(r, Mapping)}
             existing_cmds = {" ".join(str(g.get("cmd") or "").split()) for g in (*on_paths, *(manifest.get("always") or ())) if isinstance(g, Mapping)}
+            retired_gates_map = dict(manifest.get("retired_gates") or {}) if isinstance(manifest.get("retired_gates"), Mapping) else {}
+            retired_cmds = _retired_cmd_set(manifest)
 
             learnings = read_jsonl(learnings_p)
             processed_ids: set[str] = set()
-            dir_tasks: dict[str, set[str]] = {}
 
             for lrn in learnings:
                 if not isinstance(lrn, Mapping):
                     continue
                 lid = str(lrn.get("learning_id") or "")
-                # Track directory failure pressure across distinct tasks
-                if lrn.get("source") in ("review", "review_bounce", "test_escape", "debug_fix", "hotfix"):
-                    tkey = str(lrn.get("task") or lid)
-                    for d in lrn.get("prod_dirs") or ():
-                        if d and not VB.classify_file(f"{d}/x")[1]:
-                            dir_tasks.setdefault(str(d), set()).add(tkey)
-
                 if str(lrn.get("status") or "pending") != "pending":
                     continue
 
                 # 1. Bind proven targeted regression test command into on_paths
                 tcmd = " ".join(str(lrn.get("test_cmd") or "").split())
-                if tcmd and tcmd not in existing_cmds:
-                    rc, out, dur_s = _run_in_main(tcmd)
-                    tdiag = _extract_test_diagnostics(out, cwd=eval_root)
-                    if rc == 0 and dur_s <= 60.0 and not tdiag["zero_tests"]:
-                        globs = list(lrn.get("globs") or ()) or [f"{d}/**" for d in (lrn.get("prod_dirs") or ()) if d] or ["**/*"]
-                        gid = _slug_id("evolved_test", f"{lrn.get('task') or ''}_{tcmd}")
-                        gate_entry = {
-                            "id": gid,
-                            "paths": globs,
-                            "cmd": tcmd,
-                            "timeout_s": 90,
-                            "source": f"auto-evolved:{lrn.get('task') or lid}",
-                            "fix_hint": f"回归测试失败（来源：{lrn.get('summary') or lid}）",
-                            "baseline_duration_s": dur_s,
-                        }
-                        on_paths.append(gate_entry)
-                        existing_cmds.add(tcmd)
-                        bound_tests.append(gate_entry)
+                if tcmd and tcmd in retired_cmds:
+                    processed_ids.add(lid)
+                elif tcmd and tcmd not in existing_cmds:
+                    raw_globs = [str(g).strip() for g in (lrn.get("globs") or ()) if str(g).strip()]
+                    if not raw_globs:
+                        raw_globs = [f"{d}/**" for d in (lrn.get("prod_dirs") or ()) if d]
+                    narrow_globs = [g for g in raw_globs if not _is_overly_broad_test_glob(g)]
+                    gid = _slug_id("evolved_test", f"{lrn.get('task') or ''}_{tcmd}")
+                    if gid in retired_gates_map:
                         processed_ids.add(lid)
-                    elif rc != 0 or tdiag["zero_tests"]:
+                    elif not narrow_globs:
                         if lid not in existing_pending_ids:
-                            err_hint = f"：{tdiag['first_error']}" if tdiag["first_error"] else ""
-                            fail_kind = "未执行任何用例" if (rc == 0 and tdiag["zero_tests"]) else f"rc={rc}，耗时 {dur_s}s"
                             pending_list.append({
                                 "learning_id": lid,
                                 "kind": "test_bind_failed",
                                 "summary": lrn.get("summary") or tcmd,
                                 "test_cmd": tcmd,
-                                "reason": f"回归命令试跑失败（{fail_kind}）{err_hint}"[:260],
-                                "test_error_excerpt": tdiag["first_error"],
-                                "test_cwd": tdiag["cwd_label"],
-                                **({"test_count_hint": tdiag["test_count"]} if tdiag["test_count"] is not None else {}),
+                                "globs": raw_globs,
+                                "reason": "回归单测触发路径过宽（整仓或整应用通配），已转入待核查限定模块目录",
                                 "at": now_s,
                             })
                             existing_pending_ids.add(lid)
                         processed_ids.add(lid)
+                    else:
+                        rc, out, dur_s = _run_in_main(tcmd)
+                        tdiag = _extract_test_diagnostics(out, cwd=eval_root)
+                        if rc == 0 and dur_s <= 60.0 and not tdiag["zero_tests"]:
+                            gate_entry = {
+                                "id": gid,
+                                "paths": narrow_globs,
+                                "cmd": tcmd,
+                                "timeout_s": 90,
+                                "source": f"auto-evolved:{lrn.get('task') or lid}",
+                                "fix_hint": f"回归测试失败（来源：{lrn.get('summary') or lid}）",
+                                "baseline_duration_s": dur_s,
+                            }
+                            on_paths.append(gate_entry)
+                            existing_cmds.add(tcmd)
+                            bound_tests.append(gate_entry)
+                            processed_ids.add(lid)
+                        elif rc != 0 or tdiag["zero_tests"]:
+                            if lid not in existing_pending_ids:
+                                err_hint = f"：{tdiag['first_error']}" if tdiag["first_error"] else ""
+                                fail_kind = "未执行任何用例" if (rc == 0 and tdiag["zero_tests"]) else f"rc={rc}，耗时 {dur_s}s"
+                                pending_list.append({
+                                    "learning_id": lid,
+                                    "kind": "test_bind_failed",
+                                    "summary": lrn.get("summary") or tcmd,
+                                    "test_cmd": tcmd,
+                                    "reason": f"回归命令试跑失败（{fail_kind}）{err_hint}"[:260],
+                                    "test_error_excerpt": tdiag["first_error"],
+                                    "test_cwd": tdiag["cwd_label"],
+                                    **({"test_count_hint": tdiag["test_count"]} if tdiag["test_count"] is not None else {}),
+                                    "at": now_s,
+                                })
+                                existing_pending_ids.add(lid)
+                            processed_ids.add(lid)
 
                 # 2. Candidate declarative rule -> 4-gate sandbox verify (Decision 2A)
                 pat = str(lrn.get("pattern") or "").strip()
@@ -775,12 +820,8 @@ def evolve_repository(
                         pending_review_rules.append(pending_list[-1])
                     processed_ids.add(lid)
 
-            # 3. Promote hot failure directories (>=2 distinct tasks) into high_risk_domains
-            for d, tset in sorted(dir_tasks.items()):
-                glob = f"{d}/**"
-                if len(tset) >= 2 and VB.is_valid_glob(glob) and glob not in high_risk:
-                    high_risk.append(glob)
-                    promoted_domains.append(glob)
+            # 3. 高危域不再按“2单打回”自动晋升（防止高频常规开发目录污染 high_risk_domains）；
+            #    高危域仅由初始目录探测、仓库契约或显式维护产生。
 
             # 4. Auto-retire stale (30d zero-hit) or noisy (>=2 false positives) evolved rules
             for r in rules_list:
@@ -903,19 +944,46 @@ def _summarize_base_dir(bdir: Path, *, repo_path: Optional[Path] = None, since_t
 
     rule_hits: Counter[str] = Counter()
     evolved_test_catches = 0
+    evolved_test_independent_catches = 0
     evolved_test_caught_ids: Counter[str] = Counter()
     evolved_rule_hits_win = 0
+    cmd_run_counts: Counter[str] = Counter()
+    cmd_total_ms: Counter[str] = Counter()
+    cmd_env_err_counts: Counter[str] = Counter()
+    sha_statuses: dict[str, set[str]] = {}
     for r in in_win:
+        st_str = str(r.get("status") or "")
+        if sha_k := str(r.get("head_sha") or "").strip():
+            sha_statuses.setdefault(sha_k, set()).add(st_str)
+        for cid, dms in (r.get("cmd_durations_ms") or {}).items() if isinstance(r.get("cmd_durations_ms"), Mapping) else ():
+            cmd_run_counts[str(cid)] += 1
+            cmd_total_ms[str(cid)] += float(dms or 0.0)
+        env_err_set = {str(x) for x in (r.get("cmd_env_errors") or ()) if str(x)}
+        for ecid in env_err_set:
+            cmd_env_err_counts[ecid] += 1
         for rid, cnt in (r.get("rule_hits") or {}).items() if isinstance(r.get("rule_hits"), Mapping) else ():
             n_cnt = int(cnt or 0)
             rule_hits[str(rid)] += n_cnt
             if str(rid) in enforced_ids or str(rid).startswith("evolved_"):
                 evolved_rule_hits_win += n_cnt
-        for fid in (r.get("cmd_failures") or ()) if isinstance(r.get("cmd_failures"), list) else ():
-            sfid = str(fid)
-            if sfid in evolved_test_ids or sfid.startswith("evolved_test_"):
-                evolved_test_catches += 1
+        # 严禁把 env_error（或 ENOEXEC 等非真实违规）计入演进回归测试抓虫收益
+        is_real_violation = r.get("exit_code") == VB.EXIT_VIOLATION and st_str in ("", "violation")
+        if not is_real_violation:
+            continue
+        raw_fails = [str(fid) for fid in (r.get("cmd_failures") or ()) if str(fid) and str(fid) not in env_err_set] if isinstance(r.get("cmd_failures"), list) else []
+        ev_fails = [sfid for sfid in raw_fails if sfid in evolved_test_ids or sfid.startswith("evolved_test_")]
+        non_ev_fails = [sfid for sfid in raw_fails if sfid not in ev_fails]
+        if ev_fails:
+            evolved_test_catches += len(ev_fails)
+            for sfid in ev_fails:
                 evolved_test_caught_ids[sfid] += 1
+            if not non_ev_fails and not (r.get("rule_hits") or {}):
+                evolved_test_independent_catches += 1
+    flaky_shas = sorted(sha for sha, sts in sha_statuses.items() if "passed" in sts and ("violation" in sts or "env_error" in sts))
+    cmd_hotspots = [
+        {"cmd_id": cid, "runs": int(cmd_run_counts[cid]), "total_s": round(ms / 1000.0, 1)}
+        for cid, ms in cmd_total_ms.most_common(6)
+    ]
 
     # Deduplicate append-only learnings.jsonl by learning_id (keep latest state)
     dedup_learnings: dict[str, Mapping[str, Any]] = {}
@@ -1039,9 +1107,13 @@ def _summarize_base_dir(bdir: Path, *, repo_path: Optional[Path] = None, since_t
             "gate_blocks_in_window": gate_blocks,
             "gate_env_errors_in_window": gate_env_errors,
             "evolved_test_catches_in_window": evolved_test_catches,
+            "evolved_test_independent_catches_in_window": evolved_test_independent_catches,
             "evolved_test_ids_caught": [k for k, _ in evolved_test_caught_ids.most_common(5)],
             "evolved_rule_hits_in_window": evolved_rule_hits_win,
             "uncalibrated_gates": uncalibrated_gates,
+            "cmd_hotspots": cmd_hotspots,
+            "cmd_env_errors": dict(cmd_env_err_counts.most_common(5)),
+            "flaky_shas_in_window": flaky_shas[:10],
         },
     }
 
@@ -1825,19 +1897,18 @@ def _candidate_evidence_sig(cand: Mapping[str, Any], lrn: Mapping[str, Any] | No
 
 def _build_synth_prompt(repo: Path, manifest: Mapping[str, Any], candidates: Sequence[Mapping[str, Any]]) -> str:
     stacks = ", ".join(str(x) for x in (manifest.get("detected_stacks") or ())) or "unknown"
-    existing_gates = [
-        str(g.get("cmd") or "")
+    active_gates = [
+        {"id": str(g.get("id") or ""), "cmd": str(g.get("cmd") or ""), "paths": list(g.get("paths") or ())}
         for g in (*(manifest.get("always") or ()), *(manifest.get("on_paths") or ()))
         if isinstance(g, Mapping) and g.get("cmd")
-    ][:12]
+    ][:24]
+    degraded_gates = [
+        {"id": str(g.get("id") or ""), "cmd": str(g.get("cmd") or ""), "reason": str(g.get("reason") or "")[:120]}
+        for g in (manifest.get("degraded") or ())
+        if isinstance(g, Mapping) and g.get("cmd")
+    ][:10]
     compact_items = []
     for c in candidates:
-        rej_pats = _rejected_patterns_of(c)
-        bt_samples = [
-            {k: s.get(k) for k in ("sha", "file", "line", "snippet") if s.get(k)}
-            for s in (c.get("backtest_samples") or ())[:2]
-            if isinstance(s, Mapping)
-        ]
         item: dict[str, Any] = {
             "learning_id": c.get("learning_id"),
             "task": c.get("task") or "",
@@ -1847,40 +1918,34 @@ def _build_synth_prompt(repo: Path, manifest: Mapping[str, Any], candidates: Seq
             "globs": c.get("globs") or [],
             "test_cmd": c.get("test_cmd") or "",
             "reason": c.get("reason") or "",
-            "pattern": c.get("pattern") or "",
-            "reject_reasons": c.get("reject_reasons") or [],
         }
-        if rej_pats:
-            item["rejected_patterns"] = rej_pats
         if c.get("synth_reason"):
             item["prev_synth_reason"] = c.get("synth_reason")
-        if bt_samples:
-            item["backtest_samples"] = bt_samples
         compact_items.append(item)
     return (
-        "你是研发验证基座的受控规则与测试核查合成器（只读模式，严禁修改任何文件）。\n"
-        "你的工作目录是最新 origin/main 的干净代码副本；你可以只读查阅与候选相关的源码、测试文件和 git 历史，但请聚焦目标路径、不要全仓泛扫。\n"
+        "你是研发验证基座的受控测试覆盖核查器（只读模式，严禁修改任何文件）。\n"
+        "你的工作目录是最新 origin/main 的干净代码副本；你可以只读查阅与候选相关的源码、测试文件和测试配置，但请聚焦目标路径、不要全仓泛扫。\n"
+        "注意：**已下线自动生成单行正则规则**，禁止输出 `regex_rule`；所有候选一律按“活跃交付门禁实际覆盖情况”做三分类（外加过时项清理）。\n"
         f"目标仓库：{repo.name}（技术栈：{stacks}）\n"
-        f"当前已挂载的部分基座命令：{json.dumps(existing_gates, ensure_ascii=False)}\n\n"
-        "请逐条核查下面的 pending_candidates（已按任务与测试路径分组，可一次读完相关测试文件集中判断），替不懂底层代码细节的用户把能自动闭环的全部闭环，每条选择以下 5 种动作之一：\n"
-        "1. `regex_rule`：坏模式能用**精准单行 Python 正则**稳定命中且零误伤正常代码。必须提供 `pattern`、`globs`、`scope`（prod_code/tests/all）、`sample_file`、`bad_line`、`good_line`、`fix_hint`。"
-        "**禁止重复输出 `rejected_patterns` 中已被沙盒拒绝的正则或其硬凑变体**；若 `reject_reasons`/`backtest_samples` 表明正样本未命中或历史提交回放误报，优先查阅主干源码与测试改选 `already_covered`、`fixed_test_cmd` 或 `needs_repo_test`。\n"
-        "2. `fixed_test_cmd`：适用于任何候选类型（包括 `manual_guard_candidate` / `test_bind_failed` / `rule_sandbox_rejected`）。"
-        "若最新主干已存在对应的专项回归单测文件/用例，且可拼出一条安全、独立的快测命令（单条命令，无管道/重定向/`&&`，≤60s 通过），给出 `test_cmd` 与 `globs` 供外层实跑绑定。\n"
-        "3. `already_covered`：经查阅最新主干代码与测试文件确认，**该回归点已经被原修复任务的回归单测或既有测试套件覆盖**（例如对应测试文件里已经写有针对该边界/时序的断言，且随默认测试套件或已挂载门禁运行），无需另写正则或重复补测。"
+        f"当前活跃交付门禁（always + on_paths）：{json.dumps(active_gates, ensure_ascii=False)}\n"
+        f"当前已降级/未执行的门禁（degraded，不算已覆盖）：{json.dumps(degraded_gates, ensure_ascii=False)}\n\n"
+        "请逐条核查下面的 pending_candidates，每条选择以下 4 种动作之一：\n"
+        "1. `already_covered`：**仅当上述活跃门禁（未在 degraded 中）实际会执行主干已有单测/守卫并覆盖该回归点时才可选**。"
+        "若测试文件所在子包被根测试配置排除或对应全量测试在 `degraded` 中，绝不得判 `already_covered`，应改选 `fixed_test_cmd`。"
         "必须给出至少 1 个本仓真实存在的 `evidence_files` 相对路径及简洁 `reason`（外层会硬校验文件存在性）。\n"
-        "4. `obsolete_or_low_value`：目标代码/文件已删除重构不再适用，或仅为一次性评审措辞/环境偶发问题且无实质复发风险；给出清晰 `reason`。**严禁把真实未测缺口当低价值敷衍忽略**。\n"
-        "5. `needs_repo_test`：只有同时满足 ① 单行正则拦不住，且 ② 查阅最新主干后确认**确实尚无对应单测覆盖**、存在真实复发风险时，才输出本动作。"
+        "2. `fixed_test_cmd`：最新主干已存在对应的定向回归单测文件/用例，但**活跃交付门禁不会跑它（例如子包全量单测已降级或不在默认套件内）**。"
+        "给出单条安全快测命令 `test_cmd`（无管道/重定向/`&&`，≤60s 通过）与**聚焦具体模块子目录的窄路径 `globs`**"
+        "（严禁使用 `**/*` 或 `apps/<pkg>/**` 这类整仓/整应用宽通配），供外层实跑绑定。\n"
+        "3. `needs_repo_test`：查阅最新主干后确认**确实尚无对应回归单测覆盖**、且存在真实复发风险时，输出本动作。"
         "必须提供：\n"
-        "   - `plain_impact`：一句给非代码读者看的大白话业务影响（≤40字，不堆砌类名/函数名，例如「断网重连后画布图片可能一直加载失败」）；\n"
+        "   - `plain_impact`：一句给非代码读者看的大白话业务影响（≤40字，不堆砌类名/函数名）；\n"
         "   - `suggested_test`：给后续接单的业务仓 Agent 看的补测要点；\n"
-        "   - `reason`：简短技术缺口依据。\n\n"
+        "   - `reason`：简短技术缺口依据。\n"
+        "4. `obsolete_or_low_value`：目标代码/文件已删除重构不再适用，或仅为一次性评审措辞/环境偶发问题且无实质复发风险；给出清晰 `reason`。**严禁把真实未测缺口当低价值敷衍忽略**。\n\n"
         "最终只输出一个合法 JSON 对象（不要额外解释文字）：\n"
         '{"proposals": [{"learning_id": "...", '
-        '"action": "regex_rule|fixed_test_cmd|already_covered|obsolete_or_low_value|needs_repo_test", '
-        '"pattern": "", "ignore_pattern": "", "scope": "prod_code", "globs": [], '
-        '"sample_file": "", "bad_line": "", "good_line": "", "fix_hint": "", "test_cmd": "", '
-        '"evidence_files": [], "plain_impact": "", "suggested_test": "", "reason": "..."}]}\n\n'
+        '"action": "already_covered|fixed_test_cmd|needs_repo_test|obsolete_or_low_value", '
+        '"globs": [], "test_cmd": "", "evidence_files": [], "plain_impact": "", "suggested_test": "", "reason": "..."}]}\n\n'
         f"待核查候选：\n{json.dumps(compact_items, ensure_ascii=False, indent=2)}\n"
     )
 
@@ -2004,6 +2069,8 @@ def synthesize_pending_candidates(
         for g in (*on_paths, *(manifest.get("always") or ()))
         if isinstance(g, Mapping)
     }
+    retired_gates_map = dict(manifest.get("retired_gates") or {}) if isinstance(manifest.get("retired_gates"), Mapping) else {}
+    retired_cmds = _retired_cmd_set(manifest)
     used_label = ""
     processed_count = 0
 
@@ -2155,110 +2222,23 @@ def synthesize_pending_candidates(
                     continue
 
                 if action == "regex_rule":
+                    # 已下线自动生成单行正则规则（改由门禁实际覆盖三分类处理）
                     pat = str(prop.get("pattern") or "").strip()
                     orig_lrn = learnings_by_id.get(lid) or {}
                     ev_sig = _candidate_evidence_sig(cand, orig_lrn)
                     rej_pats = _rejected_patterns_of(cand)
-                    if not pat or pat in existing_rule_pats:
-                        reason = "空正则或已存在同模式规则"
-                        updated_pending_meta[lid] = {
-                            "synth_attempts": att_next, "synth_status": "sandbox_rejected",
-                            "synth_reason": reason, "synth_evidence_sig": ev_sig, "synth_at": now_s,
-                            **({"rejected_patterns": rej_pats} if rej_pats else {}),
-                        }
-                        rejected.append({"learning_id": lid, "reason": reason})
-                        continue
-                    if pat in rej_pats:
-                        reason = "重复输出已被沙盒拒绝的正则，已停止重复合成"
-                        updated_pending_meta[lid] = {
-                            "synth_attempts": att_next, "synth_status": "sandbox_rejected",
-                            "synth_reason": reason, "synth_pattern": pat,
-                            "rejected_patterns": rej_pats, "synth_evidence_sig": ev_sig, "synth_at": now_s,
-                        }
-                        rejected.append({"learning_id": lid, "pattern": pat, "reason": reason})
-                        continue
-                    globs = [str(g).strip() for g in (prop.get("globs") or cand.get("globs") or ()) if str(g).strip()]
-                    scope = str(prop.get("scope") or "prod_code")
-                    if scope not in ("prod_code", "tests", "all", "non_test"):
-                        scope = "prod_code"
-                    rid = _slug_id("evolved_synth", str(cand.get("summary") or pat))
-                    if rid in existing_rule_ids:
-                        rid = _slug_id("evolved_synth", f"{rid}_{lid}")
-
-                    bad_sha = str(orig_lrn.get("bad_sha") or "")
-                    good_sha = str(orig_lrn.get("good_sha") or "")
-                    sample_fp = str(prop.get("sample_file") or "").strip()
-                    if not sample_fp and globs:
-                        sample_fp = globs[0].replace("**", "sample").replace("*", "sample")
-                    bad_line = str(prop.get("bad_line") or "").strip()
-                    good_line = str(prop.get("good_line") or "").strip()
-                    bad_diff = _commit_diff(eval_root, bad_sha) if bad_sha else ""
-                    good_diff = (
-                        _range_diff(eval_root, bad_sha, good_sha) if (bad_sha and good_sha)
-                        else (_commit_diff(eval_root, good_sha) if good_sha else "")
-                    )
-                    if not bad_diff and bad_line:
-                        bad_diff = _build_synthetic_diff(sample_fp, bad_line)
-                    if not good_diff and good_line:
-                        good_diff = _build_synthetic_diff(sample_fp, good_line)
-
-                    cand_rule: dict[str, Any] = {
-                        "id": rid,
-                        "origin": f"synth:{cand.get('task') or 'pending'}/{lid}",
-                        "scope": scope,
-                        "globs": globs,
-                        "added_only": True,
-                        "pattern": pat,
-                        "message": str(cand.get("summary") or rid),
-                        "fix_hint": str(prop.get("fix_hint") or "按规则说明修复该反模式")[:200],
-                        "severity": "error",
-                        "protected": False,
-                        "created_at": now_s,
-                        "synthesized_by": used_label,
+                    reason = "已下线自动生成单行正则规则，请改为 already_covered / fixed_test_cmd / needs_repo_test"
+                    next_rej_pats = [*rej_pats, pat] if (pat and pat not in rej_pats) else rej_pats
+                    updated_pending_meta[lid] = {
+                        "synth_attempts": att_next,
+                        "synth_status": "sandbox_rejected",
+                        "synth_reason": reason,
+                        **({"synth_pattern": pat} if pat else {}),
+                        **({"rejected_patterns": next_rej_pats[-8:]} if next_rej_pats else {}),
+                        "synth_evidence_sig": ev_sig,
+                        "synth_at": now_s,
                     }
-                    if ig_pat := str(prop.get("ignore_pattern") or "").strip():
-                        cand_rule["ignore_pattern"] = ig_pat
-
-                    sb = VB.sandbox_verify_rule(
-                        eval_root,
-                        cand_rule,
-                        bad_diff=bad_diff,
-                        good_diff=good_diff,
-                        exclude_shas=[s for s in (bad_sha,) if s],
-                        backtest_limit=backtest_limit,
-                    )
-                    if sb["passed"]:
-                        enforced = {
-                            **cand_rule,
-                            "status": "enforced",
-                            "sandbox_verified": {
-                                "positive_hit": sb["positive_hit"],
-                                "negative_pass": sb["negative_pass"],
-                                "backtest_commits": sb["backtest_commits"],
-                                "backtest_false_positives": sb["backtest_false_positives"],
-                                "latency_ms": sb["latency_ms"],
-                                "verified_at": now_s,
-                            },
-                            "stats": {"evals": 0, "hits": 0, "false_positives": 0, "last_hit_at": ""},
-                        }
-                        existing_rules.append(enforced)
-                        existing_rule_ids.add(rid)
-                        existing_rule_pats.add(pat)
-                        promoted_lids.add(lid)
-                        activated_rules.append({"id": rid, "learning_id": lid, "pattern": pat, "message": enforced["message"]})
-                    else:
-                        reason = "；".join(sb["reject_reasons"])[:220]
-                        next_rej_pats = [*rej_pats, pat] if pat not in rej_pats else rej_pats
-                        updated_pending_meta[lid] = {
-                            "synth_attempts": att_next,
-                            "synth_status": "sandbox_rejected",
-                            "synth_reason": reason,
-                            "synth_pattern": pat,
-                            "rejected_patterns": next_rej_pats[-8:],
-                            "synth_evidence_sig": ev_sig,
-                            "synth_at": now_s,
-                        }
-                        rejected.append({"learning_id": lid, "pattern": pat, "reason": reason})
+                    rejected.append({"learning_id": lid, **({"pattern": pat} if pat else {}), "reason": reason})
                     continue
 
                 if action == "fixed_test_cmd":
@@ -2271,6 +2251,22 @@ def synthesize_pending_candidates(
                             "synth_reason": reason, "synth_at": now_s,
                         }
                         rejected.append({"learning_id": lid, "test_cmd": tcmd, "reason": reason})
+                        continue
+                    if tcmd in retired_cmds:
+                        promoted_lids.add(lid)
+                        rec = {
+                            **cand,
+                            "decision": "auto_dismissed",
+                            "resolved_reason": f"对应回归命令此前已明确退场，不再重复绑定：{tcmd}",
+                            "resolved_at": now_s,
+                            "resolved_by": used_label,
+                        }
+                        archived_records[lid] = rec
+                        auto_archived.append({
+                            "learning_id": lid,
+                            "decision": "auto_dismissed",
+                            "reason": rec["resolved_reason"],
+                        })
                         continue
                     if tcmd in existing_cmds:
                         # 对应回归命令已在基座绑定中，直接自动归档出队
@@ -2289,17 +2285,38 @@ def synthesize_pending_candidates(
                             "reason": rec["resolved_reason"],
                         })
                         continue
+                    raw_globs = [str(g).strip() for g in (prop.get("globs") or cand.get("globs") or ()) if str(g).strip()]
+                    narrow_globs = [g for g in raw_globs if not _is_overly_broad_test_glob(g)]
+                    if not narrow_globs:
+                        reason = "路径范围过宽（禁止 **/* 或 apps/<pkg>/** 等整应用通配），请限定到具体模块子目录"
+                        updated_pending_meta[lid] = {
+                            "synth_attempts": att_next, "synth_status": "sandbox_rejected",
+                            "synth_reason": reason, "synth_test_cmd": tcmd, "synth_at": now_s,
+                        }
+                        rejected.append({"learning_id": lid, "test_cmd": tcmd, "reason": reason})
+                        continue
                     if base_meta.get("isolated_worktree") and not deps_done and run_fn is _run_cmd:
                         _prepare_worktree_deps(root, eval_root)
                         deps_done = True
                     rc, test_out, dur_s = run_fn(tcmd, eval_root, 60.0)
                     tdiag = _extract_test_diagnostics(test_out, cwd=eval_root)
                     if rc == 0 and dur_s <= 60.0 and not tdiag["zero_tests"]:
-                        globs = [str(g).strip() for g in (prop.get("globs") or cand.get("globs") or ()) if str(g).strip()] or ["**/*"]
                         gid = _slug_id("evolved_test", f"synth_{lid}_{tcmd}")
+                        if gid in retired_gates_map:
+                            promoted_lids.add(lid)
+                            rec = {
+                                **cand,
+                                "decision": "auto_dismissed",
+                                "resolved_reason": f"门禁 {gid} 已在退场墓碑中，跳过复活",
+                                "resolved_at": now_s,
+                                "resolved_by": used_label,
+                            }
+                            archived_records[lid] = rec
+                            auto_archived.append({"learning_id": lid, "decision": "auto_dismissed", "reason": rec["resolved_reason"]})
+                            continue
                         gate_entry = {
                             "id": gid,
-                            "paths": globs,
+                            "paths": narrow_globs,
                             "cmd": tcmd,
                             "timeout_s": 90,
                             "source": f"auto-evolved:synth:{lid}",
@@ -2309,7 +2326,7 @@ def synthesize_pending_candidates(
                         on_paths.append(gate_entry)
                         existing_cmds.add(tcmd)
                         promoted_lids.add(lid)
-                        bound_tests.append({"id": gid, "learning_id": lid, "cmd": tcmd, "paths": globs})
+                        bound_tests.append({"id": gid, "learning_id": lid, "cmd": tcmd, "paths": narrow_globs})
                     else:
                         fail_kind = "未执行任何用例" if (rc == 0 and tdiag["zero_tests"]) else f"rc={rc}，耗时 {dur_s}s"
                         err_hint = f"：{tdiag['first_error']}" if tdiag["first_error"] else ""
@@ -2549,6 +2566,136 @@ def resolve_pending_candidates(
     }
 
 
+def retire_manifest_items(
+    repo_spec: str | Path,
+    *,
+    gate_ids: Sequence[str] = (),
+    domains: Sequence[str] = (),
+    narrow_gates: Optional[Mapping[str, Sequence[str]]] = None,
+    reason: str = "",
+    state_root: Optional[str | Path] = None,
+    dry_run: bool = False,
+    now_ts: Optional[float] = None,
+) -> dict[str, Any]:
+    """退场指定门禁或高危域（写入退场墓碑，防止多机同步/刷新复活，支持 changelog 一键回滚），可选收窄门禁路径。"""
+    g_targets = [str(x).strip() for x in gate_ids if str(x).strip()]
+    d_targets = [str(x).strip() for x in domains if str(x).strip()]
+    n_map = {
+        str(k).strip(): [str(p).strip() for p in v if str(p).strip()]
+        for k, v in (narrow_gates or {}).items()
+        if str(k).strip() and v
+    }
+    if not (g_targets or d_targets or n_map):
+        raise ValueError("必须至少指定 --retire-gate、--retire-domain 或 narrow_gates 之一")
+
+    info = resolve_base_spec(repo_spec, state_root=state_root, allow_create=False)
+    bdir = Path(info["base_dir"])
+    manifest_p = bdir / "manifest.yaml"
+    rules_p = bdir / "rules.yaml"
+    now = now_ts if now_ts is not None else time.time()
+    now_s = iso_local(now)
+    reason_s = str(reason or "manual_prune").strip()[:200]
+
+    g_set = set(g_targets)
+    d_set = set(d_targets)
+    retired_gates_out: list[dict[str, Any]] = []
+    retired_domains_out: list[str] = []
+    narrowed_out: list[dict[str, Any]] = []
+    found_gates: set[str] = set()
+    found_domains: set[str] = set()
+
+    with file_lock(bdir / "base.lock"):
+        manifest = VB.load_yaml(manifest_p, default={})
+        rules_doc = VB.load_yaml(rules_p, default={})
+        before_m, before_r = VB.clone_plain(manifest), VB.clone_plain(rules_doc)
+
+        retired_gates_map = dict(manifest.get("retired_gates") or {}) if isinstance(manifest.get("retired_gates"), Mapping) else {}
+        retired_domains_map = (
+            dict(manifest.get("retired_high_risk_domains") or {})
+            if isinstance(manifest.get("retired_high_risk_domains"), Mapping)
+            else {}
+        )
+
+        for bucket in ("always", "on_paths"):
+            kept: list[dict[str, Any]] = []
+            for g in (manifest.get(bucket) or ()):
+                if not isinstance(g, Mapping):
+                    continue
+                gid = str(g.get("id") or "")
+                if gid in g_set:
+                    found_gates.add(gid)
+                    tomb = {
+                        "retired_at": now_s,
+                        "reason": reason_s,
+                        "cmd": " ".join(str(g.get("cmd") or "").split()),
+                        "source": str(g.get("source") or ""),
+                    }
+                    retired_gates_map[gid] = tomb
+                    retired_gates_out.append({"id": gid, "bucket": bucket, **tomb})
+                    continue
+                item = dict(g)
+                if bucket == "on_paths" and gid in n_map:
+                    old_paths = list(item.get("paths") or ())
+                    if old_paths != n_map[gid]:
+                        item["paths"] = n_map[gid]
+                        narrowed_out.append({"id": gid, "old_paths": old_paths, "new_paths": n_map[gid]})
+                kept.append(item)
+            manifest[bucket] = kept
+
+        new_domains: list[str] = []
+        for dom in (manifest.get("high_risk_domains") or ()):
+            ds = str(dom or "").strip()
+            if not ds:
+                continue
+            if ds in d_set:
+                found_domains.add(ds)
+                retired_domains_map[ds] = {"retired_at": now_s, "reason": reason_s}
+                retired_domains_out.append(ds)
+            else:
+                new_domains.append(ds)
+        manifest["high_risk_domains"] = new_domains
+        if retired_gates_map:
+            manifest["retired_gates"] = retired_gates_map
+        if retired_domains_map:
+            manifest["retired_high_risk_domains"] = retired_domains_map
+
+        mutated = bool(retired_gates_out or retired_domains_out or narrowed_out)
+        if mutated and not dry_run:
+            manifest["updated_at"] = now_s
+            VB.dump_yaml(manifest_p, manifest)
+            VB.record_changelog(
+                bdir,
+                action="prune",
+                summary=(
+                    f"清理退场验证资产：退场门禁 -{len(retired_gates_out)}，"
+                    f"退场高危域 -{len(retired_domains_out)}，收窄路径 {len(narrowed_out)}（{reason_s}）"
+                ),
+                before_manifest=before_m,
+                before_rules=before_r,
+                meta={
+                    "retired_gates": [x["id"] for x in retired_gates_out],
+                    "retired_high_risk_domains": retired_domains_out,
+                    "narrowed_gates": [x["id"] for x in narrowed_out],
+                    "reason": reason_s,
+                },
+            )
+
+    if mutated and not dry_run:
+        VB.try_sync_push(state_root=state_root, reason=f"prune: {info['repo_id']}")
+
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "repo_id": info["repo_id"],
+        "slug": info["slug"],
+        "retired_gates": retired_gates_out,
+        "retired_domains": retired_domains_out,
+        "narrowed_gates": narrowed_out,
+        "not_found_gates": [x for x in g_targets if x not in found_gates],
+        "not_found_domains": [x for x in d_targets if x not in found_domains],
+    }
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -2613,6 +2760,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     pres.add_argument("--state-dir", default=None)
     pres.add_argument("--json", action="store_true")
 
+    ppr = sub.add_parser("prune", help="退场冗余演进门禁或脏高危域并写退场墓碑（支持收窄路径与一键回滚）")
+    ppr.add_argument("--repo", required=True, help="仓库路径 / slug / repo_id / 唯一仓名")
+    ppr.add_argument("--retire-gate", action="append", default=[], help="要退场的门禁 id（可重复传多个）")
+    ppr.add_argument("--retire-domain", action="append", default=[], help="要退场的 high_risk_domains 项（可重复传多个）")
+    ppr.add_argument("--narrow-gate", action="append", default=[], help="收窄门禁路径，格式 gate_id=glob1,glob2（可重复）")
+    ppr.add_argument("--reason", default="", help="退场或收窄原因")
+    ppr.add_argument("--dry-run", action="store_true")
+    ppr.add_argument("--state-dir", default=None)
+    ppr.add_argument("--json", action="store_true")
+
     a = ap.parse_args(argv)
     try:
         if a.cmd == "capture":
@@ -2673,6 +2830,22 @@ def main(argv: Optional[list[str]] = None) -> int:
                 reason=a.reason,
                 all_gaps=a.all_gaps,
                 state_root=a.state_dir,
+            )
+        elif a.cmd == "prune":
+            narrow_map: dict[str, list[str]] = {}
+            for spec in a.narrow_gate:
+                if "=" not in spec:
+                    raise ValueError(f"--narrow-gate 格式应为 gate_id=glob1,glob2，收到：{spec!r}")
+                gid, globs_s = spec.split("=", 1)
+                narrow_map[gid.strip()] = [g.strip() for g in globs_s.split(",") if g.strip()]
+            res = retire_manifest_items(
+                a.repo,
+                gate_ids=a.retire_gate,
+                domains=a.retire_domain,
+                narrow_gates=narrow_map,
+                reason=a.reason,
+                state_root=a.state_dir,
+                dry_run=a.dry_run,
             )
         else:
             res = VB.rollback_base(a.repo, steps=a.steps, state_root=a.state_dir)

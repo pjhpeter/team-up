@@ -77,8 +77,25 @@ class JevGatesTests(unittest.TestCase):
         cfg_path = self.home / "jev-gates.json"
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
         for r in data["gate4_semantic_lint"]:
-            if r["rule_id"] in ("secret_exposed", "filler_comments"):
+            if r["rule_id"] == "secret_exposed":
                 r["created_at"] = "2026-10-01"
+        # 在临时配置中注入两条非保护测试规则，验证 30 天零命中淘汰候选与 near_miss 统计机制
+        data["gate4_semantic_lint"].extend([
+            {
+                "rule_id": "sample_soft_rule",
+                "enabled": True, "protected": False, "severity": "advisory",
+                "threshold": 0.80, "created_at": "2026-10-01",
+                "title_zh": "测试非保护软规则", "fix_hint_zh": "按需修正",
+                "instructions_en": "check soft", "true_en": "yes", "false_en": "no",
+            },
+            {
+                "rule_id": "sample_near_miss_rule",
+                "enabled": True, "protected": False, "severity": "advisory",
+                "threshold": 0.80, "created_at": "2026-11-20",
+                "title_zh": "测试擦边规则", "fix_hint_zh": "按需修正",
+                "instructions_en": "check near", "true_en": "yes", "false_en": "no",
+            },
+        ])
         cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         st = cfg_path.stat()
         os.utime(cfg_path, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000))
@@ -89,8 +106,8 @@ class JevGatesTests(unittest.TestCase):
             JG.record_gate_event(
                 "gate4_semantic_lint",
                 "clean",
-                rules_evaluated=["secret_exposed", "filler_comments", "weakened_tests"],
-                near_misses={"weakened_tests": 0.72} if i < 3 else None,
+                rules_evaluated=["secret_exposed", "sample_soft_rule", "sample_near_miss_rule"],
+                near_misses={"sample_near_miss_rule": 0.72} if i < 3 else None,
                 state_dir=self.state_dir,
                 now_ts=now_ts - i * 3600,
             )
@@ -99,21 +116,30 @@ class JevGatesTests(unittest.TestCase):
         self.assertGreater(summary["window_by_gate"]["gate4_semantic_lint"]["total"], 0)
         cand_ids = {c["rule_id"] for c in summary["retirement_candidates"]}
         # 非保护规则满 30 天 + >=30 次评估 + 0 命中 -> 进入淘汰候选
-        self.assertIn("filler_comments", cand_ids)
+        self.assertIn("sample_soft_rule", cand_ids)
         # 红线保护规则即使 0 命中也绝不进入淘汰候选
         self.assertNotIn("secret_exposed", cand_ids)
 
         by_id = {r["rule_id"]: r for r in summary["rules_30d"]["gate4_semantic_lint"]}
-        self.assertEqual(by_id["weakened_tests"]["near_misses_30d"], 3)
+        self.assertEqual(by_id["sample_near_miss_rule"]["near_misses_30d"], 3)
 
     def test_protected_redlines_block_retirement_and_threshold_loosening(self) -> None:
+        cfg_path = self.home / "jev-gates.json"
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        data["thresholds"]["protected_test_thr"] = {
+            "value": 0.90, "min": 0.85, "max": 0.96, "protected": True, "desc": "受保护测试阈值",
+        }
+        cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        st = cfg_path.stat()
+        os.utime(cfg_path, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000))
+
         now_ts = ts_of(2026, 11, 24)
         summary = JG.summarize_gate_telemetry(self.state_dir, self.home, now_ts - 86400, now_ts)
         res = JG.apply_gate_updates(
             [
-                {"op": "retire_rule", "target": "gate4_semantic_lint", "rule_id": "feature_flag", "reason": "try retire"},
+                {"op": "retire_rule", "target": "gate4_semantic_lint", "rule_id": "remote_exec", "reason": "try retire"},
                 {"op": "retire_rule", "target": "gate5_media_guard", "rule_id": "credential_exposed", "reason": "try retire"},
-                {"op": "tune_threshold", "target": "thresholds", "rule_id": "inbox_natural_go_min", "new_threshold": 0.85, "reason": "loosen go"},
+                {"op": "tune_threshold", "target": "thresholds", "rule_id": "protected_test_thr", "new_threshold": 0.85, "reason": "loosen protected"},
                 {"op": "tune_threshold", "target": "gate4_semantic_lint", "rule_id": "secret_exposed", "new_threshold": 0.90, "reason": "loosen secret"},
             ],
             summary,
@@ -124,7 +150,7 @@ class JevGatesTests(unittest.TestCase):
         )
         self.assertEqual(res["applied"], [])
         self.assertEqual(len(res["rejected"]), 4)
-        self.assertAlmostEqual(JG.threshold_of("inbox_natural_go_min", 0.0, self.home), 0.90)
+        self.assertAlmostEqual(JG.threshold_of("protected_test_thr", 0.0, self.home), 0.90)
 
     def test_add_rule_enforces_evidence_forces_advisory_and_takes_effect_immediately(self) -> None:
         now_ts = ts_of(2026, 11, 24)
@@ -188,28 +214,31 @@ class JevGatesTests(unittest.TestCase):
     def test_retire_eligible_rule_archives_and_blocks_cooldown_readd(self) -> None:
         cfg_path = self.home / "jev-gates.json"
         data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        for r in data["gate5_media_guard"]:
-            if r["rule_id"] == "blank_or_crash":
-                r["created_at"] = "2026-10-10"
+        data["gate5_media_guard"].append({
+            "rule_id": "sample_media_soft",
+            "enabled": True, "protected": False, "threshold": 0.90, "created_at": "2026-10-10",
+            "title_zh": "测试非保护媒体软规则", "error_zh": "命中 {file_name}",
+            "instructions_en": "soft?", "true_en": "yes", "false_en": "no",
+        })
         cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         st = cfg_path.stat()
         os.utime(cfg_path, ns=(st.st_atime_ns, st.st_mtime_ns + 3_000_000))
 
         now_ts = ts_of(2026, 11, 24)
-        # 模拟近 30 天评估 12 次，其中 8 次都是空态豁免（豁免率 > 50%）
+        # 模拟近 30 天评估 12 次，其中 8 次都是豁免（豁免率 > 50%）
         for i in range(12):
             JG.record_gate_event(
                 "gate5_media_guard",
                 "exempted" if i < 8 else "clean",
-                rules_evaluated=["credential_exposed", "blank_or_crash"],
-                rules_triggered={"blank_or_crash": 0.92} if i < 8 else None,
+                rules_evaluated=["credential_exposed", "sample_media_soft"],
+                rules_triggered={"sample_media_soft": 0.92} if i < 8 else None,
                 state_dir=self.state_dir,
                 now_ts=now_ts - i * 3600,
             )
 
         summary = JG.summarize_gate_telemetry(self.state_dir, self.home, now_ts - 86400, now_ts)
         retire_res = JG.apply_gate_updates(
-            [{"op": "retire_rule", "target": "gate5_media_guard", "rule_id": "blank_or_crash", "reason": "豁免率超 66%"}],
+            [{"op": "retire_rule", "target": "gate5_media_guard", "rule_id": "sample_media_soft", "reason": "豁免率超 66%"}],
             summary,
             hwf_home=self.home,
             state_dir=self.state_dir,
@@ -225,11 +254,11 @@ class JevGatesTests(unittest.TestCase):
             [{
                 "op": "add_rule",
                 "target": "gate5_media_guard",
-                "rule_id": "blank_or_crash",
+                "rule_id": "sample_media_soft",
                 "evidence_count": 3,
-                "title_zh": "重加白屏",
-                "error_zh": "白屏 {file_name}",
-                "instructions_en": "blank?",
+                "title_zh": "重加软规则",
+                "error_zh": "命中 {file_name}",
+                "instructions_en": "soft?",
                 "true_en": "yes",
                 "false_en": "no",
                 "reason": "立即重加",
@@ -318,20 +347,20 @@ class JevGatesTests(unittest.TestCase):
         self.assertAlmostEqual(JG.threshold_of("proactive_hit_min", 0.0, self.home), 0.25)
 
     def test_gate5_note_guard_reads_dynamic_rules_and_logs_telemetry(self) -> None:
-        long_bad = "排查第一步看了路由配置，第二步查了日志，最后请确认是否合并分支。" * 14
+        sensitive_body = "排查时顺手带了线上接口密钥供测试参考，请确认是否合并分支。"
         problems = TR.note_content_guard_problems(
-            long_bad,
+            sensitive_body,
             kind="todo",
-            jev=DynamicFakeJev({"secret_exposed": 0.02, "missing_top_conclusion": 0.93}),
+            jev=DynamicFakeJev({"secret_exposed": 0.94}),
             hwf_home=self.home,
             state_dir=self.state_dir,
         )
         self.assertEqual(len(problems), 1)
-        self.assertIn("先说结论", problems[0])
+        self.assertIn("secret_exposed", problems[0])
         rows = [json.loads(ln) for ln in (self.state_dir / "jev-gates.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertEqual(rows[-1]["gate"], "gate5_note_guard")
         self.assertEqual(rows[-1]["outcome"], "blocked")
-        self.assertIn("missing_top_conclusion", rows[-1]["trig"])
+        self.assertIn("secret_exposed", rows[-1]["trig"])
 
     def test_default_verify_suite_uses_module_names_and_repo_cwd(self) -> None:
         tests_dir = self.home / "tests"
@@ -355,30 +384,23 @@ class JevGatesTests(unittest.TestCase):
             ["-m", "unittest", "tests.test_jev_gates", "tests.test_semantic_lint"],
         )
 
-    def test_repo_jev_gates_json_has_tuned_secretary_fast_relay_and_locked_auth_redline(self) -> None:
+    def test_repo_jev_gates_json_has_contracted_core_thresholds_and_security_redlines(self) -> None:
         repo_home = Path(__file__).resolve().parents[1]
         cfg = JG.load_gates_config(repo_home)
-        # 非保护阈值允许随周期复盘在合法边界内自动演进，避免硬编码单值导致自动回滚
-        fast_cfg = cfg["thresholds"]["secretary_fast_relay_min"]
-        fast_val = JG.threshold_of("secretary_fast_relay_min", 0.0, repo_home)
-        self.assertGreaterEqual(fast_val, float(fast_cfg["min"]))
-        self.assertLessEqual(fast_val, float(fast_cfg["max"]))
-        self.assertLess(fast_val, 0.8)
-        self.assertAlmostEqual(JG.threshold_of("secretary_auth_now_min", 0.0, repo_home), 0.85)
-        self.assertTrue(cfg["thresholds"]["secretary_auth_now_min"]["protected"])
-        self.assertFalse(fast_cfg["protected"])
+        self.assertEqual(
+            set(cfg["thresholds"].keys()),
+            {"proactive_hit_min", "proactive_same_as_min", "secretary_quiet_attention_min", "member_wait_stall_min"},
+        )
         g4_by_id = {r["rule_id"]: r for r in cfg["gate4_semantic_lint"]}
-        non_en = g4_by_id["non_english_runtime_log"]
-        self.assertFalse(non_en["protected"])
-        self.assertGreaterEqual(float(non_en["threshold"]), 0.65)
-        self.assertLessEqual(float(non_en["threshold"]), 0.85)
-        g4_by_id = {r["rule_id"]: r for r in cfg["gate4_semantic_lint"]}
+        self.assertEqual(set(g4_by_id.keys()), {"secret_exposed", "remote_exec", "main_automerge"})
         remote = g4_by_id["remote_exec"]
         self.assertEqual(remote["severity"], "critical")
         self.assertTrue(remote["protected"])
         self.assertAlmostEqual(remote["threshold"], 0.8)
         self.assertEqual(remote["scope"], "prod_code")
         self.assertTrue(remote["added_only"])
+        self.assertEqual([r["rule_id"] for r in cfg["gate5_media_guard"]], ["credential_exposed"])
+        self.assertEqual([r["rule_id"] for r in cfg["gate5_note_guard"]], ["secret_exposed"])
 
     def test_validate_gates_schema_checks_optional_scope_and_added_only(self) -> None:
         cfg = JG.load_gates_config(self.home)

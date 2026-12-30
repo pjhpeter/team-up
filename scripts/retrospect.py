@@ -24,12 +24,12 @@ HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
 STATE_DIR, PROTOCOL_SIZE_WARN_BYTES = HWF_HOME / "state", 20480
 DEFAULTS = dict(
     enabled=True, weekdays=[1, 4], hour=12, minute=0, catchup_max_hours=72,
-    default_lookback_days=3.5, max_lookback_days=14.0, tool="agy",
+    default_lookback_days=3.5, max_lookback_days=21.0, tool="agy",
     model="gemini-4-neon-high", thinking="high", reasoning_effort="high",
     fallbacks=[{"tool": "codex", "model": "gpt-6.2-astra", "thinking": "high", "timeout_s": 600}],
     model_timeout_s=600, max_attempts_per_slot=3, retry_backoff_s=900,
     feishu_notify=True,
-    auto_evolve_gates=True, auto_synth_verify=True, git_sync_gates=False,
+    auto_evolve_gates=False, auto_synth_verify=True, git_sync_gates=False,
 )
 BOUNCE_HINT_RE = re.compile(r"需修改|阻断|不通过|打回|退回|失败|违规|漏|critical|advisory", re.I)
 _REVIEW_REJECT_VERDICT_RE = re.compile(
@@ -189,6 +189,7 @@ def _extract_real_bounce_lines(text, *, top, fn):
 
 def _collect_task_dir(td, since, now):
     hrs, trs, bnc, envl, seen_bnc, hi, lo, mx, rev, dev = set(), set(), [], [], set(), now + 60.0, float("inf"), -1.0, 0, 0
+    te_red = te_green = 0
     for rt, ds, fs in os.walk(td):
         ds[:] = [d for d in ds if not d.startswith(".")]
         rel = () if rt == str(td) else Path(rt).relative_to(td).parts
@@ -199,6 +200,15 @@ def _collect_task_dir(td, since, now):
                 continue
             lo, mx, dev = min(lo, mt), max(mx, mt), dev + (top == "development")
             hrs.add(int(mt // 3600))
+            if fn == "run.json":
+                rj = _try(lambda p=Path(rt, fn): json.loads(_rtxt(p)), None)
+                if _isd(rj):
+                    ph = str(rj.get("phase") or "")
+                    ec = rj.get("test_exit_code")
+                    if ph == "red" and ec not in (0, None):
+                        te_red += 1
+                    elif ph == "green" and ec == 0 and rj.get("source_unchanged") is True:
+                        te_green += 1
             if top in ("reviews", "testing"):
                 rev += top == "reviews"
                 top == "testing" and trs.add(rel[1] if len(rel) >= 2 else fn)
@@ -231,6 +241,8 @@ def _collect_task_dir(td, since, now):
         notes_in_window=sum(nbk.values()), notes_by_kind=dict(nbk), reviews_touched=rev,
         testing_rounds_touched=len(trs), dev_artifacts_touched=dev, bounce_samples=bnc[:4],
         env_limited_samples=envl[:2],
+        test_evidence_red=te_red, test_evidence_green=te_green,
+        red_green_proven=bool(te_red > 0 and te_green > 0),
     )
 
 
@@ -644,9 +656,45 @@ def _collect_memory_health(mem_root, projs, tasks, since_ts, now_ts, *, run=subp
     )
 
 
-def _collect_workflow_health(hwf_home, projs, inb, since, jsum, *, mem_health=None, vb_summary=None):
+def _detect_low_usage_scripts(hwf_home: Path) -> list[str]:
+    """真实扫描 hwf_home/scripts 顶层脚本，识别未被任何脚本/协议/技能/CI/文档引用的零引用脚本。"""
+    sdir = hwf_home / "scripts"
+    if not sdir.is_dir():
+        return []
+    py_files = sorted(p for p in sdir.glob("*.py") if not p.name.startswith("_"))
+    if not py_files:
+        return []
+    corpus_parts: list[str] = []
+    for rel in ("PROTOCOL.md", "README.md", ".gitlab-ci.yml", "install.sh", "AGENTS.md"):
+        if (fp := hwf_home / rel).is_file():
+            corpus_parts.append(_rtxt(fp))
+    for sub in ("protocol", "skills", "docs", "omp-extensions", "templates"):
+        if (sd := hwf_home / sub).is_dir():
+            for fp in sd.rglob("*"):
+                if fp.is_file() and fp.suffix in (".md", ".ts", ".js", ".mjs", ".yaml", ".yml", ".json"):
+                    corpus_parts.append(_rtxt(fp))
+    script_texts = {p.name: _rtxt(p) for p in py_files}
+    ext_corpus = "\n".join(corpus_parts)
+    unreferenced: list[str] = []
+    for p in py_files:
+        name, stem = p.name, p.stem
+        mod_pat = re.compile(rf"\b(?:import|from)\s+{re.escape(stem)}\b") if stem.isidentifier() else None
+        if name in ext_corpus:
+            continue
+        other_hit = any(
+            (name in txt or (mod_pat is not None and mod_pat.search(txt)))
+            for oname, txt in script_texts.items() if oname != name
+        )
+        if not other_hit:
+            unreferenced.append(name)
+    return unreferenced
+
+
+def _collect_workflow_health(hwf_home, projs, inb, since, jsum, *, mem_health=None, vb_summary=None,
+                             uncovered_gap=None, sweep_errors=()):
     rp = (hwf_home / "PROTOCOL.md").read_bytes() if (hwf_home / "PROTOCOL.md").is_file() else b""
     pb, pw, bt, ulk, vc = len(rp), len(rp) > PROTOCOL_SIZE_WARN_BYTES, 0, 0, Counter()
+    low_scripts = _detect_low_usage_scripts(Path(hwf_home))
     ok = lambda v: (t := parse_any_ts(v)) is None or t >= since
     for tmp in {Path(r).expanduser().resolve() / ".hwf/tmp" for r in projs.values() if r}:
         for ch in (tmp.iterdir() if tmp.is_dir() else ()):
@@ -671,11 +719,17 @@ def _collect_workflow_health(hwf_home, projs, inb, since, jsum, *, mem_health=No
         ),) for es in (e3 / max(1, h3 + e3),)
         if v3 >= 5 and e3 >= 2 and (es >= 0.35 or e3 / max(1, v3) >= 0.30)
     ]
+    gap_warn = (
+        f"复盘回看窗口被截断，遗漏 {uncovered_gap.get('from_label') or uncovered_gap.get('from', '')} ~ "
+        f"{uncovered_gap.get('to_label') or uncovered_gap.get('to', '')}（约 {float(uncovered_gap.get('gap_hours') or 0):.0f} 小时）"
+        if _isd(uncovered_gap) else ""
+    )
+    sweep_warn = f"验证演进/合成有 {len(sweep_errors)} 仓执行异常（{sweep_errors[0].get('repo', '')}）" if sweep_errors else ""
     return dict(
         protocol=dict(bytes=pb, kb=round(pb / 1024.0, 1), warn=pw,
                       lines=rp.count(b"\n") + int(bool(rp) and not rp.endswith(b"\n")),
                       warn_threshold_kb=round(PROTOCOL_SIZE_WARN_BYTES / 1024.0, 1)),
-        low_usage_scripts=[],
+        low_usage_scripts=low_scripts,
         review_budget=dict(tasks=bt, pass_rounds=vc["pass"], needs_fix_rounds=vc["needs_fix"],
                            unclear_rounds=vc["unclear"], unlock_count=ulk),
         auto_clear=dict(cleared=sum(acr.values()), by_reason=dict(acr),
@@ -687,16 +741,20 @@ def _collect_workflow_health(hwf_home, projs, inb, since, jsum, *, mem_health=No
                         high_friction_rules=hfr),
         warnings=[w for cond, w in (
             (pw, f"PROTOCOL.md {pb / 1024:.1f} KB（超 20 KB）"),
+            (bool(low_scripts), f"零引用脚本 {len(low_scripts)} 个（{'、'.join(low_scripts[:3])}）"),
             (bool(hfr), f"高豁免软规则（{'、'.join(r['rule_id'] for r in hfr[:3])}）"),
             (vc["unclear"] >= 2, f"评审 {vc['unclear']} 次 unclear"),
             (acr["age"] > 0, f"{acr['age']} 次按 age 清脑"),
+            (bool(gap_warn), gap_warn),
+            (bool(sweep_warn), sweep_warn),
         ) if cond] + list((mem_health or {}).get("warnings") or ())[:3]
         + list(((vb_summary or {}).get("sedimentation") or {}).get("warnings") or ())[:3],
     )
 
 
 def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
-                   hwf_home=HWF_HOME, omp_root=None, worktrees_root=None, memory_root=None):
+                   hwf_home=HWF_HOME, omp_root=None, worktrees_root=None, memory_root=None,
+                   uncovered_gap=None, sweep_errors=()):
     omp = omp_root if omp_root is not None else Path.home() / ".omp/agent/sessions"
     wtd = worktrees_root if worktrees_root is not None else Path.home() / ".herdr/worktrees"
     mroot = (
@@ -791,14 +849,76 @@ def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
             round(min(len(tasks), int(vbsed.get("tasks_with_learnings_in_window") or 0)) / len(tasks), 3)
             if tasks else None
         )
+    if sweep_errors:
+        vbsum["sweep_errors"] = list(sweep_errors)
     mhealth = _collect_memory_health(mroot, projs, tasks, since_ts, now_ts, run=run, hwf_home=hwf_home)
+    win_doc = dict(since=iso_local(since_ts), until=iso_local(now_ts), since_label=fmt_local(since_ts),
+                   until_label=fmt_local(now_ts), hours=round((now_ts - since_ts) / 3600.0, 1))
+    if _isd(uncovered_gap):
+        win_doc["uncovered_gap"] = dict(uncovered_gap)
+    wf_health = _collect_workflow_health(
+        hwf_home, projs, inb, since_ts, jsum, mem_health=mhealth, vb_summary=vbsum,
+        uncovered_gap=uncovered_gap, sweep_errors=sweep_errors,
+    )
+    # 最小可行 RSI · 5 项零人工打标高可信副产品信号
+    proven_tids = [t["task_id"] for t in tasks if t.get("red_green_proven")]
+    vbsed = vbsum.get("sedimentation") if _isd(vbsum.get("sedimentation")) else {}
+    hotspots: list[dict[str, Any]] = []
+    flaky_list: list[dict[str, str]] = []
+    cmd_env_agg: Counter = Counter()
+    indep_catches_total = 0
+    for r in (vbsum.get("repos") or ()):
+        if not _isd(r):
+            continue
+        rid = str(r.get("repo_id") or r.get("slug") or "")
+        rs = r.get("sedimentation") if _isd(r.get("sedimentation")) else {}
+        indep_catches_total += int(rs.get("evolved_test_independent_catches_in_window") or 0)
+        for hp in (rs.get("cmd_hotspots") or ()):
+            if _isd(hp) and float(hp.get("total_s") or 0.0) > 0:
+                hotspots.append({
+                    "repo_id": rid,
+                    "cmd_id": str(hp.get("cmd_id") or ""),
+                    "runs": int(hp.get("runs") or 0),
+                    "total_s": float(hp.get("total_s") or 0.0),
+                })
+        for sha_f in (rs.get("flaky_shas_in_window") or ()):
+            flaky_list.append({"repo_id": rid, "sha": str(sha_f)[:12]})
+        for ecid, ecnt in (rs.get("cmd_env_errors") or {}).items() if _isd(rs.get("cmd_env_errors")) else ():
+            cmd_env_agg[f"{rid}:{ecid}"] += int(ecnt or 0)
+    hotspots.sort(key=lambda x: x["total_s"], reverse=True)
+    wfr_m = wf_health.get("review_budget") if _isd(wf_health.get("review_budget")) else {}
+    wfs_m = wf_health.get("soft_rules") if _isd(wf_health.get("soft_rules")) else {}
+    maintenance_signals = {
+        "red_green_proven": {
+            "proven_tasks": len(proven_tids),
+            "active_tasks": len(tasks),
+            "proven_task_ids": proven_tids[:10],
+        },
+        "independent_catches": {
+            "gate_blocks": int(vbsed.get("gate_blocks_in_window") or 0),
+            "evolved_test_catches": int(vbsed.get("evolved_test_catches_in_window") or 0),
+            "evolved_test_independent_catches": indep_catches_total,
+            "hotfix_7d_total": int(vbsed.get("hotfix_7d_total") or 0),
+        },
+        "gate_duration_hotspots": hotspots[:8],
+        "flaky_or_env_instability": {
+            "gate_env_errors": int(vbsed.get("gate_env_errors_in_window") or 0),
+            "flaky_shas": flaky_list[:10],
+            "top_cmd_env_errors": dict(cmd_env_agg.most_common(6)),
+        },
+        "review_convergence_and_fp": {
+            "pass_rounds": int(wfr_m.get("pass_rounds") or 0),
+            "needs_fix_rounds": int(wfr_m.get("needs_fix_rounds") or 0),
+            "escalate_rounds": int(wfr_m.get("escalate_rounds") or 0),
+            "arch_unlocks": int(wfr_m.get("arch_unlocks") or 0),
+            "high_friction_rules": list(wfs_m.get("high_friction_rules") or ())[:6],
+        },
+    }
     return dict(
-        window=dict(since=iso_local(since_ts), until=iso_local(now_ts), since_label=fmt_local(since_ts),
-                    until_label=fmt_local(now_ts), hours=round((now_ts - since_ts) / 3600.0, 1)),
+        window=win_doc,
         hwf_home=str(hwf_home), jev_gates=jsum, verify_bases=vbsum, memory_health=mhealth,
-        workflow_health=_collect_workflow_health(
-            hwf_home, projs, inb, since_ts, jsum, mem_health=mhealth, vb_summary=vbsum,
-        ), delivery=dict(
+        maintenance_signals=maintenance_signals,
+        workflow_health=wf_health, delivery=dict(
             active_tasks_count=len(tasks), active_tasks=tasks, watch_guard_events_count=len(wg),
             watch_guard_samples=wg[-10:], scheduler_omp_sessions=_collect_omp_sessions(omp, since_ts),
             hygiene=dict(registered_members_count=len(mems), live_member_panes=ln, idle_member_panes=idl,
@@ -831,37 +951,30 @@ def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
     )
 
 
-ANALYSIS_PROMPT_TEMPLATE = """你是研发交付体系的周期复盘架构师。请阅读当前目录下的 `digest-input.json`（周期：{since_label} 至 {until_label}），对「交付流程」「飞书桥（含秘书）」「收件箱（含主动接活）」「Jev关卡（`jev_gates`）」「通用验证基座与验证沉淀有效性（`verify_bases` / `verify_bases.sedimentation`）」「共用记忆库有效性（`memory_health`）」与「流程健康度（`workflow_health`）」做深度体检，输出结构化复盘报告，并在数据达标时给出可自动生效的 `gate_updates` 关卡演进指令。
+ANALYSIS_PROMPT_TEMPLATE = """你是研发交付体系的周期维护复盘架构师。请阅读当前目录下的 `digest-input.json`（周期：{since_label} 至 {until_label}），以「**最小可行 RSI（零人工打标副产品信号驱动的持续维护体检）**」为核心，对「5 项高可信维护信号（`maintenance_signals`）」「交付流程」「飞书桥（含秘书）」「收件箱（含主动接活）」「精简 Jev 安全关卡（`jev_gates`）」「通用验证基座与定向单测覆盖（`verify_bases`）」「共用记忆库有效性（`memory_health`）」与「流程健康度（`workflow_health`）」做深度体检，输出结构化复盘报告。
 
-核心治理原则：**松绑但不放纵，反对只针对问题叠补丁**（本周期每一条结论都必须对照这三条标尺）：
-1. **主动做减法（松绑去摩擦）**：不能只盯着报错找补丁。必须同时检查本周期是否存在**过紧/误伤的硬锁或软规则**（例如 `workflow_health.soft_rules.high_friction_rules`、零命中待淘汰规则）、**长期 0 使用的脚本或条款**（如 `workflow_health.low_usage_scripts`）、**超 20 KB 的协议膨胀/重复长文**、**被塞进全局流程的单个业务仓规则**，以及**高频误触发的自动化机制**。凡是制造无谓摩擦或已过时的约束，优先提出「松绑 / 降级 / 删减 / 迁回业务仓」建议。
-2. **死守硬底线（绝不放纵）**：松绑绝不等于放松真正保命的硬门槛。必须核查四道核心底线有无松动、绕过或漏检：① 常规/复杂需求验收清单本人确认（极简模式/`debug` 免开工前确认，保留交付后逐条对账验收）；② 角色独立（写代码 ≠ 审代码 ≠ 真机验收）；③ 真实单测与 `develop` 真机录屏证据；④ 安全与不可逆红线（以及用户已拍板保留的人工把关：默认对话模式等 `/go`、常规/复杂需求编码前验收卡确认、手动关单与手动合 `main`）。核心底线若出现漏检或脚本漏洞，直接修复漏洞本身。
-3. **反打补丁审查（禁止叠床架屋）**：每次想建议「新增规则/新增校验/加硬锁」前，先自问能不能通过**修脚本 Bug、删提示词歧义、合并既有规则、或写回单个业务仓 `AGENTS.md`** 根治。能用修 Bug 或做减法解决的，绝不往上再叠一层全局规则；确需新增全局规则或硬锁（`category: "新增规则"`），必须在 `action` 中写清为何不能靠修 Bug/归业务仓解决、正常路径如何自动清零/放行、以及退场条件。
-4. **记忆与验证沉淀有效性必审（拒绝「只写不用 / 只积不转」）**：
-   - **记忆有效性（`memory_health`）**：逐项核对代码锚点失真（`broken_anchors_samples`）、结构错误（`structural_errors_samples`）、逼近/超过条目上限的项目（`near_limit_projects`）、距上次 `dream` 整理天数（`days_since_last_dream`）、30 天陈旧易变条目（`stale_30d_count`）、锚点覆盖率（`anchor_coverage_rate`）及本周期任务实际引用率（`memory_reference_rate`）。明确指出哪些失效/臃肿记忆应立即清理或跑 `memory-dream`，哪些反复踩坑的硬约束不应停留在文字记忆里而应升格进验证基座硬门禁。
-   - **验证沉淀有效性（`verify_bases.sedimentation`）**：沿着「任务沉淀产出 → 自动生效规则/回归单测/主干核实自动归档（`auto_archived_total`）→ 经核实的缺失单测缺口（`test_gap_repos`）→ 门禁真实拦截/演进规则命中与沉睡/7 日热修逃逸」四级漏斗核查实效。重点查清自动化转化率、是否存在未校准门禁或全量测试超时降级盲区、以及生效规则是否长期 0 命中沉睡。**重要人机分工**：业务仓代码全由 Agent 编写，**严禁在建议里要求用户逐条核对代码级验证沉淀或人工判断单测细节**；若 `test_gap_repos` 存在真缺口，只需按仓库汇总成一句大白话业务影响提醒用户是否派 Agent 补测即可。
+核心治理原则：**松绑但不放纵，反对只针对问题叠补丁，停止自动加规与盲目扩张**：
+1. **围绕 5 项零打标副产品信号体检（`maintenance_signals`）**：
+   - ① **红绿留证闭环（`red_green_proven`）**：高危/debug 修复是否留下真实先红后绿证据；
+   - ② **演进门禁独立建功与逃逸（`independent_catches`）**：门禁真实拦虫（已剔除 `env_error`）、演进测试单独抓虫次数与 7 天热修逃逸；
+   - ③ **门禁耗时热点（`gate_duration_hotspots`）**：找出累计耗时过高、触发路径过宽或重复执行的门禁命令，建议用 `verify-evolve.py prune` 退场或收窄路径；
+   - ④ **抖动与环境故障（`flaky_or_env_instability`）**：同 SHA 忽绿忽红与 `cmd_env_errors` 高频故障项；
+   - ⑤ **评审收敛与误报摩擦（`review_convergence_and_fp`）**：评审通过/打回/升级分布与高豁免误伤规则。
+2. **主动做减法（松绑去摩擦）**：检查是否存在过紧/误伤约束、长期 0 使用脚本（`workflow_health.low_usage_scripts`）、超 20 KB 协议膨胀、冗余或宽路径演进测试与被塞进全局流程的单仓特例，优先提出「松绑 / 退场 / 删减 / 迁回业务仓」建议。
+3. **死守硬底线（绝不放纵）**：核查四道核心底线有无松动或绕过（常规需求验收确认、写≠审≠测独立性、真实单测与 `develop` 真机录屏、安全与不可逆红线），发现脚本漏洞直接提修 Bug，不靠叠新规盖 Bug。
+4. **记忆与验证沉淀有效性必审**：
+   - 核查 `memory_health`（锚点失真可用 `self-improve.py heal-memory --apply` 确定性自愈、结构错误、逼近上限、整理间隔与任务引用率）；
+   - 核查 `verify_bases.sedimentation`（已下线自动单行正则与自动晋升高危域，聚焦活跃/降级门禁实际覆盖与缺失单测缺口；严禁要求用户逐条核对代码细节，`test_gap_repos` 按仓汇总大白话业务影响即可）。
 
-硬性工具预算（必须严格遵守，防止超时）：
-- 整个会话**最多只允许调用 3 次只读查询**（总文件读取不超过 10 个片段），必须在 3 分钟内收口输出最终 JSON！
-- 第 1 轮只读查询：只读当前目录 `digest-input.json` 与 `~/.agents/memory/team-up/MEMORY.md`（了解长期决策与人工把关红线）。禁止读取 `retrospect.py` 自身，禁止通读整个记忆库或状态大文件！
-- 第 2～3 轮只读查询（按需）：只针对 `digest-input.json` 暴露的 Top 异常或疑似过紧/冗余条款，先搜索定位行号，再分片（每次 ≤120 行）抽查 `{hwf_home}/scripts/`、`{hwf_home}/PROTOCOL.md`、`{hwf_home}/protocol/` 或对应任务 `STATE.md` 关键段落，核实最新代码/规则是否仍有缺口或冗余。禁止从头到尾整本通读千行脚本！
-- 第 3 轮只读查询结束后，**严禁再调用任何工具**，立即输出最终 JSON。
+只读查证方式（按需深读，不设 3 次硬限，受 600 秒外层超时兜底）：
+- 先读当前目录 `digest-input.json` 与 `~/.agents/memory/team-up/MEMORY.md`，再针对暴露的异常、耗时热点或可疑条款按需只读查阅 `{hwf_home}/scripts/`、`{hwf_home}/PROTOCOL.md` 或相关任务 `STATE.md` 核实事实；聚焦相关文件，避免无目的全仓泛扫。
 
 核查与去重铁律：
-1. 对照 `dedup_context.recent_hwf_commits_in_window` 与 `previous_review_item_titles`：本周期已提交修复且未再复发的旧问题，不要重复列入；用户已拍板保留的三道人工把关不要建议取消。
-2. 每条优化点必须有本周期真实数字、issue 编号、日志样本或具体代码行号/条款位置支撑；没有把握的猜测不写。必须逐项审视 `workflow_health`（协议体积、0 使用脚本、高豁免软规则、评审熔断/unclear、自动清脑分布），有实质冗余或误伤即列入 `"松绑减负"` 项；若本周期整体平稳且无冗余，`items` 允许为空数组 `[]`。
-3. 精选最有价值的 0～7 条，按优先级 `P1`（硬底线漏洞 / 高频报错 / 明显卡死或误伤正常交付）→ `P2`（中等摩擦 / 过紧规则松绑 / 资源残留）→ `P3`（顺手减负或改进）排序，并为每条准确标注 `category`：
-   - `"松绑减负"`：删冗余条款、下线 0 使用脚本/僵尸规则、调松误伤硬锁、把业务仓特例迁回业务仓 `AGENTS.md`；
-   - `"修缺陷提效"`：直接修脚本 Bug、解析缺陷、超时、假告警（不靠堆新规矩盖 Bug）；
-   - `"守底线加固"`：修补四道核心硬底线或安全红线的漏检/绕过缺口；
-   - `"新增规则"`：仅在通过反打补丁审查后确需新增跨仓通用规则时使用。
-4. 所有文字必须说通俗大白话（普通人一眼能懂，不堆砌黑话）：说清发生了什么、为什么卡/误伤或有风险、具体改哪个文件/哪条规则怎么改、改完有什么好处。
-5. Jev 关卡受保护自动演进规则（写入顶层 `gate_updates`，由外层引擎核验单测后自动落盘至 `state/jev-gates.override.json` 运行态覆盖，不改脏只读代码区；数据不足时填 `[]`）：
-   - **安全铁锁**：严禁淘汰任何 `protected: true` 的规则，严禁调松 `protected: true` 的授权/安全门槛！
-   - **做减法与调松优先**：每次复盘必须先核查 `jev_gates.retirement_candidates` 与 `workflow_health.soft_rules.high_friction_rules`，能用 `retire_rule` 清理僵尸/高误伤软规则、或用 `tune_threshold` 调松误伤阈值时优先处理，不要只想着加规则。
-   - `tune_threshold`：当 `jev_gates.window_by_gate` 擦边 `near_miss_counts`、`high_friction_rules` 高豁免误伤或 `proactive_marks_in_window`（`wrong` 误报 / `should` 漏报）有明确量化证据时微调（单步 0.02～0.08）：`{{"op": "tune_threshold", "target": "thresholds"|"gate4_semantic_lint"|"gate5_media_guard"|"gate5_note_guard", "rule_id": "<阈值名或rule_id>", "new_threshold": 0.84, "reason": "大白话数据理由"}}`。
-   - `add_rule`：仅当**跨全部仓库通用的低级工程缺陷**在 `delivery.review_test_bounce_samples` 或本周期任务记录中重复出现 ≥2 次（`evidence_count >= 2`）、且 `jev_gates.rules_30d` 尚未覆盖、且不在 `recent_retired_rule_ids` 内时新增（每轮最多 2 条，阈值 0.78～0.88，英文判定词必须精准区分正反例）。**严禁把单个业务仓特有的框架/文案/业务规则塞进全局 `jev-gates.json`**（这类应作为 `items` 建议写回对应业务仓 `AGENTS.md`）：`{{"op": "add_rule", "target": "gate4_semantic_lint"|"gate5_media_guard"|"gate5_note_guard", "rule_id": "snake_case_id", "threshold": 0.82, "evidence_count": 2, "title_zh": "...", "fix_hint_zh": "gate4必填", "error_zh": "gate5必填(可用{{prob:.0%}}/{{file_name}})", "instructions_en": "...", "true_en": "...", "false_en": "...", "reason": "具体哪2次跨仓通用的评审/验收踩坑"}}`。
-   - `retire_rule`：仅对 `protected: false` 规则，且满足以下任一客观标准时淘汰：(a) `jev_gates.retirement_candidates` 已列出（满 30 天、评估 ≥30 次且 0 命中）；(b) 30 天评估 ≥10 次且豁免占比 ≥50%；(c) 上线满 14 天且已被确定性脚本完全替代（填 `"superseded_by_script": "scripts/xxx.py"`）：`{{"op": "retire_rule", "target": "gate4_semantic_lint"|..., "rule_id": "...", "superseded_by_script": "", "reason": "大白话淘汰依据"}}`。
+1. 对照 `dedup_context.recent_hwf_commits_in_window` 与 `previous_review_item_titles`：本周期已提交修复且未再复发的旧问题不重复列入；用户已拍板保留的人工把关不建议取消。
+2. 每条优化点必须有本周期真实数字、issue 编号、日志样本或具体代码位置支撑；平稳无问题时 `items` 允许为空数组 `[]`。
+3. 精选 0～7 条，按 `P1` → `P2` → `P3` 排序，准确标注 `category`（`"松绑减负"` / `"修缺陷提效"` / `"守底线加固"` / `"新增规则"`）。
+4. 所有文字用通俗大白话写清问题、根因、具体改法与收益。
+5. **停止自动造规则**：Jev 关卡已精简收缩且默认关闭自动增规与调阈值，`gate_updates` 一律输出空数组 `[]`（如确有极高把握的关卡退场/修 Bug 建议，写入 `items` 交人工决策）。
 6. 严禁修改任何文件、严禁调用任务清单写入类工具；最终回复只输出一个合法 JSON 对象，不要包含任何额外解释文字。
 
 JSON 结构要求：
@@ -872,12 +985,12 @@ JSON 结构要求：
   "why_plain": "为什么这样做（不松绑会继续造成什么卡顿/误伤，不守底线会有什么风险，供 HTML 报告开篇）",
   "balance_check": {{
     "keep_strict": "不放纵核查：本周期四道核心硬底线与人工把关有无松动、漏检或绕过（附具体数据或说明未见异常）",
-    "loosen_or_prune": "可松绑/减法核查：本周期哪些规则、硬锁、脚本或全局条款过紧/误伤/零使用/越权污染，建议如何减负（若确无冗余，说明核查了哪些指标且保持清爽）",
-    "patch_guard": "反打补丁自检：本轮建议是否优先采用修 Bug、删歧义、归口业务仓而非堆叠新规；如有新增规则，简述不可替代原因"
+    "loosen_or_prune": "可松绑/减法核查：本周期哪些规则、门禁热点、脚本或全局条款过紧/冗余/零使用，建议如何减负",
+    "patch_guard": "反打补丁自检：本轮建议是否优先采用修 Bug、退场减负、归口业务仓而非堆叠新规"
   }},
   "effectiveness_check": {{
-    "memory": "记忆有效性核查：附锚点失真/条目膨胀/整理周期/任务引用率等真实数字，说明哪些记忆有效、哪些失效需清理或该升格成硬门禁",
-    "sedimentation": "验证沉淀有效性核查：附沉淀产出、自动化转化率、积压归因（缺正则/沙盒拒/绑测败）与门禁真实拦截/热修逃逸数据，说明沉淀是否真起作用及卡点在哪"
+    "memory": "记忆有效性核查：附锚点失真/条目膨胀/整理周期/任务引用率等真实数字",
+    "sedimentation": "验证基座与 5 项维护信号核查：附独立建功、门禁耗时热点、抖动/环境错、评审收敛与缺失单测缺口数据"
   }},
   "items": [
     {{
@@ -887,7 +1000,7 @@ JSON 结构要求：
       "title": "15字以内的直白标题",
       "symptom_and_evidence": "具体现象 + 本周期数据/issue/日志证据",
       "root_cause": "一句话根因（指明脚本/规则具体位置）",
-      "action": "具体可执行改法（改哪里、怎么改、预期效果；若为新增规则须附不可替代理由与放行/退场条件）",
+      "action": "具体可执行改法（改哪里、怎么改、预期效果）",
       "effort": "小"
     }}
   ],
@@ -1171,14 +1284,34 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
         + f"），窗内门禁拦截 {vbs.get('gate_blocks_in_window', 0)} 次"
         if vb.get("bases_count") else "尚无活跃验证基座数据"
     )
+    ms = digest.get("maintenance_signals") if _isd(digest.get("maintenance_signals")) else {}
+    ms_rg = ms.get("red_green_proven") if _isd(ms.get("red_green_proven")) else {}
+    ms_ic = ms.get("independent_catches") if _isd(ms.get("independent_catches")) else {}
+    ms_hp = list(ms.get("gate_duration_hotspots") or ())
+    ms_fl = ms.get("flaky_or_env_instability") if _isd(ms.get("flaky_or_env_instability")) else {}
+    ms_rc = ms.get("review_convergence_and_fp") if _isd(ms.get("review_convergence_and_fp")) else {}
+    hp_txt = "；".join(f"{x.get('cmd_id')} {x.get('total_s')}s({x.get('runs')}次)" for x in ms_hp[:3]) or "无显著热点"
+    fl_shas = ms_fl.get("flaky_shas") or ()
+    fl_txt = (
+        f"环境错 {ms_fl.get('gate_env_errors', 0)} 次 · 同SHA抖动 {len(fl_shas)} 处"
+        + (f"（{', '.join(f'{k}:{v}' for k, v in list((ms_fl.get('top_cmd_env_errors') or {}).items())[:2])}）"
+           if ms_fl.get("top_cmd_env_errors") else "")
+    )
     tbls = (
-        (f"优化点（{len(items)}｜{e(csum)}）", ban, ["P", "环节", "问题", "建议（含 L3 受控 MR 入口）", "拍板"], [
+        ("最小可行 RSI · 5 项零打标维护信号", "", ["信号", "本周期数据"], [
+            ["1. 红绿留证闭环", f"{ms_rg.get('proven_tasks', 0)}/{ms_rg.get('active_tasks', dlv['active_tasks_count'])} 任务含先红后绿留证"],
+            ["2. 门禁独立建功与逃逸", f"门禁拦 {ms_ic.get('gate_blocks', 0)} 次 · 演进单测真拦 {ms_ic.get('evolved_test_catches', 0)} 次（单独建功 {ms_ic.get('evolved_test_independent_catches', 0)} 次）· 7日热修 {ms_ic.get('hotfix_7d_total', 0)}"],
+            ["3. 门禁耗时热点", e(hp_txt)],
+            ["4. 抖动与环境故障", e(fl_txt)],
+            ["5. 评审收敛与误伤", f"通过 {ms_rc.get('pass_rounds', wfr.get('pass_rounds', 0))} / 打回 {ms_rc.get('needs_fix_rounds', wfr.get('needs_fix_rounds', 0))} / 升级 {ms_rc.get('escalate_rounds', wfr.get('escalate_rounds', 0))} · 高豁免误伤 {len(ms_rc.get('high_friction_rules') or ())}"],
+        ]),
+        (f"优化点（{len(items)}｜{e(csum)}）", ban, ["P", "环节", "问题", "建议", "拍板"], [
             [f"#{i}{tag(it['priority'])}", f"{tag(it['area'])} {e(it.get('category') or '修缺陷提效')}",
              f"<b>{e(it['title'])}</b> {e(it['symptom_and_evidence'])}",
-             f"{e(it['action'])}<br><small><code>python3 ~/.hwf/scripts/self-improve.py propose --from-retrospect latest --item {i} --patch-file &lt;diff&gt; --push --create-mr</code></small>",
+             f"{e(it['action'])}",
              btns(i)]
             for i, it in enumerate(items, 1)
-        ] or [["—", "—", "平稳", "", ""]]), ("Jev 关卡本轮自动演进记录", "", ["状态", "动作", "变更", "原因"], [
+        ] or [["—", "—", "平稳", "", ""]]), ("Jev 关卡本轮演进记录", "", ["状态", "动作", "变更", "原因"], [
             *([tag("生效", "ok"), e(a.get("op")), e(a.get("summary")), e(a.get("reason") or "—")] for a in app),
             *([tag("护栏拦截", "warn"), e(r.get("op")), e(r.get("rule_id") or r.get("key")),
                e(r.get("reason"))] for r in rej),
@@ -1203,7 +1336,7 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
             ["记忆有效性", f"{mh.get('total_projects', 0)}库{mh.get('total_entries', 0)}条({mh.get('total_kb', 0)}KB) · "
              f"锚点覆盖{mh_anc}/失真{mh.get('broken_anchors_count', 0)} · 结构错{mh.get('structural_errors_count', 0)} · "
              f"上次整理{mh_dream} · 任务引用{mh.get('tasks_referencing_memory', 0)}/{mh.get('active_tasks_count', 0)}({mh_ref})"],
-            ["流程健康度体检", f"协议{wfp.get('kb',0)}KB·低用脚本：无 审{wfr.get('pass_rounds',0)}/"
+            ["流程健康度体检", f"协议{wfp.get('kb',0)}KB·低用脚本：{('、'.join((wf.get('low_usage_scripts') or ())[:3]) if wf.get('low_usage_scripts') else '无')} 审{wfr.get('pass_rounds',0)}/"
              f"{wfr.get('needs_fix_rounds',0)} 软规则{wfs.get('non_protected_total',0)}"
              f"(高豁免误伤 {hfn}){wfw}"]]),
     )
@@ -1398,9 +1531,25 @@ class Retrospect:
             if cnt >= ma or (cnt and now - float(att.get("last_at") or 0) < float(c["retry_backoff_s"])):
                 return None
             lr = float(st.get("last_run_at") or 0.0)
-            since = lr if 0 < lr < now and now - lr <= float(c["max_lookback_days"]) * 86400 else pts
+            max_span = float(c["max_lookback_days"]) * 86400.0
+            uncovered_gap = None
+            if 0 < lr < now:
+                if now - lr <= max_span:
+                    since = lr
+                else:
+                    # 超过单次最大回看跨度时按上限向前覆盖，不再回退 3.5 天悄悄丢弃中间事故数据，并显式报告缺口
+                    since = now - max_span
+                    uncovered_gap = {
+                        "from": iso_local(lr),
+                        "to": iso_local(since),
+                        "from_label": fmt_local(lr),
+                        "to_label": fmt_local(since),
+                        "gap_hours": round((since - lr) / 3600.0, 1),
+                    }
+            else:
+                since = pts
             try:
-                res = self.execute_review(since, now, slot_id=sid, notify=True)
+                res = self.execute_review(since, now, slot_id=sid, notify=True, uncovered_gap=uncovered_gap)
                 st.update(last_slot=sid, last_run_at=now)
                 atts.pop(sid, None)
                 if sid in (st.get("alerted_slots") or ()):
@@ -1415,24 +1564,41 @@ class Retrospect:
             return res
 
     def execute_review(self, since_ts, now_ts, *, slot_id="", notify=True,
-                       apply_gates=None, verify_gates_fn=None):
+                       apply_gates=None, verify_gates_fn=None, uncovered_gap=None):
         f, c = self.files, self.cfg
-        do_e = bool(c.get("auto_evolve_gates", True)) if apply_gates is None else apply_gates
-        # 先自动演进与主干核查合成，让复盘分析模型与最终报告看到最新已消化的沉淀状态
-        if do_e:
-            def _sweep_verify_bases():
+        do_e = bool(c.get("auto_evolve_gates", False)) if apply_gates is None else apply_gates
+        do_synth = bool(c.get("auto_synth_verify", True))
+        sweep_errors: list[dict[str, str]] = []
+        # 先执行验证沉淀收敛与覆盖核查（异常显式记录，不再静默吞掉）
+        if do_synth or do_e:
+            try:
                 ve = load_script("verify-evolve.py", module_name="hwf_verify_evolve")
                 projs = self.raw_config.get("projects") if _isd(self.raw_config.get("projects")) else {}
-                do_synth = bool(c.get("auto_synth_verify", True))
-                for rstr in projs.values():
-                    if rstr and Path(str(rstr)).is_dir():
-                        _try(lambda rp=str(rstr): ve.evolve_repository(rp, state_root=f.dir))
-                        if do_synth:
-                            _try(lambda rp=str(rstr): ve.synthesize_pending_candidates(
-                                rp, state_root=f.dir, hwf_home=self.hwf_home, max_items=24,
-                            ))
-            _try(_sweep_verify_bases)
-        dg = collect_digest(self.raw_config, f, since_ts, now_ts, run=self.run, hwf_home=self.hwf_home)
+                for pkey, rstr in projs.items():
+                    if not (rstr and Path(str(rstr)).is_dir()):
+                        continue
+                    try:
+                        ve.evolve_repository(str(rstr), state_root=f.dir)
+                    except Exception as exc:
+                        sweep_errors.append({"repo": str(pkey), "stage": "evolve", "error": str(exc)[:200]})
+                    if do_synth:
+                        try:
+                            sres = ve.synthesize_pending_candidates(
+                                str(rstr), state_root=f.dir, hwf_home=self.hwf_home, max_items=24,
+                            )
+                            if isinstance(sres, dict) and sres.get("ok") is False:
+                                sweep_errors.append({
+                                    "repo": str(pkey), "stage": "synthesize",
+                                    "error": str(sres.get("error") or sres.get("diag") or "failed")[:200],
+                                })
+                        except Exception as exc:
+                            sweep_errors.append({"repo": str(pkey), "stage": "synthesize", "error": str(exc)[:200]})
+            except Exception as exc:
+                sweep_errors.append({"repo": "*", "stage": "load", "error": str(exc)[:200]})
+        dg = collect_digest(
+            self.raw_config, f, since_ts, now_ts, run=self.run, hwf_home=self.hwf_home,
+            uncovered_gap=uncovered_gap, sweep_errors=sweep_errors,
+        )
         f.cwd.mkdir(parents=True, exist_ok=True)
         (f.cwd / "digest-input.json").write_text(json.dumps(dg, ensure_ascii=False, indent=2))
         pp = f.cwd / "prompt.txt"

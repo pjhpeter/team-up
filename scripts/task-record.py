@@ -513,6 +513,67 @@ def _find_table(md: str):
     return None
 
 
+def _escape_table_cell(text: str) -> str:
+    s = str(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    lines = [ln.strip().replace("|", r"\|") for ln in s.split("\n") if ln.strip()]
+    return "<br>".join(lines)
+
+
+def render_acceptance_table(data) -> str:
+    """将结构化验收证据渲染为固定 3 列「验收标准对账表」（天然满足 acceptance_table_problems 校验）。"""
+    items = data.get("items") if isinstance(data, dict) else data
+    _req(isinstance(items, list) and len(items) > 0, "验收证据 JSON 须为非空数组或含非空 items 数组的对象")
+    rows = [
+        "| 验收标准 | 结果 | 过程录屏与时间段 / 验证证据 |",
+        "| --- | --- | --- |",
+    ]
+    for idx, raw in enumerate(items, 1):
+        _req(isinstance(raw, dict), f"第 {idx} 项验收证据必须是对象")
+        num = raw.get("id", raw.get("index", idx))
+        crit = str(raw.get("criterion") or raw.get("title") or raw.get("standard") or "").strip()
+        _req(bool(crit), f"第 {idx} 项验收证据缺少 criterion")
+        col1 = _escape_table_cell(crit if _RX["ac"].match(_RX["lead"].sub("", crit)) else f"{num}. {crit}")
+        col2 = _escape_table_cell(str(raw.get("result") or raw.get("status") or "通过").strip() or "通过")
+        ev_parts: list[str] = []
+        if summary := str(raw.get("summary") or raw.get("note") or raw.get("evidence") or "").strip():
+            ev_parts.append(_escape_table_cell(summary))
+        media_list = raw.get("media") or ()
+        _req(isinstance(media_list, (list, tuple)), f"第 {idx} 项 media 必须是数组")
+        for m in media_list:
+            if not isinstance(m, dict):
+                continue
+            label = str(m.get("label") or m.get("scene") or "实测录屏").strip()
+            tr = str(m.get("time_range") or m.get("time") or "").strip()
+            hdr = f"{label} {tr}：" if tr else f"{label}："
+            ev_parts.append(_escape_table_cell(hdr))
+            md_emb = str(m.get("markdown") or "").strip()
+            if not md_emb:
+                mp = str(m.get("markdown_path") or m.get("rel_path") or "").strip()
+                alt = str(m.get("alt") or label).strip()
+                if mp:
+                    md_emb = f"![{alt}]({mp})"
+            if md_emb:
+                ev_parts.append(md_emb.replace("|", r"\|"))
+            if wurl := str(m.get("web_url") or m.get("url") or "").strip():
+                ev_parts.append(f"直链： {wurl} ")
+        col3 = "<br>".join(p for p in ev_parts if p) or "见说明"
+        rows.append(f"| {col1} | {col2} | {col3} |")
+    return "\n".join(rows) + "\n"
+
+
+def _inject_evidence_table(body: str, evidence_data) -> str:
+    """将结构化渲染的 3 列对账表注入正文折叠区外（支持占位符 <!-- hwf:acceptance-table -->）。"""
+    tbl = render_acceptance_table(evidence_data).strip()
+    marker = "<!-- hwf:acceptance-table -->"
+    if marker in body:
+        return body.replace(marker, tbl, 1)
+    m = re.search(r"(?i)<details\b", body)
+    if m:
+        head, tail = body[: m.start()].rstrip(), body[m.start() :]
+        return f"{head}\n\n{tbl}\n\n{tail}"
+    return f"{body.rstrip()}\n\n{tbl}\n"
+
+
 def acceptance_table_problems(body: str, *, kind: str, repo="", task="",
                               already_delivered=False, outer=None) -> list[str]:
     ca = _strip_folded_and_fences(body) if outer is None else outer
@@ -1355,7 +1416,8 @@ def main(argv=None) -> int:
         "index-set 1 --status! --scheduler",
         "state-set 1 --field! --value!",
         "state-compact 1 --max-lines=220 --keep-sections=6 --keep-bullets=25",
-        "note 1 --issue! --kind! --body-file! --will*",
+        "note 1 --issue! --kind! --body-file! --evidence-json --will*",
+        "render-table 0 --evidence-json! --out",
         "preflight 0 --will*!",
         "card-check 0 --file!",
         "release-check 0 --repo! --release! --base=origin/main --develop --commit*! --task --task-dir --no-fetch?",
@@ -1392,7 +1454,17 @@ def main(argv=None) -> int:
             EXIT_OK, f"已归档：{res['before_lines']}->{res['after_lines']}（{res['history_path']}）"
             if (res := state_compact(r, t, o.max_lines, o.keep_sections, o.keep_bullets))["compacted"]
             else f"无需归档（{res['before_lines']} 行）"),
-        "note": lambda: note(r, t, o.issue, o.kind, Path(o.body_file).read_text("utf-8"), o.will),
+        "note": lambda: note(
+            r, t, o.issue, o.kind,
+            (_inject_evidence_table(Path(o.body_file).read_text("utf-8"), rj(o.evidence_json))
+             if getattr(o, "evidence_json", None) else Path(o.body_file).read_text("utf-8")),
+            o.will,
+            jev=_try(lambda: _m("_JC").default_client()),
+        ),
+        "render-table": lambda: (
+            (atomic_write_text(Path(o.out), tbl), (EXIT_OK, str(Path(o.out))))[1]
+            if o.out else (EXIT_OK, tbl.rstrip("\n"))
+        ) if (tbl := render_acceptance_table(rj(o.evidence_json))) else (EXIT_ERROR, ""),
         "progress": lambda: (EXIT_OK, f"已更新：{progress(r, t, o.issue, rj(o.steps_file) if o.steps_file else None)}"),
         "split-plan": lambda: (
             EXIT_OK, f"拆解计划已落盘（{'分开上线' if sv['release_mode'] == 'independent' else '一起上线'}）：{sv['issue']}"

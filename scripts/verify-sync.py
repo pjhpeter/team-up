@@ -312,18 +312,59 @@ def _ts_key(val: Any) -> float:
     return float(parse_iso_ts(str(val or "")) or 0.0)
 
 
+def _merge_tombstone_map(
+    remote_map: Any, local_map: Any,
+) -> dict[str, dict[str, Any]]:
+    """合并两端退场墓碑字典（id/domain -> {retired_at, reason}），同键取较新记录。"""
+    merged: dict[str, dict[str, Any]] = {}
+    for src in (remote_map, local_map):
+        if isinstance(src, Mapping):
+            for k, v in src.items():
+                key = str(k or "").strip()
+                if not key:
+                    continue
+                rec = dict(v) if isinstance(v, Mapping) else {"retired_at": str(v or "")}
+                if key not in merged or _ts_key(rec.get("retired_at")) >= _ts_key(merged[key].get("retired_at")):
+                    merged[key] = rec
+        elif isinstance(src, list):
+            for item in src:
+                if isinstance(item, Mapping):
+                    key = str(item.get("id") or item.get("domain") or "").strip()
+                    if not key:
+                        continue
+                    rec = {k: v for k, v in item.items() if k not in ("id", "domain")}
+                    if key not in merged or _ts_key(rec.get("retired_at")) >= _ts_key(merged[key].get("retired_at")):
+                        merged[key] = rec
+                elif key := str(item or "").strip():
+                    merged.setdefault(key, {"retired_at": ""})
+    return merged
+
+
 def _merge_manifest_docs(remote_doc: Mapping[str, Any], local_doc: Mapping[str, Any]) -> dict[str, Any]:
-    """合并两端 manifest.yaml：按更新时间选基座标量，并完整保留双方自动演进门禁与高危域。"""
+    """合并两端 manifest.yaml：按更新时间选基座标量，保留双方演进门禁，并用退场墓碑防止已删项复活。"""
     r_ts = _ts_key(remote_doc.get("updated_at"))
     l_ts = _ts_key(local_doc.get("updated_at"))
     primary, secondary = (dict(local_doc), dict(remote_doc)) if l_ts >= r_ts else (dict(remote_doc), dict(local_doc))
     merged = VB.strip_local_manifest_fields(primary) or {}
 
+    retired_gates = _merge_tombstone_map(remote_doc.get("retired_gates"), local_doc.get("retired_gates"))
+    retired_domains = _merge_tombstone_map(
+        remote_doc.get("retired_high_risk_domains"), local_doc.get("retired_high_risk_domains")
+    )
+
+    def _gate_is_retired(item: Mapping[str, Any]) -> bool:
+        gid = str(item.get("id") or "").strip()
+        if not gid or gid not in retired_gates:
+            return False
+        ret_ts = _ts_key(retired_gates[gid].get("retired_at"))
+        item_ts = max(_ts_key(item.get("re_enabled_at")), _ts_key(item.get("created_at")), _ts_key(item.get("migrated_at")))
+        return ret_ts <= 0 or ret_ts >= item_ts
+
     for bucket in ("always", "on_paths"):
-        items = [dict(x) for x in (merged.get(bucket) or ()) if isinstance(x, Mapping)]
+        items = [dict(x) for x in (merged.get(bucket) or ()) if isinstance(x, Mapping) and not _gate_is_retired(x)]
         seen_ids = {str(x.get("id") or "") for x in items if x.get("id")}
         for sec_item in secondary.get(bucket) or ():
-            if not isinstance(sec_item, Mapping):
+            if not isinstance(sec_item, Mapping) or _gate_is_retired(sec_item):
                 continue
             sid = str(sec_item.get("id") or "")
             if sid and sid not in seen_ids and str(sec_item.get("source") or "").startswith("auto-evolved"):
@@ -331,10 +372,21 @@ def _merge_manifest_docs(remote_doc: Mapping[str, Any], local_doc: Mapping[str, 
                 seen_ids.add(sid)
         merged[bucket] = items
 
-    merged["high_risk_domains"] = list(dict.fromkeys([
-        *(str(x) for x in (primary.get("high_risk_domains") or ()) if str(x).strip()),
-        *(str(x) for x in (secondary.get("high_risk_domains") or ()) if str(x).strip()),
-    ]))
+    merged["high_risk_domains"] = [
+        d for d in dict.fromkeys([
+            *(str(x).strip() for x in (primary.get("high_risk_domains") or ()) if str(x).strip()),
+            *(str(x).strip() for x in (secondary.get("high_risk_domains") or ()) if str(x).strip()),
+        ])
+        if d not in retired_domains
+    ]
+    if retired_gates:
+        merged["retired_gates"] = retired_gates
+    else:
+        merged.pop("retired_gates", None)
+    if retired_domains:
+        merged["retired_high_risk_domains"] = retired_domains
+    else:
+        merged.pop("retired_high_risk_domains", None)
     c_times = [t for t in (str(remote_doc.get("created_at") or ""), str(local_doc.get("created_at") or "")) if t]
     if c_times:
         merged["created_at"] = min(c_times, key=_ts_key)

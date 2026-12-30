@@ -62,6 +62,17 @@ class FakeLintJev:
         })
 
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _fixture_home_with_rules(td: str, extra_g4: list[dict[str, Any]] = ()) -> Path:
+    home = Path(td)
+    base = json.loads((REPO_ROOT / "jev-gates.json").read_text(encoding="utf-8"))
+    base["gate4_semantic_lint"].extend(extra_g4)
+    (home / "jev-gates.json").write_text(json.dumps(base, ensure_ascii=False, indent=2), encoding="utf-8")
+    return home
+
+
 class SemanticLintTests(unittest.TestCase):
     def test_empty_or_lockfile_only_diff_returns_clean_without_calling_jev(self) -> None:
         jev = FakeLintJev(fail=True)
@@ -73,42 +84,54 @@ class SemanticLintTests(unittest.TestCase):
         self.assertIsNone(jev.last_state)
 
     def test_critical_hit_sets_critical_failed_and_main_exits_two(self) -> None:
-        jev = FakeLintJev({"feature_flag": 0.94, "non_english_runtime_log": 0.85})
-        report = SL.run_semantic_lint(SAMPLE_DIFF, jev=jev)
-        self.assertEqual(report["status"], "critical_failed")
-        self.assertEqual(report["files_checked"], 1)
-        self.assertIn("[omitted lockfile diff: pnpm-lock.yaml]", jev.last_state["git_diff"])
-        self.assertEqual([x["rule_id"] for x in report["critical"]], ["feature_flag"])
-        self.assertEqual(report["critical"][0]["files"], ["src/service.py"])
-        self.assertEqual([x["rule_id"] for x in report["advisory"]], ["non_english_runtime_log"])
+        with tempfile.TemporaryDirectory() as td:
+            home = _fixture_home_with_rules(td, [{
+                "rule_id": "sample_advisory_rule",
+                "enabled": True, "protected": False, "severity": "advisory",
+                "threshold": 0.80, "scope": "prod_code", "added_only": True,
+                "title_zh": "测试提醒项", "fix_hint_zh": "按需修正",
+                "instructions_en": "check advisory", "true_en": "yes", "false_en": "no",
+            }])
+            jev = FakeLintJev({"remote_exec": 0.94, "sample_advisory_rule": 0.85})
+            report = SL.run_semantic_lint(SAMPLE_DIFF, jev=jev, hwf_home=home)
+            self.assertEqual(report["status"], "critical_failed")
+            self.assertEqual(report["files_checked"], 1)
+            self.assertIn("[omitted lockfile diff: pnpm-lock.yaml]", jev.last_state["git_diff"])
+            self.assertEqual([x["rule_id"] for x in report["critical"]], ["remote_exec"])
+            self.assertEqual(report["critical"][0]["files"], ["src/service.py"])
+            self.assertEqual([x["rule_id"] for x in report["advisory"]], ["sample_advisory_rule"])
 
-        with tempfile.NamedTemporaryFile("w", suffix=".diff", encoding="utf-8", delete=False) as fh:
-            fh.write(SAMPLE_DIFF)
-            diff_path = fh.name
-        try:
+            diff_path = home / "sample.diff"
+            diff_path.write_text(SAMPLE_DIFF, encoding="utf-8")
             buf = io.StringIO()
-            with patch.object(SL.JC, "default_client", return_value=jev), patch("sys.stdout", buf):
-                rc = SL.main(["--diff-file", diff_path, "--json"])
+            with patch.object(SL.JC, "default_client", return_value=jev), \
+                 patch.object(SL.JG, "HWF_HOME", home), \
+                 patch("sys.stdout", buf):
+                rc = SL.main(["--diff-file", str(diff_path), "--json"])
             self.assertEqual(rc, SL.EXIT_CRITICAL)
             parsed = json.loads(buf.getvalue())
             self.assertEqual(parsed["status"], "critical_failed")
-        finally:
-            Path(diff_path).unlink(missing_ok=True)
 
     def test_advisory_only_exits_zero_with_structured_findings(self) -> None:
-        jev = FakeLintJev({"non_english_runtime_log": 0.88})
-        with tempfile.NamedTemporaryFile("w", suffix=".diff", encoding="utf-8", delete=False) as fh:
-            fh.write(SAMPLE_DIFF)
-            diff_path = fh.name
-        try:
+        with tempfile.TemporaryDirectory() as td:
+            home = _fixture_home_with_rules(td, [{
+                "rule_id": "sample_advisory_rule",
+                "enabled": True, "protected": False, "severity": "advisory",
+                "threshold": 0.80, "scope": "prod_code", "added_only": True,
+                "title_zh": "测试提醒项", "fix_hint_zh": "按需修正",
+                "instructions_en": "check advisory", "true_en": "yes", "false_en": "no",
+            }])
+            jev = FakeLintJev({"sample_advisory_rule": 0.88})
+            diff_path = home / "sample.diff"
+            diff_path.write_text(SAMPLE_DIFF, encoding="utf-8")
             buf = io.StringIO()
-            with patch.object(SL.JC, "default_client", return_value=jev), patch("sys.stdout", buf):
-                rc = SL.main(["--diff-file", diff_path])
+            with patch.object(SL.JC, "default_client", return_value=jev), \
+                 patch.object(SL.JG, "HWF_HOME", home), \
+                 patch("sys.stdout", buf):
+                rc = SL.main(["--diff-file", str(diff_path)])
             self.assertEqual(rc, SL.EXIT_OK)
             self.assertIn("advisory_flagged", buf.getvalue())
-            self.assertIn("non_english_runtime_log", buf.getvalue())
-        finally:
-            Path(diff_path).unlink(missing_ok=True)
+            self.assertIn("sample_advisory_rule", buf.getvalue())
 
     def test_jev_unavailable_skips_gracefully_with_exit_zero(self) -> None:
         jev = FakeLintJev(fail=True)
@@ -137,32 +160,40 @@ diff --git a/docs/ops.md b/docs/ops.md
 @@ -1,1 +1,2 @@
 +Do not invoke ssh user@host directly.
 """
-        jev = FakeLintJev()
-        report = SL.run_semantic_lint(mixed_diff, jev=jev)
-        self.assertEqual(report["status"], "clean")
-        self.assertEqual(report["files_checked"], 3)
+        with tempfile.TemporaryDirectory() as td:
+            home = _fixture_home_with_rules(td, [{
+                "rule_id": "sample_tests_scope",
+                "enabled": True, "protected": False, "severity": "advisory",
+                "threshold": 0.80, "scope": "tests", "added_only": False,
+                "title_zh": "测试单测路由", "fix_hint_zh": "略",
+                "instructions_en": "check test scope", "true_en": "yes", "false_en": "no",
+            }])
+            jev = FakeLintJev()
+            report = SL.run_semantic_lint(mixed_diff, jev=jev, hwf_home=home)
+            self.assertEqual(report["status"], "clean")
+            self.assertEqual(report["files_checked"], 3)
 
-        remote_calls = [diff for diff, qids in jev.calls if "remote_exec" in qids]
-        self.assertEqual(len(remote_calls), 1)
-        remote_diff = remote_calls[0]
-        self.assertIn("scripts/seo/deploy-web-ssh.sh", remote_diff)
-        self.assertIn("web-bundle-archive.mjs --retain", remote_diff)
-        # 未改动上下文行、删除行、hunk 尾部旧函数名、测试替身和文档均被剥离
-        self.assertNotIn("remote_ssh", remote_diff)
-        self.assertNotIn("old_step", remote_diff)
-        self.assertNotIn("issue485WebFixture.ts", remote_diff)
-        self.assertNotIn("docs/ops.md", remote_diff)
+            remote_calls = [diff for diff, qids in jev.calls if "remote_exec" in qids]
+            self.assertEqual(len(remote_calls), 1)
+            remote_diff = remote_calls[0]
+            self.assertIn("scripts/seo/deploy-web-ssh.sh", remote_diff)
+            self.assertIn("web-bundle-archive.mjs --retain", remote_diff)
+            # 未改动上下文行、删除行、hunk 尾部旧函数名、测试替身和文档均被剥离
+            self.assertNotIn("remote_ssh", remote_diff)
+            self.assertNotIn("old_step", remote_diff)
+            self.assertNotIn("issue485WebFixture.ts", remote_diff)
+            self.assertNotIn("docs/ops.md", remote_diff)
 
-        weakened_calls = [diff for diff, qids in jev.calls if "weakened_tests" in qids]
-        self.assertEqual(len(weakened_calls), 1)
-        self.assertIn("issue485WebFixture.ts", weakened_calls[0])
-        self.assertIn("-expect(oldAssert).toBe(true)", weakened_calls[0])
-        self.assertNotIn("deploy-web-ssh.sh", weakened_calls[0])
+            tests_calls = [diff for diff, qids in jev.calls if "sample_tests_scope" in qids]
+            self.assertEqual(len(tests_calls), 1)
+            self.assertIn("issue485WebFixture.ts", tests_calls[0])
+            self.assertIn("-expect(oldAssert).toBe(true)", tests_calls[0])
+            self.assertNotIn("deploy-web-ssh.sh", tests_calls[0])
 
-        secret_calls = [diff for diff, qids in jev.calls if "secret_exposed" in qids]
-        self.assertEqual(len(secret_calls), 1)
-        self.assertIn("docs/ops.md", secret_calls[0])
-        self.assertNotIn("issue485WebFixture.ts", secret_calls[0])
+            secret_calls = [diff for diff, qids in jev.calls if "secret_exposed" in qids]
+            self.assertEqual(len(secret_calls), 1)
+            self.assertIn("docs/ops.md", secret_calls[0])
+            self.assertNotIn("issue485WebFixture.ts", secret_calls[0])
 
     def test_critical_hit_pinpoints_offending_file_in_multi_file_diff(self) -> None:
         multi_diff = """diff --git a/.gitlab-ci.yml b/.gitlab-ci.yml
@@ -296,15 +327,15 @@ diff --git a/src/b.py b/src/b.py
 --- a/src/bad.py
 +++ b/src/bad.py
 @@ -1,1 +1,2 @@
-+ENABLE_GRAY_ROLLOUT = True
++subprocess.run(["ssh", "prod@host", "reboot"])
 """
-            jev_bad1 = FakeLintJev({"feature_flag": 0.95})
-            rb1 = SL.run_semantic_lint(diff_bad, jev=jev_bad1, cache_path=cache_file)
+            jev_bad1 = FakeLintJev({"remote_exec": 0.95})
+            rb1 = SL.run_semantic_lint(diff_bad, jev=jev_bad1, cache_path=cache_file, hwf_home=REPO_ROOT)
             self.assertEqual(rb1["status"], "critical_failed")
-            jev_bad2 = FakeLintJev({"feature_flag": 0.95})
-            rb2 = SL.run_semantic_lint(diff_bad, jev=jev_bad2, cache_path=cache_file)
+            jev_bad2 = FakeLintJev({"remote_exec": 0.95})
+            rb2 = SL.run_semantic_lint(diff_bad, jev=jev_bad2, cache_path=cache_file, hwf_home=REPO_ROOT)
             self.assertEqual(rb2["status"], "critical_failed")
-            self.assertTrue(any("feature_flag" in qids for _, qids in jev_bad2.calls))
+            self.assertTrue(any("remote_exec" in qids for _, qids in jev_bad2.calls))
 
     def test_since_sha_collects_only_incrementally_changed_files(self) -> None:
         import subprocess

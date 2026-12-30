@@ -33,13 +33,14 @@ RuleSpec = namedtuple(
 DiffFile = namedtuple("DiffFile", ("path", "raw_lines", "is_lockfile", "is_test", "is_doc"))
 
 
-def load_rules(hwf_home=JG.HWF_HOME, state_dir=None):
+def load_rules(hwf_home=None, state_dir=None):
+    eff_home = JG.HWF_HOME if hwf_home is None else hwf_home
     return tuple(RuleSpec(
         str(r["rule_id"]), str(r["severity"]), str(r["title_zh"]), str(r["fix_hint_zh"]),
         str(r["instructions_en"]), str(r["true_en"]), str(r["false_en"]),
         float(r.get("threshold", DEFAULT_THRESHOLD)), bool(r.get("protected", False)),
         str(r.get("scope") or "all"), bool(r.get("added_only", False)),
-    ) for r in JG.active_rules("gate4_semantic_lint", hwf_home, state_dir=state_dir))
+    ) for r in JG.active_rules("gate4_semantic_lint", eff_home, state_dir=state_dir))
 
 
 RULES = load_rules()
@@ -192,7 +193,8 @@ def collect_git_diff(repo, base, head, *, since_sha=None):
     return proc.stdout
 
 
-def run_semantic_lint(diff_text, *, threshold=None, jev=None, hwf_home=JG.HWF_HOME, state_dir=None, cache_path=None):
+def run_semantic_lint(diff_text, *, threshold=None, jev=None, hwf_home=None, state_dir=None, cache_path=None):
+    hwf_home = JG.HWF_HOME if hwf_home is None else hwf_home
     blocks = _iter_blocks(diff_text)
     non_lock = [b for b in blocks if not b[1]]
     n_f, rep_thr = len(non_lock), float(threshold) if threshold is not None else DEFAULT_THRESHOLD

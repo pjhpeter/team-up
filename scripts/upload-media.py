@@ -73,8 +73,9 @@ def _extract_keyframe(video, out_png):
     return False
 
 
-def inspect_media_with_jev(file, alt, jev, *, hwf_home=JG.HWF_HOME, state_dir=None):
-    if jev is None or not (rules := JG.active_rules("gate5_media_guard", hwf_home, state_dir=state_dir)):
+def inspect_media_with_jev(file, alt, jev, *, hwf_home=None, state_dir=None):
+    eff_home = JG.HWF_HOME if hwf_home is None else hwf_home
+    if jev is None or not (rules := JG.active_rules("gate5_media_guard", eff_home, state_dir=state_dir)):
         return
     rules.sort(key=lambda r: (not bool(r.get("protected")), str(r.get("rule_id"))))
     ext = file.suffix.lower()

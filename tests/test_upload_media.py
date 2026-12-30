@@ -125,10 +125,11 @@ class UploadMediaTest(unittest.TestCase):
         self.assertEqual(res["url"], f"/uploads/{UPLOAD_ID}/A1-flow.mp4")
         self.assertEqual(res["web_url"], f"https://git.example.com/-/project/10/uploads/{UPLOAD_ID}/A1-flow.mp4")
 
-    def test_jev_evidence_guard_blocks_blank_and_exposed_credentials_unless_error_alt(self) -> None:
+    def test_jev_evidence_guard_blocks_exposed_credentials_and_supports_error_alt_exemption(self) -> None:
         png = self.tmp / "shot.png"
         png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
         fake = FakeGitLabMedia(png.read_bytes())
+        repo_root = Path(__file__).resolve().parents[1]
 
         class FakeMediaJev:
             def __init__(self, blank: float, cred: float) -> None:
@@ -138,27 +139,41 @@ class UploadMediaTest(unittest.TestCase):
                 return UM.JC.JevResult.from_payload({
                     "model": "jev-1.14.0",
                     "answers": {
-                        "blank_or_crash": {"type": "noul", "noul": self.blank},
+                        "sample_blank_soft": {"type": "noul", "noul": self.blank},
                         "credential_exposed": {"type": "noul", "noul": self.cred},
                     },
                 })
 
         iso_state = self.tmp / "jev-state"
-        uploader_cred = UM.MediaUploader(Path("/repo"), run=fake, jev=FakeMediaJev(blank=0.05, cred=0.91), state_dir=iso_state)
-        with self.assertRaises(UM.MediaUploadError) as ctx_cred:
-            uploader_cred.create(png, alt="登录页面截图", max_mb=10.0)
-        self.assertEqual(ctx_cred.exception.stage, "evidence_guard")
-        self.assertIn("明文密码或密钥", str(ctx_cred.exception))
+        with unittest.mock.patch.object(UM.JG, "HWF_HOME", repo_root):
+            uploader_cred = UM.MediaUploader(Path("/repo"), run=fake, jev=FakeMediaJev(blank=0.05, cred=0.91), state_dir=iso_state)
+            with self.assertRaises(UM.MediaUploadError) as ctx_cred:
+                uploader_cred.create(png, alt="登录页面截图", max_mb=10.0)
+            self.assertEqual(ctx_cred.exception.stage, "evidence_guard")
+            self.assertIn("明文密码或密钥", str(ctx_cred.exception))
 
-        uploader_blank = UM.MediaUploader(Path("/repo"), run=fake, jev=FakeMediaJev(blank=0.95, cred=0.01), state_dir=iso_state)
-        with self.assertRaises(UM.MediaUploadError) as ctx_blank:
-            uploader_blank.create(png, alt="首页正常渲染", max_mb=10.0)
-        self.assertEqual(ctx_blank.exception.stage, "evidence_guard")
-        self.assertIn("空白页", str(ctx_blank.exception))
+        # 使用临时夹具验证 allow_on_error_alt 豁免机制本身仍有效
+        fix_home = self.tmp / "fix-home"
+        fix_home.mkdir()
+        cfg = json.loads((repo_root / "jev-gates.json").read_text(encoding="utf-8"))
+        cfg["gate5_media_guard"].append({
+            "rule_id": "sample_blank_soft",
+            "enabled": True, "protected": False, "threshold": 0.90,
+            "allow_on_error_alt": True, "title_zh": "测试白屏软规则",
+            "error_zh": "证据 {file_name} 疑似空白页",
+            "instructions_en": "blank?", "true_en": "yes", "false_en": "no",
+        })
+        (fix_home / "jev-gates.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        with unittest.mock.patch.object(UM.JG, "HWF_HOME", fix_home):
+            uploader_blank = UM.MediaUploader(Path("/repo"), run=fake, jev=FakeMediaJev(blank=0.95, cred=0.01), state_dir=iso_state)
+            with self.assertRaises(UM.MediaUploadError) as ctx_blank:
+                uploader_blank.create(png, alt="首页正常渲染", max_mb=10.0)
+            self.assertEqual(ctx_blank.exception.stage, "evidence_guard")
+            self.assertIn("空白页", str(ctx_blank.exception))
 
-        # 验收条目本身测报错/空态且在 alt 中注明时，不误拦空白/错误页
-        res_allowed = uploader_blank.create(png, alt="AC3 接口异常空态兜底验证", max_mb=10.0)
-        self.assertTrue(res_allowed["ok"])
+            # 验收条目本身测报错/空态且在 alt 中注明时，不误拦空白/错误页
+            res_allowed = uploader_blank.create(png, alt="AC3 接口异常空态兜底验证", max_mb=10.0)
+            self.assertTrue(res_allowed["ok"])
 
     def test_check_accepts_positional_urls_and_infers_project_without_repo(self) -> None:
         url1 = f"https://git.example.com/-/project/10/uploads/{UPLOAD_ID}/a.mp4"

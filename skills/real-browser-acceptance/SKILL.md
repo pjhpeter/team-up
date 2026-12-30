@@ -29,10 +29,13 @@ description: 在真实浏览器或 Electron 窗口按验收点做端到端自动
   ```bash
   HWF_TEST_ACCOUNT=<账号> python3 ~/.hwf/scripts/test-browser.py <worktree> --url <被测地址> --mode ego --space-name <空间名> [--clear-origin] --out <本轮证据目录>
   ```
-- **Electron 隔离启动与 OAuth 回调**（自动分配空闲 CDP 端口与独立 profile，优先 Playwright `connectOverCDP` / `_electron` 驱动，仅原生菜单/系统弹窗配合 Computer Use）：
+- **Electron 隔离启动、交互与 OAuth 回调**（自动分配空闲 CDP 端口与独立 profile；渲染界面交互首选 `playwright-cli attach --cdp`，复杂编排或主进程校验再配合 Playwright `connectOverCDP` / `_electron`，仅原生菜单/系统弹窗配合 Computer Use）：
   ```bash
   python3 ~/.hwf/scripts/test-electron.py launch --cwd <worktree>/apps/studio --out <证据目录> -- pnpm run start:develop
   # 打包包用 --app /path/to/LOOK.app；外部浏览器 OAuth 回调配合 test-electron.py oauth-handoff
+  # 挂载已分配的 CDP 端口做日常快照、点击、填表与日志/网络检查（收尾执行 detach）：
+  playwright-cli -s=<会话> attach --cdp=http://127.0.0.1:<cdp_port>
+  playwright-cli -s=<会话> snapshot && playwright-cli -s=<会话> console && playwright-cli -s=<会话> requests
   ```
 - **过程录屏（`.mp4`，统一用 `test-record.py`，禁手写 `.mov`）**：按验收编号成段录制（如 `ac1-<场景>.mp4` 或相邻连贯流 `ac1-ac3-<场景>.mp4`，单段建议 ≤3 分钟 / 20 MB），覆盖「操作前 → 关键操作 → 可观测结果」，`stop` 自动校验可解码：
   ```bash
@@ -47,6 +50,7 @@ description: 在真实浏览器或 Electron 窗口按验收点做端到端自动
   ```
 - **每轮清理（回报前必做，退出码 0 贴原文进报告）**：
   ```bash
+  playwright-cli -s=<会话> detach                               # 若挂载了 Electron CDP 会话
   python3 ~/.hwf/scripts/stop-test-services.py <本 issue worktree> --port <本轮用过的端口>
   python3 ~/.hwf/scripts/test-electron.py stop --out <证据目录>   # 若启动了 Electron
   ```

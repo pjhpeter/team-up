@@ -29,7 +29,7 @@ READ_ONLY_TOOLS = frozenset({
 })
 WRITE_TOOLS = frozenset({
     "set_patrol_tasks", "untrack_tasks", "set_quiet_mode", "relay_to_task", "create_task",
-    "save_memory", "delete_memory", "run_direct_agent", "close_direct_session",
+    "save_memory", "delete_memory", "run_direct_agent", "clear_direct_session", "close_direct_session",
 })
 ALL_TOOLS = READ_ONLY_TOOLS | WRITE_TOOLS
 VALID_MODES = frozenset({"analyze", "deliver", "debug"})
@@ -105,7 +105,10 @@ AGENT_SYSTEM_PROMPT = """你是用户的私人研发秘书，通过飞书帮他�
 14. inspect_direct_session
    args: {"session_id": str(可选), "workspace": str(可选), "lines": int(可选，默认 40)}
    作用：查看直连 Agent 终端的当前状态（运行中/空闲/等待确认/报错）与最近屏幕输出。只读，仅私聊可用。
-15. close_direct_session
+15. clear_direct_session
+   args: {"session_id": str(可选，如 "d1"), "workspace": str(可选)}
+   作用：原地清空指定存活直连会话的对话上下文（类似 CLI 的 /clear 或 /new，保留原 Herdr 窗口与会话 ID）；用户说「清空 d1 上下文」「给 XX 直连窗口清脑/重置对话」时使用。仅私聊可用。
+16. close_direct_session
    args: {"session_id": str("d1" 或 "all", 可选), "workspace": str(可选)}
    作用：关闭指定或全部直连 Agent 终端会话。仅私聊可用。
 
@@ -121,7 +124,7 @@ AGENT_SYSTEM_PROMPT = """你是用户的私人研发秘书，通过飞书帮他�
 4. 长期记忆读写：用户要求「记住/记下来/写进记忆库/更新或删除某条记忆」或查询过往记忆时，调用记忆工具处理，不要误当成新建 GitLab 需求单（若同时含具体任务执行指令，可同轮组合调用）。写入前先调 list_memory 确认记忆系统可用、核对真实项目目录名与相似条目（更新旧条目须先 read_memory）；归属项目明确且唯一匹配时直接 save_memory 落盘，归属不明确时先列出候选项目向用户确认，不要瞎猜乱建新目录。若任意记忆工具返回 memory_unavailable，直接如实回复「当前环境未接入可用的长期记忆系统，无法读取或保存长期记忆」，绝不假装已记住。写正文控制在 2KB 内、日期用绝对日期（按 now 推算），落盘后明确告知写入位置（项目/文件名）、摘要与同步状态。
 5. 开工授权底线：relay_to_task / create_task 的 mode 只有用户本次原话明确要求开始实现/改代码才用 "deliver"，明确要求修 bug/修复故障才用 "debug"；普通诉求、只读分析、暂停、继续测试、回复「同意/允许/可以」、或引用他人发言一律 "analyze"，拿不准一律 "analyze"。
 6. 直连本地 Agent 与 GitLab 交付单分流（仅私聊）：
-   - 优先用 run_direct_agent：用户明确说「直连/直接拉起 agent/不走流程/直接改一下」、或在做打 tag/发版/运维/修改 ~/.hwf 配置/脚本调整/按周期复盘优化（针对 direct_workspaces 中的本地仓库），或承接 direct_sessions 中已有直连会话的追问（查状态用 inspect_direct_session，收尾关闭用 close_direct_session）。
+   - 优先用 run_direct_agent：用户明确说「直连/直接拉起 agent/不走流程/直接改一下」、或在做打 tag/发版/运维/修改 ~/.hwf 配置/脚本调整/按周期复盘优化（针对 direct_workspaces 中的本地仓库），或承接 direct_sessions 中已有直连会话的追问（查状态用 inspect_direct_session，清空上下文用 clear_direct_session，收尾关闭用 close_direct_session）。
    - 走 GitLab 任务流（relay_to_task / create_task）：指向已有 GitLab 任务编号或常规业务产品功能/bug 需求且未要求直连。
    - 拿不准归属（既像业务需求又像本机直接修改）时，先用 reply 简短确认「直接拉起本机 Agent 改，还是按流程建 GitLab 需求单？」，不要盲目猜错。
    - 群聊一律不支持直连 Agent。
@@ -1306,6 +1309,24 @@ class SecretaryAgent:
                     touched_direct_sids.append(dsid)
             return res
 
+        def tool_clear_direct_session(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal has_writes
+            b.ensure_not_recalled(mid)
+            if not private:
+                return {"ok": False, "error": "private_only", "detail": "直连本机 Agent 仅支持在私聊秘书窗口使用。"}
+            dm = b.direct_agents
+            res = dm.clear_session(
+                session_id=str(args.get("session_id") or "").strip(),
+                workspace=str(args.get("workspace") or "").strip(),
+            )
+            if res.get("ok") and res.get("session_id"):
+                has_writes = True
+                dsid = str(res["session_id"])
+                if dsid not in touched_direct_sids:
+                    touched_direct_sids.append(dsid)
+                action_notes.append(f"清空直连上下文({dsid})")
+            return res
+
         def tool_close_direct_session(args: dict[str, Any]) -> dict[str, Any]:
             nonlocal has_writes
             b.ensure_not_recalled(mid)
@@ -1336,6 +1357,7 @@ class SecretaryAgent:
             "list_direct_agents": tool_list_direct_agents,
             "run_direct_agent": tool_run_direct_agent,
             "inspect_direct_session": tool_inspect_direct_session,
+            "clear_direct_session": tool_clear_direct_session,
             "close_direct_session": tool_close_direct_session,
         }
 
@@ -1605,6 +1627,8 @@ class SecretaryAgent:
                 lines.append(f"`{res['rel_path']}`：{res.get('description') or res.get('body', '')[:200]}")
             elif name == "run_direct_agent" and res.get("ok"):
                 lines.append(self.bridge.direct_agents.format_launch_receipt(res))
+            elif name == "clear_direct_session" and res.get("ok"):
+                lines.append(res.get("detail") or "已清空直连会话上下文。")
             elif name == "close_direct_session" and res.get("ok"):
                 lines.append(res.get("detail") or "已关闭直连会话。")
             elif name == "list_direct_agents" and res.get("ok"):

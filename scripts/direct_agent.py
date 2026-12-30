@@ -31,6 +31,7 @@ REPLY_CHAR_LIMIT = 3000
 IDLE_FALLBACK_GRACE_S = 4.0
 DRAFT_NUDGE_AFTER_S = 12.0
 NO_RESPONSE_WARN_S = 90.0
+CLEAR_POLL_ATTEMPTS = 12
 MAX_CLOSED_HISTORY = 30
 MAX_MSG_LINKS = 500
 DEFAULT_WORKSPACE_ROOTS = ("~/code",)
@@ -43,6 +44,8 @@ _NORM_RE = re.compile(r"[^a-z0-9\u4e00-\u9fff]+")
 _ALL_WORDS = frozenset({"all", "全部", "所有", "*"})
 _LIST_SUBS = frozenset({"list", "ls", "status", "列表", "状态", "help", "帮助"})
 _CLOSE_SUBS = frozenset({"close", "stop", "kill", "end", "关闭", "结束", "停止", "退出"})
+_CLEAR_SUBS = frozenset({"clear", "reset", "清空", "清脑", "重置"})
+_REPLY_CLEAR_CMDS = frozenset({"/clear", "/new", "/reset"})
 _INSPECT_SUBS = frozenset({"screen", "show", "view", "log", "inspect", "查看", "看屏", "进度", "状态查看"})
 _NEW_SUBS = frozenset({"new", "新开", "新建"})
 _VERIFY_RE = re.compile(r"Verification Required|VALIDATION_REQUIRED", re.I)
@@ -377,6 +380,8 @@ def parse_direct_command(text: str) -> dict[str, Any] | None:
         return {"action": "list"}
     if sub in _CLOSE_SUBS:
         return {"action": "close", "target": tail}
+    if sub in _CLEAR_SUBS:
+        return {"action": "clear", "target": tail}
     if sub in _INSPECT_SUBS:
         return {"action": "inspect", "target": tail}
 
@@ -403,6 +408,8 @@ def parse_direct_command(text: str) -> dict[str, Any] | None:
         return {"action": "usage", "detail": f"请补充要发给 `{target}` 的具体指令，例如：`/agent {target} 帮我检查并打 tag`。"}
 
     if not new_session and not preset and (sm := _SESSION_ID_RE.match(target)):
+        if instruction.lower() in _REPLY_CLEAR_CMDS:
+            return {"action": "clear", "target": sm.group(1).lower()}
         return {"action": "send", "session_id": sm.group(1).lower(), "instruction": instruction}
     return {
         "action": "run",
@@ -952,6 +959,106 @@ class DirectAgentManager:
             "detail": f"已关闭直连会话：{'、'.join(closed_refs)}。",
         }
 
+    def clear_session(self, *, session_id: str = "", workspace: str = "") -> dict[str, Any]:
+        """原地清空存活直连会话的对话上下文（agy/claude 发 /clear，其余发 /new），保留原 Herdr 窗口与会话 ID。"""
+        sess, err = self._resolve_existing_session(session_id=session_id, workspace=workspace)
+        if err or sess is None:
+            return {"ok": False, "error": "session_not_found", "detail": err or "没找到对应的直连会话。"}
+        kw = self._hr_kw()
+        info = self._verify_session_live(sess)
+        if info is None:
+            self.bridge.persist()
+            return {
+                "ok": False, "error": "session_closed", "session_id": sess["id"], "workspace": sess["workspace"],
+                "detail": f"直连会话 `{sess['id']}`（{sess['workspace']}）终端已关闭，请重新拉起。",
+            }
+        sid = sess["id"]
+        pane = sess["pane_id"]
+        ast = _s(info.get("agent_status")).lower() or "unknown"
+        if ast not in ("idle", "done"):
+            zh = _STATUS_ZH.get(ast, ast)
+            return {
+                "ok": False, "error": "session_busy", "session_id": sid, "workspace": sess["workspace"],
+                "detail": f"直连会话 `{sid}`（{sess['workspace']}）当前处于{zh}状态，请等本轮完成后再清空（或直接 `/agent 关闭 {sid}`）。",
+            }
+        vis = ""
+        with suppress(Exception):
+            vis = self.hr.read_screen(pane, lines=30, visible_only=True, **kw)
+        if _AL.detect_agy_background_task(vis):
+            return {
+                "ok": False, "error": "session_busy", "session_id": sid, "workspace": sess["workspace"],
+                "detail": f"直连会话 `{sid}`（{sess['workspace']}）还有后台任务在运行，请等完成后再清空。",
+            }
+
+        kind = _s(info.get("agent") or sess.get("tool")).lower()
+        clear_cmd = "/clear" if kind in ("agy", "claude") else "/new"
+        old_agent_sid = _s((info.get("agent_session") or {}).get("value")) if isinstance(info.get("agent_session"), Mapping) else ""
+        old_agent_sid = old_agent_sid or _s(sess.get("session_id"))
+
+        try:
+            self.hr.send_text(pane, clear_cmd, verify_started=False, sleep_fn=self._sleep, **kw)
+        except _HR.HerdrRuntimeError as exc:
+            return {
+                "ok": False, "error": "clear_failed", "session_id": sid,
+                "detail": f"清空直连会话 `{sid}` 上下文失败（发送 `{clear_cmd}` 出错）：{exc}",
+            }
+
+        cur = info
+        new_agent_sid = ""
+        for attempt in range(CLEAR_POLL_ATTEMPTS):
+            self._sleep(0.5)
+            with suppress(Exception):
+                cur = self.hr.get_terminal(pane, **kw)
+            cur_st = _s(cur.get("agent_status")).lower()
+            cur_sid = _s((cur.get("agent_session") or {}).get("value")) if isinstance(cur.get("agent_session"), Mapping) else ""
+            if cur_sid and cur_sid != old_agent_sid:
+                new_agent_sid = cur_sid
+                if not (self.hr is _HR and "runner" in kw):
+                    with suppress(Exception):
+                        self.hr.persist_session_label(pane, cur_sid)
+                break
+            if cur_st in ("idle", "done"):
+                if kind == "agy":
+                    scr = ""
+                    with suppress(Exception):
+                        scr = self.hr.read_screen(pane, lines=40, visible_only=True, **kw)
+                    if "Antigravity CLI" in scr or attempt >= 1:
+                        break
+                elif not old_agent_sid or attempt >= 1:
+                    break
+
+        now = self._now()
+        cur_turn = cur.get("turn") if isinstance(cur, Mapping) else None
+        sess.update(
+            status="idle",
+            awaiting_reply=False,
+            seen_working=False,
+            updated_at=now,
+            base_turn=cur_turn,
+            last_turn=cur_turn,
+            last_prompt="",
+            last_reply_hash="",
+            blocked_hash="",
+            error_hash="",
+            draft_nudged_at=0.0,
+            idle_since=0.0,
+            session_id=new_agent_sid,
+        )
+        self.bridge.persist()
+        return {
+            "ok": True,
+            "action": "cleared",
+            "session_id": sid,
+            "workspace": sess["workspace"],
+            "preset": sess["preset"],
+            "tool": kind or sess.get("tool", ""),
+            "command": clear_cmd,
+            "detail": (
+                f"🧹 已清空直连会话 `{sid}`（**{sess['workspace']}** · `{sess['preset']}`）的上下文"
+                f"（已发送 `{clear_cmd}`），原窗口保留，可直接发新指令。"
+            ),
+        }
+
     def _push_to_user(self, sess: dict[str, Any], md: str, key: str) -> str:
         chat = _s(sess.get("chat_id")) or self.bridge.secretary.chat
         if not chat:
@@ -1276,8 +1383,8 @@ class DirectAgentManager:
             lines.append(f"**已识别工作区**：{w_str}{extra}")
         lines.append(
             "\n用法：`/agent <工作区> <指令>`、`/agent @<预设> <工作区> <指令>`、"
-            "`/agent <会话ID> <追问>`、`/agent 查看 <会话ID>`、`/agent 关闭 <会话ID|全部>`；"
-            "也可在私聊直接用自然语言指挥。"
+            "`/agent <会话ID> <追问>`、`/agent 查看 <会话ID>`、`/agent 清空 <会话ID>`、`/agent 关闭 <会话ID|全部>`；"
+            "也可在私聊直接用自然语言指挥，或引用直连消息回复 `/clear` 清空上下文。"
         )
         return "\n".join(lines)
 
@@ -1327,6 +1434,23 @@ class DirectAgentManager:
             rep = res.get("detail") or "已处理。"
             b._r(mid, rep, "direct-close", in_th)
             b._log_direct_turn(msg, rep, actions=("关闭直连会话",))
+            return True
+        if act == "clear":
+            b.ensure_not_recalled(mid)
+            tgt = _s(parsed.get("target")) or (replied_sid or "")
+            if tgt and _SESSION_ID_RE.match(tgt):
+                res = self.clear_session(session_id=tgt)
+            else:
+                res = self.clear_session(workspace=tgt) if tgt else self.clear_session()
+            rep = res.get("detail") or "已清空上下文。"
+            rid = b._r(mid, rep, "direct-clear", in_th)
+            if rid and res.get("ok") and res.get("session_id"):
+                self.remember_message(rid, res["session_id"])
+            if res.get("ok"):
+                b._log_direct_turn(
+                    msg, rep, refs=(f"direct:{res['session_id']}:{res['workspace']}",),
+                    actions=(f"清空直连上下文({res['session_id']})",),
+                )
             return True
         if act == "inspect":
             tgt = _s(parsed.get("target")) or (replied_sid or "")
@@ -1388,6 +1512,20 @@ class DirectAgentManager:
         b.ensure_not_recalled(mid)
         extra_atts = b.take_pending_images(msg.get("chat_id", ""))
         clean = b.strip_images(text)
+        if clean.strip().lower() in _REPLY_CLEAR_CMDS and not extra_atts and not (
+            callable(getattr(b, "find_attachments", None)) and b.find_attachments(msg.get("content") or "")
+        ):
+            res = self.clear_session(session_id=sid)
+            rep = res.get("detail") or "已清空上下文。"
+            rid = b._r(mid, rep, "direct-clear", in_th)
+            if rid and res.get("ok"):
+                self.remember_message(rid, sid)
+            if res.get("ok"):
+                b._log_direct_turn(
+                    msg, rep, refs=(f"direct:{sid}:{res['workspace']}",),
+                    actions=(f"清空直连上下文({sid})",),
+                )
+            return True
         res = self.send_to_session(
             sid, clean or "（见附件）", msg=msg, extra_attachments=extra_atts, chat_id=str(msg.get("chat_id") or ""),
         )

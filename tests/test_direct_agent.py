@@ -193,6 +193,9 @@ class WorkspaceDiscoveryAndCommandTests(unittest.TestCase):
         self.assertEqual(DA.parse_direct_command("/agent"), {"action": "list"})
         self.assertEqual(DA.parse_direct_command("/direct 列表"), {"action": "list"})
         self.assertEqual(DA.parse_direct_command("/agent 查看 d1"), {"action": "inspect", "target": "d1"})
+        self.assertEqual(DA.parse_direct_command("/agent 清空 d1"), {"action": "clear", "target": "d1"})
+        self.assertEqual(DA.parse_direct_command("/agent clear"), {"action": "clear", "target": ""})
+        self.assertEqual(DA.parse_direct_command("/agent d1 /clear"), {"action": "clear", "target": "d1"})
         self.assertEqual(DA.parse_direct_command("/agent 关闭 全部"), {"action": "close", "target": "全部"})
         self.assertEqual(
             DA.parse_direct_command("/agent look-monorepo 打一个 v1.2.3 tag"),
@@ -551,6 +554,51 @@ direct_agents:
         self.now += 10 * 3600
         self.dm.poll(force=True)
         self.assertEqual(self.dm.sessions["d2"]["status"], "idle")
+        self.assertNotIn(pane2, self.hr.closed)
+
+    def test_clear_session_in_place_via_command_quote_and_natural_language(self) -> None:
+        # 1. 拉起 agy 会话 d1 与 codex 会话 d2
+        self.b.handle(msg("om_c_run1", "/agent team-up 先看一下日志"))
+        mid_r1 = f"om_r{len(self.w.replies)}"
+        pane1 = self.dm.sessions["d1"]["pane_id"]
+        self.b.handle(msg("om_c_run2", "/agent 新开 @codex-fast agent-worker 检查一下配置"))
+        pane2 = self.dm.sessions["d2"]["pane_id"]
+
+        # 2. 运行中（working）拒绝清空，不强行打断
+        self.hr.terminals[pane1]["agent_status"] = "working"
+        self.b.handle(msg("om_c_busy", "/agent 清空 d1"))
+        self.assertIn("运行中状态", self.w.replies[-1]["text"])
+
+        # 3. 空闲后引用直连消息直接回复 /clear -> agy 发送 /clear，保留原终端和 d1
+        self.hr.terminals[pane1]["agent_status"] = "idle"
+        self.hr.terminals[pane1]["agent_session"] = {"value": "agy-s1"}
+        self.dm.sessions["d1"]["awaiting_reply"] = False
+        self.dm.sessions["d1"]["status"] = "idle"
+        self.dm.sessions["d1"]["session_id"] = "agy-s1"
+        self.hr.visible_screens[pane1] = "Antigravity CLI"
+        with patch.object(DA._AL, "detect_agy_background_task", return_value=False):
+            self.b.handle(msg("om_c_q", "/clear", reply_to=mid_r1))
+        self.assertEqual(self.hr.sent[-1], (pane1, "/clear"))
+        self.assertIn("已清空直连会话 `d1`", self.w.replies[-1]["text"])
+        self.assertEqual(self.dm.sessions["d1"]["status"], "idle")
+        self.assertFalse(self.dm.sessions["d1"]["awaiting_reply"])
+        self.assertEqual(self.dm.sessions["d1"]["last_prompt"], "")
+        self.assertNotIn(pane1, self.hr.closed)
+        clear_mid = f"om_r{len(self.w.replies)}"
+        self.assertEqual(self.dm.msg_map.get(clear_mid), "d1")
+
+        # 4. codex 会话通过自然语言 clear_direct_session 清空 -> 发送 /new
+        self.hr.terminals[pane2]["agent_status"] = "idle"
+        self.dm.sessions["d2"]["awaiting_reply"] = False
+        self.dm.sessions["d2"]["status"] = "idle"
+        self.w.respond({
+            "tool_calls": [{"name": "clear_direct_session", "args": {"session_id": "d2"}}],
+        })
+        with patch.object(DA._AL, "detect_agy_background_task", return_value=False):
+            self.b.handle(msg("om_c_nl", "帮我清空 d2 的上下文"))
+        self.assertEqual(self.hr.sent[-1], (pane2, "/new"))
+        self.assertIn("已清空直连会话 `d2`", self.w.replies[-1]["text"])
+        self.assertIn("`/new`", self.w.replies[-1]["text"])
         self.assertNotIn(pane2, self.hr.closed)
 
 

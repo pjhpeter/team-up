@@ -35,9 +35,9 @@ flowchart LR
 
 ## 角色与模型
 
-全部角色（11 个交付团队成员 + 5 个后台服务）的默认工具、模型与思考强度统一定义在入库的 [`roles.yaml`](../roles.yaml)；**只改自己本机用的模型或工具时，编辑不入库的 `~/.hwf/roles.local.yaml`**（只写要覆盖的角色，不会弄脏 git）：
+全部角色（11 个交付团队成员 + 5 个后台服务 + 私聊直连 Agent 预设 `direct_agents`）的默认工具、模型与思考强度统一定义在入库的 [`roles.yaml`](../roles.yaml)；**只改自己本机用的模型或工具时，编辑不入库的 `~/.hwf/roles.local.yaml`**（只写要覆盖的角色，不会弄脏 git）：
 
-- **本机个人覆盖（`~/.hwf/roles.local.yaml`，不入库）**：换 `tool`（如 `codex` 换 `agy` / `pi`）时整条角色替换，不串入旧工具专属参数；同 `tool` 或省略 `tool` 时只覆盖所写字段（如单改 `model` 或 `thinking`）。**全部 11 个交付角色（含 `scheduler`）与 5 个后台服务均在运行时直接热读 `roles.yaml` + `roles.local.yaml`，改完免重启生效**，不再依赖旧版插件软链。
+- **本机个人覆盖（`~/.hwf/roles.local.yaml`，不入库）**：换 `tool`（如 `codex` 换 `agy` / `pi`）时整条角色替换，不串入旧工具专属参数；同 `tool` 或省略 `tool` 时只覆盖所写字段（如单改 `model` 或 `thinking`）。**全部 11 个交付角色（含 `scheduler`）、5 个后台服务与 `direct_agents` 直连预设均在运行时直接热读 `roles.yaml` + `roles.local.yaml`，改完免重启生效**，不再依赖旧版插件软链。
 - **改全员默认配置（`~/.hwf/roles.yaml`，入库）**：改完 `team` 段后跑一次 `python3 ~/.hwf/scripts/role_config.py sync` 同步生成参考配置 `herdr/config.yaml` 一同提交。随时可用 `role_config.py show` 查看全部角色当前生效参数与来源（`default` / `local`），用 `role_config.py check` 校验合法性与同步状态。
 
 当前默认配置：
@@ -56,6 +56,7 @@ flowchart LR
 | `retrospect` 周期复盘（后台服务） | 周二/周五中午过程复盘、双向体检、记忆与验证沉淀有效性评估、积压规则受控合成及 Jev 关卡演进（支持 `fallbacks` 自动降级与连续失败飞书强告警） | `agy` + `gemini-4-neon-high`，high（降级 `codex`） |
 | `verify_synth` 验证合成器（后台服务） | 只读提炼积压的验证沉淀候选为确定性正则或修正单测命令，全量经四道沙盒/实跑裁决 | `agy` + `gemini-4-neon-medium`，medium（降级 `codex`） |
 | `typesafe` Jev（后台服务） | 概率快筛、免打扰补判、红线语义预检 | `typesafe` + `jev-1.14.0` |
+| `direct` 直连代理（`direct_agents`） | 飞书私聊直连本机仓库拉起独立 Herdr 交互终端（不建单、不走交付流程），支持按需在 `roles.local.yaml` 增配多预设 | `agy` + `gemini-4-neon-xhigh`，xhigh |
 
 **成员具体作业手册放在 `skills/`**（由 `install.sh` 链接到 `~/.agents/skills/`、`~/.claude/skills/` 和 `~/.codex/skills/`，供各工具含 Pi 单人/团队模式复用）：
 

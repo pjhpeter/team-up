@@ -87,7 +87,7 @@
   ```yaml
   # ~/.hwf/roles.local.yaml（不入库，免重启热生效）
   team:
-    # 覆盖建议讨论工作流的临时对手模型（默认 codex/gpt-6.2-astra）
+    # 覆盖建议讨论工作流的临时对手模型（默认 codex/gpt-6.3-astra xhigh）
     discuss:
       tool: pi
       model: jc-gpt/gpt-6.3-astra

@@ -109,8 +109,8 @@ team:
   # 临时讨论对手：用于建议/方案讨论工作流的只读交叉辩论与挑刺，用完即焚（默认选用与主控不同厂商的强推理模型）
   discuss:
     tool: codex
-    model: gpt-6.2-astra
-    thinking: high
+    model: gpt-6.3-astra
+    thinking: xhigh
     auto_compact_tokens: 200000
 
 services:

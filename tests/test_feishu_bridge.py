@@ -1421,6 +1421,37 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.state["pending_intents"], {})
         self.assertTrue(any("已删除对应评论（调度者尚未收到）" in s["text"] for s in self.w.sent))
 
+    def test_explicit_help_command_works_everywhere_without_forwarding_or_throttle(self) -> None:
+        # 1. 私聊直接发 /help 与 /帮助 均返回结构化功能说明（包含 @discuss、/取消跟踪、/help）
+        self.b.handle(msg("om_help_1", "/help"))
+        self.assertEqual(self.w.replies[-1]["text"], FB.HELP_TEXT)
+        self.assertIn("@discuss", FB.HELP_TEXT)
+        self.assertIn("/取消跟踪", FB.HELP_TEXT)
+        self.assertIn("/help", FB.HELP_TEXT)
+
+        self.b.handle(msg("om_help_zh", "/帮助"))
+        self.assertEqual(self.w.replies[-1]["text"], FB.HELP_TEXT)
+
+        # 2. 私聊引用已有任务回执发 /help，直接返回帮助，绝不把 /help 转发为 GitLab 评论
+        self.b.handle(msg("om_bind7_for_help", "#7 记一条上下文"))
+        bind_reply_id = f"om_r{len(self.w.replies)}"
+        notes_before = len(self.w.issues[7]["notes"])
+        self.b.handle(msg("om_help_reply_task", "/help", reply_to=bind_reply_id))
+        self.assertEqual(self.w.replies[-1]["text"], FB.HELP_TEXT)
+        self.assertEqual(len(self.w.issues[7]["notes"]), notes_before)
+
+        # 3. 群聊已关联话题内发 @bot /help 且 10 分钟内连续发两次，均立即在话题内回复，不写 GitLab 也不被节流吞掉
+        self.b.handle(msg("om_grp_bind", "#7 群里跟进", chat="oc_g", chat_type="group", mentions=[{"id": BOT}]))
+        notes_before_grp = len(self.w.issues[7]["notes"])
+        replies_before = len(self.w.replies)
+        self.b.handle(msg("om_grp_help1", "/help", chat="oc_g", chat_type="group", root="om_grp_bind", thread="omt_grp_1", mentions=[{"id": BOT}]))
+        self.b.handle(msg("om_grp_help2", "/help", chat="oc_g", chat_type="group", root="om_grp_bind", thread="omt_grp_1", mentions=[{"id": BOT}]))
+        self.assertEqual(len(self.w.replies), replies_before + 2)
+        self.assertEqual(self.w.replies[-2]["text"], FB.HELP_TEXT)
+        self.assertEqual(self.w.replies[-1]["text"], FB.HELP_TEXT)
+        self.assertTrue(self.w.replies[-1]["in_thread"])
+        self.assertEqual(len(self.w.issues[7]["notes"]), notes_before_grp)
+
 
 if __name__ == "__main__":
     unittest.main()

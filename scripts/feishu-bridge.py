@@ -54,14 +54,23 @@ DENY_TEXTS = (
     "想使唤我？先向主人交草料", "非主人指令一律装死", "主人没点头，我一动不动", "私活免谈，找我主人去",
 )
 HELP_TEXT = (
-    "用法：\n"
-    "1. 直接说要做什么（或「需求：<要做的事>」）→ 默认先分析；明确说修 bug 进入修复\n"
-    "2. 发「#123 补充」→ 关联已有 issue 并同步评论；支持 /go、/status、/new、/免打扰、/详尽\n"
-    "3. 私聊即智能秘书：自然对话即可查进度、转达调度者、暂停/恢复巡检、设临时静音（如「停止巡查到明早9点」）或读写长期记忆，也支持 /暂停巡检、/恢复巡检\n"
-    "4. 私聊直连本机 Agent（不建单不跑流程）：发 `/agent <仓库> <指令>`、`/agent @<预设> <仓库> <指令>`、`/agent 列表`、`/agent 清空`、`/agent 关闭`，或直接点名仓库让秘书拉起（引用直连消息回 `/clear` 可原地清空上下文）\n"
-    "群里每句话（含话题内）都要 @我"
+    "我可以帮你管 GitLab 研发任务、跟进巡检、读写共用长期记忆，也能直接拉起本机 Agent 干活或做双脑讨论。\n\n"
+    "【1. 提需求 & 跟进 GitLab 任务】\n"
+    "- 直接说要做什么（或「需求：<内容>」）→ 建单并默认先只读分析；明确说「修 bug」进入修复\n"
+    "- 发 `#123 <补充>`、`项目#123` 或贴 issue 链接 → 关联并同步评论\n"
+    "- 常用任务指令：`/go`（开工）、`/go 极简`、`/go debug`、`/status`、`/new`、`/免打扰`、`/详尽`\n"
+    "- 重开已关单：直接说「重新打开 #123」（可附带新问题直接转交）\n\n"
+    "【2. 私聊智能秘书 & 巡检控制】\n"
+    "- 直接自然对话：问进度、批量传话、设临时静音（如「停止巡查到明早9点」）或读写长期记忆（如「记住：……」「查一下 XX 记忆」）\n"
+    "- 巡检指令：`/暂停巡检 #编号`、`/恢复巡检 [#编号|全部]`、`/取消跟踪 #编号`（彻底移出，不关 issue）\n\n"
+    "【3. 私聊直连本机 Agent（不建单、不走交付流程）】\n"
+    "- 轻量修改/运维/问答：`/agent <工作区> <指令>` 或直接 `/agent <任意消息>`\n"
+    "- 跨模型建议/方案讨论：`/agent @discuss [工作区] <议题>`（或直接说「在 XX 开个建议讨论聊聊 …」，只读核查 + 异构对手交叉辩论 + 用完自动清窗格）\n"
+    "- 会话管理：`/agent 列表`、`/agent 查看 [会话ID]`、`/agent 清空 [会话ID]`、`/agent 关闭 <会话ID|全部>`（引用直连消息可续聊，回 `/clear` 原地清空上下文）\n\n"
+    "【提示】随时发 `/help` 查看本说明；群聊每句话（含话题内）都要 `@我`。"
 )
-_HELP_W = frozenset("帮助 用法 /help help".split())
+_HELP_CMDS = frozenset({"/help", "/帮助"})
+_HELP_W = frozenset("帮助 用法 /help /帮助 help".split())
 _ELOG, _DCACHE, _SEC, _SA, _DA, CHILDREN = None, {}, None, None, None, []
 
 
@@ -828,6 +837,8 @@ class Bridge:
         tg = s.target(msg) if priv else None
         tg = tg if tg and (pu := self._purl(tg)) and self.is_project_allowed(pu[0]) else None
         cmd = self.strip_images(text)
+        if cmd.strip().lower() in _HELP_CMDS:
+            return self._r(mid, HELP_TEXT, "help", in_th)
         dsid = self.direct_agents.target_session(msg) if priv else None
         if self.direct_agents.handle_command(msg, cmd, private=priv, replied_sid=dsid):
             return

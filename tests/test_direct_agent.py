@@ -687,6 +687,14 @@ direct_agents:
         self.assertIn("pn-peer-2", self.hr.closed)
         self.assertIn(pane2, self.hr.closed)
 
+    def test_help_command_quoting_direct_session_replies_help_without_sending_to_pane(self) -> None:
+        self.b.handle(msg("om_h_d1", "/agent team-up 看一下状态"))
+        direct_reply_id = f"om_r{len(self.w.replies)}"
+        sent_before = len(self.hr.sent)
+        self.b.handle(msg("om_h_q", "/help", reply_to=direct_reply_id))
+        self.assertEqual(self.w.replies[-1]["text"], FB.HELP_TEXT)
+        self.assertEqual(len(self.hr.sent), sent_before)
+
 
 if __name__ == "__main__":
     unittest.main()

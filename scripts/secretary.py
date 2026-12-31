@@ -935,8 +935,10 @@ class Secretary:
         }
         ban, pn = self.review_load_banner(ls), len(self.patrol_paused_items())
         dg = "\n".join([ban, *ls] if ban else ls)
-        if not force and ((not dg and pn > 0) or dg == st.get("last_digest")):
-            not dg and pn > 0 and st.__setitem__("last_digest", "")
+        if not force and (not dg or dg == st.get("last_digest")):
+            if not dg:
+                st["last_digest"] = ""
+                st["patrol_lines"] = {}
             return None
         prev, st["last_digest"], st["patrol_lines"] = st.get("patrol_lines") or {}, dg, {e["url"]: e["line"] for e in ents}
         emp = f"现在没有巡检中的需求（另有 {pn} 个已暂停巡检，发「/恢复巡检」恢复）。" if pn else "现在没有在跑的需求。"

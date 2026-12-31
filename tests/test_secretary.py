@@ -1322,7 +1322,10 @@ class SecretaryTest(unittest.TestCase):
         self.assertEqual(self.sec.overview(), [])
         self.assertEqual(self.sec.pending_review_count(self.sec.overview()), 0)
         self.now += 3600
-        patrol_text = self.sec.patrol()
+        # 所有任务均已关闭、无在跑需求时，常规半小时巡检保持静默不再推「现在没有在跑的需求」；主动查询（force=True）仍展示空态
+        self.assertIsNone(self.sec.patrol())
+        self.assertEqual(self.sec.state["last_digest"], "")
+        patrol_text = self.sec.patrol(force=True)
         self.assertIsNotNone(patrol_text)
         self.assertNotIn("已关闭", patrol_text)
         self.assertIn("现在没有在跑的需求", patrol_text)
@@ -3217,6 +3220,36 @@ class SecretaryTest(unittest.TestCase):
         }), encoding="utf-8")
         self.sec.poll()
         self.assertEqual([s for s in self.w.sent if "已重新打开" in s["text"]], [])
+
+    def test_patrol_stays_silent_when_no_active_tasks_even_without_paused_or_prior_digest(self) -> None:
+        """无在跑需求时常规半小时巡检一律静默（含首次无 last_digest、任务清空及连续多轮），仅主动查询（force=True）展示空态。"""
+        self.sec.state["issues"].clear()
+        self.sec.state["patrol_paused"].clear()
+        self.sec.state.pop("last_digest", None)
+        sent_before = len(self.w.sent)
+
+        # 1. 无 last_digest 且 0 任务、连续多轮每半小时巡检均保持静默
+        for _ in range(3):
+            self.now += 1800
+            self.assertIsNone(self.sec.patrol())
+        self.assertEqual(len(self.w.sent), sent_before)
+        self.assertEqual(self.sec.state["last_digest"], "")
+        self.assertEqual(self.sec.state["patrol_lines"], {})
+
+        # 2. 主动查询（force=True）仍正常提示「现在没有在跑的需求。」
+        forced = self.sec.patrol(force=True)
+        assert forced is not None
+        self.assertIn("现在没有在跑的需求。", forced)
+
+        # 3. 之后新任务进入，下个半小时巡检立即恢复正常汇报
+        self.sec.state["issues"][URL7] = {
+            "project": "frontend/web-v1", "iid": 7, "title": "新需求",
+            "repo": str(self.home / "repo"), "state": "opened", "last_agent_at": self.now,
+        }
+        self.now += 1800
+        active_patrol = self.sec.patrol()
+        assert active_patrol is not None
+        self.assertIn("#7", active_patrol)
 
 
 if __name__ == "__main__":

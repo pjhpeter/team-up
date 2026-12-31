@@ -3280,6 +3280,112 @@ class SecretaryTest(unittest.TestCase):
         self.assertIn("已自动接手只读分析", msg_now)
         self.assertNotIn("暂未拉起 Agent", msg_now)
 
+    def test_patrol_and_stalls_do_not_alert_for_prerequisite_waiting_or_chat_mode_issues(self) -> None:
+        """回归 agent-worker#7/#8：等待前置单未开工或纯只读对话模式不报「调度者已退出/空闲空转/超3小时」警告，进入交付后照常告警。"""
+        u6 = "https://git.example.com/frontend/web-v1/-/issues/6"
+        u7 = "https://git.example.com/frontend/web-v1/-/issues/70"
+        u8 = "https://git.example.com/frontend/web-v1/-/issues/80"
+        u9 = "https://git.example.com/frontend/web-v1/-/issues/90"
+        repo = self.home / "repo"
+        (repo / ".hwf/tmp/frontend-web-v1-70").mkdir(parents=True, exist_ok=True)
+        (repo / ".hwf/tmp/frontend-web-v1-80").mkdir(parents=True, exist_ok=True)
+        (repo / ".hwf/tmp/frontend-web-v1-90").mkdir(parents=True, exist_ok=True)
+        (repo / ".hwf/tmp/frontend-web-v1-70/STATE.md").write_text(
+            "<!-- hwf:top 本段只由 task-record.py 改 -->\n"
+            "- 当前阶段：对话只读分析完成，等待 #6 合入与用户 /go\n"
+            "- 待用户事项：在前置单 #6 合入 main 后回复 /go 开工\n"
+            "<!-- /hwf:top -->\n",
+            encoding="utf-8",
+        )
+        (repo / ".hwf/tmp/frontend-web-v1-80/STATE.md").write_text(
+            "<!-- hwf:top 本段只由 task-record.py 改 -->\n"
+            "- 当前阶段：对话模式：已完成只读代码分析，等待用户决定\n"
+            "- 待用户事项：无\n"
+            "<!-- /hwf:top -->\n",
+            encoding="utf-8",
+        )
+        (repo / ".hwf/tmp/frontend-web-v1-90/STATE.md").write_text(
+            "<!-- hwf:top 本段只由 task-record.py 改 -->\n"
+            "- 当前阶段：开发中\n"
+            "- 待用户事项：无\n"
+            "<!-- /hwf:top -->\n",
+            encoding="utf-8",
+        )
+        self.w.issues[6] = {
+            "iid": 6, "title": "[P0] 底座", "state": "opened", "labels": ["状态:开发中", "需求"],
+            "description": "P0 底座", "notes": [],
+        }
+        self.w.issues[70] = {
+            "iid": 70, "title": "[P1-A] 外部 MCP", "state": "opened", "labels": ["状态:待开始", "需求"],
+            "description": f"- **前置依赖**：必须先完成并合入 `#6`（{u6.replace('/-/issues/', '/-/work_items/')}）。",
+            "notes": [],
+        }
+        self.w.issues[80] = {
+            "iid": 80, "title": "[P1-B] 内置插件", "state": "opened", "labels": ["状态:待开始", "需求"],
+            "description": "- **前置依赖**：必须先完成 `#6`。",
+            "notes": [],
+        }
+        self.w.issues[90] = {
+            "iid": 90, "title": "普通交付单", "state": "opened", "labels": ["状态:开发中", "需求"],
+            "description": "", "notes": [],
+        }
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {
+                u6: {"project": "frontend/web-v1", "iid": 6, "repo": str(repo), "mode": "deliver"},
+                u9: {"project": "frontend/web-v1", "iid": 90, "repo": str(repo), "mode": "deliver"},
+            },
+            "followed": {u7: {"project": "frontend/web-v1", "iid": 70}, u8: {"project": "frontend/web-v1", "iid": 80}},
+            "watched_issues": {},
+        }), encoding="utf-8")
+        old_ts = self.now - 15000
+        self.sec.state["issues"] = {
+            u6: {"project": "frontend/web-v1", "iid": 6, "repo": str(repo), "title": "[P0] 底座", "state": "opened", "last_agent_at": self.now},
+            u7: {"project": "frontend/web-v1", "iid": 70, "repo": str(repo), "title": "[P1-A] 外部 MCP", "state": "opened", "last_agent_at": old_ts},
+            u8: {"project": "frontend/web-v1", "iid": 80, "repo": str(repo), "title": "[P1-B] 内置插件", "state": "opened", "last_agent_at": old_ts},
+            u9: {"project": "frontend/web-v1", "iid": 90, "repo": str(repo), "title": "普通交付单", "state": "opened", "last_agent_at": self.now},
+        }
+        owners = {
+            u6: {"task": "frontend-web-v1-6", "scheduler": "delivery-scheduler-6", "status": "in-progress", "live_pane": "t6"},
+            u7: {"task": "frontend-web-v1-70", "scheduler": "", "status": "in-progress", "live_pane": None},
+            u8: {"task": "frontend-web-v1-80", "scheduler": "delivery-scheduler-80", "status": "chat（已答复待决定）", "live_pane": "t80"},
+            u9: {"task": "frontend-web-v1-90", "scheduler": "", "status": "in-progress", "live_pane": None},
+        }
+        self.sec.owner = lambda r, u, _oc=None: owners.get(u, {})  # type: ignore[method-assign]
+        self.sec.agent_status = lambda p: "working" if p == "t6" else "idle"  # type: ignore[method-assign]
+        self.sec._asnap = lambda: [  # type: ignore[method-assign]
+            {"pane_id": "t6", "name": "delivery-scheduler-6", "agent_status": "working"},
+            {"pane_id": "t80", "name": "delivery-scheduler-80", "agent_status": "idle"},
+        ]
+
+        # 1. #6 打开时：#70（已退出）与 #80（空闲）均显示「等待前置 #6 完成（暂未开工）」，零警告
+        pcache: dict[str, str] = {}
+        st6 = self.sec._task_status(u6, self.sec.state["issues"][u6], _pc=pcache)
+        st70 = self.sec._task_status(u7, self.sec.state["issues"][u7], _pc=pcache)
+        st80 = self.sec._task_status(u8, self.sec.state["issues"][u8], _pc=pcache)
+        st90 = self.sec._task_status(u9, self.sec.state["issues"][u9], _pc=pcache)
+        assert st6 and st70 and st80 and st90
+        self.assertEqual(st70["alerts"], [])
+        self.assertIn("等待前置 #6 完成（暂未开工）", st70["line"])
+        self.assertNotIn("调度者已退出", st70["line"])
+        self.assertEqual(st80["alerts"], [])
+        self.assertIn("等待前置 #6 完成（暂未开工）", st80["line"])
+        self.assertNotIn("调度者空闲", st80["line"])
+        # 真正交付中的 #90 调度者退出仍照常告警，防线不松动
+        self.assertIn("调度者已退出，任务还没做完", st90["alerts"])
+        # 5 分钟空转快检也不对 #80 误发空转告警
+        self.assertEqual(self.sec.check_idle_stalls(force=True), [])
+
+        # 2. #6 关闭后：#70（纯对话只读分析已退出）仍不误报「调度者已退出」，提示待 /go 开工
+        self.w.issues[6]["state"] = "closed"
+        pcache2: dict[str, str] = {}
+        st70_after = self.sec._task_status(u7, self.sec.state["issues"][u7], _pc=pcache2)
+        st80_after = self.sec._task_status(u8, self.sec.state["issues"][u8], _pc=pcache2)
+        assert st70_after and st80_after
+        self.assertEqual(st70_after["alerts"], [])
+        self.assertIn("已只读分析，待你 /go 开工", st70_after["line"])
+        self.assertEqual(st80_after["alerts"], [])
+        self.assertIn("对话模式空闲（待你回复或 /go）", st80_after["line"])
+
 
 if __name__ == "__main__":
     unittest.main()

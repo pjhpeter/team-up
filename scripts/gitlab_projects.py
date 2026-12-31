@@ -26,6 +26,13 @@ _POLL_RETRY_KINDS = frozenset({"conn-reset", "eof"})
 
 ISSUE_PATH_RE = re.compile(r"^/(.+)/-/(?:issues|work_items)/([1-9]\d*)/?$")
 ISSUE_URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>()\[\]\"'，。；！？、]+?/-/(?:issues|work_items)/[1-9]\d*(?![0-9])")
+_PREREQ_LINE_RE = re.compile(
+    r"^\s*(?:[-*•]\s*)?(?:\*\*)?(?:(?:关联|上游|依赖)?父单|前置(?:依赖|单|任务|条件|issue)|上游(?:依赖|单|任务)|依赖(?:单|任务|issue)|阻塞于)(?:\*\*)?\s*[：:]\s*(.+)$",
+    re.M | re.I,
+)
+_PROJ_REF_RE = re.compile(r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)#([1-9]\d*)(?!\d)")
+_LOCAL_IID_REF_RE = re.compile(r"(?<![A-Za-z0-9_./-])#([1-9]\d*)(?!\d)")
+_TITLE_PARENT_RE = re.compile(r"[（(]\s*关联\s+([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)#([1-9]\d*)\s*[）)]")
 _NOT_FOUND_RE = re.compile(r"\bHTTP\s*404\b|\b404\s+(?:issue\s+|project\s+|merge request\s+)?not\s+found\b", re.I)
 _FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
@@ -463,6 +470,55 @@ def is_delivery_state_text(text: str) -> bool:
         return True
     st = read_state_top_stage(text)
     return bool(st and any(k in st for k in _DELIVERY_KWS) and not any(k in st for k in _CHAT_ONLY_KWS))
+
+
+def is_chat_waiting_state(index_status: Any, state_text: str) -> bool:
+    """判断任务是否处于只读对话/待开工阶段（非交付期），避免对话调度者退出或空闲时误报交付异常。"""
+    if is_delivery_state_text(state_text):
+        return False
+    low = str(index_status or "").strip().lstrip("*`_~").strip().lower()
+    if low.startswith(("chat", "对话")):
+        return True
+    st = read_state_top_stage(state_text)
+    return bool(st and any(k in st for k in _CHAT_ONLY_KWS))
+
+
+def extract_prerequisite_urls(
+    issue: Mapping[str, Any], *, host: str = "", project: str = "", include_title: bool = False,
+) -> list[str]:
+    """提取 issue 正文显式声明的前置依赖/上游父单规范 URL（支持完整链接、跨仓 group/proj#N 与同仓 #N）。"""
+    if not isinstance(issue, Mapping):
+        return []
+    self_cu = canon_issue_url(issue.get("web_url") or "")
+    proj = str(project or issue.get("project") or extract_project_from_web_url(self_cu) or "").strip().strip("/")
+    eff_host = str(host or "").strip()
+    if not eff_host and self_cu:
+        eff_host = urlsplit(self_cu).netloc
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str) -> None:
+        cu = canon_issue_url(raw)
+        if cu and cu != self_cu and cu not in seen:
+            seen.add(cu)
+            out.append(cu)
+
+    for m in _PREREQ_LINE_RE.finditer(str(issue.get("description") or "")):
+        rhs = m.group(1)
+        for um in ISSUE_URL_IN_TEXT_RE.finditer(rhs):
+            _add(um.group(0))
+        stripped = ISSUE_URL_IN_TEXT_RE.sub(" ", rhs)
+        if eff_host:
+            for pm in _PROJ_REF_RE.finditer(stripped):
+                _add(f"https://{eff_host}/{pm.group(1)}/-/issues/{pm.group(2)}")
+            stripped = _PROJ_REF_RE.sub(" ", stripped)
+            if proj:
+                for lm in _LOCAL_IID_REF_RE.finditer(stripped):
+                    _add(f"https://{eff_host}/{proj}/-/issues/{lm.group(1)}")
+    if include_title and eff_host:
+        for tm in _TITLE_PARENT_RE.finditer(str(issue.get("title") or "")):
+            _add(f"https://{eff_host}/{tm.group(1)}/-/issues/{tm.group(2)}")
+    return out
 
 def _read_task_state(repo: str, task: str | None) -> str:
     try:

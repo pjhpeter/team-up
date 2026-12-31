@@ -1002,7 +1002,7 @@ class Secretary:
         b, st = self.bridge, self.state
         if not self.chat or (not force and (self.is_patrol_silenced(now := b.now()) or now - float(st.get("last_stall_check") or 0) < 300)):
             return []
-        st["last_stall_check"], alr, sbox, obox = (now := b.now()), [], [_UNSET], [_UNSET]
+        st["last_stall_check"], alr, sbox, obox, pcache = (now := b.now()), [], [_UNSET], [_UNSET], {}
         for u, iss in sorted(st["issues"].items(), key=lambda kv: (kv[1].get("project", ""), kv[1]["iid"])):
             if iss.get("state") == "closed" or not iss.get("repo") or self.is_patrol_paused(u):
                 continue
@@ -1016,12 +1016,16 @@ class Secretary:
                     continue
                 if (info := _try(lambda: b.api(_ip(iss["project"], iss["iid"])))) is None:
                     continue
+                pcache[canon(u)] = str(info.get("state") or "")
                 al = list(info.get("labels") or ())
                 iss["state"] = info.get("state") or iss.get("state", "")
                 self._sync_issue_labels(iss, al)
+                ls = [l for l in al if l.startswith("状态:")]
                 if info.get("state") != "opened" or WAITING_LABEL in al or SHIP_LABEL in al:
                     continue
-                ls, ref = [l for l in al if l.startswith("状态:")], self.ref(str(iss.get("project") or ""), int(iss["iid"]))
+                if not self._is_delivery_task(u, iss, own, ls) and self._open_prerequisites(u, iss, info, _pc=pcache):
+                    continue
+                ref = self.ref(str(iss.get("project") or ""), int(iss["iid"]))
                 tx = (f"⚠️ **调度者启动未开工：[{ref}]({u}) {iss.get('title', '')}**\n标签：{'、'.join(ls) or '无'}；"
                       f"{bmsg}。\n回复本条可重新拉起或排查。")
                 mid = self.say(tx, f"sec-boot-{hashlib.sha256(f'{u}:{int(banchor)}'.encode()).hexdigest()[:16]}")
@@ -1060,12 +1064,20 @@ class Secretary:
                 continue
             if (info := _try(lambda: b.api(_ip(iss["project"], iss["iid"])))) is None:
                 continue
+            pcache[canon(u)] = str(info.get("state") or "")
             al = list(info.get("labels") or ())
             iss["state"] = info.get("state") or iss.get("state", "")
             self._sync_issue_labels(iss, al)
-            if info.get("state") != "opened" or WAITING_LABEL in al or SHIP_LABEL in al or (ph == "nudge" and self._nudge(iss, pane, la, now)):
+            if info.get("state") != "opened" or WAITING_LABEL in al or SHIP_LABEL in al:
                 continue
-            ls, ref, nd = [l for l in al if l.startswith("状态:")], self.ref(str(iss.get("project") or ""), int(iss["iid"])), self._nnote(iss, now, la)
+            ls = [l for l in al if l.startswith("状态:")]
+            if not self._is_delivery_task(u, iss, own, ls) and (
+                self._is_chat_waiting(u, iss, own, ls) or self._open_prerequisites(u, iss, info, _pc=pcache)
+            ):
+                continue
+            if ph == "nudge" and self._nudge(iss, pane, la, now):
+                continue
+            ref, nd = self.ref(str(iss.get("project") or ""), int(iss["iid"])), self._nnote(iss, now, la)
             tx = (f"⚠️ **调度者疑似空转：[{ref}]({u}) {iss.get('title', '')}**\n标签：{'、'.join(ls) or '无'}；"
                   f"已静默 {max(1, int((now - la) // 60))} 分钟。\n"
                   + (f"我已直接催过调度者：{nd}。\n" if nd else "") + "回复本条可让调度者继续。")
@@ -1077,13 +1089,13 @@ class Secretary:
         return alr
 
     def overview(self, *, include_paused=False):
-        ls, us, ents, sbox, obox = [], [], [], [_UNSET], [_UNSET]
+        ls, us, ents, sbox, obox, pcache = [], [], [], [_UNSET], [_UNSET], {}
         for u, it in sorted(self.state["issues"].items(), key=lambda kv: (kv[1].get("project", ""), kv[1]["iid"])):
             if not include_paused and self.is_patrol_paused(u):
                 continue
             ref = self.ref(str(it.get("project") or ""), int(it["iid"]))
             try:
-                st = self._task_status(u, it, _ac=sbox, _oc=obox)
+                st = self._task_status(u, it, _ac=sbox, _oc=obox, _pc=pcache)
             except Exception as e:
                 st = dict(url=canon(u), ref=ref, title=str(it.get("title") or ""), asks=[], alerts=["这次没查到"],
                           other_alerts=[], line=f"- [{ref}]({u}) {it.get('title', '')}：这次没查到（{str(e)[:80]}）")
@@ -1292,9 +1304,75 @@ class Secretary:
             return None
         return {"parent_iid": pi, "parent_url": pu}
 
-    def _task_status(self, url, iss, *, act=True, _ac=None, _oc=None):
+    def _origin_entry(self, url):
+        cu, origs = canon(url), self._inb().get("origins") or {}
+        if _isd(origs.get(cu)):
+            return origs[cu]
+        return next((o for k, o in origs.items() if _isd(o) and canon(str(k)) == cu), {})
+
+    def _is_delivery_task(self, url, iss, own, ls):
+        orig = self._origin_entry(url)
+        if orig and str(orig.get("mode", "deliver")).lower() == "deliver":
+            return True
+        if any(l in ("状态:方案中", "状态:开发中", "状态:测试中", "状态:待上线") for l in (ls or ())):
+            return True
+        ow = own if _isd(own) else {}
+        repo, task = _s(iss.get("repo")), _s(ow.get("task"))
+        return bool(repo and task and _mod("_GP").task_in_delivery_mode(repo, task))
+
+    def _is_chat_waiting(self, url, iss, own, ls):
+        if self._is_delivery_task(url, iss, own, ls):
+            return False
+        orig = self._origin_entry(url)
+        if orig and str(orig.get("mode") or "").lower() == "chat":
+            return True
+        ow = own if _isd(own) else {}
+        repo, task = _s(iss.get("repo")), _s(ow.get("task"))
+        st_txt = ""
+        if repo and task:
+            st_txt = _try(lambda: (Path(repo) / ".hwf/tmp" / task / "STATE.md").read_text(encoding="utf-8"), "")
+        return _mod("_GP").is_chat_waiting_state(ow.get("status"), st_txt)
+
+    def _open_prerequisites(self, url, iss, info, *, _pc=None):
+        """检查 issue 显式声明的前置依赖/上游单中仍处于打开状态的列表，避免前置未完时误报阻塞或退出警告。"""
+        gp, b, cu = _mod("_GP"), self.bridge, canon(url)
+        proj = str(iss.get("project") or "")
+        purls = list(gp.extract_prerequisite_urls(
+            info if _isd(info) else {}, host=str(getattr(b, "host", "") or ""), project=proj, include_title=True,
+        ))
+        wi = (self._inb().get("watched_issues") or {}).get(cu)
+        for lp in ((wi.get("linked_parents") or ()) if _isd(wi) else ()):
+            if (lcu := canon(str(lp))) and lcu != cu and lcu not in purls:
+                purls.append(lcu)
+        if not purls:
+            return []
+        cache = _pc if _pc is not None else {}
+        open_refs = []
+        for pu in purls:
+            if pu in cache:
+                st_p = cache[pu]
+            else:
+                try:
+                    pp, pi = gp.parse_issue_url(str(getattr(b, "host", "") or ""), pu)
+                except ValueError:
+                    continue
+                pinfo = _try(lambda p=pp, i=pi: b.api(_ip(p, i)))
+                st_p = str(pinfo.get("state") or "") if _isd(pinfo) else ""
+                cache[pu] = st_p
+            if st_p != "opened":
+                continue
+            try:
+                pp, pi = gp.parse_issue_url(str(getattr(b, "host", "") or ""), pu)
+                open_refs.append(f"#{pi}" if pp == proj else f"{pp}#{pi}")
+            except ValueError:
+                open_refs.append(pu)
+        return open_refs
+
+    def _task_status(self, url, iss, *, act=True, _ac=None, _oc=None, _pc=None):
         b = self.bridge
         info = b.api(_ip(iss["project"], iss["iid"]))
+        if _pc is not None and _isd(info):
+            _pc[canon(url)] = str(info.get("state") or "")
         al = list(info.get("labels") or ())
         if _isd(iss):
             iss["state"] = info.get("state") or iss.get("state", "")
@@ -1341,6 +1419,30 @@ class Secretary:
             add_a("已待上线，但调度者没 @你 请求授权合并") if self._ship_nr(iss, info) else (sa := True)
         wa and asks.insert(0, self.user_todo(iss, task) or "看最新评论并答复")
         sa and asks.append(self.user_todo(iss, task) or "验收后授权合并上线")
+        in_deliv = self._is_delivery_task(url, iss, own, ls)
+        open_prereqs = [] if (in_deliv or WAITING_LABEL in ls or SHIP_LABEL in ls) else self._open_prerequisites(url, iss, info, _pc=_pc)
+        if open_prereqs:
+            pr_txt = f"等待前置 {'、'.join(open_prereqs)} 完成"
+            if task and (pane := own.get("live_pane")):
+                st, busy, bg = self._inspect(pane, own, b.now(), _ac)
+                ps.append(pr_txt)
+                if bg:
+                    ps.append(f"调度者{_mod('_AL').describe_background_work(bg)}")
+                elif st == "working" or busy:
+                    ps.append(f"调度者{_ST_TX.get(st, st)}")
+                    busy and ps.append(f"{'、'.join(busy)}正在干活")
+                elif st == "blocked":
+                    ps.append(f"调度者{_ST_TX.get(st, st)}")
+                    add_a("调度者卡在确认界面，要到电脑上处理")
+                elif st == "error":
+                    ps.append(f"调度者{_ST_TX.get(st, st)}")
+                    add_a("调度者报错停住，请检查终端或发送「继续」恢复")
+                else:
+                    ps[-1] = f"{pr_txt}（暂未开工）"
+            else:
+                ps.append(f"{pr_txt}（暂未开工）")
+            return done(ps, als, task)
+        chat_wait = (not in_deliv) and self._is_chat_waiting(url, iss, own, ls)
         if task:
             mt = _try(lambda: (Path(iss.get("repo") or "") / ".hwf/tmp" / task / "STATE.md").stat().st_mtime, 0.0)
             sw = (
@@ -1354,6 +1456,8 @@ class Secretary:
                     ps.append(f"调度者{_mod('_AL').describe_background_work(bg)}")
                 elif sw["waiting"] and sw["summary"] and st in ("idle", "done"):
                     ps.append(f"调度者{sw['summary']}")
+                elif chat_wait and st in ("idle", "done") and not busy:
+                    ps.append("对话模式空闲（待你回复或 /go）")
                 else:
                     ps.append(f"调度者{_ST_TX.get(st, st)}")
                 busy and ps.append(f"{'、'.join(busy)}正在干活")
@@ -1361,7 +1465,7 @@ class Secretary:
                     ps.append(sw["summary"])
                 st == "blocked" and add_a("调度者卡在确认界面，要到电脑上处理")
                 st == "error" and add_a("调度者报错停住，请检查终端或发送「继续」恢复")
-                if info.get("state") == "opened" and WAITING_LABEL not in ls and SHIP_LABEL not in ls:
+                if info.get("state") == "opened" and WAITING_LABEL not in ls and SHIP_LABEL not in ls and not chat_wait:
                     stld, la = self._eval_idle_stall(iss, own, st, busy, now, url=url, subtask_wait=sw, background_work=bg)
                     if stld:
                         ph = self._stall_ph(iss, now)
@@ -1375,8 +1479,11 @@ class Secretary:
                             at = time.strftime("%H:%M", time.localtime(float(iss.get("stall_nudged_at") or now)))
                             ps.append(f"停了超过 15 分钟，我 {at} 已催它一次" if ph == "waiting" else "没有成员在干活，已超过 15 分钟没有动静")
             elif not is_terminal_status(own.get("status")):
-                sw["waiting"] and sw["summary"] and ps.append(sw["summary"])
-                als.append("调度者已退出，任务还没做完")
+                if chat_wait:
+                    ps.append("已只读分析，待你 /go 开工")
+                else:
+                    sw["waiting"] and sw["summary"] and ps.append(sw["summary"])
+                    als.append("调度者已退出，任务还没做完")
             elif (rat := float(iss.get("reopened_at") or 0.0)) > 0 and mt < rat + 1.0:
                 ps.append("已重新打开，暂未拉起新调度者")
                 asks.append(self.brief(str(iss.get("reopen_excerpt") or "")) or "已重新打开，请确认处理方式或 /go 重新开工")
@@ -1386,7 +1493,7 @@ class Secretary:
                 ps.append("已收尾")
             lt = max(float(iss.get("last_agent_at") or 0), float(iss.get("patrol_resumed_at") or 0), float(sw.get("anchor_at") or 0), mt)
             (info.get("state") == "opened" and WAITING_LABEL not in ls and SHIP_LABEL not in ls and not sw["waiting"]
-             and not is_terminal_status(own.get("status")) and b.now() - lt > 10800 and als.append("超过 3 小时没有动静"))
+             and not chat_wait and not is_terminal_status(own.get("status")) and b.now() - lt > 10800 and als.append("超过 3 小时没有动静"))
         elif info.get("state") == "opened" and WAITING_LABEL not in ls and SHIP_LABEL not in ls:
             if float(iss.get("reopened_at") or 0.0) > 0 or iss.get("watch_kind") == "reopened":
                 ps.append("已重新打开，暂未拉起新调度者")

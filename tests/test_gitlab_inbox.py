@@ -9143,3 +9143,89 @@ class StandbyAutoAnalyzeTests(unittest.TestCase):
                 # 熔断后不再无限重试
                 self.assertEqual(inbox.auto_analyze_standby(), [])
                 self.assertEqual(calls[0], INBOX.AUTO_ANALYZE_MAX_ATTEMPTS)
+
+    def test_auto_analyze_skips_open_prerequisite_and_parent_close_wakes_it(self) -> None:
+        """回归 agent-worker#7/#8：正文声明前置依赖 #6 且 #6 未关闭时不自动拉起只读调度者；#6 关闭后触发 parent_ready 唤醒。"""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            t0 = 1_798_700_000.0
+            u6 = "https://git.example/frontend/look-monorepo/-/issues/6"
+            u7 = "https://git.example/frontend/look-monorepo/-/issues/7"
+            u8 = "https://git.example/frontend/look-monorepo/-/issues/8"
+            st: dict[str, Any] = {
+                "origins": {
+                    u6: {"project": "frontend/look-monorepo", "project_id": 155, "iid": 6,
+                         "repo": str(root / "look-monorepo"), "initiator": "pengjh",
+                         "last_note_id": 1, "mode": INBOX.DELIVER},
+                },
+                "watched_issues": {
+                    u7: {"url": u7, "project": "frontend/look-monorepo", "project_id": 155,
+                         "iid": 7, "title": "[P1-A] 外部 MCP", "kind": "assigned_user", "actor": "pjhagent",
+                         "event_key": "user-assigned:7", "status": "standby",
+                         "standby_since_ts": t0 - 300, "assigned_ts": t0 - 300},
+                    u8: {"url": u8, "project": "frontend/look-monorepo", "project_id": 155,
+                         "iid": 8, "title": "[P1-B] 内置插件", "kind": "assigned_user", "actor": "pjhagent",
+                         "event_key": "user-assigned:8", "status": "standby",
+                         "standby_since_ts": t0 - 300, "assigned_ts": t0 - 300},
+                },
+            }
+            inbox, st, repo, _, issues, notes_by_iid, _, launched, now_box = self._make_env(root, state=st)
+            now_box[0] = t0
+            issues[6] = {
+                "iid": 6, "project_id": 155, "title": "[P0] 底座", "description": "", "state": "opened",
+                "labels": ["状态:开发中", "需求"], "assignees": [{"username": "pengjh"}],
+                "author": {"username": "pjhagent"}, "web_url": u6, "updated_at": INBOX.iso_utc(t0),
+            }
+            issues[7] = {
+                "iid": 7, "project_id": 155, "title": "[P1-A] 外部 MCP",
+                "description": (
+                    "# 背景与前置依赖\n\n"
+                    "- **前置依赖**：必须先完成并合入 P0 安全与工具底座 `#6`"
+                    f"（https://git.example/frontend/look-monorepo/-/work_items/6）。\n"
+                    "- **并列关系**：可与 `#8` 并行开发。\n"
+                ),
+                "state": "opened", "labels": ["herdr-auto", "状态:待开始", "需求"],
+                "assignees": [{"username": "pengjh"}], "author": {"username": "pjhagent"},
+                "web_url": u7, "updated_at": INBOX.iso_utc(t0),
+            }
+            issues[8] = {
+                "iid": 8, "project_id": 155, "title": "[P1-B] 内置插件",
+                "description": "- **前置依赖**：必须先完成 `#6`。\n",
+                "state": "opened", "labels": ["herdr-auto", "状态:待开始", "需求"],
+                "assignees": [{"username": "pengjh"}], "author": {"username": "pjhagent"},
+                "web_url": u8, "updated_at": INBOX.iso_utc(t0),
+            }
+            notes_by_iid[7], notes_by_iid[8] = [], []
+
+            # 1. 验证 extract_prerequisite_urls 精准提取 #6，不把「并列关系 #8」当成前置
+            self.assertEqual(
+                INBOX.GP.extract_prerequisite_urls(issues[7], host="git.example", project="frontend/look-monorepo"),
+                [u6],
+            )
+            self.assertEqual(
+                INBOX.GP.extract_prerequisite_urls(issues[8], host="git.example", project="frontend/look-monorepo"),
+                [u6],
+            )
+            self.assertEqual(
+                INBOX.GP.extract_prerequisite_urls(
+                    {"description": "- **前置依赖**：无\n- 参考 #99", "web_url": u8},
+                    host="git.example", project="frontend/look-monorepo",
+                ),
+                [],
+            )
+
+            with patch.object(INBOX, "STATE_PATH", root / "state.json"):
+                # 2. #6 仍在开发中：#7 与 #8 不自动拉起只读调度者，且记录 linked_parents=[u6]
+                self.assertEqual(inbox.auto_analyze_standby(), [])
+                self.assertEqual(launched, [])
+                self.assertEqual(st["watched_issues"][u7]["linked_parents"], [u6])
+                self.assertEqual(st["watched_issues"][u8]["linked_parents"], [u6])
+                self.assertTrue(st["watched_issues"][u7]["auto_analyze_done"])
+
+                # 3. #6 交付关闭后，_notify_linked_standby_on_parent_close 唤醒 #7 与 #8 为 parent_ready
+                p6 = st["origins"].pop(u6)
+                issues[6]["state"] = "closed"
+                cnt = inbox._notify_linked_standby_on_parent_close(u6, p6)
+                self.assertEqual(cnt, 2)
+                self.assertEqual(st["watched_issues"][u7]["kind"], "parent_ready")
+                self.assertEqual(st["watched_issues"][u8]["kind"], "parent_ready")

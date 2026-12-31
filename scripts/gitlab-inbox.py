@@ -229,7 +229,7 @@ def _subtask_prompt(
 _watch_iss = lambda b, iss, u, pj, kd, ac, ek, st, **kw: b.register_watched_issue(
     url=u, project=pj, project_id=iss.get("project_id", ""), iid=iss["iid"],
     title=_s(iss, "title"), kind=kd, actor=ac, event_key=ek, status=st,
-    linked_parents=_linked_parent_urls(iss, host=b.host), **kw)
+    linked_parents=GP.extract_prerequisite_urls(iss, host=b.host, project=pj, include_title=True), **kw)
 _try = lambda fn, fb="": _guard(fn, "", fb, Exception)
 append_event_log = lambda path, line: path is not None and _try(lambda: _core_log(path, " ".join(line.splitlines())), None)
 
@@ -2507,6 +2507,33 @@ class Inbox:
             ok and st.__setitem__("user_assigned_since", n_iso)
         chg and save_state(st)
 
+    def _open_prerequisite_urls(self, cu: str, iss: dict, *, proj: str = "") -> list[str]:
+        """检查 issue 显式声明的前置依赖/上游单中仍处于 opened 状态的规范 URL。"""
+        purls = GP.extract_prerequisite_urls(iss, host=self.host, project=proj, include_title=True)
+        if not purls:
+            return []
+        st_origins = {_canon(u) for u in self.state["origins"]}
+        open_p: list[str] = []
+        for pu in purls:
+            if pu == cu:
+                continue
+            if pu in st_origins:
+                open_p.append(pu)
+                continue
+            try:
+                pp, pi = GP.parse_issue_url(self.host, pu)
+            except ValueError:
+                continue
+            try:
+                piss = self.poll_api(f"projects/{_q(pp)}/issues/{pi}")
+            except InboxError as exc:
+                if PB.is_transient_network_error(exc):
+                    raise
+                continue
+            if _isd(piss) and piss.get("state") == "opened":
+                open_p.append(pu)
+        return open_p
+
     def auto_analyze_standby(self) -> list[str]:
         """指派给白名单本人的正式新单满延迟仍无人处理时，自动以对话模式拉起只读调度者。"""
         st, w, now = self.state, self.state["watched_issues"], float(self.now())
@@ -2578,6 +2605,14 @@ class Inbox:
                 it["auto_analyze_done"] = True
                 chg = True
                 log(f"skip auto-analyze {cu}: belongs to active delivery parent")
+                continue
+            open_prereqs = self._open_prerequisite_urls(cu, iss, proj=proj)
+            if open_prereqs:
+                it["linked_parents"] = list(dict.fromkeys([*(it.get("linked_parents") or ()), *open_prereqs]))
+                it["waiting_prerequisites"] = open_prereqs
+                it["auto_analyze_done"] = True
+                chg = True
+                log(f"skip auto-analyze {cu}: waiting on open prerequisite(s) {', '.join(open_prereqs)}")
                 continue
             ep_iss = _ep(iss) if iss.get("project_id") is not None and iss.get("iid") is not None else ep
             try:
@@ -2727,7 +2762,7 @@ class Inbox:
                 lbs = {str(x).strip() for x in (li.get("labels") or ()) if str(x).strip()}
                 if lbs & {SUBTASK_LABEL, MEMO_LABEL}:
                     continue
-                if p_cu not in _linked_parent_urls(li, host=self.host):
+                if p_cu not in GP.extract_prerequisite_urls(li, host=self.host, project=lproj, include_title=True):
                     continue
                 ex = _d(st["watched_issues"].get(lu))
                 if ex.get("event_key") == ek or ex.get("status") == "active":

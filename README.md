@@ -95,7 +95,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 - 详细用法、接入步骤与排障见 [飞书接入与秘书指南](docs/feishu-setup.md)。
 
 ### 2. GitLab 主动接活（指派自动只读调度 + `proactive` 巡检）
-- **指派给本人的正式新单自动只读分析（`gitlab-inbox.py`）**：任意非归档项目有新 issue 指派给白名单本人（含 `ignored_actors` 等自动化服务账号建的正式单，自动跳过 `备忘`、`子任务`、归属在途交付父单的关联单及升级前遗留旧单），收件箱登记待命提醒后等待 `auto_analyze_assigned_delay_seconds`（默认 `180` 秒 = 3 分钟，可在 `~/.hwf/gitlab-inbox.local.json` 免重启热改，`0` 表示立即）；到期复核仍打开、仍指派给本人且无人/机器人处理时，自动以只读**对话模式**拉起完整调度者（单轮最多 2 单、失败最多重试 2 次防失控），分析结论经飞书秘书推送，改代码仍等 `/go`。
+- **指派给本人的正式新单自动只读分析（`gitlab-inbox.py`）**：任意非归档项目有新 issue 指派给白名单本人（含 `ignored_actors` 等自动化服务账号建的正式单，自动跳过 `备忘`、`子任务`、归属在途交付父单的关联单、显式声明了未关闭前置依赖的排队单及升级前遗留旧单），收件箱登记待命提醒后等待 `auto_analyze_assigned_delay_seconds`（默认 `180` 秒 = 3 分钟，可在 `~/.hwf/gitlab-inbox.local.json` 免重启热改，`0` 表示立即）；到期复核仍打开、仍指派给本人且无人/机器人处理时，自动以只读**对话模式**拉起完整调度者（单轮最多 2 单、失败最多重试 2 次防失控），分析结论经飞书秘书推送，改代码仍等 `/go`。前置依赖单关闭后自动唤醒下游待命单提醒开工。
 - **兜底主动巡检（`proactive.py`）**：收件箱每 10 分钟扫描全部非归档项目，对未被收件箱接管的 `@` 提及/长时未处理 issue（自动忽略 `备忘` 轻单）以及本人/机器人触发或合并的 `main` / `release-*` 失败流水线，先经 Jev 初筛再由 `services.proactive` 研判；命中 `auto` 后自动按需克隆仓库、只读排查并写回中文评论，同时由收件箱自动纳入评论跟踪（改代码仍严格等 `/go`，直接回复即可无需 `@机器人`）。
 - 报告与标注命令：`proactive.py report` / `mark` / `replay` / `tick`，详见 [GitLab 主动接活指南](docs/proactive.md)。
 

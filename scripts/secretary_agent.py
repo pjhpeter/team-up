@@ -201,11 +201,21 @@ class _SecretaryToolBridgeServer:
                 self.end_headers()
                 self.wfile.write(raw)
 
+            def _drain_body(self) -> None:
+                try:
+                    n = int(self.headers.get("Content-Length") or "0")
+                    if n > 0:
+                        self.rfile.read(min(n, 65536))
+                except (OSError, ValueError):
+                    pass
+
             def do_POST(self) -> None:  # noqa: N802
                 if self.path != "/tool":
+                    self._drain_body()
                     self._send(404, {"ok": False, "error": "not_found"})
                     return
                 if self.headers.get("Authorization") != f"Bearer {bridge.token}":
+                    self._drain_body()
                     self._send(403, {"ok": False, "error": "forbidden"})
                     return
                 try:

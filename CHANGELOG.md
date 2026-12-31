@@ -2,6 +2,23 @@
 
 本文档按版本记录 `team-up` 的正式发版说明（采用无 `v` 前缀语义化版本号 `X.Y.Z`）。全员 `~/.hwf` 默认追踪已通过 GitLab CI 的最新正式 tag。
 
+## [2.1.8] - 2026-12-31
+
+### 发布范围
+- 项目：ai-hub/skills/workflow/team-up（同步推送至 GitHub 镜像并创建双端 Release）
+- 比较范围：2.1.7（bfaa0110cd7f）-> 2.1.8（覆盖 fbda55fda295、2019562af5fc 及本版更新日志）
+- 适用端与环境：本机 Herdr Desktop / `herdr-core (hc)` 调度底座、GitLab 收件箱（`gitlab-inbox.py`）、飞书桥与私聊秘书（`secretary.py`、`secretary_agent.py`）
+
+### 新增
+- 指派给本人的正式新单满可配置延迟后自动拉起只读调度者分析：在 `gitlab-inbox.config.json` 新增 `auto_analyze_assigned_delay_seconds`（默认 `180` 秒 = 3 分钟，支持在 `~/.hwf/gitlab-inbox.local.json` 免重启热生效，`0` 表示立即）；`scripts/gitlab-inbox.py` 新增 `auto_analyze_standby()`，对任意非归档项目指派给白名单本人的正式新单（含 `ignored_actors` 自动化服务账号创建的登记单）在满延迟后先回查 GitLab 实时状态与最新评论，确认仍打开、仍指派给本人且无人/机器人处理时，直接以只读对话模式拉起完整调度者（支持查看附件/录屏、调用 MCP 与按需升级 `arch`，后续 `/go` 无缝接续），同时跳过 `备忘`、`子任务`、归属在途交付父单的关联单、声明了未关闭前置依赖的排队单及升级前遗留旧 `standby` 单，单轮限流最多拉起 2 单、失败最多重试 2 次防失控；`scripts/secretary.py` 同步优化飞书待命与零延迟已接手提醒文案，补齐回归单测并更新 `README.md`、`docs/team-mode.md`、`docs/feishu-setup.md`、`docs/proactive.md`（fbda55f）。
+
+### 修复
+- 前置依赖未完成或纯对话只读单免报退出与空转警告，并修补工具桥 403 断管：在 `scripts/gitlab_projects.py` 新增共享的 `extract_prerequisite_urls()`（识别正文显式声明的「前置依赖 / 前置单 / 上游依赖 / 关联父单 / 阻塞于」完整链接、跨仓 `group/proj#N` 与同仓 `#N`，排除「并列关系」等非前置描述）与 `is_chat_waiting_state()`；`scripts/secretary.py` 的半小时巡检与 5 分钟空转快检对尚未进入交付且存在未关闭前置单的任务直接显示「等待前置 `#N` 完成（暂未开工）」并免报退出/空转/超 3 小时警告，对纯只读对话模式待 `/go` 的任务在调度者退出或空闲时不再误报「调度者已退出，任务还没做完」或空转（进入交付期后照常保留全部告警）；`scripts/gitlab-inbox.py` 的自动分析跳过未关闭前置单并在前置单交付关闭后通过 `_notify_linked_standby_on_parent_close()` 唤醒下游单；`scripts/secretary_agent.py` 的 `_SecretaryToolBridgeServer.do_POST()` 返回 403/404 前先排空请求体，消除 Linux CI 下 Unix Socket 客户端偶发 `BrokenPipeError`（2019562）。
+
+### 验证与注意事项
+- 验证：发布前由 `scripts/release.py` 自动跑通全套本地 4 项硬裁判（`role_config.py check`、全量 1,325 项单元测试与属性测试、`verification/run_all.py` 36/36 不变量、`eval-harness.py` 32/32 基线比对）及目标提交 GitLab CI 绿灯。
+- 发布前置条件 / 风险：无数据迁移或破坏性配置变更（`auto_analyze_assigned_delay_seconds` 默认 180 秒，老 `standby` 遗留单不会被追溯自动拉起）；全员 `~/.hwf` 默认追踪已通过 CI 的最新正式 tag，发布后 15 分钟内自动升级并推送飞书简报，如遇异常可执行 `python3 ~/.hwf/scripts/update-runtime.py --rollback` 一键回滚。
+
 ## [2.1.7] - 2026-12-31
 
 ### 发布范围

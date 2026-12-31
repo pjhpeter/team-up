@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import argparse, json, os, re, shutil, socket, statistics, subprocess, sys, threading, time, webbrowser
+import argparse, json, os, re, secrets, shutil, socket, statistics, subprocess, sys, threading, time, webbrowser
 from collections import Counter
 from contextlib import suppress
 from datetime import datetime, timedelta
@@ -34,7 +34,7 @@ DEFAULTS = dict(
     feishu_notify=True,
     auto_evolve_gates=False, auto_synth_verify=True, git_sync_gates=False,
     team_role="", feishu_chat_id="", team_aggregate_delay_minutes=15,
-    team_digest_retention_days=60, member_id="",
+    team_digest_retention_days=60, member_id="", team_aggregator_id="",
 )
 RETROSPECT_DIGESTS_DIR, RETROSPECT_TEAM_META = "retrospect-digests", "_team.json"
 _SLOT_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-\d{4}$")
@@ -156,12 +156,20 @@ def read_team_meta(state_dir: Path) -> dict:
     return d if _isd(d) else {}
 
 
-def write_team_meta(state_dir: Path, *, aggregator: str, aggregate_delay_minutes: int = 15) -> Path:
+def write_team_meta(
+    state_dir: Path, *, aggregator: str = "", aggregate_delay_minutes: int = 15,
+    aggregator_id: str = "", enabled: bool = True,
+) -> Path:
     fp = _digests_root(state_dir) / RETROSPECT_TEAM_META
     fp.parent.mkdir(parents=True, exist_ok=True)
+    prev = read_team_meta(state_dir)
+    prev_rev = int(prev.get("revision") or 0) if _isd(prev) else 0
     doc = {
         "schema_version": 1,
-        "aggregator": _sanitize_member_id(aggregator),
+        "revision": prev_rev + 1,
+        "enabled": bool(enabled),
+        "aggregator": _sanitize_member_id(aggregator) if (enabled and _s(aggregator)) else "",
+        "aggregator_id": _s(aggregator_id) if enabled else "",
         "aggregate_delay_minutes": max(0, int(aggregate_delay_minutes)),
         "updated_at": iso_local(),
     }
@@ -2201,19 +2209,40 @@ class Retrospect:
     def _member_id(self) -> str:
         return resolve_member_id({**self.raw_config, "retrospect": self.cfg})
 
-    def _effective_team_role(self) -> str:
+    def _resolve_team_role(self) -> tuple[str, str]:
+        """以共享仓 _team.json 为全队汇总权单一真相；旧汇总机检测到换机或退场时自动让权防脑裂。"""
         explicit = _s(self.cfg.get("team_role")).lower()
-        if explicit in ("solo", "contributor", "aggregator"):
-            return explicit
-        if _s(self.cfg.get("feishu_chat_id")):
-            return "aggregator"
+        if explicit == "solo":
+            return "solo", ""
         meta = read_team_meta(self.files.dir)
-        if agg := _s(meta.get("aggregator")):
-            return "aggregator" if agg == self._member_id() else "contributor"
-        return "solo"
+        my_mb = self._member_id()
+        local_id = _s(self.cfg.get("team_aggregator_id"))
+        local_is_agg = explicit == "aggregator" or (not explicit and bool(_s(self.cfg.get("feishu_chat_id"))))
+        if meta:
+            if meta.get("enabled") is False:
+                if local_is_agg:
+                    return "solo", "team mode disabled per _team.json; yielding aggregator role to solo"
+                return "solo", ""
+            agg = _s(meta.get("aggregator"))
+            remote_id = _s(meta.get("aggregator_id"))
+            if agg:
+                is_me = (agg == my_mb) and (not remote_id or local_id == remote_id)
+                if is_me:
+                    return ("contributor", "") if explicit == "contributor" else ("aggregator", "")
+                if local_is_agg:
+                    return "contributor", f"yielding aggregator role to {agg} ({remote_id or 'legacy'}) per _team.json"
+                return "contributor", ""
+        if explicit in ("contributor", "aggregator"):
+            return explicit, ""
+        if _s(self.cfg.get("feishu_chat_id")):
+            return "aggregator", ""
+        return "solo", ""
+
+    def _effective_team_role(self) -> str:
+        return self._resolve_team_role()[0]
 
     def _target_report_chat_id(self) -> str:
-        return _s(self.cfg.get("feishu_chat_id"))
+        return _s(self.cfg.get("feishu_chat_id")) if self._effective_team_role() == "aggregator" else ""
 
     def publish_digest(
         self, since_ts, now_ts, *, slot_id: str, push: bool = True, allow_local_remote: bool | None = None,
@@ -2308,13 +2337,15 @@ class Retrospect:
                     }
             else:
                 since = pts
-            # 多人模式下先静默拉取共享仓中的 _team.json（单机未配 verify-bases 时为 noop；仅在跨槽位触发时执行一次）
-            if _verify_sync_ready(self.files.dir) and not _s(c.get("team_role")):
+            # 多人模式下先静默拉取共享仓中的 _team.json（单机未配 verify-bases 或显式 solo 时跳过；仅在跨槽位触发时执行）
+            if _verify_sync_ready(self.files.dir) and _s(c.get("team_role")).lower() != "solo":
                 _try(lambda: _verify_sync_pull(
                     self.files.dir, min_interval_s=0.0, run=self.run,
                     allow_local_remote=self._allow_local_remote,
                 ))
-            role = self._effective_team_role()
+            role, yield_reason = self._resolve_team_role()
+            if yield_reason:
+                log(yield_reason)
             if role == "contributor":
                 try:
                     res = self.publish_digest(
@@ -2333,9 +2364,19 @@ class Retrospect:
                 if st.get("last_digest_slot") != sid:
                     if _verify_sync_ready(self.files.dir):
                         my_mb = self._member_id()
+                        local_id = _s(c.get("team_aggregator_id"))
                         cur_tm = read_team_meta(self.files.dir)
-                        if cur_tm.get("aggregator") != my_mb or int(cur_tm.get("aggregate_delay_minutes") or -1) != delay_m:
-                            write_team_meta(self.files.dir, aggregator=my_mb, aggregate_delay_minutes=delay_m)
+                        if not cur_tm:
+                            write_team_meta(
+                                self.files.dir, aggregator=my_mb, aggregate_delay_minutes=delay_m,
+                                aggregator_id=local_id, enabled=True,
+                            )
+                        elif (cur_tm.get("enabled", True) and _s(cur_tm.get("aggregator")) == my_mb
+                              and int(cur_tm.get("aggregate_delay_minutes") or -1) != delay_m):
+                            write_team_meta(
+                                self.files.dir, aggregator=my_mb, aggregate_delay_minutes=delay_m,
+                                aggregator_id=_s(cur_tm.get("aggregator_id")) or local_id, enabled=True,
+                            )
                     _try(lambda: self.publish_digest(
                         since, now, slot_id=sid, push=True, allow_local_remote=self._allow_local_remote,
                     ))
@@ -2554,30 +2595,77 @@ def init_team_aggregator(
         lc = {}
     eff_member = _sanitize_member_id(member) if _s(member) else resolve_member_id({**sh, **lc})
     delay = max(0, int(delay_minutes))
+    agg_id = f"agg_{secrets.token_hex(6)}"
     rcfg = dict(lc.get("retrospect") or {}) if _isd(lc.get("retrospect")) else {}
     rcfg.update(
         team_role="aggregator",
         feishu_chat_id=cid,
         team_aggregate_delay_minutes=delay,
+        team_aggregator_id=agg_id,
         **({"member_id": eff_member} if _s(member) else {}),
     )
     lc["retrospect"] = rcfg
     atomic_write_json(lpath, lc, compact=False, indent=2)
 
     _verify_sync_pull(sdir, min_interval_s=0.0, run=run, allow_local_remote=allow_local_remote)
-    tm_path = write_team_meta(sdir, aggregator=eff_member, aggregate_delay_minutes=delay)
+    tm_path = write_team_meta(
+        sdir, aggregator=eff_member, aggregate_delay_minutes=delay, aggregator_id=agg_id, enabled=True,
+    )
     sync_res = _verify_sync_push(
-        sdir, message=f"chore(retrospect): set team aggregator={eff_member}",
+        sdir, message=f"chore(retrospect): set team aggregator={eff_member} ({agg_id})",
         run=run, allow_local_remote=allow_local_remote,
     )
     _req(bool(sync_res.get("ok")), f"推送 _team.json 到 verify-bases.git 失败：{sync_res.get('error') or sync_res.get('status')}")
     return {
         "ok": True,
         "aggregator": eff_member,
+        "aggregator_id": agg_id,
         "feishu_chat_id": cid,
         "aggregate_delay_minutes": delay,
         "local_config": str(lpath),
         "team_meta": str(tm_path),
+        "sync": sync_res,
+    }
+
+
+def disable_team_retrospect(
+    *, local_only: bool = False, hwf_home: Path = HWF_HOME, state_dir: Path | None = None,
+    run=subprocess.run, allow_local_remote: bool = False,
+) -> dict:
+    """清理本机汇总角色配置；默认同步关闭共享仓团队模式（全员恢复单人私聊复盘），加 --local-only 时仅清本机。"""
+    sdir = Path(state_dir) if state_dir is not None else (Path(hwf_home) / "state")
+    lpath = Path(hwf_home) / "gitlab-inbox.local.json"
+    lc = read_json(lpath, {}) if lpath.is_file() else {}
+    removed_keys = []
+    if _isd(lc) and _isd(lc.get("retrospect")):
+        rcfg = dict(lc["retrospect"])
+        for k in ("team_role", "feishu_chat_id", "team_aggregator_id", "team_aggregate_delay_minutes"):
+            if k in rcfg:
+                rcfg.pop(k, None)
+                removed_keys.append(k)
+        if rcfg:
+            lc["retrospect"] = rcfg
+        else:
+            lc.pop("retrospect", None)
+        atomic_write_json(lpath, lc, compact=False, indent=2)
+
+    sync_res: dict = {"ok": True, "status": "local_only"}
+    tm_path = ""
+    if not local_only and _verify_sync_ready(sdir):
+        _verify_sync_pull(sdir, min_interval_s=0.0, run=run, allow_local_remote=allow_local_remote)
+        tp = write_team_meta(sdir, aggregator="", aggregator_id="", enabled=False)
+        tm_path = str(tp)
+        sync_res = _verify_sync_push(
+            sdir, message="chore(retrospect): disable team retrospect mode",
+            run=run, allow_local_remote=allow_local_remote,
+        )
+        _req(bool(sync_res.get("ok")), f"推送 _team.json 关闭团队模式失败：{sync_res.get('error') or sync_res.get('status')}")
+    return {
+        "ok": True,
+        "local_only": bool(local_only),
+        "removed_local_keys": removed_keys,
+        "local_config": str(lpath),
+        **({"team_meta": tm_path} if tm_path else {}),
         "sync": sync_res,
     }
 
@@ -2596,16 +2684,22 @@ def main(argv=None):
     ppub.add_argument("--days", type=float, default=3.5)
     ppub.add_argument("--slot", default="", help="目标槽位（默认当前最近槽位）")
     ppub.add_argument("--no-push", action="store_true", help="仅写本地不推送远端")
-    pti = sub.add_parser("team-init", help="将本机设为团队复盘汇总机并配置飞书群推送")
+    pti = sub.add_parser("team-init", help="将本机设为团队复盘汇总机并配置飞书群推送（重复执行可更换汇总机或目标群）")
     pti.add_argument("--chat-id", required=True, help="目标飞书群/私聊 chat_id")
     pti.add_argument("--delay-minutes", type=int, default=15, help="等待各成员上传摘要的缓冲分钟数（默认 15）")
     pti.add_argument("--member", default="", help="显式指定本机汇总者用户名（默认取 allowed_users 首项）")
+    pto = sub.add_parser("team-off", help="关闭团队复盘汇总（全员恢复单人私聊复盘；加 --local-only 仅清理本机汇总配置）")
+    pto.add_argument("--local-only", action="store_true", help="仅清除本机汇总角色配置，不关闭共享仓团队模式")
     sub.add_parser("tick")
     args, now = ap.parse_args(argv), time.time()
     if args.cmd == "team-init":
         res = init_team_aggregator(
             chat_id=args.chat_id, hwf_home=HWF_HOME, member=args.member, delay_minutes=args.delay_minutes,
         )
+        print(_jd(res))
+        return 0
+    if args.cmd == "team-off":
+        res = disable_team_retrospect(local_only=bool(args.local_only), hwf_home=HWF_HOME)
         print(_jd(res))
         return 0
     cp = HWF_HOME / "gitlab-inbox.config.json"

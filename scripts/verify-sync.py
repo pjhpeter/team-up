@@ -631,9 +631,14 @@ def merge_shareable_content(filename: str, remote_text: Optional[str], local_tex
         except ValueError:
             l_doc = None
         if isinstance(r_doc, Mapping) and isinstance(l_doc, Mapping):
-            rt = _ts_key(r_doc.get("collected_at") or r_doc.get("updated_at"))
-            lt = _ts_key(l_doc.get("collected_at") or l_doc.get("updated_at"))
-            chosen = l_doc if lt >= rt else r_doc
+            if filename == RETROSPECT_TEAM_META:
+                r_key = (int(r_doc.get("revision") or 0), _ts_key(r_doc.get("updated_at")))
+                l_key = (int(l_doc.get("revision") or 0), _ts_key(l_doc.get("updated_at")))
+                chosen = l_doc if l_key > r_key else r_doc
+            else:
+                rt = _ts_key(r_doc.get("collected_at") or r_doc.get("updated_at"))
+                lt = _ts_key(l_doc.get("collected_at") or l_doc.get("updated_at"))
+                chosen = l_doc if lt >= rt else r_doc
             return json.dumps(chosen, ensure_ascii=False, indent=2) + "\n"
         if isinstance(l_doc, Mapping):
             return json.dumps(l_doc, ensure_ascii=False, indent=2) + "\n"

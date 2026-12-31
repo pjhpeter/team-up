@@ -573,6 +573,15 @@ class TestVerifySync(unittest.TestCase):
         self.assertFalse((bb / "2026-09-01-1200" / "old.json").exists())
         self.assertTrue((bb / "2026-12-31-1200" / "bob.json").is_file())
 
+        # 同秒并发换汇总机时 _team.json 按 revision 单调递增胜出，避免旧机时钟相同反盖新机
+        same_ts = "2026-12-31T12:00:00+08:00"
+        old_meta = json.dumps({"schema_version": 1, "revision": 1, "enabled": True, "aggregator": "alice", "updated_at": same_ts})
+        new_meta = json.dumps({"schema_version": 1, "revision": 2, "enabled": True, "aggregator": "bob", "updated_at": same_ts})
+        merged_1 = json.loads(SYNC.merge_shareable_content("_team.json", new_meta, old_meta))
+        merged_2 = json.loads(SYNC.merge_shareable_content("_team.json", old_meta, new_meta))
+        self.assertEqual(merged_1["aggregator"], "bob")
+        self.assertEqual(merged_2["aggregator"], "bob")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1528,6 +1528,126 @@ class RetrospectTests(unittest.TestCase):
         self.assertEqual(feishu_calls[0][0], "oc_sec_alice")
         self.assertIn("周期复盘执行失败告警", feishu_calls[0][1])
 
+    def test_team_aggregator_handoff_same_user_new_machine_and_team_off_prevent_split_brain(self) -> None:
+        """换汇总机防脑裂（含跨人换机、同账号换新电脑）与 team-off 全员退场/仅清本机测试。"""
+        sync_mod = load_module("verify_sync_for_handoff", "verify-sync.py")
+        bare = self.root / "handoff-verify-bases.git"
+        bare.mkdir(parents=True)
+        r = subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], capture_output=True, text=True)
+        if r.returncode != 0:
+            subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True, text=True)
+
+        homes = {}
+        states = {}
+        files_map = {}
+        for tag_name, user, sec_chat in (
+            ("alice_old", "alice", "oc_sec_alice"),
+            ("bob_mac1", "bob", "oc_sec_bob1"),
+            ("bob_mac2", "bob", "oc_sec_bob2"),
+        ):
+            h = self.root / f"h-{tag_name}"
+            s = h / "state"
+            s.mkdir(parents=True)
+            sync_mod.init_sync(str(bare), state_root=s, allowed_hosts=["git.example.net"], allow_local_remote=True)
+            f = retro_mod.Files(s)
+            f.feishu_state.write_text(json.dumps({"secretary": {"chat_id": sec_chat}}))
+            f.save_state({"last_slot": "2026-11-20-12:00", "last_run_at": ts_of(2026, 11, 20, 12, 1)})
+            (h / "gitlab-inbox.config.json").write_text(json.dumps({"host": "git.example.net", "allowed_users": [user]}))
+            homes[tag_name], states[tag_name], files_map[tag_name] = h, s, f
+
+        agy_calls: list[str] = []
+        feishu_calls: list[tuple[str, str, str]] = []
+        now_box = [ts_of(2026, 11, 24, 12, 16)]
+
+        def make_retro(tag_name: str, user: str):
+            def _run(cmd, **kwargs):
+                exe = Path(cmd[0]).name
+                if exe == "git":
+                    return subprocess.run(cmd, **kwargs)
+                if exe == "agy":
+                    agy_calls.append(tag_name)
+                    return subprocess.CompletedProcess(cmd, 0, stdout=SAMPLE_MODEL_JSON, stderr="")
+                if exe == "lark-cli":
+                    cid = cmd[cmd.index("--chat-id") + 1] if "--chat-id" in cmd else ""
+                    feishu_calls.append((tag_name, cid, kwargs.get("input", "")))
+                    return subprocess.CompletedProcess(cmd, 0, stdout='{"ok": true}', stderr="")
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+            cfg = {"host": "git.example.net", "allowed_users": [user], "projects": {}, "retrospect": {**self.cfg["retrospect"], "team_aggregate_delay_minutes": 15}}
+            return retro_mod.Retrospect(
+                cfg, files=files_map[tag_name], run=_run, now=lambda: now_box[0],
+                hwf_home=homes[tag_name], allow_local_remote=True,
+            )
+
+        r_alice = make_retro("alice_old", "alice")
+        r_bob1 = make_retro("bob_mac1", "bob")
+        r_bob2 = make_retro("bob_mac2", "bob")
+
+        # 1. alice 先初始化为汇总机 -> 随后 bob_mac1 直接执行 team-init 接管（故意不清 alice 本地配置）
+        i_a = retro_mod.init_team_aggregator(chat_id="oc_group_1", hwf_home=homes["alice_old"], state_dir=states["alice_old"], allow_local_remote=True)
+        i_b1 = retro_mod.init_team_aggregator(chat_id="oc_group_2", hwf_home=homes["bob_mac1"], state_dir=states["bob_mac1"], allow_local_remote=True)
+        self.assertTrue(i_a["aggregator_id"].startswith("agg_"))
+        self.assertNotEqual(i_a["aggregator_id"], i_b1["aggregator_id"])
+
+        # Tue 12:16：旧汇总机 alice_old 拉取 _team.json 后自动让权为 contributor（不调模型、不发群、不覆写 _team.json）
+        res_a = r_alice.tick()
+        self.assertIsNotNone(res_a)
+        self.assertEqual(res_a["member"], "alice")
+        self.assertEqual(agy_calls, [])
+        self.assertEqual(feishu_calls, [])
+        self.assertEqual(retro_mod.read_team_meta(states["alice_old"])["aggregator"], "bob")
+
+        # 新汇总机 bob_mac1 正常汇总并仅向 oc_group_2 发 1 条团队报告
+        res_b1 = r_bob1.tick()
+        self.assertIsNotNone(res_b1)
+        self.assertEqual(agy_calls, ["bob_mac1"])
+        self.assertEqual([(t, c) for t, c, _ in feishu_calls], [("bob_mac1", "oc_group_2")])
+        self.assertEqual(res_b1["digest"]["team_summary"]["members"], ["alice", "bob"])
+
+        # 2. 同账号换新电脑：bob_mac2（同名 bob！）执行 team-init 接管，生成新 aggregator_id
+        i_b2 = retro_mod.init_team_aggregator(chat_id="oc_group_2", hwf_home=homes["bob_mac2"], state_dir=states["bob_mac2"], allow_local_remote=True)
+        self.assertNotEqual(i_b2["aggregator_id"], i_b1["aggregator_id"])
+        agy_calls.clear()
+        feishu_calls.clear()
+        now_box[0] = ts_of(2026, 11, 27, 12, 16)
+
+        # 旧电脑 bob_mac1 虽同名 bob，但本地 team_aggregator_id 不匹配 -> 自动让权不重跑模型、不重复发群
+        res_b1_yield = r_bob1.tick()
+        self.assertIsNotNone(res_b1_yield)
+        self.assertEqual(res_b1_yield["member"], "bob")
+        self.assertEqual(agy_calls, [])
+        self.assertEqual(feishu_calls, [])
+
+        # 新电脑 bob_mac2 正常作为唯一汇总机执行一次
+        res_b2 = r_bob2.tick()
+        self.assertIsNotNone(res_b2)
+        self.assertEqual(agy_calls, ["bob_mac2"])
+        self.assertEqual([(t, c) for t, c, _ in feishu_calls], [("bob_mac2", "oc_group_2")])
+
+        # 3. team-off --local-only 只清旧机本地配置，不影响共享仓团队模式
+        off_loc = retro_mod.disable_team_retrospect(
+            local_only=True, hwf_home=homes["alice_old"], state_dir=states["alice_old"], allow_local_remote=True,
+        )
+        self.assertTrue(off_loc["ok"])
+        self.assertIn("team_role", off_loc["removed_local_keys"])
+        self.assertTrue(retro_mod.read_team_meta(states["bob_mac2"])["enabled"])
+
+        # 4. team-off 关闭全队团队模式 -> 即使 bob_mac1 仍残留旧本地配置，下个周期也自动退回 solo 且只发私聊 oc_sec_bob1（不发大群！）
+        off_all = retro_mod.disable_team_retrospect(
+            local_only=False, hwf_home=homes["bob_mac2"], state_dir=states["bob_mac2"], allow_local_remote=True,
+        )
+        self.assertTrue(off_all["ok"])
+        self.assertFalse(retro_mod.read_team_meta(states["bob_mac2"])["enabled"])
+        self.assertEqual(retro_mod.read_team_meta(states["bob_mac2"])["aggregator"], "")
+
+        agy_calls.clear()
+        feishu_calls.clear()
+        now_box[0] = ts_of(2026, 12, 1, 12, 16)
+        res_solo = r_bob1.tick()
+        self.assertIsNotNone(res_solo)
+        self.assertEqual(agy_calls, ["bob_mac1"])
+        self.assertEqual([(t, c) for t, c, _ in feishu_calls], [("bob_mac1", "oc_sec_bob1")])
+        self.assertFalse(bool((res_solo["digest"].get("team_summary") or {}).get("enabled")))
+
 
 if __name__ == "__main__":
     unittest.main()

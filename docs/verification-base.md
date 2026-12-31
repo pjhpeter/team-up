@@ -65,6 +65,43 @@
 
 接好后无需人工干预：建基座、自动演进、规则豁免或棘轮收紧时自动带锁推送，`gitlab-inbox.py` 每 15 分钟在后台同步，`repo-gate.py` 执行前 5 分钟冷却轻拉，多机并发改同一项目自动做字段级语义合并零冲突。
 
+## 多人周期复盘汇总与换汇总机运维指南
+
+团队成员共用上述内网 `verify-bases.git` 后，可以把各自周二/周五 `12:00` 的周期复盘汇聚成一份团队报告发到指定飞书群（不再每人单独调模型、单独收私聊）。共享仓内只保存严格脱敏的统计 JSON（`retrospect-digests/<YYYY-MM-DD-HHMM>/<成员>.json`，已剥离 `/Users/...` 与 `/home/...` 路径，不含私聊内容与个人记忆正文，60 天后自动清理）。
+
+### 1. 首次启用团队汇总
+确认全员 `~/.hwf` 已接入 `verify-bases.git` 且飞书机器人已在目标群内，然后仅在 **1 台汇总机**执行一次（无需重启常驻收件箱，会热读生效）：
+```sh
+python3 ~/.hwf/scripts/retrospect.py team-init --chat-id <飞书群ID>
+```
+- 写入本机不入库的 `~/.hwf/gitlab-inbox.local.json`（含 `team_role`、`feishu_chat_id` 与随机令牌 `team_aggregator_id`），并向 `verify-bases.git` 推送 `retrospect-digests/_team.json`（带单调递增 `revision` 与 `aggregator_id`）。
+- 其余成员**零配置**：周二/周五 `12:00` 自动拉取 `_team.json` 后只上传自己的脱敏摘要；汇总机 `12:00` 上传自己摘要、`12:15` 拉齐全队摘要跑一次团队复盘并发群（若复盘本身报错，故障告警仍发汇总机私聊，不刷大群）。
+
+### 2. 更换汇总机（换同事负责，或同一人换新电脑）
+只需在**新汇总机**（已接入 `verify-bases.git` 且飞书机器人可用）直接执行一条命令，**其余同事零操作**：
+```sh
+python3 ~/.hwf/scripts/retrospect.py team-init --chat-id <飞书群ID>
+```
+- **自动防脑裂原理**：新汇总机生成新的 `aggregator_id` 并把 `_team.json` 的 `revision` 加 1 推上共享仓；旧汇总机在下个周期触发前会先拉取最新 `_team.json`，一旦发现远端汇总人或 `aggregator_id` 与本机不匹配，**自动让权退化为普通上报成员**（只上传脱敏摘要，不重跑汇总、不发群，也绝不反写 `_team.json`）。即使忘了清理旧机、或者同一人换了一台同名账号的新电脑，都不会出现双汇总机重复发群。
+- 如希望顺手把旧汇总机本机配置文件也清理干净（可选，不影响运行），可在旧机执行：
+  ```sh
+  python3 ~/.hwf/scripts/retrospect.py team-off --local-only
+  ```
+
+### 3. 更换推送目标飞书群（不换汇总机）
+在当前汇总机直接用新群 ID 重跑一次即可（热读生效，无需重启常驻收件箱）：
+```sh
+python3 ~/.hwf/scripts/retrospect.py team-init --chat-id <新飞书群ID>
+```
+
+### 4. 彻底退出团队模式（全员恢复单人私聊复盘）
+在任意一台已接入 `verify-bases.git` 的机器执行：
+```sh
+python3 ~/.hwf/scripts/retrospect.py team-off
+```
+- 该命令会清理本机汇总配置，并向共享仓推送 `enabled: false`、`aggregator: ""` 且 `revision` 递增的 `_team.json`（不删除文件，防止离线机器重连后复活旧 `_team.json`）；下个周期全员（含旧汇总机）自动恢复单人私聊复盘，绝不再往原飞书群发送。
+- 若仅某一位成员想单独退出团队模式、保留其他人的团队汇总，只需在该成员本机 `~/.hwf/gitlab-inbox.local.json` 的 `retrospect` 下显式设置 `"team_role": "solo"` 即可。
+
 ## 常用命令速查
 
 ```sh
@@ -109,8 +146,10 @@ python3 ~/.hwf/scripts/verify-sync.py init git@<gitlab-host>:<group>/verify-base
 python3 ~/.hwf/scripts/verify-sync.py status
 python3 ~/.hwf/scripts/verify-sync.py pull
 python3 ~/.hwf/scripts/verify-sync.py push -m "手动同步基座"
-# 在 1 台维护者机器设为团队周期复盘汇总机（其他成员零配置在周二/周五 12:00 自动上传脱敏摘要）
+# 在 1 台维护者机器设为团队周期复盘汇总机（重跑可一键换汇总机或换群，旧机自动让权防脑裂）
 python3 ~/.hwf/scripts/retrospect.py team-init --chat-id <飞书群ID>
+# 全员退出团队模式恢复单人私聊（加 --local-only 仅清理本机汇总配置）
+python3 ~/.hwf/scripts/retrospect.py team-off [--local-only]
 
 # 8. （可选，非默认）将基座导出为业务仓内 .team-up/verify.yaml
 python3 ~/.hwf/scripts/verify-bootstrap.py --repo ~/code/<仓库> --promote --apply

@@ -2,6 +2,20 @@
 
 本文档按版本记录 `team-up` 的正式发版说明（采用无 `v` 前缀语义化版本号 `X.Y.Z`）。全员 `~/.hwf` 默认追踪已通过 GitLab CI 的最新正式 tag。
 
+## [2.1.7] - 2026-12-31
+
+### 发布范围
+- 项目：ai-hub/skills/workflow/team-up（同步推送至 GitHub 镜像并创建双端 Release）
+- 比较范围：2.1.6（ae980e4230dd）-> 2.1.7（覆盖 8bbb2304d514 及本版更新日志）
+- 适用端与环境：本机 Herdr Desktop / `herdr-core (hc)` 调度底座、飞书桥直连 Agent（`direct_agent.py`）、GitLab 收件箱与成员等待/收取脚本
+
+### 修复
+- 识别 `agy` 产物落盘引发的假 `Approve plan` 阻塞并修复飞书直连 `blocked` 续聊死锁：在 `scripts/herdr_runtime.py` 新增 `is_agy_approve_plan_status`、`is_agy_artifact_review_idle` 与 `resolve_effective_status`，当 `agy` 因产物落盘上报 `blocked (Approve plan)` 但屏幕已回到主输入提示符（`? for shortcuts` + `>` 提示符）且仅显示独立 `N artifact(s) · /artifact to review` 状态行时统一归并为 `idle`（真实权限确认弹窗仍严格保留 `blocked` 不误放行），并在 `send_text` 预检与 `hc send` exit 9 竞态兜底中自动补 `--force` 并继续校验启动；在 `scripts/direct_agent.py` 中，将 `poll()`、`inspect_session()`、`clear_session()` 与空闲复用统一接入有效状态判定，遇到此类假阻塞时按正常飞书 Markdown 格式提取并回传回复而非截断裸屏告警，同时用户明确回复处于 `blocked` 的直连会话时自动带 `--force` 发送（假阻塞仍校验启动），彻底解除回复 `blocked` 会话必报 exit 9 的死锁；同步覆盖 `scripts/member-wait.py`、`scripts/member-settle.py`、`scripts/gitlab-inbox.py` 与 `scripts/secretary.py`，补齐回归单测并更新 `docs/team-mode.md`、`docs/feishu-setup.md`（8bbb230）。
+
+### 验证与注意事项
+- 验证：发布前由 `scripts/release.py` 自动跑通全套本地 4 项硬裁判（`role_config.py check`、全量 1,318 项单元测试与属性测试、`verification/run_all.py` 36/36 不变量、`eval-harness.py` 32/32 基线比对）及目标提交 GitLab CI 绿灯。
+- 发布前置条件 / 风险：无数据迁移或配置变更前置条件；全员 `~/.hwf` 默认追踪已通过 CI 的最新正式 tag，发布后 15 分钟内自动升级并推送飞书简报，如遇异常可执行 `python3 ~/.hwf/scripts/update-runtime.py --rollback` 一键回滚。
+
 ## [2.1.6] - 2026-12-31
 
 ### 发布范围

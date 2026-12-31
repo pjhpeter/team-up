@@ -494,3 +494,14 @@ def infer_delivery_stage_from_text(stage_text: str) -> str | None:
 def infer_delivery_stage_from_task(repo: str, task: str | None) -> str | None:
     text = _read_task_state(repo, task)
     return infer_delivery_stage_from_text(read_state_top_stage(text)) if text else None
+
+
+def format_delay_zh(seconds: int) -> str:
+    """将等待秒数格式化为简短中文时长（供收件箱与秘书共用）。"""
+    if seconds <= 0:
+        return "0 秒"
+    if seconds % 3600 == 0:
+        return f"{seconds // 3600} 小时"
+    if seconds % 60 == 0:
+        return f"{seconds // 60} 分钟"
+    return f"{seconds // 60} 分 {seconds % 60} 秒" if seconds > 60 else f"{seconds} 秒"

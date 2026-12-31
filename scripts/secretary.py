@@ -529,9 +529,16 @@ class Secretary:
                       f"{who}（已自动恢复跟踪）{ex_blk}\n"
                       "暂未自动拉起调度者，直接回复说明处理方式或 `/go` 重新开工。")
             else:
-                hd, ft = (("📌 **新登记待你处理", "暂未拉起 Agent，回复做只读分析或 `/go` 开工。")
-                          if kd in ("assigned_user", "mentioned_user")
-                          else ("🤖 **已自动接手只读分析", "已自动只读分析（改代码仍等 `/go`）。"))
+                st_w, ad = str(it.get("status") or ""), it.get("auto_analyze_delay_s")
+                if kd in ("assigned_user", "mentioned_user") and st_w != "active":
+                    hd = "📌 **新登记待你处理"
+                    if kd == "assigned_user" and isinstance(ad, int) and not isinstance(ad, bool) and ad > 0:
+                        dtxt = _mod("_GP").format_delay_zh(ad)
+                        ft = f"暂未拉起 Agent，约 {dtxt}无人处理将自动拉起只读分析；也可直接回复或 `/go` 开工。"
+                    else:
+                        ft = "暂未拉起 Agent，回复做只读分析或 `/go` 开工。"
+                else:
+                    hd, ft = "🤖 **已自动接手只读分析", "已自动只读分析（改代码仍等 `/go`）。"
                 tx = f"{hd}：[{self.ref(p, i)}]({lnk}) {it.get('title') or ''}**\n@{it.get('actor') or ''} {vb_m.get(kd, '提及了机器人')}{ex}\n{ft}"
             mid = self.say(tx, f"sec-watch-{hashlib.sha256(f'{u}:{ek}'.encode()).hexdigest()[:16]}")
             mk(u, ek)

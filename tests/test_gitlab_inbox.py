@@ -8868,3 +8868,278 @@ class AgyOverlayAndSendVerificationTests(unittest.TestCase):
             # 3) 缓存生效：再触达 backend/svc-be 时不再重复查标签接口
             inbox._ensure_cross_repo_platform_ready("backend/svc-be", "backend%2Fsvc-be", str(be_repo))
             self.assertEqual(label_gets, 1)
+
+
+class StandbyAutoAnalyzeTests(unittest.TestCase):
+    """验证指派给白名单本人的正式新单满可配置延迟（默认 3 分钟）后自动拉起只读调度者与全部防护边界。"""
+
+    def _make_env(self, root: Path, *, cfg_extra: dict[str, Any] | None = None, state: dict[str, Any] | None = None):
+        repo = root / "look-monorepo"
+        repo.mkdir(parents=True, exist_ok=True)
+        local_cfg = root / "gitlab-inbox.local.json"
+        issues: dict[int, dict[str, Any]] = {}
+        notes_by_iid: dict[int, list[dict[str, Any]]] = {}
+        user_todos: list[dict[str, Any]] = []
+        launched: list[tuple[str, str, str, str]] = []
+        now_box = [1_798_700_000.0]
+
+        def fake_run(cmd, env=None, **kw):
+            if cmd[0] != "glab":
+                return subprocess.CompletedProcess(cmd, 0, "ok", "")
+            method = cmd[cmd.index("-X") + 1]
+            path = unquote(cmd[cmd.index("-X") + 2])
+            base = path.split("?")[0]
+            as_user = bool(env and env.get("GITLAB_TOKEN") == "user-tok")
+            if base == "user":
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"id": 71, "username": "pjhagent"}), "")
+            if base == "todos":
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(user_todos if as_user else []), "")
+            if base == "issues":
+                return subprocess.CompletedProcess(cmd, 0, "[]", "")
+            if base == "projects/frontend/look-monorepo":
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"path_with_namespace": "frontend/look-monorepo", "archived": False}), "",
+                )
+            if "/issues/" in base and base.endswith("/notes"):
+                iid = int(base.split("/issues/")[1].split("/")[0])
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(notes_by_iid.get(iid, [])), "")
+            if "/issues/" in base and method == "GET":
+                iid = int(base.split("/issues/")[1].split("/")[0])
+                if iid not in issues:
+                    return subprocess.CompletedProcess(cmd, 1, "", "404 Not Found")
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(issues[iid]), "")
+            return subprocess.CompletedProcess(cmd, 0, "[]", "")
+
+        cfg = {
+            "host": "git.example",
+            "allowed_users": ["pengjh"],
+            "label": "herdr-auto",
+            "ignored_actors": ["nmagent"],
+            "projects": {"frontend/look-monorepo": str(repo)},
+            "dynamic_projects": True,
+            "local_config_path": str(local_cfg),
+            **(cfg_extra or {}),
+        }
+        st: dict[str, Any] = state if state is not None else {}
+        inbox = INBOX.Inbox(cfg, st, run=fake_run, jev=None)
+        inbox.me, inbox.me_id = "pjhagent", 71
+        inbox.now = lambda: now_box[0]  # type: ignore[method-assign]
+        inbox._user_token_loaded = True
+        inbox._user_token_value = "user-tok"
+        inbox.launch = lambda r, t, k, u=None: (launched.append((r, t, k, u or "")) or True)  # type: ignore[method-assign]
+        return inbox, st, repo, local_cfg, issues, notes_by_iid, user_todos, launched, now_box
+
+    def test_assigned_issue_auto_analyzes_after_default_3min_and_ignores_nmagent_notes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            inbox, st, repo, _, issues, notes_by_iid, user_todos, launched, now_box = self._make_env(
+                root, state={"user_todo_watermark": 100, "user_assigned_since": "2026-12-31T00:00:00Z", "user_assigned_checked_at": 1_798_700_000.0},
+            )
+            url = "https://git.example/frontend/look-monorepo/-/issues/201"
+            iss = {
+                "iid": 201, "project_id": 155, "title": "修复模糊图片预览",
+                "description": "图片打开时先糊后清", "state": "opened", "labels": ["需求"],
+                "assignees": [{"username": "pengjh"}], "author": {"username": "nmagent"},
+                "web_url": url, "updated_at": INBOX.iso_utc(now_box[0]),
+            }
+            issues[201] = iss
+            notes_by_iid[201] = [
+                {"id": 502, "system": False, "author": {"username": "nmagent"}, "body": "预诊卡", "created_at": INBOX.iso_utc(now_box[0] + 10)},
+                {"id": 501, "system": True, "author": {"username": "nmagent"}, "body": "assigned to @pengjh", "created_at": INBOX.iso_utc(now_box[0])},
+            ]
+            user_todos.append({
+                "id": 101, "action_name": "assigned", "created_at": INBOX.iso_utc(now_box[0] - 10),
+                "author": {"username": "nmagent"}, "project": {"id": 155, "path_with_namespace": "frontend/look-monorepo"},
+                "target_url": url, "target": iss,
+            })
+
+            with patch.object(INBOX, "STATE_PATH", root / "state.json"):
+                inbox.poll_user_items()
+                self.assertEqual(launched, [])
+                self.assertEqual(st["watched_issues"][url]["status"], "standby")
+                self.assertEqual(st["watched_issues"][url]["auto_analyze_delay_s"], 180)
+                self.assertEqual(st["watched_issues"][url]["standby_since_ts"], now_box[0])
+
+                # 2 分 59 秒未到点，不触发
+                now_box[0] += 179
+                self.assertEqual(inbox.auto_analyze_standby(), [])
+                self.assertEqual(launched, [])
+
+                # 满 3 分钟：nmagent 的预诊卡不阻断，自动拉起只读调度者并转 active
+                now_box[0] += 1
+                res = inbox.auto_analyze_standby()
+                self.assertEqual(res, [url])
+                self.assertEqual(len(launched), 1)
+                self.assertIn(INBOX.CHAT_TAG, launched[0][1])
+                self.assertIn("满 3 分钟未处理", launched[0][1])
+                self.assertEqual(st["origins"][url]["mode"], INBOX.CHAT)
+                self.assertEqual(st["origins"][url]["initiator"], "pengjh")
+                self.assertEqual(st["origins"][url]["last_note_id"], 502)
+                self.assertEqual(st["watched_issues"][url]["status"], "active")
+                self.assertTrue(st["watched_issues"][url]["auto_analyze_done"])
+
+                # 再调用不会重复拉起
+                now_box[0] += 600
+                self.assertEqual(inbox.auto_analyze_standby(), [])
+                self.assertEqual(len(launched), 1)
+
+    def test_configurable_delay_hot_reload_and_zero_delay_immediate_launch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            inbox, st, _, local_cfg, issues, notes_by_iid, user_todos, launched, now_box = self._make_env(
+                root,
+                cfg_extra={"auto_analyze_assigned_delay_seconds": -5},  # 负数回退默认 180s
+                state={"user_todo_watermark": 100, "user_assigned_since": "2026-12-31T00:00:00Z", "user_assigned_checked_at": 1_798_700_000.0},
+            )
+            self.assertEqual(inbox.auto_analyze_delay_s(), 180)
+            url = "https://git.example/frontend/look-monorepo/-/issues/202"
+            iss = {
+                "iid": 202, "project_id": 155, "title": "配置热生效验证",
+                "description": "desc", "state": "opened", "labels": ["需求"],
+                "assignees": [{"username": "pengjh"}], "author": {"username": "nmagent"},
+                "web_url": url, "updated_at": INBOX.iso_utc(now_box[0]),
+            }
+            issues[202] = iss
+            notes_by_iid[202] = []
+            user_todos.append({
+                "id": 102, "action_name": "assigned", "created_at": INBOX.iso_utc(now_box[0]),
+                "author": {"username": "nmagent"}, "project": {"id": 155, "path_with_namespace": "frontend/look-monorepo"},
+                "target_url": url, "target": iss,
+            })
+            with patch.object(INBOX, "STATE_PATH", root / "state.json"):
+                inbox.poll_user_items()
+                now_box[0] += 60
+                # 默认 180s，60s 尚未到点
+                self.assertEqual(inbox.auto_analyze_standby(), [])
+                # 热修改 gitlab-inbox.local.json 为 60 秒，免重启立刻生效
+                local_cfg.write_text(json.dumps({"auto_analyze_assigned_delay_seconds": 60}), encoding="utf-8")
+                self.assertEqual(inbox.auto_analyze_delay_s(), 60)
+                self.assertEqual(inbox.auto_analyze_standby(), [url])
+
+                # 设为 0 秒时，同轮 poll() 登记后立即拉起
+                local_cfg.write_text(json.dumps({"auto_analyze_assigned_delay_seconds": 0}), encoding="utf-8")
+                url0 = "https://git.example/frontend/look-monorepo/-/issues/203"
+                iss0 = {**iss, "iid": 203, "title": "零延迟单", "web_url": url0}
+                issues[203] = iss0
+                notes_by_iid[203] = []
+                user_todos.append({
+                    "id": 103, "action_name": "assigned", "created_at": INBOX.iso_utc(now_box[0]),
+                    "author": {"username": "nmagent"}, "project": {"id": 155, "path_with_namespace": "frontend/look-monorepo"},
+                    "target_url": url0, "target": iss0,
+                })
+                inbox.poll_user_items()
+                self.assertEqual(inbox.auto_analyze_standby(), [url0])
+                self.assertNotIn("满 ", launched[-1][1])
+
+    def test_auto_analyze_guardrails_skip_legacy_memo_reassigned_closed_handled_and_caps_burst(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            t0 = 1_798_700_000.0
+            base_url = "https://git.example/frontend/look-monorepo/-/issues"
+            st: dict[str, Any] = {
+                "watched_issues": {
+                    # 1. 升级前遗留 standby（无 standby_since_ts）→ 绝不追溯拉起
+                    f"{base_url}/301": {"url": f"{base_url}/301", "project": "frontend/look-monorepo", "project_id": 155,
+                                        "iid": 301, "title": "旧单", "kind": "assigned_user", "actor": "nmagent",
+                                        "event_key": "user-todo:1", "status": "standby"},
+                    # 2. 纯 @提及 / 重开单 → 不自动拉起
+                    f"{base_url}/302": {"url": f"{base_url}/302", "project": "frontend/look-monorepo", "project_id": 155,
+                                        "iid": 302, "title": "纯提及", "kind": "mentioned_user", "actor": "colleague",
+                                        "event_key": "user-todo:2", "status": "standby", "standby_since_ts": t0 - 600},
+                    # 3. 3 分钟内已被改指派给他人 → 跳过
+                    f"{base_url}/303": {"url": f"{base_url}/303", "project": "frontend/look-monorepo", "project_id": 155,
+                                        "iid": 303, "title": "已转派", "kind": "assigned_user", "actor": "nmagent",
+                                        "event_key": "user-todo:3", "status": "standby", "standby_since_ts": t0 - 600, "assigned_ts": t0 - 600},
+                    # 4. 3 分钟内已打「备忘」标签 → 跳过
+                    f"{base_url}/304": {"url": f"{base_url}/304", "project": "frontend/look-monorepo", "project_id": 155,
+                                        "iid": 304, "title": "改备忘", "kind": "assigned_user", "actor": "nmagent",
+                                        "event_key": "user-todo:4", "status": "standby", "standby_since_ts": t0 - 600, "assigned_ts": t0 - 600},
+                    # 5. 3 分钟内已被关闭 → 归档移除，不拉起
+                    f"{base_url}/305": {"url": f"{base_url}/305", "project": "frontend/look-monorepo", "project_id": 155,
+                                        "iid": 305, "title": "已关单", "kind": "assigned_user", "actor": "nmagent",
+                                        "event_key": "user-todo:5", "status": "standby", "standby_since_ts": t0 - 600, "assigned_ts": t0 - 600},
+                    # 6. 指派后本人直接评论（即便落在 assigned_ts 与 standby_since_ts 之间）→ 跳过
+                    f"{base_url}/306": {"url": f"{base_url}/306", "project": "frontend/look-monorepo", "project_id": 155,
+                                        "iid": 306, "title": "本人已复", "kind": "assigned_user", "actor": "nmagent",
+                                        "event_key": "user-todo:6", "status": "standby", "standby_since_ts": t0 - 500, "assigned_ts": t0 - 600},
+                    # 7–9. 三张同时到点的合格单 → 单轮限流 2 张（按最早优先），第 3 张下轮补拉
+                    f"{base_url}/307": {"url": f"{base_url}/307", "project": "frontend/look-monorepo", "project_id": 155,
+                                        "iid": 307, "title": "合格1", "kind": "assigned_user", "actor": "nmagent",
+                                        "event_key": "user-todo:7", "status": "standby", "standby_since_ts": t0 - 300, "assigned_ts": t0 - 300},
+                    f"{base_url}/308": {"url": f"{base_url}/308", "project": "frontend/look-monorepo", "project_id": 155,
+                                        "iid": 308, "title": "合格2", "kind": "assigned_user", "actor": "nmagent",
+                                        "event_key": "user-todo:8", "status": "standby", "standby_since_ts": t0 - 250, "assigned_ts": t0 - 250},
+                    f"{base_url}/309": {"url": f"{base_url}/309", "project": "frontend/look-monorepo", "project_id": 155,
+                                        "iid": 309, "title": "合格3", "kind": "assigned_user", "actor": "nmagent",
+                                        "event_key": "user-todo:9", "status": "standby", "standby_since_ts": t0 - 200, "assigned_ts": t0 - 200},
+                }
+            }
+            inbox, st, _, _, issues, notes_by_iid, _, launched, now_box = self._make_env(root, state=st)
+            now_box[0] = t0
+            mk = lambda iid, **kw: {
+                "iid": iid, "project_id": 155, "title": f"单{iid}", "description": "", "state": "opened",
+                "labels": ["需求"], "assignees": [{"username": "pengjh"}], "author": {"username": "nmagent"},
+                "web_url": f"{base_url}/{iid}", "updated_at": INBOX.iso_utc(t0), **kw,
+            }
+            issues[303] = mk(303, assignees=[{"username": "colleague"}])
+            issues[304] = mk(304, labels=["备忘"])
+            issues[305] = mk(305, state="closed", closed_at=INBOX.iso_utc(t0 - 10))
+            issues[306] = mk(306)
+            notes_by_iid[306] = [
+                {"id": 601, "system": False, "author": {"username": "pengjh"}, "body": "下周看", "created_at": INBOX.iso_utc(t0 - 550)},
+            ]
+            for iid in (307, 308, 309):
+                issues[iid] = mk(iid)
+                notes_by_iid[iid] = []
+
+            with patch.object(INBOX, "STATE_PATH", root / "state.json"):
+                first = inbox.auto_analyze_standby()
+                self.assertEqual(first, [f"{base_url}/307", f"{base_url}/308"])
+                self.assertNotIn(f"{base_url}/301", st["origins"])
+                self.assertNotIn(f"{base_url}/302", st["origins"])
+                self.assertTrue(st["watched_issues"][f"{base_url}/303"]["auto_analyze_done"])
+                self.assertTrue(st["watched_issues"][f"{base_url}/304"]["auto_analyze_done"])
+                self.assertNotIn(f"{base_url}/305", st["watched_issues"])
+                self.assertTrue(st["watched_issues"][f"{base_url}/306"]["auto_analyze_done"])
+                # 下一轮补拉第 3 张
+                second = inbox.auto_analyze_standby()
+                self.assertEqual(second, [f"{base_url}/309"])
+
+    def test_auto_analyze_launch_failure_rolls_back_and_stops_after_max_attempts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            t0 = 1_798_700_000.0
+            url = "https://git.example/frontend/look-monorepo/-/issues/310"
+            st: dict[str, Any] = {
+                "watched_issues": {
+                    url: {"url": url, "project": "frontend/look-monorepo", "project_id": 155,
+                          "iid": 310, "title": "启动失败单", "kind": "assigned_user", "actor": "nmagent",
+                          "event_key": "user-todo:10", "status": "standby",
+                          "standby_since_ts": t0 - 300, "assigned_ts": t0 - 300},
+                }
+            }
+            inbox, st, _, _, issues, notes_by_iid, _, _, now_box = self._make_env(root, state=st)
+            now_box[0] = t0
+            issues[310] = {
+                "iid": 310, "project_id": 155, "title": "启动失败单", "description": "", "state": "opened",
+                "labels": ["需求"], "assignees": [{"username": "pengjh"}], "author": {"username": "nmagent"},
+                "web_url": url, "updated_at": INBOX.iso_utc(t0),
+            }
+            notes_by_iid[310] = []
+            calls = [0]
+
+            def fail_launch(*a, **kw):
+                calls[0] += 1
+                raise INBOX.InboxError("hc down")
+
+            inbox.launch = fail_launch  # type: ignore[method-assign]
+            with patch.object(INBOX, "STATE_PATH", root / "state.json"):
+                self.assertEqual(inbox.auto_analyze_standby(), [])
+                self.assertNotIn(url, st["origins"])
+                self.assertFalse(st["watched_issues"][url].get("auto_analyze_done"))
+                self.assertEqual(inbox.auto_analyze_standby(), [])
+                self.assertNotIn(url, st["origins"])
+                self.assertTrue(st["watched_issues"][url].get("auto_analyze_done"))
+                # 熔断后不再无限重试
+                self.assertEqual(inbox.auto_analyze_standby(), [])
+                self.assertEqual(calls[0], INBOX.AUTO_ANALYZE_MAX_ATTEMPTS)

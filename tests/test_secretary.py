@@ -3251,6 +3251,35 @@ class SecretaryTest(unittest.TestCase):
         assert active_patrol is not None
         self.assertIn("#7", active_patrol)
 
+    def test_announce_watched_assigned_auto_analyze_delay_and_active_copy(self) -> None:
+        """指派给本人的 standby 新单展示自动拉起只读分析倒计时文案；已直接 active 的指派单展示已自动接手文案。"""
+        u_wait = "https://git.example.com/frontend/web-v1/-/issues/201"
+        u_now = "https://git.example.com/frontend/web-v1/-/issues/202"
+        self.w.issues[201] = {"iid": 201, "title": "等 3 分钟自动分析", "state": "opened", "labels": ["需求"], "notes": []}
+        self.w.issues[202] = {"iid": 202, "title": "零延迟已自动接手", "state": "opened", "labels": ["需求"], "notes": []}
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {u_now: {"project": "frontend/web-v1", "iid": 202, "repo": str(self.home / "repo")}},
+            "watched_issues": {
+                u_wait: {
+                    "url": u_wait, "project": "frontend/web-v1", "iid": 201, "title": "等 3 分钟自动分析",
+                    "kind": "assigned_user", "actor": "nmagent", "event_key": "user-todo:201",
+                    "status": "standby", "auto_analyze_delay_s": 180,
+                },
+                u_now: {
+                    "url": u_now, "project": "frontend/web-v1", "iid": 202, "title": "零延迟已自动接手",
+                    "kind": "assigned_user", "actor": "nmagent", "event_key": "user-todo:202",
+                    "status": "active", "auto_analyze_delay_s": 0,
+                },
+            },
+        }), encoding="utf-8")
+        self.sec.poll()
+        msg_wait = next(s["text"] for s in self.w.sent if "#201" in s["text"])
+        msg_now = next(s["text"] for s in self.w.sent if "#202" in s["text"])
+        self.assertIn("新登记待你处理", msg_wait)
+        self.assertIn("约 3 分钟无人处理将自动拉起只读分析", msg_wait)
+        self.assertIn("已自动接手只读分析", msg_now)
+        self.assertNotIn("暂未拉起 Agent", msg_now)
+
 
 if __name__ == "__main__":
     unittest.main()

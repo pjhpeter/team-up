@@ -5,6 +5,7 @@
   ],
   "label": "herdr-auto",
   "interval_seconds": 60,
+  "auto_analyze_assigned_delay_seconds": 180,
   "proactive": {},
   "retrospect": {
     "enabled": true,

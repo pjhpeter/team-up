@@ -173,7 +173,7 @@ flowchart TD
 | 看需求全局进度 | 项目「需求看板」（`?label_name[]=需求`，地址见 `docs/agents/herdr-project.yaml`） |
 | 看单张任务进度与上线清单 | 根 issue 正文顶部（已验证结果/下一步/是否等你处理）、勾选列表与「上线清单」表 |
 | 切回长任务 30 秒恢复现场 | `python3 ~/.hwf/scripts/task-record.py brief-html --repo <主仓库> --task <任务标识> --open` |
-| 发起任务 | 新建 issue 打 `herdr-auto` 并指派给 Agent（或在任意非归档项目 `@Agent`）；先进入只读**对话模式** |
+| 发起任务 | 新建 issue 打 `herdr-auto` 并指派给 Agent（或在任意非归档项目 `@Agent`）立即进入只读**对话模式**；正式新单指派给白名单本人且满 `auto_analyze_assigned_delay_seconds`（默认 180 秒 = 3 分钟，可热配置）无人处理时，收件箱也会自动拉起只读调度者分析（跳过 `备忘`、`子任务`、归属在途交付父单的关联单及已手动处理单；改代码仍等 `/go`） |
 | 开工交付 | 评论 `/go` 或自然语言明确说开工（`/go 极简`、`极简模式` 走极简模式免确认自动推进；`/go debug`、`/go 修bug` 走 debug 短路线） |
 | 常用控制命令 | `/status`（收件箱直答进度不打扰调度者）、`/new`（清脑续跑）、`/免打扰`、`/详尽`；描述写 `/model ...`、`/thinking ...` 指定调度者参数；选项题直接回复数字代选 |
 
@@ -242,7 +242,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 
 ## 个性化配置与改动协作
 
-- **替换账号、白名单或忽略机器人**：在 `~/.hwf/gitlab-inbox.local.json`（不入库）覆盖 `allowed_users` 等字段；若团队内有非原生 `bot` 标记的自动化服务账号，可配置 `"ignored_actors": ["service-bot"]`，自动跳过其发给机器人的待办以及对本人的纯 `@` 提及待命提醒（仍保留其指派给本人的正式登记单；GitLab 原生 `bot=true` 账号默认适用同样规则）。
+- **替换账号、白名单、指派自动分析延迟或忽略机器人**：在 `~/.hwf/gitlab-inbox.local.json`（不入库）覆盖 `allowed_users`、`auto_analyze_assigned_delay_seconds`（默认 `180` 秒，支持免重启热生效，`0` 为立即拉起只读调度者）等字段；若团队内有非原生 `bot` 标记的自动化服务账号，可配置 `"ignored_actors": ["service-bot"]`，自动跳过其发给机器人的待办以及对本人的纯 `@` 提及待命提醒（仍保留其指派给本人的正式登记单并在满延迟后自动只读分析；GitLab 原生 `bot=true` 账号默认适用同样规则）。
 - **调整本机角色模型**：编辑 `~/.hwf/roles.local.yaml`（不入库），仅写要覆盖的角色，全部角色与后台服务免重启热生效。
 - **任务记录与证据目录**：统一保存在各业务仓的 `.hwf/tmp/<任务标识>/`（不提交；大包拆检放 `/tmp/hwf-inspect-<编号>/` 用完即删），`STATE.md` 写长后自动把历史阶段无损归档至 `STATE-history.md`。
 - **修改流程或文档（开发与线上隔离，按 tag 发版）**：按 [`AGENTS.md`](../AGENTS.md)「本仓维护与发布」在独立开发仓（如 `~/code/team-up`）修改代码、协议与文档并跑通测试，日常先推 `main` 供维护者本机验证（在 `~/.hwf/gitlab-inbox.local.json` 设 `"auto_update": {"channel": "main"}`）；确认稳定后运行 `python3 scripts/release.py publish <X.Y.Z> --notes-file <说明文件>` 统一更新 `CHANGELOG.md`、在 GitLab 与 GitHub 同步打 tag 并创建 Release。全员 `~/.hwf` 首次安装即自动锁定最新正式 tag，常驻 `gitlab-inbox.py` 默认每 15 分钟检查新正式 tag 并在 CI 绿灯后自动受控升级、推送一条飞书升级简报（自检不过自动回滚并拉黑坏 SHA；当前领先最新 tag 时防自动降级；如需纯手动可设 `"enabled": false`），也可随时手动跑 `python3 ~/.hwf/scripts/update-runtime.py` 立刻更新（异常用 `--rollback` 或 `--ref <tag|sha>` 一键回滚）。更新期间脚本自动写 `~/.hwf/state/updating.lock` 暂停热重载、按需重跑 `install.sh` 并做上线自检，删锁后常驻 `gitlab-inbox.py` 与 `feishu-bridge.py` 经独立子进程校验语法、导入与核心入口后一次性整包热重载（校验未通过则跳过本轮，避免半成品导致停机）。

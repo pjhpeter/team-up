@@ -58,6 +58,9 @@ DEMAND_LABEL, SUBTASK_LABEL, MEMO_LABEL = GP.DEMAND_LABEL, GP.SUBTASK_LABEL, GP.
 STAGE_PREFIX, WAITING_LABEL = GP.STAGE_PREFIX, GP.WAITING_LABEL
 CMD_TIMEOUT_S, TRACKED_ISSUE_BATCH_SIZE, CLEAN_TMP_INTERVAL_S = 30, 60, 86400
 REOPEN_FAST_WINDOW_S, REOPEN_SLOW_POLL_INTERVAL_S, CLOSED_ORIGIN_RETENTION_S = 86400, 300, 14 * 86400
+DEFAULT_AUTO_ANALYZE_ASSIGNED_DELAY_S = 180
+AUTO_ANALYZE_MAX_PER_POLL, AUTO_ANALYZE_MAX_ATTEMPTS = 2, 2
+PROACTIVE_MARKER = "<!-- hwf-proactive:auto"
 MAX_IDLE_SCHEDULER_SESSION_BYTES = 30 * 1024 * 1024
 QUIET, VERBOSE, CHAT, DELIVER, CHAT_TAG = "quiet", "verbose", "chat", "deliver", "【对话模式】"
 THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max", "auto")
@@ -133,6 +136,19 @@ _s = lambda d, k, fb="": str(d.get(k) or fb)
 _sdir = lambda: Path(d) if (d := os.environ.get("HWF_STATE_DIR")) else STATE_PATH.parent
 _norm = lambda t: " ".join(str(t or "").split())
 _q = lambda s: quote(str(s), safe="")
+
+
+def _parse_nonneg_int(val, default: int) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        n = int(float(val))
+    except (TypeError, ValueError):
+        return default
+    return n if n >= 0 else default
+
+
+_fmt_delay = GP.format_delay_zh
 _ep = lambda w: f"projects/{_q(w['project_id']) if '/' in str(w['project_id']) else w['project_id']}/issues/{w['iid']}"
 _ubase = lambda u, h, p: u.split("/-/issues/")[0] if "/-/issues/" in u else f"https://{h}/{p}"
 _is_sc, _idle = (lambda a: _s(a, "name").startswith(_C["sched"])), (lambda a: _s(a, "agent_status") in ("idle", "done"))
@@ -734,7 +750,9 @@ def _active_delivery_parent(b, url: str, issue: dict, *, actor: str = "") -> tup
     return None
 
 
-def _watch_standby(b, skip_u, iss, url, proj, kind, actor, ekey, *, note_url="", excerpt="", skip_ex=False) -> bool:
+def _watch_standby(
+    b, skip_u, iss, url, proj, kind, actor, ekey, *, note_url="", excerpt="", skip_ex=False, assigned_ts=None,
+) -> bool:
     w = b.state["watched_issues"]
     lbs = {str(x).strip() for x in (iss.get("labels") or ()) if str(x).strip()}
     # 本机机器人新建并指派给白名单本人的正式议题应正常登记 standby 提醒（跳过「备忘」轻单、编排「子任务」
@@ -747,7 +765,27 @@ def _watch_standby(b, skip_u, iss, url, proj, kind, actor, ekey, *, note_url="",
     if (not url or url in skip_u or self_blocked or not _isi(iss.get("iid")) or not b.is_project_allowed(proj)
             or (url in w if skip_ex else _d(w.get(url)).get("status") == "active")):
         return False
-    _watch_iss(b, iss, url, proj, kind, actor, ekey, "standby", note_url=note_url, excerpt=excerpt)
+    auto_eligible = (
+        kind == "assigned_user"
+        and not bool(lbs & {MEMO_LABEL, SUBTASK_LABEL})
+        and _active_delivery_parent(b, url, iss, actor=actor) is None
+    )
+    now = float(b.now())
+    prev = _d(w.get(_canon(url)))
+    # 同一张仍在等待自动分析的指派单若再次被登记，保留更早的计时起点，避免倒计时被反复重置。
+    since_ts = (
+        min(float(prev["standby_since_ts"]), now)
+        if (auto_eligible and prev.get("status") == "standby" and prev.get("kind") == "assigned_user"
+            and _num(prev.get("standby_since_ts")) and not prev.get("auto_analyze_done"))
+        else (now if auto_eligible else None)
+    )
+    eff_ats = (min(float(assigned_ts), now) if _num(assigned_ts) else since_ts) if auto_eligible else None
+    _watch_iss(
+        b, iss, url, proj, kind, actor, ekey, "standby",
+        note_url=note_url, excerpt=excerpt,
+        standby_since_ts=since_ts, assigned_ts=eff_ats,
+        auto_analyze_delay_s=(b.auto_analyze_delay_s() if auto_eligible else None),
+    )
     return True
 
 
@@ -794,9 +832,14 @@ class Inbox:
             setattr(self, a, max(lo, int(config.get(a, df))))
         self.labels_seen, self.project_cache = {}, GP.ProjectActivityCache()
         self._platform_ready_projects: set[str] = set()
+        self._local_config_path = Path(config.get("local_config_path") or LOCAL_CONFIG_PATH)
+        self._local_config_explicit = "local_config_path" in config
+        self.auto_analyze_assigned_delay_s = _parse_nonneg_int(
+            config.get("auto_analyze_assigned_delay_seconds"), DEFAULT_AUTO_ANALYZE_ASSIGNED_DELAY_S,
+        )
         self.repo_resolver = GP.RepoResolver(
             self.host, self.projects, code_root=Path(config.get("code_root") or (Path.home() / "code")),
-            hwf_home=HWF_HOME, local_config_path=Path(config.get("local_config_path") or LOCAL_CONFIG_PATH),
+            hwf_home=HWF_HOME, local_config_path=self._local_config_path,
             run=run, log_fn=log)
         self.auto_clone = bool(config.get("auto_clone", self.dynamic_projects))
         self._user_token_spec, self._user_token_loaded, self._user_token_value = config.get("user_token"), False, ""
@@ -963,9 +1006,20 @@ class Inbox:
             return alt, str(tk or ""), str(pn)
         return None
 
+    def auto_analyze_delay_s(self) -> int:
+        """返回指派给本人的新单自动拉起只读调度者的等待秒数，支持修改 gitlab-inbox.local.json 免重启热生效。"""
+        if self.run is subprocess.run or self._local_config_explicit:
+            raw = JSON_CACHE.get(self._local_config_path, default={}, copy=False)
+            if _isd(raw) and "auto_analyze_assigned_delay_seconds" in raw:
+                return _parse_nonneg_int(
+                    raw.get("auto_analyze_assigned_delay_seconds"), self.auto_analyze_assigned_delay_s,
+                )
+        return self.auto_analyze_assigned_delay_s
+
     def register_watched_issue(self, *, url: str, project: str, project_id, iid: int, title: str, kind: str,
                                actor: str, event_key: str, status: str, note_url="", excerpt="",
-                               linked_parents=(), parent_url="") -> None:
+                               linked_parents=(), parent_url="", standby_since_ts=None, assigned_ts=None,
+                               auto_analyze_delay_s=None) -> None:
         cu, w = _canon(url), self.state["watched_issues"]
         lps = list(dict.fromkeys(_canon(x) for x in (linked_parents or ()) if _canon(x)))
         entry = {"url": cu, "project": project, "project_id": project_id, "iid": iid, "title": title, "kind": kind,
@@ -975,6 +1029,12 @@ class Inbox:
             entry["linked_parents"] = lps
         if pc := _canon(parent_url):
             entry["parent_url"] = pc
+        if _num(standby_since_ts):
+            entry["standby_since_ts"] = float(standby_since_ts)
+        if _num(assigned_ts):
+            entry["assigned_ts"] = float(assigned_ts)
+        if isinstance(auto_analyze_delay_s, int) and not isinstance(auto_analyze_delay_s, bool) and auto_analyze_delay_s >= 0:
+            entry["auto_analyze_delay_s"] = auto_analyze_delay_s
         w[cu] = entry
         _trim(w, 200)
 
@@ -2419,7 +2479,9 @@ class Inbox:
                     chg = _watch_standby(
                         self, skip_u, tgt, u, pj, "assigned_user" if act == "assigned" else "mentioned_user",
                         _s(au, "username").strip(), f"user-todo:{tid}",
-                        note_url=_s(it, "target_url", u) if act != "assigned" else "", excerpt=_s(it, "body")) or chg
+                        note_url=_s(it, "target_url", u) if act != "assigned" else "", excerpt=_s(it, "body"),
+                        assigned_ts=(parse_iso_ts(it.get("created_at") or tgt.get("updated_at") or tgt.get("created_at"))
+                                     if act == "assigned" else None)) or chg
             if not trunc and mx != wm:
                 st["user_todo_watermark"], chg = mx, True
         now, s_s, lc = self.now(), _s(st, "user_assigned_since"), st.get("user_assigned_checked_at")
@@ -2440,9 +2502,167 @@ class Inbox:
                             continue
                         chg = _watch_standby(
                             self, skip_u, iss, u, _proj_of(u), "assigned_user",
-                            _s(_d(iss.get("author")), "username").strip() or user, f"user-assigned:{u}", skip_ex=True) or chg
+                            _s(_d(iss.get("author")), "username").strip() or user, f"user-assigned:{u}", skip_ex=True,
+                            assigned_ts=parse_iso_ts(iss.get("updated_at") or iss.get("created_at"))) or chg
             ok and st.__setitem__("user_assigned_since", n_iso)
         chg and save_state(st)
+
+    def auto_analyze_standby(self) -> list[str]:
+        """指派给白名单本人的正式新单满延迟仍无人处理时，自动以对话模式拉起只读调度者。"""
+        st, w, now = self.state, self.state["watched_issues"], float(self.now())
+        delay_s = self.auto_analyze_delay_s()
+        skip_u = {_canon(u) for b in ("origins", "followed", "subtasks") for u in st[b]}
+        ut_u = {_canon(k) for k in self._untracked_map()}
+        due: list[tuple[float, str, dict]] = []
+        chg = False
+        for ru, it in list(w.items()):
+            if not _isd(it) or it.get("status") != "standby" or it.get("kind") != "assigned_user":
+                continue
+            # 仅对升级后新登记带 standby_since_ts 的指派单计时，避免旧遗留 standby 单突然批量拉起。
+            if it.get("auto_analyze_done") or not _num(since_ts := it.get("standby_since_ts")):
+                continue
+            cu = _canon(ru)
+            if not cu or cu in ut_u:
+                continue
+            if cu in skip_u:
+                it["auto_analyze_done"] = True
+                chg = True
+                continue
+            if now - float(since_ts) >= delay_s:
+                due.append((float(since_ts), cu, it))
+        due.sort(key=lambda x: x[0])
+        launched: list[str] = []
+        for since_ts, cu, it in due:
+            if len(launched) >= AUTO_ANALYZE_MAX_PER_POLL:
+                break
+            proj, iid = _s(it, "project") or _proj_of(cu), it.get("iid")
+            if not proj or not _isi(iid) or not self.is_project_allowed(proj):
+                it["auto_analyze_done"] = True
+                chg = True
+                continue
+            pid = it.get("project_id") or _q(proj)
+            ep = f"projects/{_q(pid) if '/' in str(pid) else pid}/issues/{iid}"
+            try:
+                iss = self.poll_api(ep)
+            except InboxError as exc:
+                if GP.is_gitlab_not_found_error(exc):
+                    _drop_urls(self, cu, "watched_issues", "closed_watched")
+                    chg = True
+                    continue
+                if PB.is_transient_network_error(exc):
+                    chg and save_state(st)
+                    raise
+                log(f"auto-analyze inspect {cu}: {exc}")
+                continue
+            if not _isd(iss):
+                continue
+            if iss.get("state") != "opened":
+                _archive_watched(self, cu, it, issue=iss, now=now, source="watched")
+                _drop_urls(self, cu, "watched_issues")
+                chg = True
+                continue
+            asgs = [_s(_d(a), "username").strip() for a in (iss.get("assignees") or ()) if _s(_d(a), "username").strip()]
+            matched_users = [u for u in asgs if u in self.allowed]
+            if not matched_users:
+                it["auto_analyze_done"] = True
+                chg = True
+                log(f"skip auto-analyze {cu}: no longer assigned to allowed user")
+                continue
+            lbs = {str(x).strip() for x in (iss.get("labels") or ()) if str(x).strip()}
+            if lbs & {MEMO_LABEL, SUBTASK_LABEL}:
+                it["auto_analyze_done"] = True
+                chg = True
+                log(f"skip auto-analyze {cu}: excluded label")
+                continue
+            if _active_delivery_parent(self, cu, iss, actor=_s(it, "actor")) is not None:
+                it["auto_analyze_done"] = True
+                chg = True
+                log(f"skip auto-analyze {cu}: belongs to active delivery parent")
+                continue
+            ep_iss = _ep(iss) if iss.get("project_id") is not None and iss.get("iid") is not None else ep
+            try:
+                notes = self.poll_api(f"{ep_iss}/notes?sort=desc&per_page=20") or []
+            except InboxError as exc:
+                if PB.is_transient_network_error(exc):
+                    chg and save_state(st)
+                    raise
+                log(f"auto-analyze notes {cu}: {exc}")
+                continue
+            ats = float(it["assigned_ts"]) if _num(it.get("assigned_ts")) else since_ts
+            note_floor = min(ats, since_ts) - 5.0
+            if any(
+                _isd(n) and not n.get("system") and (
+                    PROACTIVE_MARKER in _s(n, "body")
+                    or (
+                        ((au := _s(_d(n.get("author")), "username").strip()) in self.allowed
+                         or (bool(self.me) and au == self.me))
+                        and (nts := parse_iso_ts(n.get("created_at"))) is not None
+                        and nts >= note_floor
+                    )
+                )
+                for n in notes
+            ):
+                it["auto_analyze_done"] = True
+                chg = True
+                log(f"skip auto-analyze {cu}: already handled by user or agent")
+                continue
+            if not (repo := self.resolve_issue_repo(cu, proj)):
+                it["auto_analyze_done"] = True
+                chg = True
+                log(f"skip auto-analyze {cu}: no repo {proj}")
+                continue
+            init = matched_users[0]
+            iss_ref = {**iss, "project_id": iss.get("project_id", pid), "iid": iss.get("iid", iid)}
+            model, thinking, err = self.scheduler_params(iss.get("description", ""))
+            if err:
+                if cu not in st["bad_params_notified"]:
+                    st["bad_params_notified"].append(cu)
+                    _reply(self, iss_ref, f"@{init} {err}改好 `/model`、`/thinking` 后再试。", save=True)
+                it["auto_analyze_done"] = True
+                chg = True
+                continue
+            last_nid = max((int(n["id"]) for n in notes if _isd(n) and _isi(n.get("id"))), default=0)
+            st["origins"][cu] = _mk_origin(
+                proj, iss_ref["project_id"], iss_ref["iid"], repo, init,
+                mode=CHAT, model=model, thinking=thinking, last_note_id=last_nid,
+                note_stamp=GP.issue_stamp(iss, with_state=False),
+            )
+            actor = _s(it, "actor") or init
+            why = (
+                f"@{actor} 指派给 @{init}，自动只读分析"
+                if delay_s <= 0 else
+                f"@{actor} 指派给 @{init} 满 {_fmt_delay(delay_s)}未处理，自动只读分析"
+            )
+            task = f"{CHAT_TAG}{cu}（{why}；只读，自主只读分析、按边界按需升级 arch）"
+            try:
+                ok = self.launch(repo, task, cu, cu)
+            except InboxError as exc:
+                st["origins"].pop(cu, None)
+                att = int(it.get("auto_analyze_attempts") or 0) + 1
+                it["auto_analyze_attempts"] = att
+                if att >= AUTO_ANALYZE_MAX_ATTEMPTS:
+                    it["auto_analyze_done"] = True
+                chg = True
+                log(f"auto-analyze launch failed ({att}/{AUTO_ANALYZE_MAX_ATTEMPTS}) {cu}: {exc}")
+                continue
+            if not ok:
+                st["origins"].pop(cu, None)
+                att = int(it.get("auto_analyze_attempts") or 0) + 1
+                it["auto_analyze_attempts"] = att
+                if att >= AUTO_ANALYZE_MAX_ATTEMPTS:
+                    it["auto_analyze_done"] = True
+                chg = True
+                continue
+            it["auto_analyze_done"] = True
+            it["auto_analyzed_at"] = now
+            it.pop("auto_analyze_attempts", None)
+            self.promote_watched_active(cu)
+            save_state(st)
+            launched.append(cu)
+            chg = False
+            log(f"auto-analyzed standby {cu}")
+        chg and save_state(st)
+        return launched
 
     def maybe_clean_tmp(self, now: float) -> None:
         st = self.state
@@ -3348,6 +3568,7 @@ class Inbox:
         if err is not None:
             raise err
         self.prune_closed_watched(time.time())
+        self.auto_analyze_standby()
         self._snap = {}
         try:
             self.reap_idle_schedulers()

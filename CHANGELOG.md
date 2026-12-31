@@ -2,6 +2,26 @@
 
 本文档按版本记录 `team-up` 的正式发版说明（采用无 `v` 前缀语义化版本号 `X.Y.Z`）。全员 `~/.hwf` 默认追踪已通过 GitLab CI 的最新正式 tag。
 
+## [2.1.5] - 2026-12-31
+
+### 发布范围
+- 项目：ai-hub/skills/workflow/team-up（同步推送至 GitHub 镜像并创建双端 Release）
+- 比较范围：2.1.4（d701b89f4d57）-> 2.1.5（覆盖 fb8e975、6eb8548、745585e 及本版更新日志）
+- 适用端与环境：本机 Herdr Desktop / `herdr-core (hc)` 调度底座、飞书桥/私聊秘书、内网验证基座同步（`verify-sync`）与周期复盘服务（`retrospect`）
+
+### 新增
+- 多人周期复盘汇总机防脑裂自动让权与 `team-off` 退场命令：在 `scripts/retrospect.py` 与 `scripts/verify-sync.py` 中为 `team-init` 引入随机 `aggregator_id` 令牌与单调递增 `revision` 版本号并写入共享仓 `retrospect-digests/_team.json`（同步合并优先按 `(revision, updated_at)` 判定，防止同秒或时钟偏差下旧机反盖新机）；汇总机跨周期触发前先拉取最新 `_team.json`，检测到汇总人或 `aggregator_id` 已变更时自动让权退化为普通上报成员（跨人换机或同一账号换新电脑均只需在新机运行一条 `team-init`，不重跑汇总、不双发大群）；新增 `retrospect.py team-off [--local-only]` 一键关闭团队汇总使全员恢复单人私聊（加 `--local-only` 仅清本机配置）；补充回归单测并在 `README.md`、`docs/team-mode.md`、`docs/verification-base.md` 补齐启用、换汇总机、换推送群与退出团队模式的完整运维文档（fb8e975）。
+
+### 修复
+- 无在跑需求时常规半小时巡检保持静默：修复 `scripts/secretary.py` 的 `patrol()` 原逻辑仅在存在已暂停任务时才静默空巡检的问题，改为常规半小时巡检（`force=False`）只要无在跑任务（`not dg`）即一律静默清空 `last_digest` 与 `patrol_lines` 并跳过发送，不再推送「半小时巡检 · 现在没有在跑的需求。」打扰用户；主动查询（`force=True` 或发「进度」「总览」）仍正常回复空态，新任务进入后自动恢复汇报；更新并补充 `tests/test_secretary.py` 回归单测与 `docs/feishu-setup.md` 说明（745585e）。
+
+### 工程与文档
+- 同步合入 `LICENSE` 文本微调（6eb8548）。
+
+### 验证与注意事项
+- 验证：发布前由 `scripts/release.py` 自动跑通全套本地 4 项硬裁判（`role_config.py check`、全量 1,314 项单元测试与属性测试、`verification/run_all.py` 36/36 不变量、`eval-harness.py` 32/32 基线比对）及目标提交 GitLab CI 绿灯。
+- 发布前置条件 / 风险：无数据迁移或配置变更前置条件；全员 `~/.hwf` 默认追踪已通过 CI 的最新正式 tag，发布后 15 分钟内自动升级并推送飞书简报，如遇异常可执行 `python3 ~/.hwf/scripts/update-runtime.py --rollback` 一键回滚。
+
 ## [2.1.4] - 2026-12-31
 
 ### 发布范围

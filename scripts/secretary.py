@@ -435,13 +435,24 @@ class Secretary:
                 continue
             sub = (dict(is_subtask=True, parent_iid=int(o["parent_iid"]), parent_url=str(o.get("parent_url") or ""),
                         release_mode=str(o.get("release_mode") or "")) if o.get("parent_iid") else {})
+            reop = {}
+            if (isinstance(o.get("reopened_at"), (int, float)) and not isinstance(o.get("reopened_at"), bool)
+                    and float(o["reopened_at"]) > 0):
+                reop["reopened_at"] = float(o["reopened_at"])
+                if _s(o.get("reopen_actor")):
+                    reop["reopen_actor"] = _s(o.get("reopen_actor"))
+                if _s(o.get("reopen_excerpt")):
+                    reop["reopen_excerpt"] = _s(o.get("reopen_excerpt"))
             fd[cu] = dict(project=o["project"], iid=int(o["iid"]), repo=o.get("repo") or rp.get(o["project"], ""),
-                          notify=o.get("notify", ""), initiator=o.get("initiator", ""), standby=False, **sub)
+                          notify=o.get("notify", ""), initiator=o.get("initiator", ""), standby=False, **sub, **reop)
         fu, iss_d = {canon(u) for u in (inb.get("followed") or ())}, self.state["issues"]
         for is_w, src in ((True, inb.get("watched_issues") or {}), (False, self.state.get("followed") or {})):
             for u, it in src.items():
                 if _isd(it) and (cu := canon(u)) not in fd and cu not in ut and (p := str(it.get("project") or "")) and isinstance(i := it.get("iid"), int):
-                    wx = dict(watch_kind=str(it.get("kind") or ""), watch_actor=str(it.get("actor") or "")) if is_w else {}
+                    wx = (dict(watch_kind=str(it.get("kind") or ""), watch_actor=str(it.get("actor") or ""),
+                               **({"reopen_excerpt": _s(it.get("excerpt"))}
+                                  if str(it.get("kind") or "") == "reopened" and _s(it.get("excerpt")) else {}))
+                          if is_w else {})
                     fd[cu] = dict(project=p, iid=i, repo=rp.get(p, ""), title=str(it.get("title") or ""),
                                   standby=bool(is_w and it.get("status") == "standby" and cu not in fu
                                                and not iss_d.get(cu, {}).get("relayed_from_feishu")), **wx)
@@ -489,6 +500,16 @@ class Secretary:
                 mk(u, ek, True)
                 continue
             kd, lnk = str(it.get("kind") or ""), str(it.get("note_url") or u)
+            if kd == "reopened":
+                fe = self.state.get("followed", {}).get(u)
+                freop = float(fe.get("feishu_reopened_at") or 0.0) if _isd(fe) else 0.0
+                actor_s = _s(it.get("actor"))
+                allowed = {str(v).strip() for v in (getattr(self.bridge, "users", None) or {}).values() if str(v).strip()}
+                if (freop > 0 and float(self.bridge.now()) - freop < 600
+                        and not _s(it.get("excerpt"))
+                        and (not actor_s or not allowed or actor_s in allowed)):
+                    mk(u, ek)
+                    continue
             ex = f"\n> {s[:160]}" if (s := _s(it.get("excerpt"))) else ""
             if kd == "parent_ready":
                 pu = _s(it.get("parent_url"))
@@ -496,6 +517,17 @@ class Secretary:
                 tx = (f"🔔 **上游已完成，关联单可开工：[{self.ref(p, i)}]({lnk}) {it.get('title') or ''}**\n"
                       f"{pl}\n"
                       "暂未自动拉起 Agent，引用回复 `/go` 即可开工，或回复做只读分析。")
+            elif kd == "reopened":
+                who = f"@{it['actor']} 重新打开了该任务" if _s(it.get("actor")) else "该任务已重新打开"
+                ex_lines = "\n".join(
+                    f"> {ln.lstrip('> ').strip()}"
+                    for ln in _s(it.get("excerpt"))[:240].splitlines()
+                    if ln.lstrip("> ").strip()
+                )
+                ex_blk = f"\n{ex_lines}" if ex_lines else ""
+                tx = (f"🔄 **已重新打开：[{self.ref(p, i)}]({lnk}) {it.get('title') or ''}**\n"
+                      f"{who}（已自动恢复跟踪）{ex_blk}\n"
+                      "暂未自动拉起调度者，直接回复说明处理方式或 `/go` 重新开工。")
             else:
                 hd, ft = (("📌 **新登记待你处理", "暂未拉起 Agent，回复做只读分析或 `/go` 开工。")
                           if kd in ("assigned_user", "mentioned_user")
@@ -539,6 +571,13 @@ class Secretary:
                 "last_note" not in kn and (sn is not None or it.get("standby")) and kn.__setitem__(
                     "standby_since", sn if sn is not None else int(b.now()))
                 kn.update(it, title=iss.get("title") or it.get("title", ""), state=iss.get("state", "opened"))
+                if "reopened_at" not in it:
+                    for rk in ("reopened_at", "reopen_actor"):
+                        kn.pop(rk, None)
+                    if it.get("watch_kind") != "reopened":
+                        kn.pop("reopen_excerpt", None)
+                if "watch_kind" not in it:
+                    kn.pop("watch_kind", None)
                 self._sync_issue_labels(kn, lbs)
                 # 暂停巡检仅关闭半小时巡检与空转告警，不截断实时评论（交卷/待办/风险/答复）的拉取与转发。
                 if not it.get("standby"):
@@ -1132,6 +1171,9 @@ class Secretary:
         la_map = inb.get("launched_at") or {}
         lt = max((float(x) for x in (sm.get("launched_at"), la_map.get(cu), la_map.get(tid) if tid else 0)
                   if isinstance(x, (int, float)) and not isinstance(x, bool) and float(x) > 0), default=0.0)
+        rat = float(iss.get("reopened_at") or 0.0)
+        if rat > 0 and lt < rat:
+            return False, 0.0, ""
         if lt <= 0 or now - lt < BOOT_ERROR_GRACE_S:
             return False, 0.0, ""
         # 纯对话模式且 issue 已有非系统评论时，不把轻量问答误报为未建档开工
@@ -1260,6 +1302,9 @@ class Secretary:
             **kw)
         sb, own = self._stby_own(url, iss, _oc=_oc)
         if sb:
+            if iss.get("watch_kind") == "reopened":
+                asks.append(self.brief(str(iss.get("reopen_excerpt") or "")) or "已重新打开，请确认处理方式或 /go 开工")
+                return done([*(["、".join(ls)] if ls else []), "已重新打开，暂未拉起 Agent"], [])
             return done(["、".join(ls) or "待你发话启动", *(["暂未拉起 Agent"] if info.get("state") == "opened" else [])], [])
         own = own if own is not None else self.owner(iss.get("repo") or "", url, _oc=_oc)
         task = str(own.get("task") or "")
@@ -1288,6 +1333,7 @@ class Secretary:
         wa and asks.insert(0, self.user_todo(iss, task) or "看最新评论并答复")
         sa and asks.append(self.user_todo(iss, task) or "验收后授权合并上线")
         if task:
+            mt = _try(lambda: (Path(iss.get("repo") or "") / ".hwf/tmp" / task / "STATE.md").stat().st_mtime, 0.0)
             sw = (
                 self._parent_subtask_wait(url, iss, own)
                 if not is_terminal_status(own.get("status"))
@@ -1322,17 +1368,23 @@ class Secretary:
             elif not is_terminal_status(own.get("status")):
                 sw["waiting"] and sw["summary"] and ps.append(sw["summary"])
                 als.append("调度者已退出，任务还没做完")
+            elif (rat := float(iss.get("reopened_at") or 0.0)) > 0 and mt < rat + 1.0:
+                ps.append("已重新打开，暂未拉起新调度者")
+                asks.append(self.brief(str(iss.get("reopen_excerpt") or "")) or "已重新打开，请确认处理方式或 /go 重新开工")
             elif is_cancelled_status(own.get("status")):
                 ps.append("调度已取消")
             else:
                 ps.append("已收尾")
-            mt = _try(lambda: (Path(iss.get("repo") or "") / ".hwf/tmp" / task / "STATE.md").stat().st_mtime, 0.0)
             lt = max(float(iss.get("last_agent_at") or 0), float(iss.get("patrol_resumed_at") or 0), float(sw.get("anchor_at") or 0), mt)
             (info.get("state") == "opened" and WAITING_LABEL not in ls and SHIP_LABEL not in ls and not sw["waiting"]
              and not is_terminal_status(own.get("status")) and b.now() - lt > 10800 and als.append("超过 3 小时没有动静"))
         elif info.get("state") == "opened" and WAITING_LABEL not in ls and SHIP_LABEL not in ls:
-            bf, _, bmsg = self._boot_stall_info(url, iss, b.now(), _ac=_ac)
-            bf and als.append(bmsg)
+            if float(iss.get("reopened_at") or 0.0) > 0 or iss.get("watch_kind") == "reopened":
+                ps.append("已重新打开，暂未拉起新调度者")
+                asks.append(self.brief(str(iss.get("reopen_excerpt") or "")) or "已重新打开，请确认处理方式或 /go 重新开工")
+            else:
+                bf, _, bmsg = self._boot_stall_info(url, iss, b.now(), _ac=_ac)
+                bf and als.append(bmsg)
         return done(ps, als, task)
 
     def status_facts(self, text, candidates, *, linked_issue=None, recent=None, linked_issues=None):

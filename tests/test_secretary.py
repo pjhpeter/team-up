@@ -3128,6 +3128,95 @@ class SecretaryTest(unittest.TestCase):
         self.assertIn("plan model not specified", alerts[0])
         self.assertEqual(self.sec.check_idle_stalls(force=True), [])
 
+    def test_reopened_issue_announces_with_reason_and_patrol_replaces_stale_wrapped_up_status(self) -> None:
+        """已关闭任务被重开后，秘书立刻推送重开原因卡，巡检显示「已重新打开」而非旧「已收尾」，调度接手后自动复原。"""
+        url131 = "https://git.example.com/frontend/web-v1/-/issues/131"
+        repo = self.home / "repo"
+        state_file = repo / ".hwf/tmp/frontend-web-v1-131/STATE.md"
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text("- 当前阶段：已收尾：done（上轮上线关单）\n- 待用户事项：无\n", encoding="utf-8")
+        old_mtime = self.now - 1800
+        os.utime(state_file, (old_mtime, old_mtime))
+
+        self.w.issues[131] = {
+            "iid": 131, "title": "图片缩放清晰度不稳定", "state": "opened",
+            "labels": ["需求", "状态:待开始"], "notes": [],
+        }
+        self.w.owner = {
+            "task": "frontend-web-v1-131", "pane": None, "live_pane": None,
+            "scheduler": "delivery-scheduler-old", "status": "done（MR !670 已合并上线）",
+        }
+        reopen_ts = self.now - 30
+        excerpt = "提出人在飞书验收不通过，任务已重新打开，请继续修复。\n\n**不通过原因**\n> 缩放后图片仍偶尔模糊"
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {
+                url131: {
+                    "project": "frontend/web-v1", "iid": 131, "repo": str(repo),
+                    "reopened_at": reopen_ts, "reopen_actor": "qa-bot", "reopen_excerpt": excerpt,
+                },
+            },
+            "watched_issues": {
+                url131: {
+                    "url": url131, "project": "frontend/web-v1", "iid": 131,
+                    "title": "图片缩放清晰度不稳定", "kind": "reopened", "actor": "qa-bot",
+                    "event_key": f"reopened:{url131}:note:48152", "status": "active",
+                    "note_url": f"{url131}#note_48152", "excerpt": excerpt,
+                },
+            },
+        }), encoding="utf-8")
+
+        # 1. poll 立刻推送「已重新打开」卡片（带验收不通过原因，且消息绑定 url131 方便直接回复）
+        self.sec.poll()
+        reopen_msgs = [s for s in self.w.sent if "已重新打开" in s["text"]]
+        self.assertEqual(len(reopen_msgs), 1)
+        self.assertIn("@qa-bot 重新打开了该任务", reopen_msgs[0]["text"])
+        self.assertIn("缩放后图片仍偶尔模糊", reopen_msgs[0]["text"])
+        self.assertIn(f"{url131}#note_48152", reopen_msgs[0]["text"])
+        self.assertEqual(self.state["secretary"]["msgs"].get(f"om_s{len(self.w.sent)}"), url131)
+
+        # 同一 event_key 不重复推送
+        self.sec.poll()
+        self.assertEqual(len([s for s in self.w.sent if "已重新打开" in s["text"]]), 1)
+
+        # 2. 半小时巡检归入「等你处理」并显示「已重新打开，暂未拉起新调度者」，绝不再误报「已收尾」
+        patrol_txt = self.sec.patrol(force=True)
+        assert patrol_txt is not None
+        self.assertIn("等你处理", patrol_txt)
+        self.assertIn("图片缩放清晰度不稳定", patrol_txt)
+        self.assertNotIn("已收尾", patrol_txt)
+        st_row = self.sec._task_status(url131, self.state["secretary"]["issues"][url131])
+        assert st_row is not None
+        self.assertIn("已重新打开，暂未拉起新调度者", st_row["line"])
+        self.assertNotIn("已收尾", st_row["line"])
+
+        # 3. 用户回复并拉起调度后收件箱清掉 reopened_at，秘书同步清掉旧重开标记
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {url131: {"project": "frontend/web-v1", "iid": 131, "repo": str(repo)}},
+            "watched_issues": {},
+        }), encoding="utf-8")
+        self.sec.poll()
+        self.assertNotIn("reopened_at", self.state["secretary"]["issues"][url131])
+
+    def test_feishu_self_reopen_without_external_comment_skips_duplicate_reopen_card(self) -> None:
+        """用户刚在飞书通过秘书重开且无外部新评论时，不重复推一条「已重新打开」卡片。"""
+        url132 = "https://git.example.com/frontend/web-v1/-/issues/132"
+        self.w.issues[132] = {"iid": 132, "title": "自助重开单", "state": "opened", "labels": [], "notes": []}
+        self.state["secretary"]["followed"][url132] = {
+            "project": "frontend/web-v1", "iid": 132, "feishu_reopened_at": self.now - 10,
+        }
+        (self.home / "state/gitlab-inbox.json").write_text(json.dumps({
+            "origins": {url132: {"project": "frontend/web-v1", "iid": 132, "repo": str(self.home / "repo")}},
+            "watched_issues": {
+                url132: {
+                    "url": url132, "project": "frontend/web-v1", "iid": 132,
+                    "title": "自助重开单", "kind": "reopened", "actor": "pengjh",
+                    "event_key": f"reopened:{url132}:ev:12", "status": "active",
+                    "note_url": "", "excerpt": "",
+                },
+            },
+        }), encoding="utf-8")
+        self.sec.poll()
+        self.assertEqual([s for s in self.w.sent if "已重新打开" in s["text"]], [])
 
 
 if __name__ == "__main__":

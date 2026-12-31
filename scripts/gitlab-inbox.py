@@ -57,6 +57,7 @@ READY_TO_SHIP_LABEL, TODO_STAGE_LABEL = GP.READY_TO_SHIP_LABEL, GP.TODO_STAGE_LA
 DEMAND_LABEL, SUBTASK_LABEL, MEMO_LABEL = GP.DEMAND_LABEL, GP.SUBTASK_LABEL, GP.MEMO_LABEL
 STAGE_PREFIX, WAITING_LABEL = GP.STAGE_PREFIX, GP.WAITING_LABEL
 CMD_TIMEOUT_S, TRACKED_ISSUE_BATCH_SIZE, CLEAN_TMP_INTERVAL_S = 30, 60, 86400
+REOPEN_FAST_WINDOW_S, REOPEN_SLOW_POLL_INTERVAL_S, CLOSED_ORIGIN_RETENTION_S = 86400, 300, 14 * 86400
 MAX_IDLE_SCHEDULER_SESSION_BYTES = 30 * 1024 * 1024
 QUIET, VERBOSE, CHAT, DELIVER, CHAT_TAG = "quiet", "verbose", "chat", "deliver", "【对话模式】"
 THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max", "auto")
@@ -94,7 +95,8 @@ _C = {
         "standard": "",
     },
     "skeys": (
-        ("origins", {}), ("forwarded", []), ("launched_at", {}), ("launch_targets", {}), ("closed_origins", {}),
+        ("origins", {}), ("forwarded", []), ("launched_at", {}), ("launch_targets", {}),
+        ("closed_origins", {}), ("closed_watched", {}),
         ("bad_params_notified", []), ("followed", {}), ("proactive_followed", []), ("watched_issues", {}),
         ("user_todo_watermark", None), ("user_assigned_since", ""), ("subtasks", {}),
         ("split_step_failures", {}), ("scheduler_sessions", {}), ("scheduler_recoveries", {}),
@@ -257,19 +259,194 @@ def _group_bucket(bucket, *, skip=frozenset()):
     return by_p
 
 
+def _clear_reopen_meta(orig) -> bool:
+    return _isd(orig) and any([orig.pop(k, None) is not None for k in ("reopened_at", "reopen_actor", "reopen_excerpt")])
+
+
+def _pop_canon(mp: dict, cu: str):
+    if (v := mp.pop(cu, None)) is not None:
+        return v
+    for k in list(mp):
+        if _canon(str(k)) == cu:
+            return mp.pop(k, None)
+    return None
+
+
 def _archive_origin(b, u: str, co: dict, *, key=None) -> None:
-    b.state["closed_origins"][key or u] = {**co, "closed_at": time.time()}
-    _drop_urls(b, u, "watched_issues", "subtasks")
+    archived = {k: v for k, v in co.items() if k not in ("reopened_at", "reopen_actor", "reopen_excerpt")}
+    archived["closed_at"] = time.time()
+    b.state["closed_origins"][key or u] = archived
+    _drop_urls(b, u, "watched_issues", "subtasks", "closed_watched")
     _trim(b.state["closed_origins"], 200)
 
 
-def _restore_reopened(b, url: str) -> None:
+def _archive_watched(
+    b, url: str, meta: dict | None, *, issue: dict | None = None, now: float | None = None, source: str = "watched",
+) -> bool:
+    """将 24 小时内关闭的非 origin 跟踪单收入重开缓冲池，供重开后自动恢复与推送提醒。"""
+    cu = _canon(url)
+    if not cu:
+        return False
     st = b.state
-    if url and url not in st["origins"] and (o := st["closed_origins"].pop(url, None)) is not None:
-        o.pop("closed_at", None)
-        st["origins"][url] = o
+    if _cget(st["origins"], cu) is not None or _cget(st["closed_origins"], cu) is not None:
+        return False
+    if cu in {_canon(k) for k in b._untracked_map()}:
+        return False
+    cur_now = float(time.time() if now is None else now)
+    cat = parse_iso_ts(_d(issue).get("closed_at")) if _isd(issue) else None
+    closed_at = float(cat) if cat is not None else cur_now
+    if cur_now - closed_at >= REOPEN_FAST_WINDOW_S:
+        return False
+    m, iss = _d(meta), _d(issue)
+    proj = _s(m, "project") or _proj_of(cu)
+    iid = m.get("iid") if _isi(m.get("iid")) else iss.get("iid")
+    if not (proj and _isi(iid)):
+        return False
+    pid = m.get("project_id") or iss.get("project_id") or _q(proj)
+    cw = st.setdefault("closed_watched", {})
+    prev = _d(cw.get(cu))
+    cw[cu] = {
+        "url": cu,
+        "project": proj,
+        "project_id": pid,
+        "iid": int(iid),
+        "title": _s(iss, "title") or _s(m, "title") or _s(prev, "title"),
+        "kind": _s(m, "kind") or _s(prev, "kind") or ("mentioned_agent" if source == "followed" else "assigned_user"),
+        "actor": _s(m, "actor") or _s(prev, "actor"),
+        "status": _s(m, "status") or _s(prev, "status") or "standby",
+        "source": source,
+        "closed_at": closed_at,
+    }
+    _trim(cw, 200)
+    return True
+
+
+def _reopen_context(b, cu: str, issue: dict | None, meta: dict | None, *, now: float) -> dict:
+    """提取重开事件的操作人、最新非系统评论（如验收不通过原因）及是否存在白名单用户的待处理新评论。"""
+    iss, m = _d(issue), _d(meta)
+    proj = _s(m, "project") or _proj_of(cu)
+    iid = iss.get("iid") if _isi(iss.get("iid")) else m.get("iid")
+    pid = iss.get("project_id") or m.get("project_id") or (_q(proj) if proj else "")
+    title = _s(iss, "title") or _s(m, "title")
+    prev_nid = int(m.get("last_note_id") or 0)
+    closed_at = float(m.get("closed_at") or 0.0) if _num(m.get("closed_at")) else 0.0
+    ep = f"projects/{_q(pid) if '/' in str(pid) else pid}/issues/{iid}" if (pid and _isi(iid)) else ""
+    notes = _try_api(b, f"{ep}/notes?sort=desc&per_page=10", [], polling=True) if ep else []
+
+    def _post_close(n: dict) -> bool:
+        nid = n.get("id")
+        if not _isi(nid):
+            return False
+        if prev_nid > 0:
+            return nid > prev_nid
+        if closed_at > 0:
+            nts = parse_iso_ts(n.get("created_at"))
+            return nts is not None and nts >= closed_at
+        return False
+
+    post_notes = [
+        n for n in (notes if _isl(notes) else ())
+        if _isd(n) and not n.get("system") and _post_close(n) and _s(_d(n.get("author")), "username") != b.me
+    ]
+    has_allowed_pending = any(
+        _s(_d(n.get("author")), "username") in b.allowed
+        and not b._fwd_idx.contains(b.state["forwarded"], int(n["id"]))
+        and not b.is_addressed_to_others(_s(n, "body"))
+        for n in post_notes
+    )
+    actor, note_url, excerpt, anchor = "", "", "", ""
+    reopen_ts = parse_iso_ts(iss.get("updated_at")) or now
+    if post_notes:
+        top = post_notes[0]
+        nid = int(top["id"])
+        actor = _s(_d(top.get("author")), "username")
+        note_url, excerpt, anchor = f"{cu}#note_{nid}", _s(top, "body"), f"note:{nid}"
+        reopen_ts = parse_iso_ts(top.get("created_at")) or reopen_ts
+    else:
+        evs = _try_api(b, f"{ep}/resource_state_events?per_page=10", [], polling=True) if ep else []
+        revs = [ev for ev in (evs if _isl(evs) else ()) if _isd(ev) and ev.get("state") == "reopened"]
+        if revs:
+            ev = max(revs, key=lambda e: (str(e.get("created_at") or ""), int(e.get("id") or 0)))
+            actor = _s(_d(ev.get("user")), "username")
+            reopen_ts = parse_iso_ts(ev.get("created_at")) or reopen_ts
+            ev_id = ev.get("id")
+            anchor = f"ev:{ev_id}" if _isi(ev_id) else f"ts:{int(reopen_ts)}"
+        else:
+            anchor = f"ts:{int(reopen_ts)}"
+    return {
+        "proj": proj, "pid": pid, "iid": iid, "title": title, "actor": actor,
+        "note_url": note_url, "excerpt": excerpt, "anchor": anchor,
+        "reopen_ts": float(reopen_ts), "has_allowed_pending": has_allowed_pending,
+    }
+
+
+def _register_reopened_watch(b, cu: str, ctx: dict, *, status: str, announce: bool = True) -> None:
+    if not (ctx["proj"] and _isi(ctx["iid"])):
+        return
+    ek = f"reopened:{cu}:{ctx['anchor']}" if announce else ""
+    b.register_watched_issue(
+        url=cu, project=ctx["proj"], project_id=ctx["pid"], iid=ctx["iid"], title=ctx["title"],
+        kind="reopened", actor=ctx["actor"], event_key=ek, status=status,
+        note_url=ctx["note_url"], excerpt=ctx["excerpt"],
+    )
+
+
+def _restore_reopened(b, url: str, *, issue: dict | None = None, now: float | None = None, notify: bool = True) -> bool:
+    st, cu = b.state, _canon(url)
+    if not cu or _cget(st["origins"], cu) is not None:
+        return False
+    if not _isd(o := _pop_canon(st["closed_origins"], cu)):
+        return False
+    _drop_urls(b, cu, "closed_watched")
+    cur_now = float(time.time() if now is None else now)
+    ctx = _reopen_context(b, cu, issue, o, now=cur_now) if notify else None
+    o.pop("closed_at", None)
+    if ctx is not None:
+        o["reopened_at"] = ctx["reopen_ts"]
+        o["reopen_actor"] = ctx["actor"] if ctx["actor"] else o.pop("reopen_actor", None)
+        if not o.get("reopen_actor"):
+            o.pop("reopen_actor", None)
+        if ctx["excerpt"]:
+            o["reopen_excerpt"] = ctx["excerpt"][:200]
+        else:
+            o.pop("reopen_excerpt", None)
+    st["origins"][cu] = o
+    if ctx is not None and not ctx["has_allowed_pending"]:
+        _register_reopened_watch(b, cu, ctx, status="active", announce=True)
+    save_state(st)
+    log(f"origin reopened: {cu}")
+    return True
+
+
+def _restore_reopened_watched(
+    b, url: str, *, issue: dict | None = None, now: float | None = None, meta: dict | None = None,
+) -> bool:
+    st, cu = b.state, _canon(url)
+    if not cu or _cget(st["origins"], cu) is not None:
+        _drop_urls(b, cu, "closed_watched")
+        return False
+    cw_meta = _pop_canon(st["closed_watched"], cu)
+    src_meta = cw_meta if _isd(cw_meta) else (meta if _isd(meta) else None)
+    if src_meta is None:
+        return False
+    if cu in {_canon(k) for k in b._untracked_map()}:
         save_state(st)
-        log(f"origin reopened: {url}")
+        return False
+    cur_now = float(time.time() if now is None else now)
+    ctx = _reopen_context(b, cu, issue, src_meta, now=cur_now)
+    if _isd(fe := _cget(st["followed"], cu)):
+        fe.pop("closed_notified", None)
+        fe.pop("closed_since", None)
+    source = _s(src_meta, "source", "watched")
+    if source == "followed" and _cget(st["followed"], cu) is None and ctx["proj"] and _isi(ctx["iid"]):
+        b.follow(cu, ctx["proj"], ctx["iid"])
+    # standby 单不会被 poll_followed 处理评论，一律推送重开提醒；followed 单若有白名单用户待处理评论则静默挂回 active。
+    announce = True if source != "followed" else (not ctx["has_allowed_pending"])
+    w_status = "active" if (source == "followed" and ctx["has_allowed_pending"]) else "standby"
+    _register_reopened_watch(b, cu, ctx, status=w_status, announce=announce)
+    save_state(st)
+    log(f"watched reopened: {cu}")
+    return True
 
 
 def _sess_size(ag) -> tuple[str, int]:
@@ -1234,11 +1411,13 @@ class Inbox:
             raise InboxError(f"start-scheduler: {res.stderr.strip() or res.stdout.strip()}")
         meta = _d(_try(lambda: json.loads(res.stdout), None))
         self._last_launch = _launch_target_fields(meta)
-        if url and _isd(orig := st["origins"].get(url)) and self._last_launch:
-            if lt := self._last_launch.get("launch_target"):
-                orig["launch_target"] = lt
-            if lp := self._last_launch.get("pane_id"):
-                orig["launch_pane"] = lp
+        if url and _isd(orig := _cget(st["origins"], _canon(url))):
+            _clear_reopen_meta(orig)
+            if self._last_launch:
+                if lt := self._last_launch.get("launch_target"):
+                    orig["launch_target"] = lt
+                if lp := self._last_launch.get("pane_id"):
+                    orig["launch_pane"] = lp
         st["launched_at"][key] = now
         lt_map = st.setdefault("launch_targets", {})
         if self._last_launch:
@@ -1320,11 +1499,12 @@ class Inbox:
                 return None
             _touch_sess(self, pane, task=task or "", repo=repo, url=url).pop("closed_notified", None)
             self.promote_watched_active(url)
+            _clear_reopen_meta(_cget(origs, _canon(url)))
             save_state(self.state)
             return f"已收到，已转交目标 issue {url} 的消息，等待回复。"
         if not self.launch(repo, f"{CHAT_TAG}{text}" if mode == CHAT else text, lkey, url):
             return None
-        self.promote_watched_active(url) and save_state(self.state)
+        (self.promote_watched_active(url) | _clear_reopen_meta(_cget(origs, _canon(url)))) and save_state(self.state)
         return f"已收到目标 issue {url} 的消息。目前没有在线负责人，已转交调度入口。"
 
     def words(self, body: str) -> list[str]:
@@ -1516,7 +1696,9 @@ class Inbox:
                     t = f"{url}（清上下文接续，note_{note['id']}）"
                     return self.launch(repo, f"{CHAT_TAG}{t}" if _mode(self, url) == CHAT else t, tk, url)
                 s = self.reset(pn, tk)
-                return False if s is None else _reply(self, orig, f"@{au} 已清空调度者上下文（`{Path(s).stem}`）。")
+                if s is None:
+                    return False
+                return _reply(self, orig, f"@{au} 已清空调度者上下文（`{Path(s).stem}`）。", save=_clear_reopen_meta(orig))
             if len(ws) == 1 and c0 in _C["ncmd"]:
                 md, (lb, ef) = (m := _C["ncmd"][c0]), _C["ntxt"][m]
                 if self.owner(repo, url)[0] is None:
@@ -1801,11 +1983,23 @@ class Inbox:
                 fe_cu.pop("proactive_since", None)
                 fe_cu.pop("after_note_id", None)
             if iss.get("state") == "closed":
+                _archive_watched(
+                    self, cu, _cget(st["watched_issues"], cu) or _cget(st["followed"], cu),
+                    issue=iss, now=now, source="followed",
+                )
+                if _isd(fe := _cget(st["followed"], cu)) and "closed_since" not in fe:
+                    fe["closed_since"] = float(parse_iso_ts(iss.get("closed_at")) or now)
                 _drop_urls(self, url, "watched_issues")
                 self._handle_closed_followed(cu, repo, pj, iss)
                 closed_checked.add(cu)
             elif _isd(fe := _cget(st["followed"], cu)):
+                was_closed = bool(
+                    fe.get("closed_notified") or fe.get("closed_since") or _cget(st["closed_watched"], cu) is not None
+                )
                 fe.pop("closed_notified", None)
+                fe.pop("closed_since", None)
+                if was_closed and cu not in origin_urls and _cget(st["watched_issues"], cu) is None:
+                    _restore_reopened_watched(self, cu, issue=iss, now=now, meta={**fe, "source": "followed"})
             url in st["followed"] and _stale_fol(self, url, iss, now) and _drop_urls(self, url, "followed", "watched_issues")
         for cu, fe_cu in catchup.items():
             if cu not in seen and _isd(fe_cu):
@@ -1836,11 +2030,22 @@ class Inbox:
             if not _isd(iss):
                 continue
             if iss.get("state") == "closed":
+                _archive_watched(
+                    self, url, _cget(st["watched_issues"], url) or m, issue=iss, now=now, source="followed",
+                )
+                if _isd(m) and "closed_since" not in m:
+                    m["closed_since"] = float(parse_iso_ts(iss.get("closed_at")) or now)
                 _drop_urls(self, url, "watched_issues")
                 self._handle_closed_followed(url, rp, pj, iss)
             elif iss.get("state") == "opened":
-                _isd(m) and m.pop("closed_notified", None)
+                was_closed = bool(
+                    _isd(m) and (m.get("closed_notified") or m.get("closed_since") or _cget(st["closed_watched"], url) is not None)
+                )
+                if _isd(m):
+                    m.pop("closed_notified", None)
+                    m.pop("closed_since", None)
                 if in_deliv and iss.get("project_id") is not None:
+                    _drop_urls(self, url, "closed_watched")
                     lat = _try_api(self, f"{_ep(iss)}/notes?sort=desc&per_page=1", [], polling=True)
                     orig = st["origins"][url] = _mk_origin(
                         pj, iss["project_id"], int(iid), rp, sorted(self.allowed)[0] if self.allowed else "pengjh",
@@ -1848,6 +2053,8 @@ class Inbox:
                         mode=DELIVER, note_stamp=GP.issue_stamp(iss, with_state=False))
                     self.promote_watched_active(url)
                     self.ensure_type_label(url, orig, iss.get("labels"))
+                elif was_closed and _cget(st["watched_issues"], url) is None:
+                    _restore_reopened_watched(self, url, issue=iss, now=now, meta={**_d(m), "source": "followed"})
         st["follow_since"] = now
         save_state(st)
 
@@ -1861,6 +2068,10 @@ class Inbox:
             for iss in (_poll_iids(self, pj, sorted(imap), "state=closed") if (imap := by_p.get(pj) or {}) else ()):
                 u = _canon(iss["web_url"]) if iss.get("web_url") else (imap.get(int(iss.get("iid") or -1)) or [""])[0]
                 if iss.get("state") == "closed" and u:
+                    _archive_watched(
+                        self, u, _cget(st["watched_issues"], u) or _cget(st["followed"], u),
+                        issue=iss, now=now, source="followed",
+                    )
                     _drop_urls(self, u, "watched_issues")
                     self._handle_closed_followed(u, self.projects.get(pj, ""), pj, iss)
                     u in st["followed"] and _stale_fol(self, u, iss, now) and (st["followed"].pop(u, None), ev.append(u))
@@ -1874,7 +2085,7 @@ class Inbox:
             return []
         ev_l, ok = [], True
         ev = lambda rks, fb, df=False: (
-            any([_drop_urls(self, k, "watched_issues", *(["followed"] if df else [])) for k in rks])
+            any([_drop_urls(self, k, "watched_issues", *(["followed", "closed_watched"] if df else [])) for k in rks])
             and ev_l.append(_canon(rks[0]) if rks else fb))
         for pj, imap in sorted(by_p.items()):
             pid, iids = _q(pj), sorted(imap)
@@ -1895,8 +2106,17 @@ class Inbox:
                     except InboxError as exc:
                         ev(imap.get(mi, ()), f"{pj}#{mi}", True) if GP.is_gitlab_not_found_error(exc) else (
                             ok := _log_ret(f"verify {pj}#{mi}: {exc}", False))
-                [ev([*imap.get(iid, ()), *([wu] if (wu := _canon(_s(info, "web_url"))) else [])], wu or f"{pj}#{iid}")
-                 for iid, info in its if _d(info).get("state") == "closed"]
+                for iid, info in its:
+                    if _d(info).get("state") != "closed":
+                        continue
+                    rks = [*imap.get(iid, ()), *([wu] if (wu := _canon(_s(info, "web_url"))) else [])]
+                    cu = _canon(rks[0]) if rks else ""
+                    if cu:
+                        src = "followed" if _cget(st["followed"], cu) is not None else "watched"
+                        _archive_watched(
+                            self, cu, _cget(w, cu) or _cget(st["followed"], cu), issue=info, now=now, source=src,
+                        )
+                    ev(rks, cu or f"{pj}#{iid}")
         ok and st.__setitem__("watched_pruned_at", now)
         (ev_l or ok) and save_state(st)
         return ev_l
@@ -1949,10 +2169,26 @@ class Inbox:
             _trim(proc, 1000)
         return True
 
+    def prune_closed_watched_buffer(self, now: float, *, untrack_urls: set[str] | None = None) -> bool:
+        st, cw = self.state, self.state["closed_watched"]
+        if not cw:
+            return False
+        ut = untrack_urls if untrack_urls is not None else {_canon(k) for k in self._untracked_map()}
+        skip = {_canon(u) for b in ("origins", "closed_origins", "watched_issues") for u in st[b]} | ut
+        chg = False
+        for u, m in list(cw.items()):
+            cu = _canon(u)
+            if (not _isd(m) or not cu or cu in skip or not _num(cat := m.get("closed_at"))
+                    or now - float(cat) >= REOPEN_FAST_WINDOW_S):
+                cw.pop(u, None)
+                chg = True
+        return chg
+
     def prune_closed_origins(self, now: float) -> None:
         st, closed, chg, miss = self.state, self.state["closed_origins"], False, {}
+        active = {_canon(u) for u in st["origins"]}
         for u, o in list(closed.items()):
-            if not _isd(o):
+            if not _isd(o) or _canon(u) in active:
                 closed.pop(u)
                 chg = True
             elif "closed_at" not in o:
@@ -1971,31 +2207,72 @@ class Inbox:
         for u, o in list(closed.items()):
             if not _num(cat := o.get("closed_at")):
                 cat, chg = (o.__setitem__("closed_at", now) or now), True
-            if now - float(cat) >= 14 * 86400:
+            if now - float(cat) >= CLOSED_ORIGIN_RETENTION_S:
                 closed.pop(u)
                 chg = True
         chg and save_state(st)
 
     def track_reopened(self) -> None:
         st, now = self.state, time.time()
-        if (last := st.get("last_reopen_poll")) is not None and now - last < 300:
+        ut_urls = {_canon(k) for k in self._untracked_map()}
+        cw_chg = self.prune_closed_watched_buffer(now, untrack_urls=ut_urls)
+        skip_fast = {_canon(u) for u in st["origins"]} | ut_urls
+
+        # 1. 24 小时高频重开缓冲池（覆盖 origins、followed 与待处理 watched_issues）：每轮（60s）即时检测重开。
+        fast_origins = {
+            u: o for u, o in st["closed_origins"].items()
+            if _isd(o) and _num(o.get("closed_at")) and now - float(o["closed_at"]) < REOPEN_FAST_WINDOW_S
+        }
+        fast_watched = {
+            u: w for u, w in st["closed_watched"].items()
+            if _isd(w) and _num(w.get("closed_at")) and now - float(w["closed_at"]) < REOPEN_FAST_WINDOW_S
+        }
+        fast_merged = {**fast_watched, **fast_origins}
+        fast_urls = {_canon(u) for u in fast_merged}
+        if by_p_fast := _group_bucket(fast_merged, skip=skip_fast):
+            for pj, imap in by_p_fast.items():
+                if not (self.is_project_allowed(pj) if self.dynamic_projects else pj in self.projects):
+                    continue
+                for iss in _poll_iids(self, pj, sorted(imap), "state=opened", batch=TRACKED_ISSUE_BATCH_SIZE):
+                    cu = _canon(_s(iss, "web_url"))
+                    if not cu or cu in ut_urls:
+                        continue
+                    if _cget(st["closed_origins"], cu) is not None:
+                        _restore_reopened(self, cu, issue=iss, now=now)
+                    elif _cget(st["closed_watched"], cu) is not None:
+                        _restore_reopened_watched(self, cu, issue=iss, now=now)
+
+        # 2. 24 小时～14 天历史交付单兜底：每 5 分钟低频增量轮询，仅在查询成功后推进水位以防瞬时报错白等 5 分钟。
+        if (last := st.get("last_reopen_poll")) is not None and now - float(last) < REOPEN_SLOW_POLL_INTERVAL_S:
+            cw_chg and save_state(st)
             return
-        st["last_reopen_poll"] = now
         self.prune_closed_origins(now)
         if not self.dynamic_projects:
             for pj in self.projects:
                 q = f"projects/{_q(pj)}/issues?state=opened&assignee_username={self.me}&labels={quote(self.label)}&per_page=100"
-                [_restore_reopened(self, iss["web_url"]) for iss in self.poll_api(q)]
+                for iss in self.poll_api(q):
+                    cu = _canon(_s(iss, "web_url"))
+                    if cu and cu not in ut_urls:
+                        _restore_reopened(self, cu, issue=iss, now=now)
+            st["last_reopen_poll"] = now
+            save_state(st)
             return
-        if not (by_p := _group_bucket(st["closed_origins"], skip=set(st["origins"]))):
-            "reopen_since" not in st and (st.__setitem__("reopen_since", now), save_state(st))
+        slow_skip = {_canon(u) for u in st["origins"]} | fast_urls | ut_urls
+        if not (by_p := _group_bucket(st["closed_origins"], skip=slow_skip)):
+            st["last_reopen_poll"] = now
+            "reopen_since" not in st and st.__setitem__("reopen_since", now)
+            save_state(st)
             return
         since = st.get("reopen_since")
-        after = f"&updated_after={_iso_q(float(since) - 300)}" if _num(since) and since > 0 else ""
+        after = f"&updated_after={_iso_q(float(since) - REOPEN_SLOW_POLL_INTERVAL_S)}" if _num(since) and since > 0 else ""
         for pj, imap in by_p.items():
-            self.is_project_allowed(pj) and [
-                _restore_reopened(self, _canon(_s(iss, "web_url")))
-                for iss in _poll_iids(self, pj, sorted(imap), f"state=opened{after}", batch=TRACKED_ISSUE_BATCH_SIZE)]
+            if not self.is_project_allowed(pj):
+                continue
+            for iss in _poll_iids(self, pj, sorted(imap), f"state=opened{after}", batch=TRACKED_ISSUE_BATCH_SIZE):
+                cu = _canon(_s(iss, "web_url"))
+                if cu and cu not in ut_urls:
+                    _restore_reopened(self, cu, issue=iss, now=now)
+        st["last_reopen_poll"] = now
         st["reopen_since"] = now
         save_state(st)
 
@@ -2987,7 +3264,10 @@ class Inbox:
             uat = float(meta.get("untracked_at") or 0.0)
             if uat <= float(applied.get(cu) or 0.0):
                 continue
-            if _drop_urls(self, cu, "origins", "watched_issues", "followed", "subtasks", "launch_targets"):
+            if _drop_urls(
+                self, cu, "origins", "watched_issues", "followed", "subtasks", "launch_targets",
+                "closed_origins", "closed_watched",
+            ):
                 dropped.append(cu)
                 log(f"untracked: {cu}")
             applied[cu] = uat
@@ -3015,7 +3295,9 @@ class Inbox:
                     ac in self.allowed and pj in self.projects)
                 if self.is_ignored_actor(au) or not ok:
                     continue
-                _d(td.get("target")).get("state") == "opened" and _restore_reopened(self, _canon(td["target_url"]))
+                _d(td.get("target")).get("state") == "opened" and _restore_reopened(
+                    self, _canon(td["target_url"]), issue=_d(td.get("target")), notify=False,
+                )
                 act = td["action_name"]
                 act == "assigned" and _start_origin(self, td, body_mention=False)
                 act in ("mentioned", "directly_addressed") and self.handle_mention(td)

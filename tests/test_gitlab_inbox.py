@@ -429,7 +429,7 @@ class InboxTests(unittest.TestCase):
             "user_assigned_checked_at": now,
             "closed_origins": {
                 f"https://git.example/{project}/-/issues/{iid}": {
-                    "project": project, "project_id": 10, "iid": iid, "closed_at": now - 3600,
+                    "project": project, "project_id": 10, "iid": iid, "closed_at": now - 2 * 86400,
                 }
                 for iid in range(100, 149)
             },
@@ -8444,3 +8444,304 @@ class AgyOverlayAndSendVerificationTests(unittest.TestCase):
         now_t += 60
         inbox.poll()
         self.assertEqual(calls, [47214, 47214])
+
+    def test_24h_fast_reopen_buffer_detects_qa_reopen_immediately_and_clears_on_user_reply(self) -> None:
+        """关闭 24h 内被外部验收机器人打回重开时，60s 内即恢复 origins 并写 watched_issues 重开提醒，不自动派调度；用户回复后立刻派调度并清重开标记。"""
+        u131 = "https://git.example/frontend/web-v1/-/issues/131"
+        proj = "frontend/web-v1"
+        now = INBOX.parse_time("2026-12-31T06:35:13Z")
+        reopen_iso = "2026-12-31T06:49:40Z"
+        reply_iso = "2026-12-31T07:06:21Z"
+        issue_state = ["closed"]
+        issue_labels = [["需求"]]
+        notes_store = [
+            note(48137, author="pjhagent", body="**收尾回执**", created_at="2026-12-31T06:35:10Z"),
+        ]
+        world = FakeWorld([], notes=notes_store, owners={u131: (None, None)})
+
+        def run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+            if argv[:2] == ["glab", "api"]:
+                method, path = argv[5], unquote(argv[6])
+                if method == "GET":
+                    if path == "user":
+                        return subprocess.CompletedProcess(argv, 0, json.dumps({"username": "pjhagent", "id": 9}), "")
+                    if path.startswith("todos?") or path.startswith("issues?"):
+                        return subprocess.CompletedProcess(argv, 0, "[]", "")
+                    if path.startswith(f"projects/{proj}/issues?state=opened"):
+                        rows = (
+                            [{
+                                "iid": 131, "project_id": 155, "web_url": u131,
+                                "title": "图片缩放清晰度不稳定", "state": "opened",
+                                "updated_at": reopen_iso if len(notes_store) == 2 else reply_iso,
+                                "user_notes_count": len(notes_store), "labels": list(issue_labels[0]),
+                            }]
+                            if issue_state[0] == "opened" else []
+                        )
+                        return subprocess.CompletedProcess(argv, 0, json.dumps(rows), "")
+                    if path.startswith(("projects/155/issues?state=all", f"projects/{proj}/issues?state=all")):
+                        rows = [{
+                            "iid": 131, "project_id": 155, "web_url": u131,
+                            "title": "图片缩放清晰度不稳定", "state": issue_state[0],
+                            "updated_at": reply_iso if len(notes_store) >= 3 else reopen_iso,
+                            "user_notes_count": len(notes_store), "labels": list(issue_labels[0]),
+                        }]
+                        return subprocess.CompletedProcess(argv, 0, json.dumps(rows), "")
+                    if path.startswith("projects/155/issues/131/notes?"):
+                        return subprocess.CompletedProcess(argv, 0, json.dumps(list(reversed(notes_store))), "")
+                if method == "PUT" and "projects/155/issues/131?" in path:
+                    params = parse_qs(path.partition("?")[2])
+                    for part in params.get("add_labels", []):
+                        for lb in part.split(","):
+                            if lb and lb not in issue_labels[0]:
+                                issue_labels[0].append(lb)
+                    return subprocess.CompletedProcess(argv, 0, "{}", "")
+            return world(argv, **kw)
+
+        state: dict[str, Any] = {
+            "origins": {
+                u131: {
+                    "project": proj, "project_id": 155, "iid": 131, "repo": str(self.tmp),
+                    "initiator": "pengjh", "last_note_id": 48137, "mode": INBOX.DELIVER,
+                    "note_stamp": ["2026-12-31T06:35:10Z", 1],
+                },
+            },
+            "watched_issues": {
+                u131: {"url": u131, "project": proj, "project_id": 155, "iid": 131,
+                       "title": "图片缩放清晰度不稳定", "kind": "assigned_user",
+                       "actor": "qa-bot", "event_key": "user-todo:7955", "status": "active"},
+            },
+            "follow_since": now - 60,
+            "last_reopen_poll": now,
+            "followed_pruned_at": now,
+        }
+        cfg = {
+            "host": "git.example", "allowed_users": ["pengjh"], "ignored_actors": ["qa-bot"],
+            "label": "herdr-auto", "projects": {proj: str(self.tmp)}, "dynamic_projects": True,
+        }
+        inbox = INBOX.Inbox(cfg, state, run=run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.project_cache.seed(proj, True)
+
+        # 1. 关单迁入 closed_origins，并移出 watched_issues
+        with patch.object(INBOX.time, "time", side_effect=lambda: now):
+            inbox.now = lambda: now  # type: ignore[method-assign]
+            inbox.poll()
+        self.assertNotIn(u131, state["origins"])
+        self.assertIn(u131, state["closed_origins"])
+        self.assertNotIn(u131, state["watched_issues"])
+
+        # 2. 60 秒后（远未到 5 分钟慢扫周期！）外部验收机器人打回重开并留言
+        now += 60
+        state["last_reopen_poll"] = now  # 显式锁定慢扫未到期，验证走的是 24h 高频缓冲
+        issue_state[0] = "opened"
+        notes_store.append(note(
+            48152, author="qa-bot",
+            body="提出人在飞书验收不通过，任务已重新打开，请继续修复。\n\n**不通过原因**\n> 缩放后图片仍偶尔模糊",
+            created_at=reopen_iso,
+        ))
+        with patch.object(INBOX.time, "time", side_effect=lambda: now):
+            inbox.now = lambda: now  # type: ignore[method-assign]
+            inbox.poll()
+        self.assertIn(u131, state["origins"])
+        self.assertNotIn(u131, state["closed_origins"])
+        self.assertEqual(state["origins"][u131]["last_note_id"], 48152)
+        self.assertEqual(state["origins"][u131]["reopen_actor"], "qa-bot")
+        self.assertIn("缩放后图片仍偶尔模糊", state["origins"][u131]["reopen_excerpt"])
+        self.assertGreater(state["origins"][u131]["reopened_at"], 0)
+        # 写入 watched_issues 重开提醒事件供飞书秘书立刻推送，但绝不自动拉起调度者
+        self.assertIn(u131, state["watched_issues"])
+        wi = state["watched_issues"][u131]
+        self.assertEqual(wi["kind"], "reopened")
+        self.assertEqual(wi["actor"], "qa-bot")
+        self.assertEqual(wi["event_key"], f"reopened:{u131}:note:48152")
+        self.assertEqual(wi["note_url"], f"{u131}#note_48152")
+        self.assertIn("缩放后图片仍偶尔模糊", wi["excerpt"])
+        self.assertEqual(world.launched, [])
+
+        # 3. 用户随后在 GitLab 直接评论（无需 @机器人）：立刻拉起新调度者并清除 reopened_at 标记
+        now += 60
+        notes_store.append(note(48185, author="pengjh", body="图片档位逻辑仔细检查下", created_at=reply_iso))
+        with patch.object(INBOX.time, "time", side_effect=lambda: now):
+            inbox.now = lambda: now  # type: ignore[method-assign]
+            inbox.poll()
+        self.assertEqual(len(world.launched), 1)
+        self.assertIn("图片档位逻辑仔细检查下", world.launched[0])
+        self.assertNotIn("reopened_at", state["origins"][u131])
+        self.assertNotIn("reopen_excerpt", state["origins"][u131])
+
+    def test_24h_fast_reopen_suppresses_redundant_card_when_allowed_user_comments_immediately(self) -> None:
+        """白名单用户自己重开并同步评论时，60s 内同轮恢复并直接派调度，不额外推送「暂未拉起」重开卡。"""
+        u120 = "https://git.example/frontend/web-v1/-/issues/120"
+        proj = "frontend/web-v1"
+        now = INBOX.parse_time("2026-12-30T13:12:00Z")
+        notes_store = [
+            note(47578, author="pjhagent", body="**收尾回执**", created_at="2026-12-30T11:47:58Z"),
+            note(47659, author="pengjh", body="补充截图，排查一下卡顿", created_at="2026-12-30T13:11:57Z"),
+        ]
+        world = FakeWorld([], notes=notes_store, owners={u120: (None, None)})
+
+        def run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+            if argv[:2] == ["glab", "api"] and argv[5] == "GET":
+                path = unquote(argv[6])
+                if path == "user":
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"username": "pjhagent", "id": 9}), "")
+                if path.startswith("todos?") or path.startswith("issues?"):
+                    return subprocess.CompletedProcess(argv, 0, "[]", "")
+                if path.startswith((f"projects/{proj}/issues?state=opened", "projects/155/issues?state=all")):
+                    return subprocess.CompletedProcess(argv, 0, json.dumps([{
+                        "iid": 120, "project_id": 155, "web_url": u120, "title": "页面卡顿",
+                        "state": "opened", "updated_at": "2026-12-30T13:11:57Z",
+                        "user_notes_count": 2, "labels": ["需求", "状态:开发中"],
+                    }]), "")
+                if path.startswith("projects/155/issues/120/notes?"):
+                    return subprocess.CompletedProcess(argv, 0, json.dumps(list(reversed(notes_store))), "")
+            return world(argv, **kw)
+
+        state: dict[str, Any] = {
+            "closed_origins": {
+                u120: {
+                    "project": proj, "project_id": 155, "iid": 120, "repo": str(self.tmp),
+                    "initiator": "pengjh", "last_note_id": 47578, "mode": INBOX.DELIVER,
+                    "closed_at": now - 3600,
+                },
+            },
+            "follow_since": now - 60,
+            "last_reopen_poll": now,
+            "followed_pruned_at": now,
+        }
+        cfg = {
+            "host": "git.example", "allowed_users": ["pengjh"], "label": "herdr-auto",
+            "projects": {proj: str(self.tmp)}, "dynamic_projects": True,
+        }
+        inbox = INBOX.Inbox(cfg, state, run=run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.project_cache.seed(proj, True)
+        with patch.object(INBOX.time, "time", side_effect=lambda: now):
+            inbox.now = lambda: now  # type: ignore[method-assign]
+            inbox.poll()
+        self.assertIn(u120, state["origins"])
+        self.assertNotIn(u120, state["watched_issues"])
+        self.assertEqual(len(world.launched), 1)
+        self.assertIn("排查一下卡顿", world.launched[0])
+        self.assertNotIn("reopened_at", state["origins"][u120])
+
+    def test_closed_watched_24h_buffer_restores_standby_reopen_and_expires_after_24h(self) -> None:
+        """非 origin 待处理单关闭后纳入 24h closed_watched 缓冲：24h 内重开自动恢复并推提醒，超过 24h 自动淘汰；已取消跟踪单绝不复活。"""
+        proj = "frontend/web-v1"
+        u_recent = f"https://git.example/{proj}/-/issues/801"
+        u_expire = f"https://git.example/{proj}/-/issues/802"
+        u_old = f"https://git.example/{proj}/-/issues/803"
+        now = 1_800_000_000.0
+        iso_recent = INBOX.time.strftime("%Y-%m-%dT%H:%M:%SZ", INBOX.time.gmtime(now - 300))
+        iso_old = INBOX.time.strftime("%Y-%m-%dT%H:%M:%SZ", INBOX.time.gmtime(now - 3 * 86400))
+        reopen_open: set[int] = set()
+
+        def fake_run(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+            if argv[:2] == ["glab", "api"]:
+                path = unquote(argv[6])
+                if "/issues?state=all" in path:
+                    return subprocess.CompletedProcess(argv, 0, json.dumps([
+                        {"iid": 801, "project_id": 10, "web_url": u_recent, "title": "刚关待处理单",
+                         "state": "closed", "closed_at": iso_recent},
+                        {"iid": 802, "project_id": 10, "web_url": u_expire, "title": "将过期单",
+                         "state": "closed", "closed_at": iso_recent},
+                        {"iid": 803, "project_id": 10, "web_url": u_old, "title": "三天前旧单",
+                         "state": "closed", "closed_at": iso_old},
+                    ]), "")
+                if "/issues?state=opened" in path:
+                    rows = [
+                        {"iid": 801, "project_id": 10, "web_url": u_recent, "title": "刚关待处理单",
+                         "state": "opened", "updated_at": INBOX.time.strftime("%Y-%m-%dT%H:%M:%SZ", INBOX.time.gmtime(now + 60))}
+                    ] if 801 in reopen_open and "iids[]=801" in path else []
+                    return subprocess.CompletedProcess(argv, 0, json.dumps(rows), "")
+                if "/issues/801/notes?" in path:
+                    return subprocess.CompletedProcess(argv, 0, json.dumps([]), "")
+                if "/issues/801/resource_state_events?" in path:
+                    return subprocess.CompletedProcess(argv, 0, json.dumps([
+                        {"id": 99, "state": "reopened", "user": {"username": "qa_reviewer"},
+                         "created_at": INBOX.time.strftime("%Y-%m-%dT%H:%M:%SZ", INBOX.time.gmtime(now + 55))},
+                    ]), "")
+                if path == f"projects/{proj}":
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"path_with_namespace": proj, "archived": False}), "")
+            return subprocess.CompletedProcess(argv, 0, "{}", "")
+
+        state: dict[str, Any] = {
+            "last_reopen_poll": now,
+            "watched_issues": {
+                u_recent: {"url": u_recent, "project": proj, "project_id": 10, "iid": 801,
+                           "title": "刚关待处理单", "kind": "assigned_user", "actor": "qa-bot",
+                           "event_key": "user-todo:801", "status": "standby"},
+                u_expire: {"url": u_expire, "project": proj, "project_id": 10, "iid": 802,
+                           "title": "将过期单", "kind": "assigned_user", "actor": "qa-bot",
+                           "event_key": "user-todo:802", "status": "standby"},
+                u_old: {"url": u_old, "project": proj, "project_id": 10, "iid": 803,
+                        "title": "三天前旧单", "kind": "assigned_user", "actor": "qa-bot",
+                        "event_key": "user-todo:803", "status": "standby"},
+            },
+        }
+        inbox = INBOX.Inbox({**CONFIG, "dynamic_projects": True}, state, run=fake_run, jev=None)
+        inbox.me = "pjhagent"
+        inbox.project_cache.seed(proj, True)
+
+        # 1. prune_closed_watched：24h 内关闭的 #801/#802 进 closed_watched，三天前旧单 #803 不缓冲
+        inbox.prune_closed_watched(now)
+        self.assertEqual(state["watched_issues"], {})
+        self.assertIn(u_recent, state["closed_watched"])
+        self.assertIn(u_expire, state["closed_watched"])
+        self.assertNotIn(u_old, state["closed_watched"])
+
+        # 2. 60 秒后 #801 被 qa_reviewer 无评论重开：高频缓冲立刻恢复并借 resource_state_events 填操作人
+        reopen_open.add(801)
+        with patch.object(INBOX.time, "time", return_value=now + 60):
+            inbox.track_reopened()
+        self.assertNotIn(u_recent, state["closed_watched"])
+        self.assertIn(u_recent, state["watched_issues"])
+        w801 = state["watched_issues"][u_recent]
+        self.assertEqual(w801["kind"], "reopened")
+        self.assertEqual(w801["status"], "standby")
+        self.assertEqual(w801["actor"], "qa_reviewer")
+        self.assertEqual(w801["event_key"], f"reopened:{u_recent}:ev:99")
+
+        # 3. 超过 24 小时后，未重开的 #802 从 closed_watched 自动过期清理
+        with patch.object(INBOX.time, "time", return_value=now + INBOX.REOPEN_FAST_WINDOW_S + 10):
+            inbox.track_reopened()
+        self.assertNotIn(u_expire, state["closed_watched"])
+
+    def test_track_reopened_does_not_advance_slow_poll_watermark_on_transient_error(self) -> None:
+        """慢扫期遇瞬时 API 报错时不得提前推进 last_reopen_poll，确保下一轮可立即补查而非空等 5 分钟。"""
+        proj = "frontend/web-v1"
+        u90 = f"https://git.example/{proj}/-/issues/90"
+        now = 1_800_000_000.0
+        fail_once = [True]
+
+        def fake_run(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+            if argv[:2] == ["glab", "api"] and "/issues?state=opened" in argv[6]:
+                if fail_once[0]:
+                    fail_once[0] = False
+                    return subprocess.CompletedProcess(argv, 1, "", "502 Bad Gateway")
+                return subprocess.CompletedProcess(argv, 0, json.dumps([
+                    {"iid": 90, "project_id": 10, "web_url": u90, "title": "两天前单", "state": "opened"},
+                ]), "")
+            return subprocess.CompletedProcess(argv, 0, "[]", "")
+
+        state: dict[str, Any] = {
+            "last_reopen_poll": now - 400,
+            "reopen_since": now - 400,
+            "closed_origins": {
+                u90: {"project": proj, "project_id": 10, "iid": 90, "repo": "/r",
+                      "initiator": "pengjh", "last_note_id": 1, "closed_at": now - 2 * 86400},
+            },
+        }
+        inbox = INBOX.Inbox({**CONFIG, "dynamic_projects": True}, state, run=fake_run, jev=None)
+        inbox.project_cache.seed(proj, True)
+        with patch.object(INBOX.time, "time", return_value=now):
+            with self.assertRaises(INBOX.InboxError):
+                inbox.track_reopened()
+        self.assertEqual(state["last_reopen_poll"], now - 400)
+        self.assertEqual(state["reopen_since"], now - 400)
+
+        # 下一轮（仅隔 60 秒）立刻重试成功并恢复
+        with patch.object(INBOX.time, "time", return_value=now + 60):
+            inbox.track_reopened()
+        self.assertIn(u90, state["origins"])
+        self.assertEqual(state["last_reopen_poll"], now + 60)

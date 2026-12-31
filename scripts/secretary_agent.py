@@ -1344,6 +1344,8 @@ class SecretaryAgent:
                         th["last_note"] = last_nid
             if private:
                 s.follow(cu, {**reopened_iss, "project": proj, "state": "opened"}, last_note=last_nid, origin_mid=mid)
+                if not already_open and isinstance(fe := s.state.get("followed", {}).get(cu), dict):
+                    fe["feishu_reopened_at"] = float(now)
             b.remember_target(msg, {**reopened_iss, "project": proj, "state": "opened"})
 
             # 刷新本轮候选与计划状态，使同轮后续 relay_to_task 可直接转交

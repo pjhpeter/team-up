@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """周期复盘（每周二、周五 12:00）：汇总交付链路与 Jev 关卡数据并产出图文报告。"""
 
-import argparse, json, os, re, statistics, subprocess, sys, threading, time, webbrowser
+from __future__ import annotations
+
+import argparse, json, os, re, shutil, socket, statistics, subprocess, sys, threading, time, webbrowser
 from collections import Counter
 from contextlib import suppress
 from datetime import datetime, timedelta
@@ -31,7 +33,13 @@ DEFAULTS = dict(
     model_timeout_s=600, max_attempts_per_slot=3, retry_backoff_s=900,
     feishu_notify=True,
     auto_evolve_gates=False, auto_synth_verify=True, git_sync_gates=False,
+    team_role="", feishu_chat_id="", team_aggregate_delay_minutes=15,
+    team_digest_retention_days=60, member_id="",
 )
+RETROSPECT_DIGESTS_DIR, RETROSPECT_TEAM_META = "retrospect-digests", "_team.json"
+_SLOT_DIR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-\d{4}$")
+_MEMBER_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_LOCAL_PATH_RE = re.compile(r"(?:/Users|/home)/[A-Za-z0-9._-]+(?:/[^\s`'\"，。；）)\]]*)?")
 BOUNCE_HINT_RE = re.compile(r"需修改|阻断|不通过|打回|退回|失败|违规|漏|critical|advisory", re.I)
 _REVIEW_REJECT_VERDICT_RE = re.compile(
     r"(?:^|\n)\s*(?:[-*]\s*)?(?:\*\*)?(?:结论|评审结论|审查结论)(?:\*\*)?\s*[：:]\s*[^\n]*(?:需修改|不通过|打回|退回|驳回|阻断|needs[_\s-]?fix|reject)",
@@ -102,7 +110,521 @@ _jd = lambda o: json.dumps(o, ensure_ascii=False)
 _run = lambda fn, c, to=10, **kw: _try(lambda: fn(c, capture_output=True, text=True, timeout=to, **kw))
 log = lambda m: print(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} [retrospect] {m}", flush=True)
 slot_id_for = lambda dt: dt.strftime("%Y-%m-%d-%H:%M")
+digest_slot_dir = lambda sid: re.sub(r"[^0-9-]", "", str(sid or ""))
 find_executable = lambda n, ex=(): _find_exec(n, extra_paths=tuple(str(p) for p in ex)) or n
+
+
+def _sanitize_member_id(raw) -> str:
+    s = _MEMBER_SLUG_RE.sub("-", _s(raw).lower()).strip(".-_")[:48]
+    return s if s and s[0].isalnum() else "member"
+
+
+def resolve_member_id(cfg) -> str:
+    r_cfg = cfg.get("retrospect") if _isd(cfg.get("retrospect")) else {}
+    if explicit := _s(r_cfg.get("member_id")):
+        return _sanitize_member_id(explicit)
+    for u in (cfg.get("allowed_users") or ()):
+        if us := _s(u):
+            return _sanitize_member_id(us)
+    return _sanitize_member_id(os.environ.get("USER") or os.environ.get("USERNAME") or _try(socket.gethostname, "member"))
+
+
+def _redact_text(text, cap: int = 200) -> str:
+    cleaned = _LOCAL_PATH_RE.sub("<local-path>", _s(text))
+    return " ".join(cleaned.split())[:cap]
+
+
+def _detect_team_up_version(hwf_home: Path, run=subprocess.run) -> str:
+    r = _run(run, ["git", "-C", str(hwf_home), "describe", "--tags", "--always"], 5)
+    if r and r.returncode == 0 and (ver := _s(r.stdout)):
+        return ver
+    r2 = _run(run, ["git", "-C", str(hwf_home), "rev-parse", "--short", "HEAD"], 5)
+    return _s(r2.stdout) if (r2 and r2.returncode == 0 and _s(r2.stdout)) else "unknown"
+
+
+def _digests_root(state_dir: Path) -> Path:
+    return Path(state_dir) / "verify-bases" / RETROSPECT_DIGESTS_DIR
+
+
+def _verify_sync_ready(state_dir: Path) -> bool:
+    return (Path(state_dir) / "verify-bases" / ".git").exists()
+
+
+def read_team_meta(state_dir: Path) -> dict:
+    fp = _digests_root(state_dir) / RETROSPECT_TEAM_META
+    d = read_json(fp, {}) if fp.is_file() else {}
+    return d if _isd(d) else {}
+
+
+def write_team_meta(state_dir: Path, *, aggregator: str, aggregate_delay_minutes: int = 15) -> Path:
+    fp = _digests_root(state_dir) / RETROSPECT_TEAM_META
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    doc = {
+        "schema_version": 1,
+        "aggregator": _sanitize_member_id(aggregator),
+        "aggregate_delay_minutes": max(0, int(aggregate_delay_minutes)),
+        "updated_at": iso_local(),
+    }
+    atomic_write_json(fp, doc, compact=False, indent=2)
+    return fp
+
+
+def _verify_sync_pull(state_dir: Path, *, min_interval_s: float = 0.0, run=subprocess.run, allow_local_remote: bool = False):
+    if not _verify_sync_ready(state_dir):
+        return {"ok": True, "status": "unconfigured"}
+    vs = load_script("verify-sync.py", module_name="hwf_verify_sync")
+    return vs.pull_bases(
+        state_root=state_dir, min_interval_s=min_interval_s,
+        allow_local_remote=allow_local_remote, runner=run,
+    )
+
+
+def _verify_sync_push(state_dir: Path, *, message: str, run=subprocess.run, allow_local_remote: bool = False):
+    if not _verify_sync_ready(state_dir):
+        return {"ok": True, "status": "unconfigured"}
+    vs = load_script("verify-sync.py", module_name="hwf_verify_sync")
+    return vs.push_bases(
+        state_root=state_dir, message=message,
+        allow_local_remote=allow_local_remote, runner=run,
+    )
+
+
+def build_member_digest(full_digest, *, slot_id: str, member: str, team_up_version: str = "", collected_at: str = "") -> dict:
+    """从本机全量复盘数据中提取严格脱敏的成员统计摘要（零本机路径、零私聊内容、零个人记忆正文）。"""
+    win = full_digest.get("window") if _isd(full_digest.get("window")) else {}
+    ms = full_digest.get("maintenance_signals") if _isd(full_digest.get("maintenance_signals")) else {}
+    ms_rg = ms.get("red_green_proven") if _isd(ms.get("red_green_proven")) else {}
+    ms_ic = ms.get("independent_catches") if _isd(ms.get("independent_catches")) else {}
+    ms_fl = ms.get("flaky_or_env_instability") if _isd(ms.get("flaky_or_env_instability")) else {}
+    ms_rc = ms.get("review_convergence_and_fp") if _isd(ms.get("review_convergence_and_fp")) else {}
+    dlv = full_digest.get("delivery") if _isd(full_digest.get("delivery")) else {}
+    hyg = dlv.get("hygiene") if _isd(dlv.get("hygiene")) else {}
+    fb = full_digest.get("feishu_bridge") if _isd(full_digest.get("feishu_bridge")) else {}
+    fbl = fb.get("log_summary") if _isd(fb.get("log_summary")) else {}
+    inb = full_digest.get("gitlab_inbox") if _isd(full_digest.get("gitlab_inbox")) else {}
+    inbl = inb.get("log_summary") if _isd(inb.get("log_summary")) else {}
+    jev = full_digest.get("jev_gates") if _isd(full_digest.get("jev_gates")) else {}
+    wf = full_digest.get("workflow_health") if _isd(full_digest.get("workflow_health")) else {}
+    wfp = wf.get("protocol") if _isd(wf.get("protocol")) else {}
+    wfa = wf.get("auto_clear") if _isd(wf.get("auto_clear")) else {}
+    mh = full_digest.get("memory_health") if _isd(full_digest.get("memory_health")) else {}
+
+    repo_counts: Counter = Counter()
+    for t in (dlv.get("active_tasks") or ()):
+        if not _isd(t):
+            continue
+        tid = _s(t.get("task_id"))
+        key = re.sub(r"-\d+(?:-[A-Za-z0-9_.-]+)?$", "", tid) if tid else "unknown"
+        repo_counts[key or "unknown"] += 1
+
+    hfr = [
+        {
+            "rule_id": _s(r.get("rule_id")),
+            "hits_30d": int(r.get("hits_30d") or 0),
+            "exemptions_30d": int(r.get("exemptions_30d") or 0),
+        }
+        for r in (ms_rc.get("high_friction_rules") or ())
+        if _isd(r) and _s(r.get("rule_id"))
+    ][:8]
+
+    return {
+        "schema_version": 1,
+        "slot": digest_slot_dir(slot_id),
+        "slot_id": str(slot_id),
+        "member": _sanitize_member_id(member),
+        "collected_at": collected_at or iso_local(),
+        "team_up_version": _s(team_up_version) or "unknown",
+        "window": {k: win.get(k) for k in ("since", "until", "since_label", "until_label", "hours") if k in win},
+        "maintenance_signals": {
+            "red_green_proven": {
+                "proven_tasks": int(ms_rg.get("proven_tasks") or 0),
+                "required_tasks": int(ms_rg.get("required_tasks") or 0),
+                "active_tasks": int(ms_rg.get("active_tasks") or dlv.get("active_tasks_count") or 0),
+                "env_error_red_runs": int(ms_rg.get("env_error_red_runs") or 0),
+                "invalid_evidence_runs": int(ms_rg.get("invalid_evidence_runs") or 0),
+            },
+            "independent_catches": {
+                "gate_blocks": int(ms_ic.get("gate_blocks") or 0),
+                "evolved_test_catches": int(ms_ic.get("evolved_test_catches") or 0),
+                "evolved_test_independent_catches": int(ms_ic.get("evolved_test_independent_catches") or 0),
+                "hotfix_7d_total": int(ms_ic.get("hotfix_7d_total") or 0),
+            },
+            "gate_duration_hotspots": [
+                {
+                    "repo_id": _s(hp.get("repo_id")),
+                    "cmd_id": _s(hp.get("cmd_id")),
+                    "runs": int(hp.get("runs") or 0),
+                    "total_s": round(float(hp.get("total_s") or 0.0), 2),
+                }
+                for hp in (ms.get("gate_duration_hotspots") or ())
+                if _isd(hp) and _s(hp.get("cmd_id"))
+            ][:8],
+            "flaky_or_env_instability": {
+                "gate_env_errors": int(ms_fl.get("gate_env_errors") or 0),
+                "flaky_shas": [
+                    {"repo_id": _s(x.get("repo_id")), "sha": _s(x.get("sha"))[:12]}
+                    for x in (ms_fl.get("flaky_shas") or ())
+                    if _isd(x) and _s(x.get("sha"))
+                ][:10],
+                "top_cmd_env_errors": {
+                    str(k): int(v or 0)
+                    for k, v in (ms_fl.get("top_cmd_env_errors") or {}).items()
+                    if int(v or 0) > 0
+                } if _isd(ms_fl.get("top_cmd_env_errors")) else {},
+            },
+            "review_convergence_and_fp": {
+                "pass_rounds": int(ms_rc.get("pass_rounds") or 0),
+                "needs_fix_rounds": int(ms_rc.get("needs_fix_rounds") or 0),
+                "escalate_rounds": int(ms_rc.get("escalate_rounds") or 0),
+                "arch_unlocks": int(ms_rc.get("arch_unlocks") or 0),
+                "user_unlocks": int(ms_rc.get("user_unlocks") or 0),
+                "high_friction_rules": hfr,
+            },
+        },
+        "delivery": {
+            "active_tasks_count": int(dlv.get("active_tasks_count") or 0),
+            "repos": dict(repo_counts),
+            "watch_guard_events_count": int(dlv.get("watch_guard_events_count") or 0),
+            "worktree_count": int(hyg.get("worktree_count") or 0),
+            "idle_member_panes": int(hyg.get("idle_member_panes") or 0),
+            "bounce_samples": [_redact_text(s, 180) for s in (dlv.get("review_test_bounce_samples") or ()) if _s(s)][:8],
+            "env_limited_samples": [_redact_text(s, 180) for s in (dlv.get("env_limited_test_samples") or ()) if _s(s)][:5],
+        },
+        "feishu_bridge": {
+            "created_issues": int(fbl.get("created_issues") or 0),
+            "bound_issues": int(fbl.get("bound_issues") or 0),
+            "intent_failed": int(fbl.get("intent_failed") or 0),
+            "api_or_catchup_errors": int(fbl.get("api_or_catchup_errors") or 0),
+            "poll_failed": int(fbl.get("poll_failed") or 0),
+            "hot_reloads": int(fbl.get("hot_reloads") or 0),
+            "held_unsent_notes_count": int(fb.get("held_unsent_notes_count") or 0),
+        },
+        "gitlab_inbox": {
+            "launched_team_up": int(inbl.get("launched_team_up") or 0),
+            "open_origins_count": int(inb.get("open_origins_count") or 0),
+            "followed_issues_count": int(inb.get("followed_issues_count") or 0),
+            "poll_failed": int(inbl.get("poll_failed") or 0),
+            "poll_timeouts": int(inbl.get("poll_timeouts") or 0),
+            "prompt_rejected": int(inbl.get("prompt_rejected") or 0),
+            "hot_reloads": int(inbl.get("hot_reloads") or 0),
+            "protocol_rev": _s(inb.get("protocol_rev"))[:12],
+            "proactive_verdicts": dict(inb.get("proactive_verdicts_in_window") or {}),
+        },
+        "jev_gates": {
+            "events_total": int(jev.get("total_events") or 0),
+            "high_friction_rules": hfr,
+        },
+        "workflow_health": {
+            "protocol_kb": float(wfp.get("kb") or 0.0),
+            "auto_clear_cleared": int(wfa.get("cleared") or 0),
+            "auto_clear_deferred": int(wfa.get("deferred") or 0),
+            "warnings": [_redact_text(w, 160) for w in (wf.get("warnings") or ()) if _s(w)][:8],
+        },
+        "memory_health": {
+            "available": bool(mh.get("available")),
+            "total_entries": int(mh.get("total_entries") or 0),
+            "broken_anchors_count": int(mh.get("broken_anchors_count") or 0),
+            "structural_errors_count": int(mh.get("structural_errors_count") or 0),
+            "memory_reference_rate": mh.get("memory_reference_rate"),
+        },
+    }
+
+
+def write_member_digest(state_dir: Path, member_digest: dict) -> Path:
+    slot = _s(member_digest.get("slot"))
+    member = _sanitize_member_id(member_digest.get("member"))
+    _req(bool(_SLOT_DIR_RE.fullmatch(slot)), f"illegal digest slot: {slot!r}")
+    fp = _digests_root(state_dir) / slot / f"{member}.json"
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(fp, member_digest, compact=False, indent=2)
+    return fp
+
+
+def load_slot_digests(state_dir: Path, slot_id: str) -> list[dict]:
+    sdir = _digests_root(state_dir) / digest_slot_dir(slot_id)
+    if not sdir.is_dir():
+        return []
+    out = []
+    for jf in sorted(p for p in sdir.iterdir() if p.is_file() and p.suffix == ".json" and not p.name.startswith("_")):
+        d = read_json(jf, None)
+        if _isd(d) and _s(d.get("member")):
+            out.append(d)
+    return out
+
+
+def prune_old_digests(state_dir: Path, *, now_ts: float, retention_days: float = 60.0) -> list[str]:
+    rdir = _digests_root(state_dir)
+    if not rdir.is_dir():
+        return []
+    cutoff = now_ts - max(1.0, float(retention_days)) * 86400.0
+    removed = []
+    for sd in sorted(p for p in rdir.iterdir() if p.is_dir() and _SLOT_DIR_RE.fullmatch(p.name)):
+        dt = _try(lambda n=sd.name: datetime.strptime(n, "%Y-%m-%d-%H%M").timestamp())
+        if dt is not None and dt < cutoff:
+            shutil.rmtree(sd, ignore_errors=True)
+            removed.append(sd.name)
+    return removed
+
+
+def aggregate_team_digests(base_digest: dict, member_digests, *, slot_id: str) -> dict:
+    """将全队脱敏成员摘要与汇总机基座/规则体检做确定性聚合，并自动提炼跨人共性痛点。"""
+    by_member: dict[str, dict] = {}
+    for md in (member_digests or ()):
+        if not _isd(md) or not (mb := _sanitize_member_id(md.get("member"))):
+            continue
+        prev = by_member.get(mb)
+        if prev is None or (parse_any_ts(md.get("collected_at")) or 0.0) >= (parse_any_ts(prev.get("collected_at")) or 0.0):
+            by_member[mb] = md
+    digests = [by_member[k] for k in sorted(by_member)]
+    if not digests:
+        return dict(base_digest)
+
+    out = json.loads(json.dumps(base_digest, ensure_ascii=False))
+    versions: dict[str, list[str]] = {}
+    per_member, repo_tasks = [], Counter()
+    rg_proven = rg_req = rg_active = rg_env = rg_inv = 0
+    ic_blocks = ic_catches = ic_indep = ic_hotfix = 0
+    fl_env_errors = 0
+    rc_pass = rc_fix = rc_esc = rc_arch = rc_user = 0
+    dlv_tasks = dlv_wg = dlv_wt = dlv_idle = 0
+    fb_created = fb_bound = fb_intent = fb_api = fb_poll = fb_reload = fb_held = 0
+    inb_launch = inb_open = inb_fol = inb_poll = inb_to = inb_rej = inb_reload = 0
+    pro_verdicts: Counter = Counter()
+    hotspots: dict[tuple[str, str], dict] = {}
+    flaky_seen: dict[tuple[str, str], dict] = {}
+    cmd_env_counts: Counter = Counter()
+    cmd_env_members: dict[str, set[str]] = {}
+    hfr_map: dict[str, dict] = {}
+    hfr_members: dict[str, set[str]] = {}
+    infra_members: dict[str, set[str]] = {
+        "feishu_api_errors": set(), "feishu_intent_failed": set(),
+        "inbox_poll_failed": set(), "inbox_prompt_rejected": set(),
+        "watch_guard_events": set(),
+    }
+    bounces, env_lims, team_warns = [], [], []
+    for d in digests:
+        mb = _sanitize_member_id(d.get("member"))
+        ver = _s(d.get("team_up_version")) or "unknown"
+        versions.setdefault(ver, []).append(mb)
+        ms = d.get("maintenance_signals") if _isd(d.get("maintenance_signals")) else {}
+        rg = ms.get("red_green_proven") if _isd(ms.get("red_green_proven")) else {}
+        ic = ms.get("independent_catches") if _isd(ms.get("independent_catches")) else {}
+        fl = ms.get("flaky_or_env_instability") if _isd(ms.get("flaky_or_env_instability")) else {}
+        rc = ms.get("review_convergence_and_fp") if _isd(ms.get("review_convergence_and_fp")) else {}
+        dlv = d.get("delivery") if _isd(d.get("delivery")) else {}
+        fb = d.get("feishu_bridge") if _isd(d.get("feishu_bridge")) else {}
+        inb = d.get("gitlab_inbox") if _isd(d.get("gitlab_inbox")) else {}
+        wf = d.get("workflow_health") if _isd(d.get("workflow_health")) else {}
+
+        rg_proven += int(rg.get("proven_tasks") or 0)
+        rg_req += int(rg.get("required_tasks") or 0)
+        rg_active += int(rg.get("active_tasks") or dlv.get("active_tasks_count") or 0)
+        rg_env += int(rg.get("env_error_red_runs") or 0)
+        rg_inv += int(rg.get("invalid_evidence_runs") or 0)
+
+        ic_blocks += int(ic.get("gate_blocks") or 0)
+        ic_catches += int(ic.get("evolved_test_catches") or 0)
+        ic_indep += int(ic.get("evolved_test_independent_catches") or 0)
+        ic_hotfix = max(ic_hotfix, int(ic.get("hotfix_7d_total") or 0))
+
+        for hp in (ms.get("gate_duration_hotspots") or ()):
+            if not _isd(hp) or not _s(hp.get("cmd_id")):
+                continue
+            hk = (_s(hp.get("repo_id")), _s(hp.get("cmd_id")))
+            ent = hotspots.setdefault(hk, {"repo_id": hk[0], "cmd_id": hk[1], "runs": 0, "total_s": 0.0, "members": set()})
+            ent["runs"] += int(hp.get("runs") or 0)
+            ent["total_s"] = round(ent["total_s"] + float(hp.get("total_s") or 0.0), 2)
+            ent["members"].add(mb)
+
+        fl_env_errors += int(fl.get("gate_env_errors") or 0)
+        for fx in (fl.get("flaky_shas") or ()):
+            if _isd(fx) and _s(fx.get("sha")):
+                fk = (_s(fx.get("repo_id")), _s(fx.get("sha"))[:12])
+                flaky_seen.setdefault(fk, {"repo_id": fk[0], "sha": fk[1]})
+        for ek, ev in (fl.get("top_cmd_env_errors") or {}).items() if _isd(fl.get("top_cmd_env_errors")) else ():
+            if (cnt := int(ev or 0)) > 0:
+                cmd_env_counts[str(ek)] += cnt
+                cmd_env_members.setdefault(str(ek), set()).add(mb)
+
+        rc_pass += int(rc.get("pass_rounds") or 0)
+        rc_fix += int(rc.get("needs_fix_rounds") or 0)
+        rc_esc += int(rc.get("escalate_rounds") or 0)
+        rc_arch += int(rc.get("arch_unlocks") or 0)
+        rc_user += int(rc.get("user_unlocks") or 0)
+        for hr in (rc.get("high_friction_rules") or ()):
+            if not _isd(hr) or not (rid := _s(hr.get("rule_id"))):
+                continue
+            he = hfr_map.setdefault(rid, {"rule_id": rid, "hits_30d": 0, "exemptions_30d": 0})
+            he["hits_30d"] += int(hr.get("hits_30d") or 0)
+            he["exemptions_30d"] += int(hr.get("exemptions_30d") or 0)
+            hfr_members.setdefault(rid, set()).add(mb)
+
+        dlv_tasks += int(dlv.get("active_tasks_count") or 0)
+        dlv_wg += int(dlv.get("watch_guard_events_count") or 0)
+        dlv_wt += int(dlv.get("worktree_count") or 0)
+        dlv_idle += int(dlv.get("idle_member_panes") or 0)
+        for rk, rv in (dlv.get("repos") or {}).items() if _isd(dlv.get("repos")) else ():
+            repo_tasks[str(rk)] += int(rv or 0)
+        for bs in (dlv.get("bounce_samples") or ()):
+            len(bounces) < 20 and _s(bs) and bounces.append(f"[{mb}] {bs}")
+        for es in (dlv.get("env_limited_samples") or ()):
+            len(env_lims) < 12 and _s(es) and env_lims.append(f"[{mb}] {es}")
+
+        fb_created += int(fb.get("created_issues") or 0)
+        fb_bound += int(fb.get("bound_issues") or 0)
+        fb_intent += int(fb.get("intent_failed") or 0)
+        fb_api += int(fb.get("api_or_catchup_errors") or 0)
+        fb_poll += int(fb.get("poll_failed") or 0)
+        fb_reload += int(fb.get("hot_reloads") or 0)
+        fb_held += int(fb.get("held_unsent_notes_count") or 0)
+
+        inb_launch += int(inb.get("launched_team_up") or 0)
+        inb_open += int(inb.get("open_origins_count") or 0)
+        inb_fol += int(inb.get("followed_issues_count") or 0)
+        inb_poll += int(inb.get("poll_failed") or 0)
+        inb_to += int(inb.get("poll_timeouts") or 0)
+        inb_rej += int(inb.get("prompt_rejected") or 0)
+        inb_reload += int(inb.get("hot_reloads") or 0)
+        for pk, pv in (inb.get("proactive_verdicts") or {}).items() if _isd(inb.get("proactive_verdicts")) else ():
+            pro_verdicts[str(pk)] += int(pv or 0)
+
+        int(fb.get("api_or_catchup_errors") or 0) > 0 and infra_members["feishu_api_errors"].add(mb)
+        int(fb.get("intent_failed") or 0) > 0 and infra_members["feishu_intent_failed"].add(mb)
+        int(inb.get("poll_failed") or 0) > 0 and infra_members["inbox_poll_failed"].add(mb)
+        int(inb.get("prompt_rejected") or 0) > 0 and infra_members["inbox_prompt_rejected"].add(mb)
+        int(dlv.get("watch_guard_events_count") or 0) > 0 and infra_members["watch_guard_events"].add(mb)
+
+        wlist = [w for w in (wf.get("warnings") or ()) if _s(w)]
+        per_member.append({
+            "member": mb,
+            "team_up_version": ver,
+            "active_tasks": int(dlv.get("active_tasks_count") or 0),
+            "red_green_proven": int(rg.get("proven_tasks") or 0),
+            "gate_blocks": int(ic.get("gate_blocks") or 0),
+            "gate_env_errors": int(fl.get("gate_env_errors") or 0),
+            "review_pass": int(rc.get("pass_rounds") or 0),
+            "review_needs_fix": int(rc.get("needs_fix_rounds") or 0),
+            "inbox_launched": int(inb.get("launched_team_up") or 0),
+            "inbox_errors": int(inb.get("poll_failed") or 0) + int(inb.get("prompt_rejected") or 0),
+            "feishu_errors": int(fb.get("api_or_catchup_errors") or 0) + int(fb.get("intent_failed") or 0),
+            "warnings_count": len(wlist),
+            "collected_at": _s(d.get("collected_at")),
+        })
+
+    sorted_hotspots = sorted(
+        ({**{k: v for k, v in h.items() if k != "members"}, "members": sorted(h["members"])} for h in hotspots.values()),
+        key=lambda x: x["total_s"], reverse=True,
+    )
+    cross_patterns = []
+    for ek, mset in sorted(cmd_env_members.items(), key=lambda kv: (-len(kv[1]), -cmd_env_counts[kv[0]], kv[0])):
+        if len(mset) >= 2:
+            cross_patterns.append({
+                "kind": "门禁环境故障", "key": ek, "members": sorted(mset),
+                "summary": f"{ek} 在 {len(mset)} 名成员机器上共报环境故障 {cmd_env_counts[ek]} 次",
+            })
+    for rid, mset in sorted(hfr_members.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        if len(mset) >= 2:
+            cross_patterns.append({
+                "kind": "高豁免误伤规则", "key": rid, "members": sorted(mset),
+                "summary": f"规则 {rid} 在 {len(mset)} 名成员机器上触发高频豁免",
+            })
+    for hp in sorted_hotspots:
+        if len(hp["members"]) >= 2 and hp["total_s"] >= 30.0:
+            cross_patterns.append({
+                "kind": "门禁耗时热点", "key": f"{hp['repo_id']}:{hp['cmd_id']}", "members": hp["members"],
+                "summary": f"{hp['cmd_id']} 在 {len(hp['members'])} 名成员机器累计耗时 {hp['total_s']}s（{hp['runs']} 次）",
+            })
+    infra_labels = {
+        "feishu_api_errors": "飞书桥拉取/接口报错",
+        "feishu_intent_failed": "飞书秘书意图解析失败",
+        "inbox_poll_failed": "GitLab 收件箱轮询失败",
+        "inbox_prompt_rejected": "收件箱消息投递被拒",
+        "watch_guard_events": "调度者静默停滞守卫触发",
+    }
+    for ik, mset in infra_members.items():
+        if len(mset) >= 2:
+            cross_patterns.append({
+                "kind": "运行链路异常", "key": ik, "members": sorted(mset),
+                "summary": f"{infra_labels[ik]} 在 {len(mset)} 名成员机器上均有发生",
+            })
+    real_versions = {v: sorted(ms) for v, ms in versions.items() if v and v != "unknown"}
+    if len(real_versions) >= 2:
+        v_desc = "；".join(f"{v}（{','.join(ms)}）" for v, ms in sorted(real_versions.items()))
+        cross_patterns.append({
+            "kind": "版本不一致", "key": "team_up_version",
+            "members": sorted({m for ms in real_versions.values() for m in ms}),
+            "summary": f"成员运行中的 team-up 版本不统一：{v_desc}",
+        })
+        team_warns.append(f"成员 team-up 版本不统一：{v_desc}")
+
+    out["maintenance_signals"] = {
+        "red_green_proven": {
+            "proven_tasks": rg_proven, "required_tasks": rg_req, "active_tasks": rg_active,
+            "proven_task_ids": list((out.get("maintenance_signals") or {}).get("red_green_proven", {}).get("proven_task_ids") or ()),
+            "env_error_red_runs": rg_env, "invalid_evidence_runs": rg_inv,
+        },
+        "independent_catches": {
+            "gate_blocks": ic_blocks, "evolved_test_catches": ic_catches,
+            "evolved_test_independent_catches": ic_indep, "hotfix_7d_total": ic_hotfix,
+        },
+        "gate_duration_hotspots": sorted_hotspots[:10],
+        "flaky_or_env_instability": {
+            "gate_env_errors": fl_env_errors,
+            "flaky_shas": list(flaky_seen.values())[:15],
+            "top_cmd_env_errors": dict(cmd_env_counts.most_common(8)),
+        },
+        "review_convergence_and_fp": {
+            "pass_rounds": rc_pass, "needs_fix_rounds": rc_fix, "escalate_rounds": rc_esc,
+            "arch_unlocks": rc_arch, "user_unlocks": rc_user,
+            "high_friction_rules": sorted(hfr_map.values(), key=lambda x: -x["exemptions_30d"])[:8],
+        },
+    }
+    if _isd(out.get("delivery")):
+        out["delivery"]["active_tasks_count"] = dlv_tasks
+        out["delivery"]["watch_guard_events_count"] = dlv_wg
+        out["delivery"]["review_test_bounce_samples"] = bounces
+        out["delivery"]["env_limited_test_samples"] = env_lims
+        if _isd(out["delivery"].get("hygiene")):
+            out["delivery"]["hygiene"]["worktree_count"] = dlv_wt
+            out["delivery"]["hygiene"]["idle_member_panes"] = dlv_idle
+    if _isd(out.get("feishu_bridge")):
+        out["feishu_bridge"]["held_unsent_notes_count"] = fb_held
+        if _isd(fbl_o := out["feishu_bridge"].get("log_summary")):
+            fbl_o.update(
+                created_issues=fb_created, bound_issues=fb_bound, intent_failed=fb_intent,
+                api_or_catchup_errors=fb_api, poll_failed=fb_poll, hot_reloads=fb_reload,
+            )
+    if _isd(out.get("gitlab_inbox")):
+        out["gitlab_inbox"]["open_origins_count"] = inb_open
+        out["gitlab_inbox"]["followed_issues_count"] = inb_fol
+        out["gitlab_inbox"]["proactive_verdicts_in_window"] = dict(pro_verdicts)
+        if _isd(inbl_o := out["gitlab_inbox"].get("log_summary")):
+            inbl_o.update(
+                launched_team_up=inb_launch, poll_failed=inb_poll,
+                poll_timeouts=inb_to, prompt_rejected=inb_rej, hot_reloads=inb_reload,
+            )
+    if _isd(out.get("workflow_health")):
+        if _isd(wfr_o := out["workflow_health"].get("review_budget")):
+            wfr_o.update(
+                pass_rounds=rc_pass, needs_fix_rounds=rc_fix, escalate_rounds=rc_esc,
+                arch_unlocks=rc_arch, user_unlocks=rc_user,
+            )
+        if team_warns:
+            out["workflow_health"]["warnings"] = list(dict.fromkeys([
+                *(out["workflow_health"].get("warnings") or ()), *team_warns,
+            ]))
+    out["team_summary"] = {
+        "enabled": True,
+        "slot": digest_slot_dir(slot_id),
+        "slot_id": str(slot_id),
+        "members_count": len(digests),
+        "members": [m["member"] for m in per_member],
+        "versions": {k: sorted(v) for k, v in sorted(versions.items())},
+        "per_member": per_member,
+        "cross_member_patterns": cross_patterns,
+        "per_repo_tasks": dict(repo_tasks.most_common(12)),
+    }
+    return out
 
 
 def _day_base(day, tz):
@@ -1410,6 +1932,33 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
         + (f"（{', '.join(f'{k}:{v}' for k, v in list((ms_fl.get('top_cmd_env_errors') or {}).items())[:2])}）"
            if ms_fl.get("top_cmd_env_errors") else "")
     )
+    ts = digest.get("team_summary") if _isd(digest.get("team_summary")) else {}
+    team_on = bool(ts.get("enabled"))
+    team_tbls = ()
+    if team_on:
+        pm_rows = [
+            [
+                e(m.get("member")),
+                f"<code>{e(m.get('team_up_version') or '—')}</code>",
+                str(m.get("active_tasks", 0)),
+                str(m.get("red_green_proven", 0)),
+                f"拦{m.get('gate_blocks', 0)} / 错{m.get('gate_env_errors', 0)}",
+                f"{m.get('review_pass', 0)} / {m.get('review_needs_fix', 0)}",
+                f"收{m.get('inbox_errors', 0)} / 飞{m.get('feishu_errors', 0)}",
+                e(_s(m.get("collected_at"))[:16] or "—"),
+            ]
+            for m in (ts.get("per_member") or ())
+        ] or [["—", "—", "0", "0", "—", "—", "—", "—"]]
+        cp_rows = [
+            [tag(str(p.get("kind") or "共性"), "warn"), e("、".join(p.get("members") or ())), e(p.get("summary"))]
+            for p in (ts.get("cross_member_patterns") or ())
+        ] or [[tag("健康", "ok"), "—", "本周期未发现跨人复现的共性故障，全员运行平稳"]]
+        team_tbls = (
+            (f"团队成员上报与分布（共 {ts.get('members_count', 0)} 人）", "",
+             ["成员", "team-up 版本", "活跃任务", "红绿留证", "门禁 拦/错", "评审 过/打回", "报错 收/飞", "上报时间"], pm_rows),
+            (f"跨人共性痛点与版本一致性（{len(ts.get('cross_member_patterns') or ())} 项）", "",
+             ["类型", "涉及成员", "现象与影响"], cp_rows),
+        )
     tbls = (
         ("最小可行 RSI · 5 项零打标维护信号", "", ["信号", "本周期数据"], [
             ["1. 红绿留证闭环", f"{ms_rg.get('proven_tasks', 0)}/{ms_rg.get('active_tasks', dlv['active_tasks_count'])} 任务含先红后绿留证"],
@@ -1418,6 +1967,7 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
             ["4. 抖动与环境故障", e(fl_txt)],
             ["5. 评审收敛与误伤", f"通过 {ms_rc.get('pass_rounds', wfr.get('pass_rounds', 0))} / 打回 {ms_rc.get('needs_fix_rounds', wfr.get('needs_fix_rounds', 0))} / 升级 {ms_rc.get('escalate_rounds', wfr.get('escalate_rounds', 0))} · 高豁免误伤 {len(ms_rc.get('high_friction_rules') or ())}"],
         ]),
+        *team_tbls,
         (f"优化点（{len(items)}｜{e(csum)}）", ban, ["P", "环节", "问题", "建议", "拍板"], [
             [f"#{i}{tag(it['priority'])}", f"{tag(it['area'])} {e(it.get('category') or '修缺陷提效')}",
              f"<b>{e(it['title'])}</b> {e(it['symptom_and_evidence'])}",
@@ -1478,8 +2028,10 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
     dock = ('<button class="btn" id="bc">清空</button><button class="btn" id="bp">预览</button>'
             '<button class="btn primary" id="bo">复制待办指令给 Agent</button>')
     ml = model_label or "agy (gemini-4-neon-high, high)"
+    page_title = "Herdr 团队周期复盘" if team_on else "Herdr 周期复盘"
+    sub_extra = f" · 共 {ts.get('members_count', 0)} 人上报" if team_on else ""
     return render_page(
-        "Herdr 周期复盘", body, subtitle=f"{period} · {fmt_local(generated_at)} · {ml}",
+        page_title, body, subtitle=f"{period}{sub_extra} · {fmt_local(generated_at)} · {ml}",
         dock_html=dock, extra_css=_CSS, extra_js=_JS.replace("__PICK__", pjson.replace("</", "<\\/")),
     )
 
@@ -1496,9 +2048,23 @@ def format_feishu_markdown(digest, analysis, report_path, *, gate_evolution=None
                if vbs.get("automation_conversion_rate") is not None else "—")
     gap_bundles = _extract_test_gap_bundles(vb)
     gap_total_n = sum(b["count"] for b in gap_bundles)
+    ts = digest.get("team_summary") if _isd(digest.get("team_summary")) else {}
+    team_on = bool(ts.get("enabled"))
+    team_n = int(ts.get("members_count") or 0)
+    team_members = "、".join(ts.get("members") or ())
+    team_cross = list(ts.get("cross_member_patterns") or ())
+    title_line = (
+        f"**团队周期复盘（{win['since_label']} ~ {win['until_label']} · {team_n} 人上报）**"
+        if team_on else f"**周期复盘（{win['since_label']} ~ {win['until_label']}）**"
+    )
     # 已有在线 HTML 报告直链时，飞书只发极简 4 行摘要，避免长篇文字刷屏
     if report_url:
-        stats = [f"优化点 {len(items)} 项"]
+        stats = []
+        if team_on and team_members:
+            stats.append(f"覆盖成员：{team_members}")
+        stats.append(f"优化点 {len(items)} 项")
+        if team_cross:
+            stats.append(f"跨人共性 {len(team_cross)} 项")
         if app:
             stats.append(f"Jev 自动演进 {len(app)} 项")
         if gap_bundles:
@@ -1506,7 +2072,7 @@ def format_feishu_markdown(digest, analysis, report_path, *, gate_evolution=None
         if wfw:
             stats.append(f"提醒 {len(wfw)} 项")
         return "\n".join([
-            f"**周期复盘（{win['since_label']} ~ {win['until_label']}）**",
+            title_line,
             analysis["headline"],
             f"- {' · '.join(stats)}",
             f"报告：{report_url}",
@@ -1567,9 +2133,17 @@ def format_feishu_markdown(digest, analysis, report_path, *, gate_evolution=None
         if len(rra_findings) > 3:
             rra_parts_md.append(f"- 其余 {len(rra_findings) - 3} 条详见报告")
     rra_line = "\n".join(rra_parts_md)
+    team_block = ""
+    if team_on:
+        cp_lines = [f"- [{p.get('kind')}] {p.get('summary')}" for p in team_cross[:4]]
+        team_block = "\n".join([
+            f"\n**团队汇总覆盖：** {team_n} 人（{team_members or '—'}）",
+            *cp_lines,
+        ])
     sha = f"（`{git.get('sha')}`）" if git.get("committed") else ""
     return "\n".join([
-        f"**周期复盘（{win['since_label']} ~ {win['until_label']}）**", analysis["headline"], "",
+        title_line, analysis["headline"], "",
+        *([team_block] if team_block else []),
         *([f"共 **{len(items)}** 项：", *(
             f"{i}. **[{it['priority']} · {it['area']} · {it.get('category') or '修缺陷提效'}] "
             f"{it['title']}**（{it['effort']}）"
@@ -1591,10 +2165,15 @@ def format_feishu_markdown(digest, analysis, report_path, *, gate_evolution=None
 
 
 class Retrospect:
-    effective_model_cfg = lambda self: {
-        **self.cfg, **RC.resolve_service_role(
-            "retrospect", overrides=self._ov, defaults=DEFAULTS, hwf_home=self.hwf_home)
-    }
+    def effective_model_cfg(self):
+        lp = self.hwf_home / "gitlab-inbox.local.json"
+        lc = read_json(lp, {}) if lp.is_file() else {}
+        loc_ov = lc.get("retrospect") if (_isd(lc) and _isd(lc.get("retrospect"))) else {}
+        merged_ov = {**self._ov, **loc_ov}
+        return {
+            **self.cfg, **RC.resolve_service_role(
+                "retrospect", overrides=merged_ov, defaults=DEFAULTS, hwf_home=self.hwf_home)
+        }
 
     def _model_label(self, cfg=None):
         mc = cfg or getattr(self, "_last_model_cfg", None) or self.effective_model_cfg()
@@ -1606,18 +2185,61 @@ class Retrospect:
         return base
 
     def __init__(self, cfg, *, files=None, run=subprocess.run, now=time.time,
-                 hwf_home=HWF_HOME):
+                 hwf_home=HWF_HOME, allow_local_remote=False):
         fls = files or Files()
         st = fls.load_state()
         [st.setdefault(k, d) for k, d in (
-            ("last_slot", ""), ("last_run_at", 0.0), ("attempts", {}),
-            ("pending_notify", None), ("alerted_slots", []))]
+            ("last_slot", ""), ("last_run_at", 0.0), ("last_digest_slot", ""),
+            ("attempts", {}), ("pending_notify", None), ("alerted_slots", []))]
         self.__dict__.update(
             raw_config=cfg, _ov=dict(cfg.get("retrospect") or {}), files=fls, run=run, now=now,
-            hwf_home=Path(hwf_home), cfg={}, state=st,
+            hwf_home=Path(hwf_home), _allow_local_remote=bool(allow_local_remote), cfg={}, state=st,
             _last_model_cfg=None, _last_attempts=[],
             _thread=None, _lock=threading.Lock())
         self.cfg = self.effective_model_cfg()
+
+    def _member_id(self) -> str:
+        return resolve_member_id({**self.raw_config, "retrospect": self.cfg})
+
+    def _effective_team_role(self) -> str:
+        explicit = _s(self.cfg.get("team_role")).lower()
+        if explicit in ("solo", "contributor", "aggregator"):
+            return explicit
+        if _s(self.cfg.get("feishu_chat_id")):
+            return "aggregator"
+        meta = read_team_meta(self.files.dir)
+        if agg := _s(meta.get("aggregator")):
+            return "aggregator" if agg == self._member_id() else "contributor"
+        return "solo"
+
+    def _target_report_chat_id(self) -> str:
+        return _s(self.cfg.get("feishu_chat_id"))
+
+    def publish_digest(
+        self, since_ts, now_ts, *, slot_id: str, push: bool = True, allow_local_remote: bool | None = None,
+    ) -> dict:
+        """采集本机复盘数据、脱敏生成成员摘要，写入 verify-bases/retrospect-digests 并推送内网共享仓。"""
+        f = self.files
+        alr = self._allow_local_remote if allow_local_remote is None else bool(allow_local_remote)
+        dg = collect_digest(self.raw_config, f, since_ts, now_ts, run=self.run, hwf_home=self.hwf_home)
+        member = self._member_id()
+        ver = _detect_team_up_version(self.hwf_home, run=self.run)
+        md = build_member_digest(
+            dg, slot_id=slot_id, member=member, team_up_version=ver, collected_at=iso_local(now_ts),
+        )
+        fp = write_member_digest(f.dir, md)
+        sync_res = {"ok": True, "status": "skipped"}
+        if push and _verify_sync_ready(f.dir):
+            sync_res = _verify_sync_push(
+                f.dir,
+                message=f"chore(retrospect): upload sanitized digest {md['slot']}/{member}",
+                run=self.run,
+                allow_local_remote=alr,
+            )
+            if not sync_res.get("ok"):
+                raise RetrospectError(f"publish digest sync failed: {sync_res.get('error') or sync_res.get('status')}")
+        log(f"published member digest {md['slot']}/{member} (sync={sync_res.get('status')})")
+        return {"ok": True, "member": member, "slot": md["slot"], "path": str(fp), "digest": md, "sync": sync_res}
 
     def tick_in_background(self):
         if not (self._thread and self._thread.is_alive()):
@@ -1686,6 +2308,58 @@ class Retrospect:
                     }
             else:
                 since = pts
+            # 多人模式下先静默拉取共享仓中的 _team.json（单机未配 verify-bases 时为 noop；仅在跨槽位触发时执行一次）
+            if _verify_sync_ready(self.files.dir) and not _s(c.get("team_role")):
+                _try(lambda: _verify_sync_pull(
+                    self.files.dir, min_interval_s=0.0, run=self.run,
+                    allow_local_remote=self._allow_local_remote,
+                ))
+            role = self._effective_team_role()
+            if role == "contributor":
+                try:
+                    res = self.publish_digest(
+                        since, now, slot_id=sid, push=True, allow_local_remote=self._allow_local_remote,
+                    )
+                    st.update(last_slot=sid, last_run_at=now, last_digest_slot=sid)
+                    atts.pop(sid, None)
+                except Exception as err:
+                    att.update(count=cnt + 1, last_at=now, error=str(err)[:300])
+                    log(f"contributor digest publish {sid} failed ({att['count']}/{ma}): {str(err)[:160]}")
+                    res = None
+                self.files.save_state(st)
+                return res
+            if role == "aggregator":
+                delay_m = max(0, int(c.get("team_aggregate_delay_minutes", 15)))
+                if st.get("last_digest_slot") != sid:
+                    if _verify_sync_ready(self.files.dir):
+                        my_mb = self._member_id()
+                        cur_tm = read_team_meta(self.files.dir)
+                        if cur_tm.get("aggregator") != my_mb or int(cur_tm.get("aggregate_delay_minutes") or -1) != delay_m:
+                            write_team_meta(self.files.dir, aggregator=my_mb, aggregate_delay_minutes=delay_m)
+                    _try(lambda: self.publish_digest(
+                        since, now, slot_id=sid, push=True, allow_local_remote=self._allow_local_remote,
+                    ))
+                    st["last_digest_slot"] = sid
+                    self.files.save_state(st)
+                if now < sts + delay_m * 60.0:
+                    return None
+                try:
+                    res = self.execute_team_review(
+                        since, now, slot_id=sid, notify=True, uncovered_gap=uncovered_gap,
+                        allow_local_remote=self._allow_local_remote,
+                    )
+                    st.update(last_slot=sid, last_run_at=now, last_digest_slot=sid)
+                    atts.pop(sid, None)
+                    if sid in (st.get("alerted_slots") or ()):
+                        st["alerted_slots"] = [x for x in st["alerted_slots"] if x != sid]
+                except Exception as err:
+                    att.update(count=cnt + 1, last_at=now, error=str(err)[:300])
+                    if att["count"] >= ma:
+                        log(f"team retrospect {sid} failed {ma} times: {str(err)[:140]}")
+                        self._queue_failure_alert(sid, err, att["count"], ma)
+                    res = None
+                self.files.save_state(st)
+                return res
             try:
                 res = self.execute_review(since, now, slot_id=sid, notify=True, uncovered_gap=uncovered_gap)
                 st.update(last_slot=sid, last_run_at=now)
@@ -1701,8 +2375,32 @@ class Retrospect:
             self.files.save_state(st)
             return res
 
+    def execute_team_review(
+        self, since_ts, now_ts, *, slot_id: str = "", notify: bool = True,
+        apply_gates=None, verify_gates_fn=None, uncovered_gap=None, allow_local_remote: bool | None = None,
+    ):
+        """汇总全队脱敏成员摘要并执行一次团队级复盘，推送至配置群聊（或默认私聊）。"""
+        f, c = self.files, self.cfg
+        alr = self._allow_local_remote if allow_local_remote is None else bool(allow_local_remote)
+        eff_slot = slot_id or slot_id_for(datetime.fromtimestamp(now_ts))
+        if _verify_sync_ready(f.dir):
+            _try(lambda: _verify_sync_pull(f.dir, min_interval_s=0.0, run=self.run, allow_local_remote=alr))
+            removed = prune_old_digests(f.dir, now_ts=now_ts, retention_days=float(c.get("team_digest_retention_days", 60)))
+            if removed:
+                _try(lambda: _verify_sync_push(
+                    f.dir, message=f"chore(retrospect): prune expired digests ({len(removed)})",
+                    run=self.run, allow_local_remote=alr,
+                ))
+        member_digests = load_slot_digests(f.dir, eff_slot)
+        return self.execute_review(
+            since_ts, now_ts, slot_id=eff_slot, notify=notify,
+            apply_gates=apply_gates, verify_gates_fn=verify_gates_fn,
+            uncovered_gap=uncovered_gap, team_member_digests=member_digests,
+        )
+
     def execute_review(self, since_ts, now_ts, *, slot_id="", notify=True,
-                       apply_gates=None, verify_gates_fn=None, uncovered_gap=None):
+                       apply_gates=None, verify_gates_fn=None, uncovered_gap=None,
+                       team_member_digests=None):
         f, c = self.files, self.cfg
         do_e = bool(c.get("auto_evolve_gates", False)) if apply_gates is None else apply_gates
         do_synth = bool(c.get("auto_synth_verify", True))
@@ -1737,12 +2435,31 @@ class Retrospect:
             self.raw_config, f, since_ts, now_ts, run=self.run, hwf_home=self.hwf_home,
             uncovered_gap=uncovered_gap, sweep_errors=sweep_errors,
         )
+        if team_member_digests is not None:
+            eff_slot = slot_id or slot_id_for(datetime.fromtimestamp(now_ts))
+            my_mb = self._member_id()
+            all_mds = list(team_member_digests)
+            if not any(_isd(m) and _sanitize_member_id(m.get("member")) == my_mb for m in all_mds):
+                all_mds.append(build_member_digest(
+                    dg, slot_id=eff_slot, member=my_mb,
+                    team_up_version=_detect_team_up_version(self.hwf_home, run=self.run),
+                    collected_at=iso_local(now_ts),
+                ))
+            dg = aggregate_team_digests(dg, all_mds, slot_id=eff_slot)
         f.cwd.mkdir(parents=True, exist_ok=True)
         (f.cwd / "digest-input.json").write_text(json.dumps(dg, ensure_ascii=False, indent=2))
         pp = f.cwd / "prompt.txt"
-        pp.write_text(ANALYSIS_PROMPT_TEMPLATE.format(
+        prompt_text = ANALYSIS_PROMPT_TEMPLATE.format(
             since_label=dg["window"]["since_label"],
-            until_label=dg["window"]["until_label"], hwf_home=self.hwf_home))
+            until_label=dg["window"]["until_label"], hwf_home=self.hwf_home)
+        if _isd(ts := dg.get("team_summary")) and ts.get("enabled"):
+            prompt_text += (
+                f"\n\n补充说明（多人团队汇总复盘）：本次 `digest-input.json` 已聚合 {ts.get('members_count', 0)} 名成员"
+                f"（{'、'.join(ts.get('members') or ())}）的脱敏统计摘要，见 `team_summary`。"
+                "请优先聚焦 `team_summary.cross_member_patterns`（≥2 名成员共同遇到的痛点、门禁环境错、版本漂移与共性返工），"
+                "对流程与工具做系统性改进，不要针对个人追责。\n"
+            )
+        pp.write_text(prompt_text)
         an = parse_analysis_json(self.ask_model(pp))
         evo = (JG.apply_gate_updates(
             an["gate_updates"], dg["jev_gates"], hwf_home=self.hwf_home, state_dir=f.dir,
@@ -1775,9 +2492,11 @@ class Retrospect:
             items=an["items"], gate_applied_count=len(evo.get("applied") or ()),
             gate_evolution=evo, report_path=str(rp), report_url=rurl))
         if notify:
+            target_chat = self._target_report_chat_id()
             self.state["pending_notify"] = dict(
                 key=f"retro-{slot_id or st}", feishu_done=not bool(c.get("feishu_notify", True)),
                 feishu_md=format_feishu_markdown(dg, an, f.latest_report, gate_evolution=evo, report_url=rurl),
+                **({"chat_id": target_chat} if target_chat else {}),
             )
             self._flush_notify()
         return dict(digest=dg, analysis=an, gate_evolution=evo, report_path=str(rp), report_url=rurl)
@@ -1797,13 +2516,15 @@ class Retrospect:
         if not _isd(p := self.state.get("pending_notify")):
             self.state["pending_notify"] = None
             return
-        not p.get("feishu_done") and p.__setitem__(
-            "feishu_done", self.send_feishu_private(p["feishu_md"], p["key"]))
+        if not p.get("feishu_done"):
+            cid = _s(p.get("chat_id"))
+            ok = self.send_feishu_private(p["feishu_md"], p["key"], chat_id=cid) if cid else self.send_feishu_private(p["feishu_md"], p["key"])
+            p["feishu_done"] = ok
         p.get("feishu_done") and self.state.__setitem__("pending_notify", None)
 
-    def send_feishu_private(self, md, ikey):
+    def send_feishu_private(self, md, ikey, *, chat_id=""):
         sec = self.files.read_json(self.files.feishu_state, {}).get("secretary") or {}
-        if not (cid := str(sec.get("chat_id") or "")):
+        if not (cid := _s(chat_id) or str(sec.get("chat_id") or "")):
             return True
         nvm = tuple(sorted((Path.home() / ".nvm/versions/node").glob("*/bin/lark-cli"), reverse=True))
         cmd = [find_executable("lark-cli", nvm), "im", "+messages-send", "--chat-id", cid,
@@ -1816,38 +2537,125 @@ class Retrospect:
         return not (_isd(d) and d.get("ok") is False)
 
 
+def init_team_aggregator(
+    *, chat_id: str, hwf_home: Path = HWF_HOME, state_dir: Path | None = None,
+    member: str = "", delay_minutes: int = 15, run=subprocess.run, allow_local_remote: bool = False,
+) -> dict:
+    """将本机设为团队复盘汇总机，写入本机私有配置并向内网 verify-bases.git 发布 _team.json。"""
+    cid = _s(chat_id)
+    _req(bool(cid), "缺少 --chat-id（飞书目标群/会话 ID）")
+    sdir = Path(state_dir) if state_dir is not None else (Path(hwf_home) / "state")
+    _req(_verify_sync_ready(sdir), f"尚未初始化内网 verify-bases 同步仓（{sdir / 'verify-bases'}），请先执行 verify-sync.py init")
+    lpath = Path(hwf_home) / "gitlab-inbox.local.json"
+    cpath = Path(hwf_home) / "gitlab-inbox.config.json"
+    sh = read_json(cpath, {}) if cpath.is_file() else {}
+    lc = read_json(lpath, {}) if lpath.is_file() else {}
+    if not _isd(lc):
+        lc = {}
+    eff_member = _sanitize_member_id(member) if _s(member) else resolve_member_id({**sh, **lc})
+    delay = max(0, int(delay_minutes))
+    rcfg = dict(lc.get("retrospect") or {}) if _isd(lc.get("retrospect")) else {}
+    rcfg.update(
+        team_role="aggregator",
+        feishu_chat_id=cid,
+        team_aggregate_delay_minutes=delay,
+        **({"member_id": eff_member} if _s(member) else {}),
+    )
+    lc["retrospect"] = rcfg
+    atomic_write_json(lpath, lc, compact=False, indent=2)
+
+    _verify_sync_pull(sdir, min_interval_s=0.0, run=run, allow_local_remote=allow_local_remote)
+    tm_path = write_team_meta(sdir, aggregator=eff_member, aggregate_delay_minutes=delay)
+    sync_res = _verify_sync_push(
+        sdir, message=f"chore(retrospect): set team aggregator={eff_member}",
+        run=run, allow_local_remote=allow_local_remote,
+    )
+    _req(bool(sync_res.get("ok")), f"推送 _team.json 到 verify-bases.git 失败：{sync_res.get('error') or sync_res.get('status')}")
+    return {
+        "ok": True,
+        "aggregator": eff_member,
+        "feishu_chat_id": cid,
+        "aggregate_delay_minutes": delay,
+        "local_config": str(lpath),
+        "team_meta": str(tm_path),
+        "sync": sync_res,
+    }
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
     for nm in ("collect", "run"):
         p = sub.add_parser(nm)
         p.add_argument("--days", type=float, default=3.5)
-        nm == "run" and [p.add_argument(f, action="store_true")
-                         for f in ("--no-notify", "--no-apply-gates", "--apply-gates", "--open")]
+        if nm == "run":
+            [p.add_argument(f, action="store_true")
+             for f in ("--no-notify", "--no-apply-gates", "--apply-gates", "--open", "--team")]
+            p.add_argument("--slot", default="", help="指定团队复盘槽位（如 2026-12-31-12:00）")
+    ppub = sub.add_parser("publish", help="采集本机脱敏摘要并上传至 verify-bases.git")
+    ppub.add_argument("--days", type=float, default=3.5)
+    ppub.add_argument("--slot", default="", help="目标槽位（默认当前最近槽位）")
+    ppub.add_argument("--no-push", action="store_true", help="仅写本地不推送远端")
+    pti = sub.add_parser("team-init", help="将本机设为团队复盘汇总机并配置飞书群推送")
+    pti.add_argument("--chat-id", required=True, help="目标飞书群/私聊 chat_id")
+    pti.add_argument("--delay-minutes", type=int, default=15, help="等待各成员上传摘要的缓冲分钟数（默认 15）")
+    pti.add_argument("--member", default="", help="显式指定本机汇总者用户名（默认取 allowed_users 首项）")
     sub.add_parser("tick")
     args, now = ap.parse_args(argv), time.time()
+    if args.cmd == "team-init":
+        res = init_team_aggregator(
+            chat_id=args.chat_id, hwf_home=HWF_HOME, member=args.member, delay_minutes=args.delay_minutes,
+        )
+        print(_jd(res))
+        return 0
     cp = HWF_HOME / "gitlab-inbox.config.json"
     _req(cp.exists(), f"缺少配置 {cp}")
     sh, lc = read_json(cp, {}), read_json(HWF_HOME / "gitlab-inbox.local.json", {})
     sp, lpr = sh.get("projects") or [], lc.get("projects") or {}
     projs = ({**sp, **lpr} if _isd(sp)
              else {**{p: str(lpr.get(p) or "") for p in sp}, **{k: str(v) for k, v in lpr.items()}})
-    cfg = {**sh, **{k: v for k, v in lc.items() if k != "projects"}, "projects": projs}
+    ret_cfg = {
+        **(sh.get("retrospect") if _isd(sh.get("retrospect")) else {}),
+        **(lc.get("retrospect") if _isd(lc.get("retrospect")) else {}),
+    }
+    cfg = {
+        **sh, **{k: v for k, v in lc.items() if k not in ("projects", "retrospect")},
+        "projects": projs, **({"retrospect": ret_cfg} if ("retrospect" in sh or "retrospect" in lc) else {}),
+    }
     retro = Retrospect(cfg)
     if args.cmd == "collect":
         dg = collect_digest(cfg, retro.files, now - float(args.days) * 86400.0, now)
         retro.files.cwd.mkdir(parents=True, exist_ok=True)
         (out := retro.files.cwd / "digest-input.json").write_text(json.dumps(dg, ensure_ascii=False, indent=2))
         print(_jd({"digest_path": str(out), "active_tasks": dg["delivery"]["active_tasks_count"]}))
+    elif args.cmd == "publish":
+        (cur_sid, _), _ = due_slots(now, retro.cfg["weekdays"], int(retro.cfg["hour"]), int(retro.cfg["minute"]))
+        sid = _s(args.slot) or cur_sid
+        res = retro.publish_digest(now - float(args.days) * 86400.0, now, slot_id=sid, push=not args.no_push)
+        print(_jd({"ok": True, "slot": res["slot"], "member": res["member"], "path": res["path"], "sync": res["sync"]}))
     elif args.cmd == "run":
-        # 手动 run 与定时任务保持一致：默认禁止自动改写 Jev 规则（仅显式 --apply-gates 且未传 --no-apply-gates 时启用）
-        res = retro.execute_review(
-            now - float(args.days) * 86400.0, now,
-            notify=not args.no_notify,
-            apply_gates=bool(args.apply_gates and not args.no_apply_gates))
+        use_team = bool(args.team) or retro._effective_team_role() == "aggregator"
+        if use_team:
+            (cur_sid, _), _ = due_slots(now, retro.cfg["weekdays"], int(retro.cfg["hour"]), int(retro.cfg["minute"]))
+            sid = _s(args.slot) or cur_sid
+            res = retro.execute_team_review(
+                now - float(args.days) * 86400.0, now, slot_id=sid,
+                notify=not args.no_notify,
+                apply_gates=bool(args.apply_gates and not args.no_apply_gates))
+        else:
+            # 手动 run 与定时任务保持一致：默认禁止自动改写 Jev 规则（仅显式 --apply-gates 且未传 --no-apply-gates 时启用）
+            res = retro.execute_review(
+                now - float(args.days) * 86400.0, now,
+                notify=not args.no_notify,
+                apply_gates=bool(args.apply_gates and not args.no_apply_gates))
         retro.files.save_state(retro.state)
         args.open and webbrowser.open(Path(res["report_path"]).as_uri())
-        print(_jd({"report_path": res["report_path"], "item_count": len(res["analysis"]["items"])}))
+        dg_res = res.get("digest") if _isd(res.get("digest")) else {}
+        ts = dg_res.get("team_summary") if _isd(dg_res.get("team_summary")) else {}
+        print(_jd({
+            "report_path": res["report_path"], "item_count": len(res["analysis"]["items"]),
+            **({"team_members": ts.get("members_count", 0)} if ts.get("enabled") else {}),
+        }))
     else:
         retro.tick()
     return 0

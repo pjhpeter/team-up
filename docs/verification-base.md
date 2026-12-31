@@ -20,11 +20,12 @@
     - `rules.yaml`：自动演进的声明式规则（`enforced` / `retired`）与待复盘拍板候选（`pending_candidates`）
     - `baselines.json`：单向棘轮存量债务快照
     - `learnings.jsonl` / `changelog.jsonl`：学习账本（相对路径）与可回滚版本快照
+    - `retrospect-digests/`（多人周期复盘共享区）：`_team.json`（汇总机元数据）与 `<YYYY-MM-DD-HHMM>/<成员>.json`（各成员严格脱敏统计摘要，零本机路径、零私聊与个人记忆正文，超过 60 天由汇总机自动清理）
   - **仅留每台机器本地（不入共享仓）**：
     - `local.json`（本机主仓路径 `main_root`）、`receipts/<sha>.json`（提交通过凭证）、`telemetry.jsonl`（高频门禁遥测）、`base.lock`
 - **内网 GitLab 独立共享仓（推荐的多机共享方式，零入侵业务仓）**：
   - 在内网 GitLab 单独建一个私有/内部仓库（如 `git@<gitlab-host>:<group>/verify-bases.git`），通过 `verify-sync.py` 挂载到 `~/.hwf/state/verify-bases/`。
-  - **三重防泄露红线**：① `verify-sync.py` 硬拒任何 `github.com` 远端及非白名单域名；② `.gitignore` 默认全忽略，仅白名单放行内网 GitLab 项目的上述 5 个共享文件，本机跑过的 GitHub 项目或纯本地项目绝不上传；③ 推送前自动剥离本机绝对路径（`main_root` 迁至 `local.json`，`report_file` 转相对路径）。
+  - **三重防泄露红线**：① `verify-sync.py` 硬拒任何 `github.com` 远端及非白名单域名；② `.gitignore` 默认全忽略，仅白名单放行内网 GitLab 项目的上述 5 个共享文件以及 `retrospect-digests/` 脱敏复盘摘要，本机跑过的 GitHub 项目或纯本地项目绝不上传；③ 推送前自动剥离本机绝对路径（`main_root` 迁至 `local.json`，`report_file` 转相对路径）。
   - **自动无感同步与语义合并**：建/刷基座、自动演进、规则豁免或棘轮收紧后自动带锁推送，常驻收件箱每 15 分钟后台拉新，`repo-gate.py` 执行前轻量拉新（5 分钟冷却，断网静默跳过不阻断开发）；多机并发修改同一项目时自动按字段做确定性语义合并（保留双方演进门禁与规则、棘轮取最紧），零冲突标记。
   - **新机接入**：内网 GitLab 克隆的机器跑 `install.sh` 会自动探测同组 `verify-bases.git` 并接入（GitHub 克隆自动跳过），也可手动执行一次 `verify-sync.py init <gitlab-url>`。
 - **仓库契约层（可选只读兼容，非默认）**：若个别业务仓已有 `<repo>/.team-up/verify.yaml` 或 `<repo>/docs/agents/herdr-project.yaml` 的 `quality_gates`，运行时仍自动与托管层合并求并集；日常多机共享直接走内网独立共享仓，无需入侵业务仓。
@@ -103,11 +104,13 @@ python3 ~/.hwf/scripts/verify-evolve.py migrate \
 python3 ~/.hwf/scripts/verify-evolve.py migrate \
   --from <旧仓路径或仓名> --to <新仓路径或仓名> --prefix apps/<子包>
 
-# 7. 内网 GitLab 多机共享同步（严禁 GitHub）
+# 7. 内网 GitLab 多机共享同步（严禁 GitHub）与多人周期复盘汇总
 python3 ~/.hwf/scripts/verify-sync.py init git@<gitlab-host>:<group>/verify-bases.git
 python3 ~/.hwf/scripts/verify-sync.py status
 python3 ~/.hwf/scripts/verify-sync.py pull
 python3 ~/.hwf/scripts/verify-sync.py push -m "手动同步基座"
+# 在 1 台维护者机器设为团队周期复盘汇总机（其他成员零配置在周二/周五 12:00 自动上传脱敏摘要）
+python3 ~/.hwf/scripts/retrospect.py team-init --chat-id <飞书群ID>
 
 # 8. （可选，非默认）将基座导出为业务仓内 .team-up/verify.yaml
 python3 ~/.hwf/scripts/verify-bootstrap.py --repo ~/code/<仓库> --promote --apply

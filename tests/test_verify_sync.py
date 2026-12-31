@@ -498,6 +498,81 @@ class TestVerifySync(unittest.TestCase):
             self.assertIn("evolved_dup", m["retired_gates"])
             self.assertIn("apps/studio/**", m["retired_high_risk_domains"])
 
+    def test_retrospect_digests_allowlist_concurrent_merge_and_prune(self) -> None:
+        """retrospect-digests 白名单校验、双机并发上传零冲突合并及过期槽位删除同步。"""
+        self.assertTrue(SYNC.is_shareable_relpath("retrospect-digests/_team.json", ["git.example.net"]))
+        self.assertTrue(SYNC.is_shareable_relpath("retrospect-digests/2026-12-31-1200/alice.json", ["git.example.net"]))
+        for bad_rel in (
+            "retrospect-digests/bad-slot/alice.json",
+            "retrospect-digests/2026-12-31-1200/alice.txt",
+            "retrospect-digests/2026-12-31-1200/.hidden.json",
+            "retrospect-digests/2026-12-31-1200/nested/alice.json",
+            "retrospect-digests/../manifest.yaml",
+            "retrospect-digests/other.json",
+        ):
+            self.assertFalse(SYNC.is_shareable_relpath(bad_rel, ["git.example.net"]), bad_rel)
+
+        bare = _init_bare(self.root / "team-retro.git")
+        st_a = self.root / "retro-a"
+        st_b = self.root / "retro-b"
+        SYNC.init_sync(str(bare), state_root=st_a, allowed_hosts=["git.example.net"], allow_local_remote=True)
+        SYNC.init_sync(str(bare), state_root=st_b, allowed_hosts=["git.example.net"], allow_local_remote=True)
+
+        ba = VB.bases_root(st_a) / "retrospect-digests"
+        bb = VB.bases_root(st_b) / "retrospect-digests"
+        (ba / "2026-09-01-1200").mkdir(parents=True, exist_ok=True)
+        (ba / "2026-12-31-1200").mkdir(parents=True, exist_ok=True)
+        (ba / "_team.json").write_text(json.dumps({
+            "schema_version": 1, "aggregator": "alice", "aggregate_delay_minutes": 15,
+            "updated_at": "2026-12-31T11:50:00+08:00",
+        }), encoding="utf-8")
+        (ba / "2026-09-01-1200" / "old.json").write_text(json.dumps({
+            "member": "old", "collected_at": "2026-09-01T12:00:00+08:00",
+        }), encoding="utf-8")
+        (ba / "2026-12-31-1200" / "alice.json").write_text(json.dumps({
+            "member": "alice", "collected_at": "2026-12-31T12:00:00+08:00", "tasks": 3,
+        }), encoding="utf-8")
+        pa = SYNC.push_bases(state_root=st_a, message="alice digest", allow_local_remote=True)
+        self.assertTrue(pa["ok"] and pa["pushed"], pa)
+
+        # Machine B 离线并发写自己的摘要与一个旧版 _team.json（不应覆盖新版），不先 pull 直接 push
+        (bb / "2026-12-31-1200").mkdir(parents=True, exist_ok=True)
+        (bb / "_team.json").write_text(json.dumps({
+            "schema_version": 1, "aggregator": "stale", "aggregate_delay_minutes": 5,
+            "updated_at": "2026-12-30T09:00:00+08:00",
+        }), encoding="utf-8")
+        (bb / "2026-12-31-1200" / "bob.json").write_text(json.dumps({
+            "member": "bob", "collected_at": "2026-12-31T12:01:00+08:00", "tasks": 2,
+        }), encoding="utf-8")
+        pb = SYNC.push_bases(state_root=st_b, message="bob digest", allow_local_remote=True)
+        self.assertTrue(pb["ok"] and pb["pushed"], pb)
+
+        # Machine A pull 后同时拥有双方摘要且保留新版 _team.json，且 retrospect-digests 不进 skipped_local_repos
+        pull_a = SYNC.pull_bases(state_root=st_a, allow_local_remote=True)
+        self.assertTrue(pull_a["ok"] and pull_a["changed"], pull_a)
+        self.assertEqual(json.loads((ba / "_team.json").read_text())["aggregator"], "alice")
+        self.assertTrue((ba / "2026-12-31-1200" / "alice.json").is_file())
+        self.assertTrue((ba / "2026-12-31-1200" / "bob.json").is_file())
+        st_info = SYNC.sync_status(state_root=st_a)
+        self.assertNotIn("retrospect-digests", st_info["skipped_local_repos"])
+
+        # Machine A 删除过期槽位并 push：远端同步移除过期文件，保留当期文件
+        import shutil
+        shutil.rmtree(ba / "2026-09-01-1200")
+        pp = SYNC.push_bases(state_root=st_a, message="prune old slot", allow_local_remote=True)
+        self.assertTrue(pp["ok"] and pp["pushed"], pp)
+        rfiles = _remote_files(bare)
+        self.assertNotIn("retrospect-digests/2026-09-01-1200/old.json", rfiles)
+        self.assertIn("retrospect-digests/2026-12-31-1200/alice.json", rfiles)
+        self.assertIn("retrospect-digests/2026-12-31-1200/bob.json", rfiles)
+        self.assertIn("retrospect-digests/_team.json", rfiles)
+
+        # Machine B 随后 pull 同样同步移除已过期的 old.json，绝不反向复活
+        pull_b = SYNC.pull_bases(state_root=st_b, allow_local_remote=True)
+        self.assertTrue(pull_b["ok"] and pull_b["changed"], pull_b)
+        self.assertFalse((bb / "2026-09-01-1200" / "old.json").exists())
+        self.assertTrue((bb / "2026-12-31-1200" / "bob.json").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

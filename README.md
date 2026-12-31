@@ -101,6 +101,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 ### 3. 周期维护体检与最小可行 RSI（每周二、周五 12:00）
 - 由常驻收件箱自动触发（合盖休眠 72 小时内唤醒自动补跑，长停机按最大回看跨度覆盖并显式报告缺口），调用 `services.retrospect`（默认 `agy` + `gemini-4-neon-high`，`high`，支持 `fallbacks` 自动降级；连续失败满重试上限时强制发飞书告警）围绕 **5 项零人工打标副产品信号**（红绿留证闭环、演进门禁独立建功与热修逃逸、门禁耗时热点、同 SHA 抖动/环境故障、评审收敛与误伤摩擦）产出「松绑但不放纵」双向维护体检，同步评估**共用记忆库有效性**与**验证基座覆盖有效性**。明确停止自动造 Jev 规则/自动调阈值与 L3 自动改仓扩张，`verify-evolve.py synthesize` 仅按活跃/降级门禁实际覆盖做三分类并支持 `prune` 退场墓碑；`self-improve.py` 收敛为确定性低风险维护脚手架（`verify-gate` 与 `heal-memory`）。
 - 完后推送飞书私聊（有在线 HTML 直链时仅发极简一句话结论 + 统计 + 链接，不在飞书刷长文），并生成本机浅色单文件交互报告 `~/.hwf/state/retrospect-latest.html`。
+- **多人团队汇总模式（零配置全员上报 + 单机汇总发群）**：团队成员共用内网 `verify-bases.git` 时，只需在 1 台维护者机器执行一次 `retrospect.py team-init --chat-id <飞书群ID>`（仅写入本机不入库的 `gitlab-inbox.local.json`，并向共享仓发布 `retrospect-digests/_team.json`）。其余成员零额外配置，每周二/周五 12:00 自动仅上传严格脱敏的统计摘要（剥离本机路径，零私聊与个人记忆正文）至 `verify-bases/retrospect-digests/<槽位>/<成员>.json`（不重复调模型、不刷私聊）；汇总机等待 15 分钟后拉齐全队摘要做一次团队复盘（自动提炼 ≥2 人复现的跨人共性痛点与 `team-up` 版本漂移、自动清理 60 天前历史摘要），生成团队报告并推送指定飞书群（故障告警仍发维护者私聊）。
 - **2026 演进三层边界与验收标尺（与 `agent-worker` 口径对齐）**：
   - **第一层｜继续自动做**：5 项零打标维护信号、脱敏原件索引与失败轨迹采样、`verify-evolve.py` 活跃门禁三分类与退场墓碑、确定性记忆锚点自愈（`heal-memory`）、有明确证据的记忆反例边界记录，以及人工确认后合入 `evals/cases/` 的离线回归用例。
   - **第二层｜达标再解锁（需先满足受信独立裁判前置）**：只有当**固定在受信基线提交（trusted commit）上的独立裁判**覆盖 `tests/` + `evals/` + `verification/`（防止候选补丁篡改裁判或删改期望），并备妥独立留出集与成对重放门禁后，才可解锁更深层的离线自动优化（如独立留出集驱动的提示词/协议精简对比、隔离沙箱临时工具探索、历史翻车案例回放盲审、带独立单测的 Draft MR 草稿补丁）。
@@ -112,6 +113,8 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 | `open ~/.hwf/state/retrospect-latest.html` | 打开最近一期交互式维护体检报告 |
 | `python3 ~/.hwf/scripts/jev_gates.py stats --days 3.5` | 查看精简 Jev 关卡近期命中统计 |
 | `python3 ~/.hwf/scripts/retrospect.py run --days 3.5 --no-notify --open` | 手动跑一次并打开本地报告（不发通知） |
+| `python3 ~/.hwf/scripts/retrospect.py team-init --chat-id <飞书群ID>` | 将本机设为团队复盘汇总机并配置飞书群推送（其他成员零配置自动上报脱敏摘要） |
+| `python3 ~/.hwf/scripts/retrospect.py publish` / `run --team` | 手动上传本机脱敏摘要至 `verify-bases.git` / 手动执行一次团队汇总复盘 |
 | `python3 ~/.hwf/scripts/verify-evolve.py synthesize --repo ~/code/<仓库> --dry-run` | 预览/消化验证沉淀：按活跃/降级门禁实际覆盖三分类（已覆盖归档 / 补挂窄路径单测 / 真缺口打包） |
 | `python3 ~/.hwf/scripts/verify-evolve.py prune --repo <仓库或slug> --retire-gate <id> --retire-domain <glob> --reason "..."` | 退场冗余演进测试或脏高危域并写退场墓碑（跨机同步防复活、可回滚） |
 | `python3 ~/.hwf/scripts/verify-evolve.py resolve --repo <仓库或slug> --all-gaps --decision promoted_to_repo_test` | 业务仓 Agent 核实或补齐缺失单测后一键归档销账（可回滚、自动同步共享仓） |

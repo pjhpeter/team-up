@@ -1251,6 +1251,283 @@ class RetrospectTests(unittest.TestCase):
         self.assertEqual(ls["hot_reloads"], 1)
         self.assertEqual(ls["poll_failed"], 1)
 
+    def test_build_member_digest_sanitizes_local_paths_and_excludes_private_data(self) -> None:
+        """成员摘要严格脱敏：剥离 /Users 与 /home 本机路径，排除私聊会话 ID 与个人记忆正文。"""
+        full = {
+            "window": {"since": "2026-11-20T12:00:00+08:00", "until": "2026-11-24T12:00:00+08:00", "hours": 96.0},
+            "maintenance_signals": {
+                "red_green_proven": {"proven_tasks": 2, "required_tasks": 3, "active_tasks": 4, "env_error_red_runs": 1, "invalid_evidence_runs": 0},
+                "independent_catches": {"gate_blocks": 5, "evolved_test_catches": 2, "evolved_test_independent_catches": 1, "hotfix_7d_total": 1},
+                "gate_duration_hotspots": [{"repo_id": "git.example/fe/web", "cmd_id": "pnpm-test", "runs": 4, "total_s": 42.5}],
+                "flaky_or_env_instability": {
+                    "gate_env_errors": 3,
+                    "flaky_shas": [{"repo_id": "git.example/fe/web", "sha": "abcdef1234567890"}],
+                    "top_cmd_env_errors": {"pnpm-lint": 2},
+                },
+                "review_convergence_and_fp": {
+                    "pass_rounds": 3, "needs_fix_rounds": 2, "escalate_rounds": 1, "arch_unlocks": 1, "user_unlocks": 0,
+                    "high_friction_rules": [{"rule_id": "overstrict_hint", "hits_30d": 5, "exemptions_30d": 3}],
+                },
+            },
+            "delivery": {
+                "active_tasks_count": 4,
+                "active_tasks": [{"task_id": "fe-web-101"}, {"task_id": "fe-web-102"}, {"task_id": "be-api-9"}],
+                "watch_guard_events_count": 1,
+                "hygiene": {"worktree_count": 2, "idle_member_panes": 1},
+                "review_test_bounce_samples": ["在 /Users/alice/code/web/src/pay.ts 出现断言失败"],
+                "env_limited_samples": [],
+                "env_limited_test_samples": ["环境受限 /home/bob/work/app/test.spec.ts 无法联网"],
+            },
+            "feishu_bridge": {
+                "held_unsent_notes_count": 1,
+                "log_summary": {
+                    "created_issues": 2, "bound_issues": 1, "intent_failed": 1,
+                    "api_or_catchup_errors": 2, "poll_failed": 0, "hot_reloads": 1,
+                    "unreachable_chats_repeated": {"oc_private_secret_chat": 3},
+                },
+            },
+            "gitlab_inbox": {
+                "open_origins_count": 5, "followed_issues_count": 3, "protocol_rev": "abc1234567890def",
+                "proactive_verdicts_in_window": {"auto": 2},
+                "log_summary": {"launched_team_up": 4, "poll_failed": 1, "poll_timeouts": 1, "prompt_rejected": 1, "hot_reloads": 2},
+            },
+            "jev_gates": {"total_events": 12},
+            "workflow_health": {
+                "protocol": {"kb": 18.2}, "auto_clear": {"cleared": 2, "deferred": 1},
+                "warnings": ["脚本 /Users/alice/.hwf/scripts/x.py 触发告警"],
+            },
+            "memory_health": {
+                "available": True, "total_entries": 15, "broken_anchors_count": 1, "structural_errors_count": 0,
+                "memory_reference_rate": 0.75,
+                "broken_anchors_samples": ["secret-personal-note.md -> src/private.ts"],
+            },
+        }
+        md = retro_mod.build_member_digest(
+            full, slot_id="2026-11-24-12:00", member="Alice_Dev",
+            team_up_version="2.1.3", collected_at="2026-11-24T12:00:30+08:00",
+        )
+        raw_s = json.dumps(md, ensure_ascii=False)
+        self.assertEqual(md["member"], "alice_dev")
+        self.assertEqual(md["slot"], "2026-11-24-1200")
+        self.assertNotIn("/Users/alice", raw_s)
+        self.assertNotIn("/home/bob", raw_s)
+        self.assertNotIn("oc_private_secret_chat", raw_s)
+        self.assertNotIn("secret-personal-note.md", raw_s)
+        self.assertIn("<local-path>", raw_s)
+        self.assertEqual(md["delivery"]["repos"], {"fe-web": 2, "be-api": 1})
+        self.assertEqual(md["maintenance_signals"]["red_green_proven"]["proven_tasks"], 2)
+        self.assertEqual(md["maintenance_signals"]["independent_catches"]["gate_blocks"], 5)
+
+    def test_aggregate_team_digests_sums_signals_detects_cross_patterns_and_renders_team_outputs(self) -> None:
+        """多人摘要确定性聚合：汇总 5 项信号与计数、识别跨人共性痛点与版本漂移、渲染团队 HTML 与飞书摘要。"""
+        base = {
+            "window": {"since": "2026-11-20T12:00:00+08:00", "until": "2026-11-24T12:00:00+08:00", "since_label": "11-20 12:00", "until_label": "11-24 12:00"},
+            "delivery": {
+                "active_tasks_count": 0, "active_tasks": [], "scheduler_omp_sessions": [],
+                "watch_guard_events_count": 0, "hygiene": {"live_member_panes": 0, "idle_member_panes": 0, "duplicate_idle_same_role": {}, "worktree_count": 0},
+            },
+            "feishu_bridge": {
+                "active_threads_count": 0, "held_unsent_notes_count": 0, "pending_intents_count": 0,
+                "log_summary": {"created_issues": 0, "bound_issues": 0, "intent_failed": 0, "api_or_catchup_errors": 0, "poll_failed": 0, "unreachable_chats_repeated": {}},
+            },
+            "gitlab_inbox": {
+                "open_origins_count": 0, "followed_issues_count": 0, "proactive_verdicts_in_window": {}, "proactive_marks_in_window": {},
+                "log_summary": {"launched_team_up": 0, "protocol_update_broadcasts": 0, "poll_failed": 0, "poll_timeouts": 0, "prompt_rejected": 0, "status_query_failed": 0, "resume_stage_failed": 0},
+            },
+            "jev_gates": {},
+            "workflow_health": {"protocol": {"kb": 18.0}, "review_budget": {}, "soft_rules": {}, "warnings": []},
+        }
+        def mk(member, ver, tasks, blocks, env_err, pass_r, fix_r):
+            return {
+                "schema_version": 1, "slot": "2026-11-24-1200", "slot_id": "2026-11-24-12:00",
+                "member": member, "team_up_version": ver, "collected_at": "2026-11-24T12:01:00+08:00",
+                "maintenance_signals": {
+                    "red_green_proven": {"proven_tasks": 1, "required_tasks": 1, "active_tasks": tasks, "env_error_red_runs": 0, "invalid_evidence_runs": 0},
+                    "independent_catches": {"gate_blocks": blocks, "evolved_test_catches": 1, "evolved_test_independent_catches": 1, "hotfix_7d_total": 1},
+                    "gate_duration_hotspots": [{"repo_id": "git.example/fe/web", "cmd_id": "pnpm-test", "runs": 3, "total_s": 25.0}],
+                    "flaky_or_env_instability": {
+                        "gate_env_errors": env_err, "flaky_shas": [{"repo_id": "git.example/fe/web", "sha": "deadbeef1234"}],
+                        "top_cmd_env_errors": {"node-lint": env_err},
+                    },
+                    "review_convergence_and_fp": {
+                        "pass_rounds": pass_r, "needs_fix_rounds": fix_r, "escalate_rounds": 0, "arch_unlocks": 0, "user_unlocks": 0,
+                        "high_friction_rules": [{"rule_id": "overstrict_hint", "hits_30d": 2, "exemptions_30d": 2}],
+                    },
+                },
+                "delivery": {"active_tasks_count": tasks, "repos": {"fe-web": tasks}, "watch_guard_events_count": 0, "worktree_count": 1, "idle_member_panes": 0, "bounce_samples": [], "env_limited_samples": []},
+                "feishu_bridge": {"created_issues": 1, "bound_issues": 0, "intent_failed": 0, "api_or_catchup_errors": 0, "poll_failed": 0, "hot_reloads": 0, "held_unsent_notes_count": 0},
+                "gitlab_inbox": {"launched_team_up": tasks, "open_origins_count": 2, "followed_issues_count": 1, "poll_failed": 1, "poll_timeouts": 0, "prompt_rejected": 0, "hot_reloads": 0, "proactive_verdicts": {"auto": 1}},
+                "workflow_health": {"warnings": []},
+            }
+        agg = retro_mod.aggregate_team_digests(
+            base, [mk("alice", "2.1.3", 3, 4, 2, 3, 1), mk("bob", "2.1.2", 2, 3, 1, 2, 2)],
+            slot_id="2026-11-24-12:00",
+        )
+        ts = agg["team_summary"]
+        self.assertTrue(ts["enabled"])
+        self.assertEqual(ts["members_count"], 2)
+        self.assertEqual(ts["members"], ["alice", "bob"])
+        self.assertEqual(agg["delivery"]["active_tasks_count"], 5)
+        self.assertEqual(agg["maintenance_signals"]["independent_catches"]["gate_blocks"], 7)
+        self.assertEqual(agg["maintenance_signals"]["review_convergence_and_fp"]["pass_rounds"], 5)
+        self.assertEqual(agg["maintenance_signals"]["review_convergence_and_fp"]["needs_fix_rounds"], 3)
+        kinds = {p["kind"] for p in ts["cross_member_patterns"]}
+        self.assertEqual(kinds, {"门禁环境故障", "高豁免误伤规则", "门禁耗时热点", "运行链路异常", "版本不一致"})
+
+        an = retro_mod.parse_analysis_json(SAMPLE_MODEL_JSON)
+        html_doc = retro_mod.render_html_report(agg, an, generated_at=ts_of(2026, 11, 24, 12, 16))
+        self.assertIn("Herdr 团队周期复盘", html_doc)
+        self.assertIn("团队成员上报与分布（共 2 人）", html_doc)
+        self.assertIn("跨人共性痛点与版本一致性", html_doc)
+        self.assertIn("2.1.3", html_doc)
+        self.assertIn("2.1.2", html_doc)
+        self.assertNotIn("prefers-color-scheme: dark", html_doc)
+
+        md_full = retro_mod.format_feishu_markdown(agg, an, self.root / "r.html")
+        self.assertIn("团队周期复盘", md_full)
+        self.assertIn("2 人上报", md_full)
+        self.assertIn("alice、bob", md_full)
+        md_short = retro_mod.format_feishu_markdown(agg, an, self.root / "r.html", report_url="https://example.test/team.html")
+        self.assertEqual(len(md_short.splitlines()), 4)
+        self.assertIn("覆盖成员：alice、bob", md_short)
+        self.assertIn("跨人共性 5 项", md_short)
+
+    def test_multi_machine_team_tick_e2e_contributor_aggregator_group_chat_and_prune(self) -> None:
+        """双机端到端团队复盘：team-init、零配置成员上报、汇总机 15 分钟延迟聚合、群推送、过期清理与故障私聊告警。"""
+        sync_mod = load_module("verify_sync_for_retro_e2e", "verify-sync.py")
+        bare = self.root / "team-verify-bases.git"
+        bare.mkdir(parents=True)
+        r = subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], capture_output=True, text=True)
+        if r.returncode != 0:
+            subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True, text=True)
+
+        home_a, st_a = self.root / "home-a", self.root / "home-a" / "state"
+        home_b, st_b = self.root / "home-b", self.root / "home-b" / "state"
+        st_a.mkdir(parents=True)
+        st_b.mkdir(parents=True)
+        sync_mod.init_sync(str(bare), state_root=st_a, allowed_hosts=["git.example.net"], allow_local_remote=True)
+        sync_mod.init_sync(str(bare), state_root=st_b, allowed_hosts=["git.example.net"], allow_local_remote=True)
+
+        # 预置一个 90 天前的过期摘要槽位，验证汇总机自动清理
+        old_fp = st_a / "verify-bases" / "retrospect-digests" / "2026-08-01-1200" / "legacy.json"
+        old_fp.parent.mkdir(parents=True, exist_ok=True)
+        old_fp.write_text(json.dumps({"member": "legacy", "collected_at": "2026-08-01T12:00:00+08:00"}), encoding="utf-8")
+        sync_mod.push_bases(state_root=st_a, message="seed expired digest", allow_local_remote=True)
+
+        # Machine A 先按常驻收件箱方式启动 Retrospect（测试 team-init 写 local.json 后免重启热生效）
+        (home_a / "gitlab-inbox.config.json").write_text(json.dumps({
+            "host": "git.example.net", "allowed_users": ["alice"],
+            "retrospect": {"enabled": True, "weekdays": [1, 4], "hour": 12, "minute": 0, "max_attempts_per_slot": 2, "retry_backoff_s": 0},
+        }), encoding="utf-8")
+        files_a = retro_mod.Files(st_a)
+        files_b = retro_mod.Files(st_b)
+        files_a.feishu_state.write_text(json.dumps({"secretary": {"chat_id": "oc_sec_alice"}}))
+        files_b.feishu_state.write_text(json.dumps({"secretary": {"chat_id": "oc_sec_bob"}}))
+        files_a.save_state({"last_slot": "2026-11-20-12:00", "last_run_at": ts_of(2026, 11, 20, 12, 1)})
+        files_b.save_state({"last_slot": "2026-11-20-12:00", "last_run_at": ts_of(2026, 11, 20, 12, 1)})
+
+        agy_calls: list[str] = []
+        feishu_calls: list[tuple[str, str]] = []
+        agy_ok = [True]
+
+        def make_runner(tag_name: str):
+            def _run(cmd, **kwargs):
+                exe = Path(cmd[0]).name
+                if exe == "git":
+                    return subprocess.run(cmd, **kwargs)
+                if exe == "agy":
+                    agy_calls.append(tag_name)
+                    if agy_ok[0]:
+                        return subprocess.CompletedProcess(cmd, 0, stdout=SAMPLE_MODEL_JSON, stderr="")
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="model quota error")
+                if exe == "lark-cli":
+                    cid = cmd[cmd.index("--chat-id") + 1] if "--chat-id" in cmd else ""
+                    feishu_calls.append((cid, kwargs.get("input", "")))
+                    return subprocess.CompletedProcess(cmd, 0, stdout='{"ok": true}', stderr="")
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+            return _run
+
+        now_box = [ts_of(2026, 11, 24, 12, 2)]
+        cfg_a = {
+            "host": "git.example.net", "allowed_users": ["alice"], "projects": {},
+            "retrospect": {**self.cfg["retrospect"], "max_attempts_per_slot": 2, "retry_backoff_s": 0},
+        }
+        cfg_b = {
+            "host": "git.example.net", "allowed_users": ["bob"], "projects": {},
+            "retrospect": {**self.cfg["retrospect"], "max_attempts_per_slot": 2, "retry_backoff_s": 0},
+        }
+        retro_a = retro_mod.Retrospect(
+            cfg_a, files=files_a, run=make_runner("alice"), now=lambda: now_box[0],
+            hwf_home=home_a, allow_local_remote=True,
+        )
+        retro_b = retro_mod.Retrospect(
+            cfg_b, files=files_b, run=make_runner("bob"), now=lambda: now_box[0],
+            hwf_home=home_b, allow_local_remote=True,
+        )
+
+        # 执行 team-init：写本机 gitlab-inbox.local.json 并推 _team.json 到共享仓
+        init_res = retro_mod.init_team_aggregator(
+            chat_id="oc_group_ai_team", hwf_home=home_a, state_dir=st_a,
+            delay_minutes=15, allow_local_remote=True,
+        )
+        self.assertTrue(init_res["ok"])
+        self.assertEqual(init_res["aggregator"], "alice")
+
+        # 顺带校验 gitlab-inbox.load_config 对 shared/local 的 retrospect 字典做合并而不覆盖共有字段
+        merged_cfg = inbox_mod.load_config(home_a / "gitlab-inbox.config.json", home_a / "gitlab-inbox.local.json")
+        self.assertEqual(merged_cfg["retrospect"]["weekdays"], [1, 4])
+        self.assertEqual(merged_cfg["retrospect"]["feishu_chat_id"], "oc_group_ai_team")
+        self.assertEqual(merged_cfg["retrospect"]["team_role"], "aggregator")
+
+        # 1) Tue 12:02：成员 B（零配置）自动拉到 _team.json -> 切 contributor，只上传摘要，不调 LLM、不发飞书
+        res_b = retro_b.tick()
+        self.assertIsNotNone(res_b)
+        self.assertEqual(res_b["member"], "bob")
+        self.assertEqual(retro_b.state["last_slot"], "2026-11-24-12:00")
+        self.assertEqual(agy_calls, [])
+        self.assertEqual(feishu_calls, [])
+
+        # 2) Tue 12:02：汇总机 A（免重启热读 local.json）先上传自己摘要并等待至 12:15
+        self.assertIsNone(retro_a.tick())
+        self.assertEqual(retro_a.state["last_digest_slot"], "2026-11-24-12:00")
+        self.assertEqual(retro_a.state["last_slot"], "2026-11-20-12:00")
+        self.assertEqual(agy_calls, [])
+
+        # 3) Tue 12:16：汇总机 A 拉取全队摘要（alice + bob）、清理过期 2026-08-01 槽位、调一次 LLM、发团队群
+        now_box[0] = ts_of(2026, 11, 24, 12, 16)
+        res_a = retro_a.tick()
+        self.assertIsNotNone(res_a)
+        self.assertEqual(agy_calls, ["alice"])
+        self.assertEqual(retro_a.state["last_slot"], "2026-11-24-12:00")
+        self.assertEqual(res_a["digest"]["team_summary"]["members"], ["alice", "bob"])
+        self.assertEqual(len(feishu_calls), 1)
+        self.assertEqual(feishu_calls[0][0], "oc_group_ai_team")
+        self.assertIn("团队周期复盘", feishu_calls[0][1])
+        self.assertIn("alice、bob", feishu_calls[0][1])
+        prompt_written = (files_a.cwd / "prompt.txt").read_text(encoding="utf-8")
+        self.assertIn("多人团队汇总复盘", prompt_written)
+        self.assertIn("alice、bob", prompt_written)
+        # 过期槽位已从本地和远端裸仓清理
+        self.assertFalse(old_fp.exists())
+        ls_out = subprocess.run(
+            ["git", "-C", str(bare), "ls-tree", "-r", "--name-only", "main"],
+            capture_output=True, text=True, check=True,
+        ).stdout
+        self.assertNotIn("2026-08-01-1200/legacy.json", ls_out)
+        self.assertIn("retrospect-digests/2026-11-24-1200/alice.json", ls_out)
+        self.assertIn("retrospect-digests/2026-11-24-1200/bob.json", ls_out)
+
+        # 4) Fri 12:16 模型持续失败耗尽重试 -> 运维故障告警走汇总机私聊 oc_sec_alice，不刷团队大群
+        agy_ok[0] = False
+        feishu_calls.clear()
+        now_box[0] = ts_of(2026, 11, 27, 12, 16)
+        self.assertIsNone(retro_a.tick())
+        self.assertEqual(feishu_calls, [])
+        self.assertIsNone(retro_a.tick())
+        self.assertEqual(len(feishu_calls), 1)
+        self.assertEqual(feishu_calls[0][0], "oc_sec_alice")
+        self.assertIn("周期复盘执行失败告警", feishu_calls[0][1])
+
 
 if __name__ == "__main__":
     unittest.main()

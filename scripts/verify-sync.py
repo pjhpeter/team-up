@@ -50,6 +50,10 @@ SHAREABLE_FILES = frozenset({
     "learnings.jsonl",
     "changelog.jsonl",
 })
+RETROSPECT_DIGESTS_DIR = "retrospect-digests"
+RETROSPECT_TEAM_META = "_team.json"
+_RETROSPECT_SLOT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-\d{4}$")
+_RETROSPECT_MEMBER_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.json$")
 ROOT_TRACKED_FILES = frozenset({".gitignore", "README.md"})
 README_TEMPLATE = """# team-up 验证基座共享仓（仅内网 GitLab）
 
@@ -128,10 +132,14 @@ def render_gitignore(allowed_hosts: Sequence[str]) -> str:
     """生成白名单式 .gitignore：默认全忽略，仅放行白名单 GitLab 项目的共享文件。"""
     hosts = _normalize_hosts(allowed_hosts)
     lines = [
-        "# 由 team-up verify-sync.py 自动生成：默认全忽略，仅白名单放行内网 GitLab 项目的可共享基座文件",
+        "# 由 team-up verify-sync.py 自动生成：默认全忽略，仅白名单放行内网 GitLab 项目的可共享基座文件与脱敏复盘摘要",
         "*",
         "!.gitignore",
         "!README.md",
+        f"!{RETROSPECT_DIGESTS_DIR}/",
+        f"!{RETROSPECT_DIGESTS_DIR}/{RETROSPECT_TEAM_META}",
+        f"!{RETROSPECT_DIGESTS_DIR}/*/",
+        f"!{RETROSPECT_DIGESTS_DIR}/*/*.json",
         "",
     ]
     for h in hosts:
@@ -154,6 +162,14 @@ def is_shareable_relpath(relpath: str, allowed_hosts: Sequence[str]) -> bool:
     if norm in ROOT_TRACKED_FILES:
         return True
     parts = norm.split("/")
+    if parts[0] == RETROSPECT_DIGESTS_DIR:
+        if len(parts) == 2 and parts[1] == RETROSPECT_TEAM_META:
+            return True
+        return (
+            len(parts) == 3
+            and bool(_RETROSPECT_SLOT_RE.fullmatch(parts[1]))
+            and bool(_RETROSPECT_MEMBER_FILE_RE.fullmatch(parts[2]))
+        )
     if len(parts) != 2:
         return False
     slug, fname = parts
@@ -605,7 +621,38 @@ def merge_shareable_content(filename: str, remote_text: Optional[str], local_tex
     if filename == "changelog.jsonl":
         rows = _merge_changelog_rows(_parse_jsonl_text(remote_text), _parse_jsonl_text(local_text))
         return ("\n".join(json.dumps(x, ensure_ascii=False) for x in rows) + "\n") if rows else ""
+    if filename == RETROSPECT_TEAM_META or filename.endswith(".json"):
+        try:
+            r_doc = json.loads(remote_text)
+        except ValueError:
+            r_doc = None
+        try:
+            l_doc = json.loads(local_text)
+        except ValueError:
+            l_doc = None
+        if isinstance(r_doc, Mapping) and isinstance(l_doc, Mapping):
+            rt = _ts_key(r_doc.get("collected_at") or r_doc.get("updated_at"))
+            lt = _ts_key(l_doc.get("collected_at") or l_doc.get("updated_at"))
+            chosen = l_doc if lt >= rt else r_doc
+            return json.dumps(chosen, ensure_ascii=False, indent=2) + "\n"
+        if isinstance(l_doc, Mapping):
+            return json.dumps(l_doc, ensure_ascii=False, indent=2) + "\n"
+        if isinstance(r_doc, Mapping):
+            return json.dumps(r_doc, ensure_ascii=False, indent=2) + "\n"
     return local_text
+
+
+def _iter_retrospect_relpaths(broot: Path) -> list[str]:
+    out: list[str] = []
+    rdir = broot / RETROSPECT_DIGESTS_DIR
+    if not rdir.is_dir():
+        return out
+    if (rdir / RETROSPECT_TEAM_META).is_file():
+        out.append(f"{RETROSPECT_DIGESTS_DIR}/{RETROSPECT_TEAM_META}")
+    for slot_dir in sorted(p for p in rdir.iterdir() if p.is_dir() and _RETROSPECT_SLOT_RE.fullmatch(p.name)):
+        for jf in sorted(p for p in slot_dir.iterdir() if p.is_file() and _RETROSPECT_MEMBER_FILE_RE.fullmatch(p.name)):
+            out.append(f"{RETROSPECT_DIGESTS_DIR}/{slot_dir.name}/{jf.name}")
+    return out
 
 
 def _collect_local_shareable(broot: Path, allowed_hosts: Sequence[str]) -> dict[str, str]:
@@ -621,6 +668,10 @@ def _collect_local_shareable(broot: Path, allowed_hosts: Sequence[str]) -> dict[
             fp = sub / fname
             if fp.is_file():
                 out[f"{sub.name}/{fname}"] = fp.read_text(encoding="utf-8", errors="replace")
+    for rel in _iter_retrospect_relpaths(broot):
+        fp = broot / rel
+        if fp.is_file():
+            out[rel] = fp.read_text(encoding="utf-8", errors="replace")
     return out
 
 
@@ -664,7 +715,11 @@ def _stage_allowlisted(
     tracked = _git(broot, "ls-files", runner=runner).stdout.splitlines()
     for rel in tracked:
         rel_s = rel.strip()
-        if rel_s and not is_shareable_relpath(rel_s, allowed_hosts):
+        if not rel_s:
+            continue
+        if not is_shareable_relpath(rel_s, allowed_hosts) or (
+            rel_s.startswith(f"{RETROSPECT_DIGESTS_DIR}/") and not (broot / rel_s).is_file()
+        ):
             _git(broot, "rm", "--cached", "--ignore-unmatch", "--", rel_s, runner=runner)
 
     to_add: list[str] = []
@@ -678,6 +733,7 @@ def _stage_allowlisted(
         for fname in sorted(SHAREABLE_FILES):
             if (sub / fname).is_file():
                 to_add.append(f"{sub.name}/{fname}")
+    to_add.extend(_iter_retrospect_relpaths(broot))
 
     if to_add:
         _must_git(broot, "add", "--", *to_add, runner=runner)
@@ -713,6 +769,7 @@ def _merge_remote_into_local(
     remote_files = _collect_remote_shareable(broot, remote_ref, allowed_hosts, runner=runner)
 
     # 若本地尚无 HEAD，强制检出远端分支为起点（本地可共享文件已完整快照在 local_files 中，稍后语义回填，不伤未跟踪本机态）。
+    head_tracked: set[str] = set()
     if not _local_head_exists(broot, runner=runner):
         _must_git(broot, "checkout", "-f", "-B", branch, remote_ref, runner=runner)
     else:
@@ -724,6 +781,9 @@ def _merge_remote_into_local(
             return False
         if _git(broot, "merge-base", "--is-ancestor", r_sha, l_sha, runner=runner).returncode == 0:
             return False
+        ls_head = _git(broot, "ls-tree", "-r", "--name-only", "HEAD", runner=runner)
+        if ls_head.returncode == 0:
+            head_tracked = {ln.strip() for ln in ls_head.stdout.splitlines() if ln.strip()}
         _must_git(broot, "reset", "--hard", remote_ref, runner=runner)
 
     all_rels = sorted(set(local_files) | set(remote_files))
@@ -731,12 +791,17 @@ def _merge_remote_into_local(
     for rel in all_rels:
         l_txt = local_files.get(rel)
         r_txt = remote_files.get(rel)
+        # 远端已清理的旧复盘摘要（原本就在本地 HEAD 中跟踪，非本次新建）不得从 local_files 复活
+        if r_txt is None and rel.startswith(f"{RETROSPECT_DIGESTS_DIR}/") and rel in head_tracked:
+            changed = True
+            continue
         merged = merge_shareable_content(Path(rel).name, r_txt, l_txt)
         target = broot / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         cur_disk = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else None
         if cur_disk != merged:
             atomic_write_text(target, merged)
+        if l_txt != merged:
             changed = True
     _ensure_root_files(broot, allowed_hosts)
     return changed
@@ -747,6 +812,8 @@ def _classify_dirs(broot: Path, allowed_hosts: Sequence[str]) -> tuple[list[str]
     if not broot.is_dir():
         return shared, skipped
     for sub in sorted(p for p in broot.iterdir() if p.is_dir() and not p.name.startswith(".")):
+        if sub.name == RETROSPECT_DIGESTS_DIR:
+            continue
         if is_shareable_relpath(f"{sub.name}/manifest.yaml", allowed_hosts):
             shared.append(sub.name)
         else:

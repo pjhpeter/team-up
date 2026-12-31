@@ -3384,7 +3384,12 @@ def load_config(shared_path=CONFIG_PATH, local_path=LOCAL_CONFIG_PATH):
     ps = dict(loc.get("projects", {}))
     ig = sorted({str(u).strip() for src in (sh.get("ignored_actors") or (), loc.get("ignored_actors") or ())
                  if isinstance(src, list) for u in src if str(u).strip()})
-    mg = {**sh, **{k: v for k, v in loc.items() if k != "projects"}, "local_projects": dict(ps),
+    ret_cfg = {
+        **(sh.get("retrospect") if isinstance(sh.get("retrospect"), dict) else {}),
+        **(loc.get("retrospect") if isinstance(loc.get("retrospect"), dict) else {}),
+    }
+    mg = {**sh, **{k: v for k, v in loc.items() if k not in ("projects", "retrospect")}, "local_projects": dict(ps),
+          **({"retrospect": ret_cfg} if ("retrospect" in sh or "retrospect" in loc) else {}),
           **({"ignored_actors": ig} if ("ignored_actors" in sh or "ignored_actors" in loc) else {})}
     if "projects" not in sh or sh.get("projects") in (None, []):
         return {**mg, "dynamic_projects": True, "projects": dict(ps)}

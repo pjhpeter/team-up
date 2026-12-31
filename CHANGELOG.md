@@ -2,6 +2,26 @@
 
 本文档按版本记录 `team-up` 的正式发版说明（采用无 `v` 前缀语义化版本号 `X.Y.Z`）。全员 `~/.hwf` 默认追踪已通过 GitLab CI 的最新正式 tag。
 
+## [2.1.1] - 2026-12-31
+
+### 发布范围
+- 项目：ai-hub/skills/workflow/team-up（同步推送至 GitHub 镜像并创建双端 Release）
+- 比较范围：2.1.0（63c0213407f0）-> 2.1.1（合入 MR !92 / 关联 #2，覆盖 32de5b854e56 前全部有效变更及本版更新日志；中间临时修改的 .gitignore 已在 7054c0d 完整还原，不计入本次变更）
+- 适用端与环境：本机 Herdr Desktop / `herdr-core (hc)` 调度底座、周期复盘服务、建议讨论工作流与离线评测环境
+
+### 新增
+- 业务仓规则文档只读自动体检并接入周期复盘：新增 `scripts/repo_rule_audit.py` 及回归单测 `tests/test_repo_rule_audit.py`，通过配置 `repo_rule_audit.repos` 仅使用只读 Git 对象命令检查目标仓库 `origin/main` 下的规则文档（不切分支、不写工作树、不自动克隆或改写规则），自动识别断链/坏锚点、长期滞后的临时态措辞及体量/缺优先级/状态与数值冲突 3 类低误报线索，支持中文与非 ASCII 路径、单仓异常隔离和显式本地路径消歧；同步接入 `scripts/retrospect.py` 的 HTML 报告、飞书简报与流程告警，清晰区分未配置、全跳过、部分失败、有线索与健康状态（!92，2675800、ac1bca8、6f68652、b53b1be）。
+- 小规模离线成对行为盲测试点：新增 `scripts/behavior-blind-eval.py`、8 条覆盖 4 类门槛边界的有机用例 `evals/behavior_blind_cases.jsonl`、首版离线回放记录 `evals/behavior_blind_pilot_2026-12.json`、试点说明 `docs/behavior-blind-eval-pilot.md` 及单测 `tests/test_behavior_blind_eval.py`（不挂入每次 CI 必跑门禁），内置防泄词检查、正反翻转位置消偏、严格布尔与枚举动作校验、正文风险信号提取及带 `prompt_sha256` / `evidence_ref` 的 `replay` 回放校验（!92，2675800、ac1bca8、6f68652）。
+- 评审打回与架构解锁抽样复核报告：复核 2026-12-25~12-29 窗口内 18 个进入评审统计的任务（含 30 轮 `needs_fix` 与 9 次 `arch_ruling` 解锁），产出脱敏分析文档与单文件浅色 HTML 报告 `docs/review-bounce-audit-2026-12.{md,html}`（!92，2675800、ac1bca8）。
+
+### 优化
+- 跨模型建议讨论升级为「折中盲审」：更新 `skills/advisory-discussion/SKILL.md`、`scripts/discuss-peer.py` 以及 `README.md`、`docs/feishu-setup.md`、`docs/team-mode.md`，第 1 轮隐藏主控倾向让异构对手先独立判断，仅在存在实质分歧时于第 2 轮互亮立场，并在输出结构中补齐「最低成本反证检查与逆转条件」（!92，2675800）。
+- 评测基线逐例防篡改加固：刷新 `evals/baseline.json` 补齐逐例 `case_digests`，并在 `tests/test_eval_harness.py` 增加回归测试，防止新增用例使总量上升时暗改既有旧用例期望值（!92，2675800）。
+
+### 验证与注意事项
+- 验证：发布前由 `scripts/release.py` 自动跑通全套本地 4 项硬裁判（`role_config.py check`、全量单元测试、`verification/run_all.py`、`eval-harness.py` 基线比对）及目标提交 GitLab CI 绿灯。
+- 发布前置条件 / 风险：无数据迁移或配置变更前置条件（`repo_rule_audit.repos` 未配置时自动静默跳过）；全员 `~/.hwf` 默认追踪已通过 CI 的最新正式 tag，发布后 15 分钟内自动升级并推送飞书简报，如遇异常可执行 `python3 ~/.hwf/scripts/update-runtime.py --rollback` 一键回滚。
+
 ## [2.1.0] - 2026-12-30
 
 ### 发布范围

@@ -157,10 +157,14 @@ def wait(target, until, repo, task, clock=time.time, sleep=time.sleep, *, jev=No
             if info.get("state") == "finished" or st == "finished":
                 state_file(pane).unlink(missing_ok=True)
                 return EXIT_ERROR, f"{name} 已退出（state=finished）"
-            bg, tail = None, None
+            bg, tail, vis_pre = None, None, None
+            if st == "blocked" and HR.is_agy_approve_plan_status(info):
+                vis_pre = read_vis()
+                if HR.is_agy_artifact_review_idle(info, vis_pre):
+                    st = "idle"
             if st in until:
                 if st in ("idle", "done"):
-                    vis = read_vis()
+                    vis = vis_pre if vis_pre is not None else read_vis()
                     bg, tail = AL.detect_agy_background_task(vis), _screen_tail(vis)
                     if not bg and not is_verification_required(tail):
                         state_file(pane).unlink(missing_ok=True)
@@ -175,7 +179,7 @@ def wait(target, until, repo, task, clock=time.time, sleep=time.sleep, *, jev=No
                 sleep(POLL_S)
                 continue
             if tail is None:
-                tail = _screen_tail(read_vis())
+                tail = _screen_tail(vis_pre if vis_pre is not None else read_vis())
         except HR.HerdrRuntimeError as err:
             if HR.is_not_found_error(err):
                 state_file(last_pane).unlink(missing_ok=True)

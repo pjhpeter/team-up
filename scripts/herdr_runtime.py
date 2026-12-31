@@ -30,6 +30,7 @@ _AGY_OVERLAY_FOOTER_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+_AGY_ARTIFACT_REVIEW_RE = re.compile(r"^\d+\s+artifacts?\s*[·•]\s*/artifact\s+to\s+review$", re.IGNORECASE)
 _AGY_EMPTY_PROMPT_PREFIXES = (
     "accept-edits mode:",
     "plan mode:",
@@ -390,6 +391,59 @@ def has_agy_unsubmitted_draft(screen_text: str) -> bool:
     return False
 
 
+def is_agy_approve_plan_status(info: Mapping[str, Any]) -> bool:
+    """判断终端是否处于 agy 上报的 Approve plan 阻塞态（产物落盘后常见非阻塞 /artifact 提示）。"""
+    if not isinstance(info, Mapping) or str(info.get("state") or "live").lower() == "finished":
+        return False
+    if extract_status(info) != "blocked":
+        return False
+    st = info.get("status")
+    if not isinstance(st, Mapping):
+        return False
+    if normalize_kind(info.get("agent") or st.get("app") or "") != "agy":
+        return False
+    kind = str(st.get("kind") or "").strip().lower()
+    if kind and kind != "permission":
+        return False
+    msg = str(st.get("msg") or "").strip().lower()
+    return msg == "approve plan" or msg.startswith("approve plan ")
+
+
+def is_agy_artifact_review_idle(info: Mapping[str, Any], screen_text: str) -> bool:
+    """确认 agy 的 Approve plan 阻塞态实为无弹窗的产物审阅空闲态（主输入提示符 + /artifact 提示）。"""
+    if not is_agy_approve_plan_status(info):
+        return False
+    lines = [ln.strip() for ln in (screen_text or "").splitlines() if ln.strip()]
+    footer_idx = next(
+        (i for i in range(len(lines) - 1, max(-1, len(lines) - 3), -1) if "? for shortcuts" in lines[i]),
+        None,
+    )
+    if footer_idx is None:
+        return False
+    tail = lines[max(0, footer_idx - 10) : footer_idx]
+    return any(ln.startswith((">", "❯")) for ln in tail) and any(_AGY_ARTIFACT_REVIEW_RE.match(ln) for ln in tail)
+
+
+def resolve_effective_status(
+    info: Mapping[str, Any], *, target: str = "", screen_text: str | None = None,
+    timeout: int = 10, **kw: Any,
+) -> str:
+    """返回终端有效状态：将 agy 无弹窗的 Approve plan 产物提示假阻塞归并为 idle。"""
+    st = extract_status(info)
+    if st != "blocked" or not is_agy_approve_plan_status(info):
+        return st
+    scr = screen_text
+    if scr is None:
+        pane = str(target or info.get("pane_id") or info.get("address") or "").strip()
+        if not pane:
+            return st
+        try:
+            scr = read_screen(pane, lines=0, visible_only=True, timeout=timeout, **kw)
+        except HerdrRuntimeError:
+            return st
+    return "idle" if is_agy_artifact_review_idle(info, scr) else st
+
+
 def _compact_screen_tail(screen_text: str, *, max_chars: int = 160) -> str:
     lines = [" ".join(ln.split()) for ln in (screen_text or "").splitlines() if ln.strip()]
     if not lines:
@@ -483,6 +537,7 @@ def send_text(
     timeout: int = 60, if_status: Any = None, clear_overlay: bool = True,
     verify_started: bool | None = None, sleep_fn: Any = None, **kw: Any,
 ) -> dict[str, Any]:
+    auto_force = False
     if clear_overlay and not force:
         ov = dismiss_agy_overlay(target, sleep_fn=sleep_fn, **kw)
         if ov["had_overlay"] and not ov["cleared"]:
@@ -490,12 +545,36 @@ def send_text(
                 f"hc send aborted: {target} remained in dismissible agy overlay after {ov['presses']} esc",
                 returncode=1, kind="overlay_blocked",
             )
-    args = [
-        "send", "--json", *(["--force"] if force else []), *(["--if", if_status] if if_status else []),
-        *(["--wait", "--timeout", str(timeout)] if wait else []), target, text,
-    ]
+        term_info = ov.get("info")
+        if isinstance(term_info, Mapping) and is_agy_approve_plan_status(term_info):
+            if resolve_effective_status(term_info, target=target, timeout=min(timeout, 10), **kw) == "idle":
+                # agy 仅因产物目录落盘误报 Approve plan 且已回到主输入提示符，补 --force 避免 hc send exit 9 误拒
+                auto_force = True
+
+    def _build_args(use_force: bool) -> list[str]:
+        return [
+            "send", "--json", *(["--force"] if use_force else []), *(["--if", if_status] if if_status else []),
+            *(["--wait", "--timeout", str(timeout)] if wait else []), target, text,
+        ]
+
+    args = _build_args(force or auto_force)
     send_timeout = max(timeout + 15, 60) if wait else max(timeout, 30)
-    res = hc_json(*args, timeout=send_timeout, **kw)
+    try:
+        res = hc_json(*args, timeout=send_timeout, **kw)
+    except HerdrRuntimeError as exc:
+        if force or auto_force or exc.returncode != HC_BLOCKED_EXIT:
+            raise
+        try:
+            cur_info = get_terminal(target, timeout=min(timeout, 10), **kw)
+        except HerdrRuntimeError:
+            raise exc from None
+        if not is_agy_approve_plan_status(cur_info) or resolve_effective_status(
+            cur_info, target=target, timeout=min(timeout, 10), **kw
+        ) != "idle":
+            raise
+        auto_force = True
+        args = _build_args(True)
+        res = hc_json(*args, timeout=send_timeout, **kw)
     should_verify = (
         bool(verify_started) if verify_started is not None
         else (not force and not str(text or "").lstrip().startswith("/"))
@@ -507,9 +586,14 @@ def send_text(
         return res
     post_screen = ""
     # 竞态窗口兜底：发前瞬间恰好弹出可关弹层（或预检短暂读屏失败）时，清弹层后补发一次再复核
-    if clear_overlay and not force:
+    if clear_overlay and (not force or (isinstance(post, Mapping) and is_agy_approve_plan_status(post))):
         ov2 = dismiss_agy_overlay(target, info=post, sleep_fn=sleep_fn, **kw)
         post_screen = str(ov2.get("screen") or "")
+        if not post_screen and isinstance(post, Mapping) and is_agy_approve_plan_status(post):
+            try:
+                post_screen = read_screen(target, lines=0, visible_only=True, timeout=min(timeout, 10), **kw)
+            except HerdrRuntimeError:
+                post_screen = ""
         if ov2["had_overlay"] and ov2["cleared"]:
             res2 = hc_json(*args, timeout=send_timeout, **kw)
             ok2, post = _send_accepted(res2, target, sleep_fn=sleep_fn, **kw)

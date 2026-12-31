@@ -1486,8 +1486,14 @@ class Secretary:
             return find_scheduler().owner_of(url, repo, ags)
         return json.loads(self.bridge.sh([sys.executable, str(Path(__file__).with_name("find-scheduler.py")), repo, "--owner-of", url]))
 
-    agent_status = lambda self, pane: _try(
-        lambda: str(_HR.parse_hc_get_payload(self.bridge.sh(["hc", "get", "--json", pane])).get("agent_status") or "unknown"), "unknown")
+    def agent_status(self, pane: str) -> str:
+        def _fetch() -> str:
+            info = _HR.parse_hc_get_payload(self.bridge.sh(["hc", "get", "--json", pane]))
+            if _HR.is_agy_approve_plan_status(info):
+                scr = _try(lambda: _HR.extract_read_text(self.bridge.sh(["hc", "read", "--json", "--lines", "0", pane])), "")
+                return _HR.resolve_effective_status(info, screen_text=scr)
+            return str(info.get("agent_status") or "unknown")
+        return _try(_fetch, "unknown")
 
     def _asnap(self):
         det = lambda it: _HR.parse_hc_get_payload(raw) if it.get("pane_id") and (

@@ -1005,6 +1005,134 @@ class SendTextOverlayAndVerifyTests(unittest.TestCase):
         self.assertIn("screen=", str(ctx.exception))
         self.assertIn("? for shortcuts", str(ctx.exception))
 
+    ARTIFACT_IDLE_SCREEN = (
+        "  已生成单文件浅色交互式方案与拍板页并上传校验通过。\n"
+        "                                              1 artifact · /artifact to review\n"
+        "────────────────────────────────────────────────────────\n"
+        ">\n"
+        "────────────────────────────────────────────────────────\n"
+        "? for shortcuts                          accept-edits · Gemini Neon · xhigh\n"
+    )
+    REAL_PERMISSION_SCREEN = (
+        "  Allow tool run_command (rm -rf /tmp/x)?\n"
+        "  1. Allow once\n"
+        "  2. Deny\n"
+        "  ↑/↓ Select · enter Confirm · esc Cancel\n"
+    )
+
+    def test_agy_artifact_review_false_blocked_detection_and_real_blocked_safety(self) -> None:
+        approve_info = HR.normalize_terminal({
+            "address": "t36w",
+            "state": "live",
+            "status": {
+                "app": "antigravity",
+                "kind": "permission",
+                "msg": "Approve plan",
+                "state": "blocked",
+                "title": "Design plugin architecture",
+            },
+            "turn": 4,
+        })
+        self.assertTrue(HR.is_agy_approve_plan_status(approve_info))
+        self.assertTrue(HR.is_agy_artifact_review_idle(approve_info, self.ARTIFACT_IDLE_SCREEN))
+        self.assertEqual(HR.resolve_effective_status(approve_info, screen_text=self.ARTIFACT_IDLE_SCREEN), "idle")
+
+        # 复数 artifacts 同样识别
+        plural_screen = self.ARTIFACT_IDLE_SCREEN.replace("1 artifact", "2 artifacts")
+        self.assertTrue(HR.is_agy_artifact_review_idle(approve_info, plural_screen))
+
+        # 真实确认弹窗（无 ? for shortcuts / 无独立 /artifact 提示行）绝不误判
+        self.assertFalse(HR.is_agy_artifact_review_idle(approve_info, self.REAL_PERMISSION_SCREEN))
+        self.assertEqual(HR.resolve_effective_status(approve_info, screen_text=self.REAL_PERMISSION_SCREEN), "blocked")
+
+        # 聊天正文里顺口提到 /artifact to review 不应命中独立状态栏正则
+        prose_screen = (
+            "  文档说明：出现 1 artifact · /artifact to review 提示时不用管。\n"
+            "────────────────────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────────────────────\n"
+            "? for shortcuts                          accept-edits · Gemini Neon · xhigh\n"
+        )
+        self.assertFalse(HR.is_agy_artifact_review_idle(approve_info, prose_screen))
+
+        # 其他 blocked msg、question 类型或非 agy 代理绝不误判
+        other_msg = HR.normalize_terminal({
+            "address": "t36x",
+            "state": "live",
+            "status": {"app": "antigravity", "kind": "permission", "msg": "Run command", "state": "blocked"},
+        })
+        self.assertFalse(HR.is_agy_approve_plan_status(other_msg))
+        self.assertFalse(HR.is_agy_artifact_review_idle(other_msg, self.ARTIFACT_IDLE_SCREEN))
+
+        codex_info = HR.normalize_terminal({
+            "address": "t36y",
+            "state": "live",
+            "status": {"app": "codex", "kind": "permission", "msg": "Approve plan", "state": "blocked"},
+        })
+        self.assertFalse(HR.is_agy_approve_plan_status(codex_info))
+
+    def test_send_text_auto_forces_agy_artifact_review_idle_and_protects_real_blocked(self) -> None:
+        approve_payload = {
+            "address": "t36w",
+            "state": "live",
+            "status": {"app": "antigravity", "kind": "permission", "msg": "Approve plan", "state": "blocked"},
+            "turn": 4,
+        }
+
+        # 1) 预检识别 agy 假 Approve plan 空闲态：自动带 --force 发送，不按 Esc，且正常通过启动核验
+        calls: list[list[str]] = []
+
+        def fake_artifact_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            calls.append(list(cmd))
+            if cmd[:2] == ["hc", "get"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(approve_payload), "")
+            if cmd[:2] == ["hc", "read"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"text": self.ARTIFACT_IDLE_SCREEN}), "")
+            if cmd[:2] == ["hc", "send"]:
+                self.assertIn("--force", cmd)
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"started": True, "status": "blocked", "turn": 4}), "")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        res = HR.send_text("t36w", "继续", runner=fake_artifact_run, sleep_fn=lambda _s: None)
+        self.assertEqual(res["started"], True)
+        self.assertEqual([c[:2] for c in calls], [["hc", "get"], ["hc", "read"], ["hc", "send"]])
+
+        # 2) clear_overlay=False 时首次 hc send 遇 exit 9 -> 复核确为假 Approve plan 空闲态后补 --force 重试成功
+        race_calls: list[list[str]] = []
+
+        def race_blocked_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            race_calls.append(list(cmd))
+            if cmd[:2] == ["hc", "send"] and "--force" not in cmd:
+                err = json.dumps({"error": {"kind": "blocked", "message": "t36w is blocked (permission)"}})
+                return subprocess.CompletedProcess(cmd, HR.HC_BLOCKED_EXIT, "", err)
+            if cmd[:2] == ["hc", "get"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(approve_payload), "")
+            if cmd[:2] == ["hc", "read"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"text": self.ARTIFACT_IDLE_SCREEN}), "")
+            if cmd[:2] == ["hc", "send"] and "--force" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"started": True, "status": "blocked", "turn": 4}), "")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        res2 = HR.send_text("t36w", "继续", clear_overlay=False, runner=race_blocked_run, sleep_fn=lambda _s: None)
+        self.assertEqual(res2["started"], True)
+        self.assertEqual([c[:2] for c in race_calls], [["hc", "send"], ["hc", "get"], ["hc", "read"], ["hc", "send"]])
+
+        # 3) 真实确认弹窗（无 ? for shortcuts）：绝不绕过 --force，原样抛出 exit 9
+        def real_blocked_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["hc", "get"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(approve_payload), "")
+            if cmd[:2] == ["hc", "read"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"text": self.REAL_PERMISSION_SCREEN}), "")
+            if cmd[:2] == ["hc", "send"]:
+                self.assertNotIn("--force", cmd)
+                err = json.dumps({"error": {"kind": "blocked", "message": "t36w is blocked (permission)"}})
+                return subprocess.CompletedProcess(cmd, HR.HC_BLOCKED_EXIT, "", err)
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        with self.assertRaises(HR.HerdrRuntimeError) as ctx:
+            HR.send_text("t36w", "继续", runner=real_blocked_run, sleep_fn=lambda _s: None)
+        self.assertEqual(ctx.exception.returncode, HR.HC_BLOCKED_EXIT)
+
 
 if __name__ == "__main__":
     unittest.main()

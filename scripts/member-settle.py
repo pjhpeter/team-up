@@ -362,8 +362,10 @@ def main():
     o = p.parse_args()
     slp, settled = max(o.interval, 15), {"idle", "done"}
     body = lambda s: "\n".join(s.rstrip("\n").split("\n")[:-4])
-    poll = lambda: ((inf := HR.get_terminal(o.target, timeout=30)), str(inf.get("agent_status", "unknown")),
-                    HR.read_screen(o.target, lines=o.lines, visible_only=False, timeout=30))
+    def poll():
+        inf = HR.get_terminal(o.target, timeout=30)
+        scr = HR.read_screen(o.target, lines=o.lines, visible_only=False, timeout=30)
+        return inf, HR.resolve_effective_status(inf, screen_text=scr), scr
     with AL.ActiveWorkGuard(kind="member-settle", target=o.target, install_signal_handlers=True):
         info, s2, screen = poll()
         for _ in range(2):

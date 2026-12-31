@@ -72,7 +72,7 @@
 
 有时只是想在 `team-up` 或业务仓里根据周期复盘直接优化、改一下 `~/.hwf` 本机配置，或者给某个仓库打个 tag、跑个运维脚本，没必要走完整的 GitLab 建单与交付团队流程。人不在电脑旁时，可以直接在**私聊秘书窗口**让秘书拉起你配置好的本机交互式 Agent（`scripts/direct_agent.py`）：
 
-- **怎么跑**：拉起独立 Herdr 交互终端（命名 `direct-<工作区>-<id>`，与交付调度者 `delivery-scheduler-*` 完全隔离，不受调度者守卫 Hook 拦截，不建 GitLab issue）；完成后自动提取回复回传飞书（超长回复自动落盘 `~/.hwf/state/direct-replies/`），卡在确认或报错时即时推送屏幕提醒；回到电脑旁可直接在 Herdr Desktop 接管该终端。空闲超过 **2 小时**无新交互（含本机终端未产生新轮次）自动关闭回收终端（可在 `feishu-bridge.local.json` 用 `direct_idle_ttl_minutes` 调整，设为 `0` 关闭自动回收）；无论手动关闭还是超时回收，均会自动级联清理该会话拉起的 `hwf.ephemeral=1` 临时讨论对手窗格，杜绝孤儿窗格残留。
+- **怎么跑**：拉起独立 Herdr 交互终端（命名 `direct-<工作区>-<id>`，与交付调度者 `delivery-scheduler-*` 完全隔离，不受调度者守卫 Hook 拦截，不建 GitLab issue）；完成后自动提取回复回传飞书（超长回复自动落盘 `~/.hwf/state/direct-replies/`），卡在确认或报错时即时推送屏幕提醒（`agy` 产物落盘后仅带 `/artifact to review` 提示的假 `Approve plan` 阻塞自动归并为空闲并照常提取正文回传；用户明确回复处于 `blocked` 的直连会话时自动带 `--force` 送入确认答复）；回到电脑旁可直接在 Herdr Desktop 接管该终端。空闲超过 **2 小时**无新交互（含本机终端未产生新轮次）自动关闭回收终端（可在 `feishu-bridge.local.json` 用 `direct_idle_ttl_minutes` 调整，设为 `0` 关闭自动回收）；无论手动关闭还是超时回收，均会自动级联清理该会话拉起的 `hwf.ephemeral=1` 临时讨论对手窗格，杜绝孤儿窗格残留。
 - **怎么触发（双轨，仅限私聊）**：
   - **自然语言**：直接说「直接让 `team-up` 按最近复盘优化一下脚本」「在 `web-monorepo` 帮我打个 `v1.2.3` tag」「改一下 `~/.hwf` 的 `roles.local.yaml`」「在 `web-monorepo` 开个建议讨论聊聊 xxx 方案」（讨论类自动优先选用 `discuss` 预设）；若同时像业务需求又像轻量直改，秘书会先简短确认是直连还是建 GitLab 任务。
   - **显式命令**：

@@ -688,6 +688,18 @@ class DirectAgentManager:
             return None
         return info
 
+    def _effective_status(self, info: Mapping[str, Any], *, visible_screen: str | None = None) -> tuple[str, str]:
+        """返回直连会话真实有效状态；将 agy 产物落盘引发的假 Approve plan 阻塞归并为 idle。"""
+        ast = _s(info.get("agent_status")).lower() or "unknown"
+        vis = visible_screen if visible_screen is not None else ""
+        if ast == "blocked" and _HR.is_agy_approve_plan_status(info):
+            if visible_screen is None and (pane := _s(info.get("pane_id") or info.get("address"))):
+                with suppress(Exception):
+                    vis = self.hr.read_screen(pane, lines=30, visible_only=True, **self._hr_kw())
+            if _HR.is_agy_artifact_review_idle(info, vis):
+                return "idle", vis
+        return ast, vis
+
     def send_to_session(
         self,
         session_id: str,
@@ -712,8 +724,15 @@ class DirectAgentManager:
         if not body.strip():
             return {"ok": False, "error": "empty_instruction", "detail": "指令内容为空，未发送。"}
         kw = self._hr_kw()
+        send_kw: dict[str, Any] = {"sleep_fn": self._sleep, **kw}
+        if _s(info.get("agent_status")).lower() == "blocked":
+            # 用户在飞书明确回复 blocked 会话时需 --force 穿过 hc exit 9 拦截；假 Approve plan 仍校验启动
+            eff_ast, _ = self._effective_status(info)
+            send_kw["force"] = True
+            if eff_ast == "idle":
+                send_kw["verify_started"] = True
         try:
-            self.hr.send_text(sess["pane_id"], body, sleep_fn=self._sleep, **kw)
+            self.hr.send_text(sess["pane_id"], body, **send_kw)
         except _HR.HerdrRuntimeError as exc:
             return {"ok": False, "error": "send_failed", "session_id": sess["id"],
                     "detail": f"向直连会话 `{sess['id']}` 发送失败：{exc}"}
@@ -799,7 +818,7 @@ class DirectAgentManager:
             for cand in self.active_sessions():
                 if cand.get("workspace") == ws["name"] and cand.get("preset") == preset_name and not cand.get("awaiting_reply"):
                     live = self._verify_session_live(self.sessions[cand["id"]])
-                    if live is not None and _s(live.get("agent_status")) in ("idle", "done"):
+                    if live is not None and self._effective_status(live)[0] in ("idle", "done"):
                         res = self.send_to_session(
                             cand["id"], clean_inst, msg=msg, extra_attachments=extra_attachments, chat_id=chat_id,
                         )
@@ -945,11 +964,11 @@ class DirectAgentManager:
                 "ok": True, "session_id": sess["id"], "workspace": sess["workspace"],
                 "status": "closed", "detail": f"直连会话 `{sess['id']}`（{sess['workspace']}）已关闭。",
             }
-        ast = _s(info.get("agent_status")) or "unknown"
-        sess["status"] = "working" if ast == "working" else ("blocked" if ast == "blocked" else ("error" if ast == "error" else "idle"))
         screen = ""
         with suppress(Exception):
             screen = self.hr.read_screen(sess["pane_id"], lines=max(10, min(int(lines), 120)), visible_only=False, **kw)
+        ast, _ = self._effective_status(info, visible_screen=screen if screen else None)
+        sess["status"] = "working" if ast == "working" else ("blocked" if ast == "blocked" else ("error" if ast == "error" else "idle"))
         return {
             "ok": True,
             "session_id": sess["id"],
@@ -1045,16 +1064,17 @@ class DirectAgentManager:
             }
         sid = sess["id"]
         pane = sess["pane_id"]
-        ast = _s(info.get("agent_status")).lower() or "unknown"
+        raw_ast = _s(info.get("agent_status")).lower() or "unknown"
+        ast, vis = self._effective_status(info)
         if ast not in ("idle", "done"):
             zh = _STATUS_ZH.get(ast, ast)
             return {
                 "ok": False, "error": "session_busy", "session_id": sid, "workspace": sess["workspace"],
                 "detail": f"直连会话 `{sid}`（{sess['workspace']}）当前处于{zh}状态，请等本轮完成后再清空（或直接 `/agent 关闭 {sid}`）。",
             }
-        vis = ""
-        with suppress(Exception):
-            vis = self.hr.read_screen(pane, lines=30, visible_only=True, **kw)
+        if not vis:
+            with suppress(Exception):
+                vis = self.hr.read_screen(pane, lines=30, visible_only=True, **kw)
         if _AL.detect_agy_background_task(vis):
             return {
                 "ok": False, "error": "session_busy", "session_id": sid, "workspace": sess["workspace"],
@@ -1067,7 +1087,10 @@ class DirectAgentManager:
         old_agent_sid = old_agent_sid or _s(sess.get("session_id"))
 
         try:
-            self.hr.send_text(pane, clear_cmd, verify_started=False, sleep_fn=self._sleep, **kw)
+            clear_kw: dict[str, Any] = {"verify_started": False, "sleep_fn": self._sleep, **kw}
+            if raw_ast == "blocked":
+                clear_kw["force"] = True
+            self.hr.send_text(pane, clear_cmd, **clear_kw)
         except _HR.HerdrRuntimeError as exc:
             return {
                 "ok": False, "error": "clear_failed", "session_id": sid,
@@ -1253,19 +1276,23 @@ class DirectAgentManager:
                 vis = ""
                 with suppress(Exception):
                     vis = self.hr.read_screen(pane, lines=30, visible_only=True, **kw)
-                excerpt = _clean_screen_excerpt(vis, max_lines=25, max_chars=1200)
-                bh = _sha(excerpt or "blocked")
-                if sess.get("status") != "blocked" or sess.get("blocked_hash") != bh:
-                    sess.update(status="blocked", blocked_hash=bh, updated_at=now, idle_since=0.0)
-                    dirty = True
-                    msg_md = (
-                        f"⏸️ **直连 Agent `{sid}`（{sess['workspace']}）等待你确认**\n"
-                        + (f"```\n{excerpt}\n```\n" if excerpt else "")
-                        + "直接回复本条消息即可把你的选择或说明发给它。"
-                    )
-                    self._push_to_user(sess, msg_md, f"dir-blk-{sid}-{bh[:8]}")
-                    pushed += 1
-                continue
+                if _HR.is_agy_artifact_review_idle(info, vis):
+                    # agy 产物落盘后上报的 Approve plan 假阻塞：终端实已回到 > 提示符，按正常空闲/完成处理
+                    ast = "idle"
+                else:
+                    excerpt = _clean_screen_excerpt(vis, max_lines=25, max_chars=1200)
+                    bh = _sha(excerpt or "blocked")
+                    if sess.get("status") != "blocked" or sess.get("blocked_hash") != bh:
+                        sess.update(status="blocked", blocked_hash=bh, updated_at=now, idle_since=0.0)
+                        dirty = True
+                        msg_md = (
+                            f"⏸️ **直连 Agent `{sid}`（{sess['workspace']}）等待你确认**\n"
+                            + (f"```\n{excerpt}\n```\n" if excerpt else "")
+                            + "直接回复本条消息即可把你的选择或说明发给它。"
+                        )
+                        self._push_to_user(sess, msg_md, f"dir-blk-{sid}-{bh[:8]}")
+                        pushed += 1
+                    continue
 
             if ast == "error":
                 vis = ""

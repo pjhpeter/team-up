@@ -36,6 +36,7 @@ class FakeHerdr:
         self.screens: dict[str, str] = {}
         self.visible_screens: dict[str, str] = {}
         self.sent: list[tuple[str, str]] = []
+        self.send_kwargs: list[dict] = []
         self.keys: list[tuple[str, tuple]] = []
         self.closed: list[str] = []
         self.renamed_tabs: list[tuple[str, str, str, str]] = []
@@ -72,11 +73,12 @@ class FakeHerdr:
     def wait_until_ready(self, pane_id: str, **_kw) -> dict:
         return dict(self.terminals[pane_id])
 
-    def send_text(self, pane_id: str, text: str, **_kw) -> None:
+    def send_text(self, pane_id: str, text: str, **kw) -> None:
         if self.send_errors:
             err = self.send_errors.pop(0)
             raise err
         self.sent.append((pane_id, text))
+        self.send_kwargs.append(dict(kw))
         if pane_id in self.terminals:
             self.terminals[pane_id]["agent_status"] = "working"
 
@@ -694,6 +696,80 @@ direct_agents:
         self.b.handle(msg("om_h_q", "/help", reply_to=direct_reply_id))
         self.assertEqual(self.w.replies[-1]["text"], FB.HELP_TEXT)
         self.assertEqual(len(self.hr.sent), sent_before)
+
+    def test_agy_approve_plan_artifact_false_blocked_and_user_reply_to_blocked_session(self) -> None:
+        res = self.dm.start_or_send(workspace="agent-worker", instruction="生成单文件 HTML 方案页", chat_id="oc_priv")
+        self.assertTrue(res["ok"])
+        pane = res["pane_id"]
+
+        artifact_idle_screen = (
+            "  已生成单文件方案页并上传：\n"
+            "  https://reports.example.com/r/demo/report.html\n"
+            "                                           1 artifact · /artifact to review\n"
+            "────────────────────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────────────────────\n"
+            "? for shortcuts                         accept-edits · Gemini Neon · xhigh\n"
+        )
+        # 1) agy 产物落盘后上报 Approve plan 假阻塞：poll 应照常提取 Markdown 正文回传飞书，不误推等待确认裸屏
+        self.hr.terminals[pane].update(
+            agent="agy",
+            agent_status="blocked",
+            status={"app": "antigravity", "kind": "permission", "msg": "Approve plan", "state": "blocked"},
+            turn=4,
+        )
+        self.hr.visible_screens[pane] = artifact_idle_screen
+        self.hr.screens[pane] = artifact_idle_screen
+        with patch.object(DA._AL, "detect_agy_background_task", return_value=False), \
+             patch.object(DA, "_settle") as mock_settle:
+            mock_settle.return_value.read_reply.return_value = (
+                "已生成 HTML：https://reports.example.com/r/demo/report.html", "session_file"
+            )
+            mock_settle.return_value.resolve_session_id.return_value = "sess-d6"
+            pushed = self.dm.poll(force=True)
+        self.assertEqual(pushed, 1)
+        self.assertIn("已生成 HTML：https://reports.example.com/r/demo/report.html", self.w.sent[-1]["text"])
+        self.assertNotIn("等待你确认", self.w.sent[-1]["text"])
+        self.assertEqual(self.dm.sessions["d1"]["status"], "idle")
+        self.assertFalse(self.dm.sessions["d1"]["awaiting_reply"])
+        push_mid = f"om_s{len(self.w.sent)}"
+
+        # 2) inspect_session 与复用判定均识别为 idle，不误报等待确认
+        insp = self.dm.inspect_session(session_id="d1")
+        self.assertEqual(insp["status"], "idle")
+        self.assertEqual(insp["status_zh"], "空闲待命")
+
+        # 3) 底层 hc 状态仍停在假 Approve plan blocked 时，用户引用续聊自动带 force=True + verify_started=True
+        self.b.handle(msg("om_follow_fake_blk", "按推荐方案开改", reply_to=push_mid))
+        self.assertEqual(self.hr.sent[-1], (pane, "按推荐方案开改"))
+        self.assertTrue(self.hr.send_kwargs[-1].get("force"))
+        self.assertTrue(self.hr.send_kwargs[-1].get("verify_started"))
+
+        # 4) 底层仍停在假 Approve plan blocked 时，/agent 清空 d1 同样放行并带 force=True
+        self.hr.terminals[pane]["agent_status"] = "blocked"
+        self.dm.sessions["d1"]["awaiting_reply"] = False
+        self.dm.sessions["d1"]["status"] = "idle"
+        with patch.object(DA._AL, "detect_agy_background_task", return_value=False):
+            clr = self.dm.clear_session(session_id="d1")
+        self.assertTrue(clr["ok"])
+        self.assertEqual(self.hr.sent[-1], (pane, "/clear"))
+        self.assertTrue(self.hr.send_kwargs[-1].get("force"))
+
+        # 5) 真实确认弹窗（无 ? for shortcuts / 无 /artifact 提示）：poll 仍推等待确认，用户回复后带 force=True 送入答复
+        self.hr.terminals[pane].update(
+            agent="agy",
+            agent_status="blocked",
+            status={"app": "antigravity", "kind": "permission", "msg": "Allow command", "state": "blocked"},
+        )
+        self.dm.sessions["d1"]["awaiting_reply"] = True
+        self.hr.visible_screens[pane] = "确认执行危险命令？\n1. 允许\n2. 拒绝\n↑/↓ Select · esc Cancel"
+        self.assertEqual(self.dm.poll(force=True), 1)
+        self.assertIn("等待你确认", self.w.sent[-1]["text"])
+        blk_mid = f"om_s{len(self.w.sent)}"
+        self.b.handle(msg("om_reply_real_blk", "1", reply_to=blk_mid))
+        self.assertEqual(self.hr.sent[-1], (pane, "1"))
+        self.assertTrue(self.hr.send_kwargs[-1].get("force"))
+        self.assertNotIn("verify_started", self.hr.send_kwargs[-1])
 
 
 if __name__ == "__main__":

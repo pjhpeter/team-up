@@ -435,6 +435,28 @@ class WaitTests(Case):
             code, text = MW.wait("i672-test", {"error"}, None, None, self.clock, self.clock.sleep)
         self.assertEqual((code, text), (MW.EXIT_OK, "i47-code-review 已到 error"))
 
+    def test_agy_approve_plan_artifact_false_blocked_normalizes_to_idle(self) -> None:
+        screen = (
+            "  方案页已生成。\n"
+            "                                1 artifact · /artifact to review\n"
+            "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+            "? for shortcuts                 accept-edits · Gemini Neon · xhigh\n"
+        )
+        info = {
+            "pane_id": "t36w",
+            "name": "i136-dev",
+            "state": "live",
+            "agent": "agy",
+            "agent_status": "blocked",
+            "status": {"app": "antigravity", "kind": "permission", "msg": "Approve plan", "state": "blocked"},
+        }
+        with patch.object(MW.HR, "get_terminal", return_value=info), \
+             patch.object(MW.HR, "read_screen", return_value=screen):
+            code, text = MW.wait("i136-dev", {"idle", "done", "blocked"}, None, None, self.clock, self.clock.sleep)
+        self.assertEqual((code, text), (MW.EXIT_OK, "i136-dev 已到 idle"))
+
 
 if __name__ == "__main__":
     unittest.main()

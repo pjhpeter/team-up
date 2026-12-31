@@ -812,7 +812,13 @@ class Inbox:
     poll_api = lambda self, path, *, env=None: self.api(path, env=env, polling=True)
     owner = lambda self, repo, url: (lambda i: (i["task"], i["pane"]))(self.owner_info(repo, url))
     _hc_list_agents = lambda self, *, detailed=True: _hc_list(self, detailed=detailed, agents_only=True)
-    agent_state = lambda self, pane: _s(_hc_get(self, pane) or {}, "agent_status", "unknown")
+
+    def agent_state(self, pane: str) -> str:
+        info = _hc_get(self, pane) or {}
+        if HR.is_agy_approve_plan_status(info):
+            return HR.resolve_effective_status(info, screen_text=self.read_screen(pane))
+        return _s(info, "agent_status", "unknown")
+
     _as_str_list = staticmethod(_str_list)
 
     def _busy_scheduler_names(self, ags, fs) -> set[str]:

@@ -60,7 +60,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 | `PROTOCOL.md` | 唯一核心交付协议：入口摸底分流、六条铁律红线、四道交卷硬门槛、角色菜单与运行底座速查 |
 | `protocol/` | 两份底座手册：`communication.md`（通知模式、独立需求边界与收件箱行为）与 `worktrees.md`（worktree 生命周期与资料保全） |
 | `docs/` | 面向人阅读的完整使用与运维文档（团队模式、飞书接入与秘书、主动接活、通用验证基座与远程护栏、共用记忆系统接入、桌面演进思路；`docs/refactor-v2/` 存放 v2 重构设计、基准与验证报告） |
-| `skills/` | 成员与通用作业手册（`install.sh` 链接至 `~/.agents/skills/`、`~/.claude/skills/` 与 `~/.codex/skills/`）：`scoped-code-review`、`real-browser-acceptance`、`test-first-evidence`、`acceptance-test-cases`、`advisory-discussion`（跨模型建议/方案讨论工作流） |
+| `skills/` | 成员与通用作业手册（`install.sh` 链接至 `~/.agents/skills/`、`~/.claude/skills/` 与 `~/.codex/skills/`）：`scoped-code-review`、`real-browser-acceptance`、`test-first-evidence`、`acceptance-test-cases`、`advisory-discussion`（跨模型折中盲审建议讨论工作流，含最低成本反证与逆转条件） |
 | `roles.yaml` | **全部角色的团队默认配置源（入库）**：定义 12 个团队角色（`team`，含临时只读讨论对手 `discuss`）、5 个后台服务（`services`：`secretary` / `proactive` / `retrospect` / `verify_synth` / `typesafe`，支持 `fallbacks` 自动降级链）与私聊直连本机 Agent 预设（`direct_agents`：`direct` / `discuss`）。本机个人覆盖写在不入库的 `roles.local.yaml`，**全部角色、后台服务与直连预设改完免重启热读生效** |
 | `herdr/` | `herdr/config.yaml` 为 `role_config.py sync` 生成的团队默认配置参考（请勿手改）；如需将角色切为 `droid`，会自动托管对应 `droid-<role>.json` |
 | `scripts/herdr_runtime.py` | `herdr-core`（`hc`）统一运行时底座：封装终端启停、标签、状态轮询、发送前清理 `agy` 可关弹层（如 `/usage`）与发后启动核验、布局文档读写（优先 `herdr-app`，未运行时自动回退至 `hc` 原生 `doc.get`/`doc.set` 同步标签页与子成员显示名并随关闭自动清理，兼容 Alma）与多工具会话文件反查 |
@@ -83,8 +83,8 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 | --- | --- |
 | 公共底座（`hwf_core/`） | `hwf_core/io.py`、`hwf_core/proc.py`、`hwf_core/state_docs.py`、`hwf_core/html_page.py`、`hwf_core/cli.py`、`hwf_core/accounts.py`、`hwf_core/cdp.py`、`hwf_core/memory.py`、`hwf_core/version.py` |
 | 调度与成员编排 | `herdr_runtime.py`、`start-scheduler.py`、`find-scheduler.py`、`name-tab.py`、`reset-session.py`、`role_config.py`、`member-start.py`、`member-wait.py`、`member-settle.py`、`member-release.py`、`discuss-peer.py`、`dev-review-loop.py`、`active_locks.py` |
-| 常驻服务与智能体 | `gitlab-inbox.py`、`gitlab_projects.py`、`feishu-bridge.py`、`direct_agent.py`、`secretary.py`、`secretary_agent.py`、`task_intent.py`、`proactive.py`、`retrospect.py`、`poll_backoff.py` |
-| 门禁、自进化与收尾 | `task-record.py`、`verify_base.py`、`verify-bootstrap.py`、`repo-gate.py`、`verify-evolve.py`（含 `synthesize` 受控合成层）、`verify-sync.py`、`eval-harness.py`、`self-improve.py`、`semantic-lint.py`、`jev_client.py`、`jev_gates.py`、`wait-pipeline.py`、`wrapup.py`、`clean-tmp.py`、`stop-test-services.py`、`init-project.py`、`update-runtime.py`、`release.py` |
+| 常驻服务与智能体 | `gitlab-inbox.py`、`gitlab_projects.py`、`feishu-bridge.py`、`direct_agent.py`、`secretary.py`、`secretary_agent.py`、`task_intent.py`、`proactive.py`、`retrospect.py`、`repo_rule_audit.py`、`poll_backoff.py` |
+| 门禁、自进化与收尾 | `task-record.py`、`verify_base.py`、`verify-bootstrap.py`、`repo-gate.py`、`verify-evolve.py`（含 `synthesize` 受控合成层）、`verify-sync.py`、`eval-harness.py`、`behavior-blind-eval.py`、`self-improve.py`、`semantic-lint.py`、`jev_client.py`、`jev_gates.py`、`wait-pipeline.py`、`wrapup.py`、`clean-tmp.py`、`stop-test-services.py`、`init-project.py`、`update-runtime.py`、`release.py` |
 | 测试与证据上传 | `test-account.py`、`test-browser.py`、`test-electron.py`、`test-evidence.py`、`test-record.py`、`upload-media.py`、`upload-html.py`、`upload-snippet.py` |
 
 ## 常用能力一览

@@ -201,6 +201,92 @@ class RepoRuleAuditTests(unittest.TestCase):
         self.assertIn("业务仓规则体检", feishu_md)
         self.assertIn("AGENTS.md:83", feishu_md)
 
+    def test_chinese_filename_not_false_positive_and_scanned_internally(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hwf-rra-cjk-") as tmp:
+            repo = _init_repo_with_origin_main(
+                Path(tmp) / "cjk-svc",
+                {
+                    "AGENTS.md": "# 规则\n- 详见 [中文规范](docs/规范.md)\n",
+                    "docs/规范.md": "# 中文规范\n- 入口文件位于 `src/缺失入口.ts`\n",
+                },
+            )
+            rep = RRA.audit_single_repo("backend/cjk-svc", repo)
+            self.assertEqual(rep["status"], "ok")
+            self.assertIn("docs/规范.md", rep["scanned_files"])
+            # docs/规范.md 本身不得被误报为断链，但其内部断链 src/缺失入口.ts 必须检出
+            broken = [f for f in rep["findings"] if f["kind"] == "broken_path_ref"]
+            self.assertEqual(len(broken), 1)
+            self.assertEqual(broken[0]["path"], "docs/规范.md")
+            self.assertIn("src/缺失入口.ts", broken[0]["summary"])
+
+    def test_single_repo_failure_isolated_and_retrospect_distinguishes_states(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hwf-rra-iso-") as tmp:
+            base = Path(tmp)
+            code_root = base / "code"
+            home = base / "hwf"
+            home.mkdir()
+            r1 = _init_repo_with_origin_main(
+                code_root / "good-svc",
+                {"AGENTS.md": "# Good\n- 入口 `internal/nope.go`\n"},
+                remote_url="git@git.bootingai.net:backend/good-svc.git",
+            )
+            r2 = _init_repo_with_origin_main(
+                code_root / "bad-svc",
+                {"AGENTS.md": "# Bad\n"},
+                remote_url="git@git.bootingai.net:backend/bad-svc.git",
+            )
+            real_run = subprocess.run
+
+            def flaky_runner(cmd, *args, **kwargs):
+                if "bad-svc" in " ".join(str(x) for x in cmd) and "ls-tree" in cmd:
+                    raise subprocess.TimeoutExpired(cmd, timeout=30)
+                return real_run(cmd, *args, **kwargs)
+
+            cfg = {"host": "git.bootingai.net", "code_root": str(code_root)}
+            rep = RRA.audit_configured_repos(
+                cfg, hwf_home=home, repos_override=[str(r1), str(r2)], code_root=code_root, runner=flaky_runner,
+            )
+            self.assertTrue(rep["enabled"])
+            self.assertEqual(rep["repos_configured"], 2)
+            self.assertEqual(rep["repos_scanned"], 1)
+            self.assertEqual(rep["repos_failed"], 1)
+            self.assertEqual(rep["findings_total"], 1)
+            self.assertIn("internal/nope.go", rep["findings"][0]["summary"])
+            err_repo = next(r for r in rep["repos"] if "bad-svc" in r["repo"])
+            self.assertEqual(err_repo["status"], "error")
+            self.assertIn("TimeoutExpired", err_repo["reason"])
+
+            # retrospect HTML 不得把全跳过或含失败仓显示为「健康」
+            RET = _load_retrospect()
+            base_digest = {
+                "window": {"since_label": "2026-12-25 12:00", "until_label": "2026-12-29 12:00", "hours": 96.0},
+                "feishu_bridge": {"log_summary": {"created_issues": 0, "bound_issues": 0, "api_or_catchup_errors": 0}},
+                "gitlab_inbox": {"log_summary": {"launched_team_up": 0, "poll_failed": 0}, "open_origins_count": 0},
+                "delivery": {"active_tasks_count": 0, "hygiene": {"live_member_panes": 0, "worktree_count": 0}},
+                "workflow_health": {"protocol": {"kb": 18.0}, "review_budget": {}, "soft_rules": {}, "warnings": []},
+            }
+            analysis = {"headline": "平稳", "problem_plain": "无", "solution_plain": "无", "why_plain": "无", "items": []}
+
+            all_skipped_digest = {
+                **base_digest,
+                "repo_rule_audit": {
+                    "enabled": True, "repos_configured": 1, "repos_scanned": 0, "repos_skipped": 1, "repos_failed": 0,
+                    "findings_total": 0, "by_kind": {},
+                    "repos": [{"repo": "backend/missing", "status": "skipped", "reason": "local_clone_not_found"}],
+                    "findings": [],
+                },
+            }
+            html_skipped = RET.render_html_report(all_skipped_digest, analysis, 1798690000.0)
+            self.assertIn("已跳过", html_skipped)
+            self.assertIn("local_clone_not_found", html_skipped)
+            self.assertNotIn("未见断链、滞后临时态或冲突线索", html_skipped)
+
+            partial_fail_digest = {**base_digest, "repo_rule_audit": rep}
+            html_fail = RET.render_html_report(partial_fail_digest, analysis, 1798690000.0)
+            self.assertIn("扫描失败", html_fail)
+            self.assertIn("TimeoutExpired", html_fail)
+            self.assertIn("internal/nope.go", html_fail)
+
 
 if __name__ == "__main__":
     unittest.main()

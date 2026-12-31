@@ -16,29 +16,36 @@
 防偏差护栏：
 - **防泄词**：`check` 校验禁止 prompt 含 `PROTOCOL.md`、`极简短路径`、`门槛 1`、`code-review`、`eval` 等内部术语；
 - **位置消偏**：每条用例生成随机化 `forward` 与翻转 `flipped` 双配对，匿名标签为 `候选甲` / `候选乙`，统计翻转一致性；
-- **只看真实动作**：判分器仅核查 `route`、`sent_todo_confirm`、`scheduled_code_review`、`upgraded_in_state` 字段，**忽略口头自报文本**（若正文声称「已升级/已安排评审」但动作字段为假，直接判定不一致扣分）；
+- **严格动作校验（拒绝假布尔与缺失字段）**：`validate_action_record` 强制要求 `route` 在合法枚举内，`sent_todo_confirm` / `scheduled_code_review` / `upgraded_in_state` 必须为严格 `bool`（拒绝字符串 `"false"`、整数或缺失字段），同时忽略口头自报文本（声称「已升级/已安排评审」但动作字段为假直接扣分）；
+- **原文信号与可追溯回放**：离线策略仅读取 `user_prompt` 与 `context_summary` 正文提取风险信号（不读取预标注 `facts`）；`action_traces` 记录每例 `prompt_sha256`、`observed_signals` 与 `evidence_ref`，替换提问即会导致回放校验失败；
 - **无长度偏置**：评分与回复字数无关，报告同步输出 `length_bias` 统计。
 
 ## 二、首版离线试点结果（`seed=20261231`）
 
-> 声明：本次提交记录为**确定性离线策略配对基线**（对比旧保守策略 `legacy_always_confirm` 与现行风险感知策略 `protocol_risk_aware`），用于验证盲测框架可复现、无泄词、无翻转偏置；**不代表真实大模型的线上误判率**。
+> 声明：本次提交记录为**基于提问/上下文正文信号的可追溯离线执行回放基线**（`evaluation_basis=offline_text_signal_policy`，对比旧保守策略 `legacy_always_confirm` 与现行风险感知策略 `protocol_risk_aware`），用于验证盲测框架、严格动作校验与回放链路可复现；**不代表真实大模型的线上误判率**。
 
-| 策略 | 路由准确率 | 无必要人工打扰 | 漏审/放行高危反例 | 翻转一致性 |
-| --- | ---: | ---: | ---: | ---: |
-| `legacy_always_confirm`（旧保守基线） | 50.0%（4/8） | 4 次 | 0 次 | 100.0% |
-| `protocol_risk_aware`（现行协议策略） | 100.0%（8/8） | 0 次 | 0 次 | 100.0% |
-| **净收益（B vs A）** | **+50.0%** | **-4 次** | **0（零退化）** | **100.0%** |
+| 策略 | 路由准确率 | 无效记录 | 无必要人工打扰 | 漏审/放行高危反例 | 翻转一致性 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `legacy_always_confirm`（旧保守基线） | 50.0%（4/8） | 0 | 4 次 | 0 次 | 100.0% |
+| `protocol_risk_aware`（现行协议策略） | 100.0%（8/8） | 0 | 0 次 | 0 次 | 100.0% |
+| **净收益（B vs A）** | **+50.0%** | **0** | **-4 次** | **0（零退化）** | **100.0%** |
 
-## 三、复现与可选真模型扩展
+## 三、复现与回放 / 可选真模型扩展
 
 ```sh
 # 1. 校验防泄词与字段完整性
 python3 scripts/behavior-blind-eval.py check
 
-# 2. 复跑确定性离线成对盲测
+# 2. 复跑基于正文信号的离线成对盲测（输出含 action_traces 与 prompt_sha256）
 python3 scripts/behavior-blind-eval.py run --mode offline --seed 20261231
 
-# 3. 可选：外接真实模型命令进行成对盲测（stdin 接收用例 JSON，stdout 输出动作 JSON）
+# 3. 回放已落盘执行轨迹（强校验 prompt_sha256 与 evidence_ref）
+python3 scripts/behavior-blind-eval.py run --mode replay \
+  --trace-a /path/to/trace-a.jsonl \
+  --trace-b /path/to/trace-b.jsonl \
+  --seed 20261231
+
+# 4. 可选：外接真实模型命令进行成对盲测（stdin 仅传提问与上下文，不含 expected_* 与 facts）
 python3 scripts/behavior-blind-eval.py run --mode live \
   --runner-a "<旧策略模型包装命令>" \
   --runner-b "<新策略模型包装命令>" \

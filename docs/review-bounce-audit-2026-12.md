@@ -1,7 +1,7 @@
 # 评审打回与架构解锁抽样复核报告（2026-12-25 ~ 2026-12-29）
 
 > 关联任务：`#2`（决策与规则治理演进）
-> 对应复盘报告：`~/.hwf/state/retrospect-reports/retrospect-2026-12-29-1200.html`（窗口 `2026-12-25 12:00:09` 至 `2026-12-29 12:00:35`，共 18 个进入评审统计的任务，全部位于 `frontend/look-monorepo`）
+> 对应复盘报告：`~/.hwf/state/retrospect-reports/retrospect-2026-12-29-1200.html`（窗口 `2026-12-25 12:00:09` 至 `2026-12-29 12:00:35`，共 18 个进入评审统计的任务：**16 个**在 `frontend/look-monorepo`、**1 个**在 `backend/drawing-board`、**1 个**在 `backend/user`；全部 30 轮打回与 9 次解锁均发生于 `frontend/look-monorepo`）
 > 可视化报告：`docs/review-bounce-audit-2026-12.html`（单文件浅色 HTML，双击即开）
 
 ## 一、一句话结论
@@ -12,11 +12,20 @@
 
 | 指标 | 复盘报告数字 | 原始 `review-budget.json` 复核 | 说明 |
 | --- | ---: | ---: | --- |
-| 统计任务数 | 18 | 18 | 均来自 `frontend/look-monorepo`（其余仓本窗内无记录） |
-| `pass` 轮次 | 15 | 15 | 含 3 次解锁后直接通过（#76、#78、#84） |
-| `needs_fix` 轮次 | 30 | 30 | 分布于 14 个任务，**缺失时间戳项为 0** |
-| `arch_ruling` 解锁 | 9 | 9 | 分布于 9 个任务（`user_ruling` 为 0） |
+| 统计任务数 | 18 | 18 | `frontend/look-monorepo` 16、`backend/drawing-board` 1、`backend/user` 1 |
+| `pass` 轮次 | 15 | 15 | `frontend/look-monorepo` 13（含 3 次解锁后直接通过 #76/#78/#84）、`backend/drawing-board` 1、`backend/user` 1 |
+| `needs_fix` 轮次 | 30 | 30 | 全部位于 `frontend/look-monorepo`（14 个任务），**缺失时间戳项为 0** |
+| `arch_ruling` 解锁 | 9 | 9 | 全部位于 `frontend/look-monorepo`（9 个任务，`user_ruling` 为 0） |
 | `unclear` 轮次 | 0 | 0 | 结论解析无歧义 |
+
+分仓明细：
+
+| 仓库 | 任务数 | `pass` | `needs_fix` | `arch_ruling` 解锁 |
+| --- | ---: | ---: | ---: | ---: |
+| `frontend/look-monorepo` | 16 | 13 | 30 | 9 |
+| `backend/drawing-board` | 1 | 1 | 0 | 0 |
+| `backend/user` | 1 | 1 | 0 | 0 |
+| **合计** | **18** | **15** | **30** | **9** |
 
 - **不可直接相加**：`30` 与 `9` 是两个重叠维度。9 次解锁中，**6 次**落在对应的封闭核验 `needs_fix` 轮（#73、#74、#75、#87、#88、#94），**3 次**在解锁后直接 `pass`（#76、#78、#84）。
 - **关于 `scripts/retrospect.py:714` 口径提醒**：代码 `ok = lambda v: (t := parse_any_ts(v)) is None or t >= since` 会将缺失/无法解析时间戳的历史项默认计入当前窗口。本窗口 30 条打回与 9 条解锁**均带合法时间戳（缺失 0 条）**，不存在历史项虚增；但在排查其他历史窗口时仍应先核时间戳完整性。

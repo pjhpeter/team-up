@@ -171,20 +171,22 @@ def _iter_non_fenced_lines(text: str):
 
 
 def _list_tree(repo: Path, ref: str, *, runner: Callable) -> tuple[dict[str, str], set[str]]:
-    """返回 `(path -> git_mode, dir_prefixes)`。"""
-    res = _git_readonly(repo, ["ls-tree", "-r", ref], runner=runner, timeout=30)
+    """返回 `(path -> git_mode, dir_prefixes)`（使用 `-z` 按 NUL 分隔，防止中文/非 ASCII 路径被转义）。"""
+    res = _git_readonly(repo, ["ls-tree", "-rz", ref], runner=runner, timeout=30)
     if res.returncode != 0:
         raise RuntimeError((res.stderr or res.stdout or "ls-tree failed").strip()[:200])
     files: dict[str, str] = {}
     dirs: set[str] = set()
-    for line in res.stdout.splitlines():
-        if "\t" not in line:
+    for entry in res.stdout.split("\0"):
+        if not entry or "\t" not in entry:
             continue
-        meta, rel = line.split("\t", 1)
+        meta, rel = entry.split("\t", 1)
         parts = meta.split()
         if len(parts) < 3 or parts[1] != "blob":
             continue
         rel = rel.strip()
+        if not rel:
+            continue
         files[rel] = parts[0]
         cur = rel
         while "/" in cur:
@@ -590,6 +592,7 @@ def audit_configured_repos(
             "repos_configured": 0,
             "repos_scanned": 0,
             "repos_skipped": 0,
+            "repos_failed": 0,
             "findings_total": 0,
             "by_kind": {},
             "repos": [],
@@ -602,7 +605,19 @@ def audit_configured_repos(
     seen_paths: set[str] = set()
 
     for spec in raw_repos:
-        label, rpath, err_reason = resolve_repo_target(spec, resolver)
+        try:
+            label, rpath, err_reason = resolve_repo_target(spec, resolver)
+        except Exception as exc:  # noqa: BLE001
+            repo_reports.append({
+                "repo": spec,
+                "path": "",
+                "ref": ref,
+                "status": "error",
+                "reason": f"{type(exc).__name__}: {str(exc)[:180]}",
+                "scanned_files": [],
+                "findings": [],
+            })
+            continue
         if rpath is None:
             repo_reports.append({
                 "repo": label or spec,
@@ -618,25 +633,40 @@ def audit_configured_repos(
         if p_norm in seen_paths:
             continue
         seen_paths.add(p_norm)
-        rep = audit_single_repo(
-            label,
-            rpath,
-            ref=ref,
-            stale_days=stale_days,
-            now_ts=now_ts,
-            runner=runner,
-        )
+        try:
+            rep = audit_single_repo(
+                label,
+                rpath,
+                ref=ref,
+                stale_days=stale_days,
+                now_ts=now_ts,
+                runner=runner,
+            )
+        except Exception as exc:  # noqa: BLE001
+            # 单仓异常隔离：保留其余仓库有效体检结果，并如实记录失败原因
+            repo_reports.append({
+                "repo": label,
+                "path": p_norm,
+                "ref": ref,
+                "status": "error",
+                "reason": f"{type(exc).__name__}: {str(exc)[:180]}",
+                "scanned_files": [],
+                "findings": [],
+            })
+            continue
         repo_reports.append(rep)
         all_findings.extend(rep.get("findings") or ())
 
     by_kind = Counter(str(f.get("kind") or "unknown") for f in all_findings)
     scanned_n = sum(1 for r in repo_reports if r.get("status") == "ok")
     skipped_n = sum(1 for r in repo_reports if r.get("status") == "skipped")
+    failed_n = sum(1 for r in repo_reports if r.get("status") == "error")
     return {
         "enabled": True,
         "repos_configured": len(raw_repos),
         "repos_scanned": scanned_n,
         "repos_skipped": skipped_n,
+        "repos_failed": failed_n,
         "findings_total": len(all_findings),
         "by_kind": dict(by_kind),
         "repos": repo_reports,
@@ -648,15 +678,25 @@ def format_markdown(report: Mapping[str, Any]) -> str:
     if not report.get("enabled"):
         return "业务仓规则体检：未配置 `repo_rule_audit.repos`，已静默跳过。"
     lines = [
-        f"# 业务仓规则文档只读体检",
-        f"- 配置 {report.get('repos_configured', 0)} 仓 · 已扫描 {report.get('repos_scanned', 0)} 仓 · 跳过 {report.get('repos_skipped', 0)} 仓 · 发现 **{report.get('findings_total', 0)}** 条线索",
+        "# 业务仓规则文档只读体检",
+        (
+            f"- 配置 {report.get('repos_configured', 0)} 仓 · 已扫描 {report.get('repos_scanned', 0)} 仓"
+            f" · 跳过 {report.get('repos_skipped', 0)} 仓 · 失败 {report.get('repos_failed', 0)} 仓"
+            f" · 发现 **{report.get('findings_total', 0)}** 条线索"
+        ),
     ]
     if report.get("by_kind"):
         kind_s = "、".join(f"{k}:{v}" for k, v in sorted(report["by_kind"].items()))
         lines.append(f"- 分类汇总：{kind_s}")
     for r in report.get("repos") or ():
+        st = str(r.get("status") or "")
         f_cnt = len(r.get("findings") or ())
-        status_txt = f"ok（扫描 {len(r.get('scanned_files') or ())} 份，线索 {f_cnt} 条）" if r.get("status") == "ok" else f"skipped（{r.get('reason')}）"
+        if st == "ok":
+            status_txt = f"ok（扫描 {len(r.get('scanned_files') or ())} 份，线索 {f_cnt} 条）"
+        elif st == "error":
+            status_txt = f"error（{r.get('reason')}）"
+        else:
+            status_txt = f"skipped（{r.get('reason')}）"
         lines.append(f"\n## {r.get('repo')} — {status_txt}")
         for f in r.get("findings") or ():
             lines.append(f"- [{f['severity']}/{f['kind']}] `{f['path']}:{f['line']}` — {f['summary']}（核查：{f['hint']}）")

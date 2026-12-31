@@ -33,7 +33,7 @@ code{background:var(--alt);padding:1px 5px;border-radius:4px;font-size:12px}
 <body>
 <div class="wrap">
   <h1>评审打回与架构解锁复核报告</h1>
-  <div class="sub">统计窗口：2026-12-25 12:00:09 ~ 2026-12-29 12:00:35 · 关联任务 #2 · 全量样本均来自 <code>frontend/look-monorepo</code></div>
+  <div class="sub">统计窗口：2026-12-25 12:00:09 ~ 2026-12-29 12:00:35 · 关联任务 #2 · 18 个任务分布：<code>frontend/look-monorepo</code> 16（13 通过 / 30 打回 / 9 解锁）、<code>backend/drawing-board</code> 1（1 通过 / 0 打回）、<code>backend/user</code> 1（1 通过 / 0 打回）</div>
 
   <div class="note">
     <b>一句话结论：</b>30 轮打回中 <b>0 轮是规则误伤</b>（独立评审没拦错好代码）；真正该降本的是 <b>10 轮重复返工（33.3%）</b>、<b>3 次只差 1 条测试断言的封闭核验返工</b>，以及旧上限造成的 <b>2 次机械解锁（#78、#84）</b>。现行默认收敛预算 4 轮已能兜住机械解锁，建议死守独立评审与单测真实性防线。

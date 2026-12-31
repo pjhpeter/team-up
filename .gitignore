@@ -10,3 +10,5 @@ feishu-bridge.local.json
 # 本机角色个人覆盖与合并生成的 Herdr 配置，不入库；团队默认在 roles.yaml / herdr/config.yaml
 roles.local.yaml
 herdr/config.local.yaml
+# 工作树归属标记（由 member-start.py 写入，供 clean-tmp/wrapup 识别，不入库）
+.hwf-owner.json

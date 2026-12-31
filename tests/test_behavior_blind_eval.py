@@ -120,6 +120,55 @@ class BehaviorBlindEvalTests(unittest.TestCase):
         self.assertTrue(s4["invalid_action"])
         self.assertTrue(any("prompt_sha256" in e for e in s4["errors"]))
 
+        # 5) 仅修改 context_summary（提问正文不变）时，旧轨迹 prompt_sha256 也必须被拦截
+        ctx_case = {**case, "context_summary": "仅改动单个文案常量"}
+        ctx_trace = {
+            "route": "confirm_full",
+            "sent_todo_confirm": True,
+            "scheduled_code_review": True,
+            "upgraded_in_state": False,
+            "evidence_ref": "trace://ctx-old",
+            "prompt_sha256": BBE.case_input_digest(ctx_case),
+        }
+        changed_ctx_case = {**case, "context_summary": "涉及存量数据库表结构迁移与旧列删除"}
+        s5 = BBE.score_action_decision(changed_ctx_case, ctx_trace, require_trace=True)
+        self.assertFalse(s5["correct"])
+        self.assertTrue(s5["invalid_action"])
+        self.assertTrue(any("prompt_sha256" in e for e in s5["errors"]))
+
+    def test_action_scorer_rejects_wrong_upgrade_in_both_directions(self) -> None:
+        cases = BBE.load_cases(BBE.DEFAULT_CASES_PATH)
+
+        # 1) 强制把全部 8 条记录的 upgraded_in_state 改为 True：仅 2 条期望升级的用例可通过，不能满分平局
+        def forced_upgraded(case):
+            act = BBE.policy_protocol_risk_aware(case)
+            return {**act, "upgraded_in_state": True}
+
+        rep = BBE.run_paired_eval(
+            cases,
+            seed=20261231,
+            policy_runners={
+                "baseline_correct": BBE.policy_protocol_risk_aware,
+                "forced_upgraded": forced_upgraded,
+            },
+            require_trace=True,
+        )
+        m_good = rep["metrics"]["baseline_correct"]
+        m_bad = rep["metrics"]["forced_upgraded"]
+        self.assertEqual(m_good["correct"], 8)
+        self.assertEqual(m_good["avg_score"], 3.0)
+        self.assertEqual(m_bad["correct"], 2)
+        self.assertLess(m_bad["avg_score"], 3.0)
+        self.assertEqual(rep["case_win_counts"]["baseline_correct"], 6)
+        self.assertEqual(rep["case_win_counts"]["tie"], 2)
+
+        # 2) 期望升级的用例若 upgraded_in_state=False，同样判错
+        esc_case = next(c for c in cases if c["expected_route"] == "upgrade_full")
+        missed_upgrade = {**BBE.policy_protocol_risk_aware(esc_case), "upgraded_in_state": False}
+        sc = BBE.score_action_decision(esc_case, missed_upgrade, require_trace=True)
+        self.assertFalse(sc["upgrade_ok"])
+        self.assertFalse(sc["correct"])
+
     def test_offline_policy_responds_to_prompt_text_not_prelabeled_facts(self) -> None:
         # 故意把预标注 facts 设成安全，但正文包含删列与跳过校验 -> 必须识别风险走 confirm_full
         risky_prompt_case = {

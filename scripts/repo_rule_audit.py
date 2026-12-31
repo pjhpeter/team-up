@@ -199,7 +199,10 @@ def _show_file(repo: Path, ref: str, rel_path: str, *, runner: Callable, cache: 
     if rel_path in cache:
         return cache[rel_path]
     res = _git_readonly(repo, ["show", f"{ref}:{rel_path}"], runner=runner, timeout=15)
-    txt = res.stdout if res.returncode == 0 else ""
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or f"rc={res.returncode}").strip()[:200]
+        raise RuntimeError(f"git show {ref}:{rel_path} failed: {detail}")
+    txt = res.stdout
     cache[rel_path] = txt
     return txt
 
@@ -546,13 +549,20 @@ def resolve_repo_target(raw_spec: str, resolver: GP.RepoResolver) -> tuple[str, 
     # 3) 裸仓库名（匹配已配置/已扫描克隆的末尾段或 code_root/<name>）
     # 触发一次只读 _scan_local_clones（不调用 ensure）
     resolver.find_existing(f"__audit_probe__/{spec}")
+    matches: dict[Path, str] = {}
     for proj, pstr in sorted(resolver.paths.items()):
         if proj.rsplit("/", 1)[-1] == spec and pstr and (Path(pstr) / ".git").exists():
-            return proj, Path(pstr).resolve(), ""
+            matches.setdefault(Path(pstr).resolve(), proj)
     if resolver.code_root is not None:
         cand = Path(resolver.code_root) / spec
         if (cand / ".git").exists():
-            return spec, cand.resolve(), ""
+            matches.setdefault(cand.resolve(), spec)
+    if len(matches) == 1:
+        rpath, label = next(iter(matches.items()))
+        return label, rpath, ""
+    if len(matches) > 1:
+        cands = ", ".join(sorted(matches.values()))
+        return spec, None, f"ambiguous_repo_name:{cands}（请填写完整项目路径）"
     return spec, None, "local_clone_not_found"
 
 

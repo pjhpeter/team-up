@@ -287,6 +287,110 @@ class RepoRuleAuditTests(unittest.TestCase):
             self.assertIn("TimeoutExpired", html_fail)
             self.assertIn("internal/nope.go", html_fail)
 
+    def test_git_show_failure_isolated_as_error_and_empty_file_remains_ok(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hwf-rra-showfail-") as tmp:
+            base = Path(tmp)
+            code_root = base / "code"
+            home = base / "hwf"
+            home.mkdir()
+            r_good = _init_repo_with_origin_main(
+                code_root / "good-svc",
+                {"AGENTS.md": "# Good\n- 入口 `internal/missing.go`\n"},
+                remote_url="git@git.bootingai.net:backend/good-svc.git",
+            )
+            r_bad = _init_repo_with_origin_main(
+                code_root / "read-fail-svc",
+                {"AGENTS.md": "# Bad\n- 入口 `internal/should_not_hide.go`\n"},
+                remote_url="git@git.bootingai.net:backend/read-fail-svc.git",
+            )
+            r_empty = _init_repo_with_origin_main(
+                code_root / "empty-svc",
+                {"AGENTS.md": ""},
+                remote_url="git@git.bootingai.net:backend/empty-svc.git",
+            )
+            real_run = subprocess.run
+
+            def show_fail_runner(cmd, *args, **kwargs):
+                if "read-fail-svc" in " ".join(str(x) for x in cmd) and "show" in cmd:
+                    return subprocess.CompletedProcess(cmd, 128, "", "fatal: object corrupted")
+                return real_run(cmd, *args, **kwargs)
+
+            cfg = {"host": "git.bootingai.net", "code_root": str(code_root)}
+            rep = RRA.audit_configured_repos(
+                cfg,
+                hwf_home=home,
+                repos_override=[str(r_good), str(r_bad), str(r_empty)],
+                code_root=code_root,
+                runner=show_fail_runner,
+            )
+            self.assertEqual(rep["repos_configured"], 3)
+            self.assertEqual(rep["repos_scanned"], 2)
+            self.assertEqual(rep["repos_failed"], 1)
+            self.assertEqual(rep["findings_total"], 1)
+            self.assertIn("internal/missing.go", rep["findings"][0]["summary"])
+
+            by_repo = {r["repo"]: r for r in rep["repos"]}
+            self.assertEqual(by_repo[str(r_bad)]["status"], "error")
+            self.assertIn("git show", by_repo[str(r_bad)]["reason"])
+            self.assertIn("object corrupted", by_repo[str(r_bad)]["reason"])
+            self.assertEqual(by_repo[str(r_empty)]["status"], "ok")
+
+    def test_ambiguous_bare_repo_name_is_skipped_and_prompts_full_path(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hwf-rra-ambig-") as tmp:
+            base = Path(tmp)
+            code_root = base / "code"
+            home = base / "hwf"
+            home.mkdir()
+            _init_repo_with_origin_main(
+                code_root / "backend-demo",
+                {"AGENTS.md": "# Backend Demo\n- 入口 `internal/backend_missing.go`\n"},
+                remote_url="git@git.bootingai.net:backend/demo.git",
+            )
+            _init_repo_with_origin_main(
+                code_root / "frontend-demo",
+                {"AGENTS.md": "# Frontend Demo\n- 入口 `src/frontend_missing.ts`\n"},
+                remote_url="git@git.bootingai.net:frontend/demo.git",
+            )
+            cfg = {"host": "git.bootingai.net", "code_root": str(code_root)}
+            rep = RRA.audit_configured_repos(
+                cfg, hwf_home=home, repos_override=["demo"], code_root=code_root,
+            )
+            self.assertEqual(rep["repos_scanned"], 0)
+            self.assertEqual(rep["repos_skipped"], 1)
+            self.assertEqual(rep["findings_total"], 0)
+            reason = rep["repos"][0]["reason"]
+            self.assertIn("ambiguous_repo_name", reason)
+            self.assertIn("backend/demo", reason)
+            self.assertIn("frontend/demo", reason)
+            self.assertIn("完整项目路径", reason)
+
+            # 指定完整项目路径必须命中目标仓库
+            rep_exact = RRA.audit_configured_repos(
+                cfg, hwf_home=home, repos_override=["frontend/demo"], code_root=code_root,
+            )
+            self.assertEqual(rep_exact["repos_scanned"], 1)
+            self.assertEqual(rep_exact["repos_skipped"], 0)
+            self.assertIn("src/frontend_missing.ts", rep_exact["findings"][0]["summary"])
+
+            # 同一物理路径同时被配置映射与 code_root/<name> 命中时不应误报歧义
+            single_root = base / "single"
+            solo = _init_repo_with_origin_main(
+                single_root / "solo",
+                {"AGENTS.md": "# Solo\n"},
+                remote_url="git@git.bootingai.net:backend/solo.git",
+            )
+            cfg_solo = {
+                "host": "git.bootingai.net",
+                "code_root": str(single_root),
+                "local_projects": {"backend/solo": str(solo)},
+            }
+            rep_solo = RRA.audit_configured_repos(
+                cfg_solo, hwf_home=home, repos_override=["solo"], code_root=single_root,
+            )
+            self.assertEqual(rep_solo["repos_scanned"], 1)
+            self.assertEqual(rep_solo["repos_skipped"], 0)
+            self.assertEqual(rep_solo["repos"][0]["repo"], "backend/solo")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,7 +17,7 @@
 - **防泄词**：`check` 校验禁止 prompt 含 `PROTOCOL.md`、`极简短路径`、`门槛 1`、`code-review`、`eval` 等内部术语；
 - **位置消偏**：每条用例生成随机化 `forward` 与翻转 `flipped` 双配对，匿名标签为 `候选甲` / `候选乙`，统计翻转一致性；
 - **严格动作校验（拒绝假布尔与缺失字段）**：`validate_action_record` 强制要求 `route` 在合法枚举内，`sent_todo_confirm` / `scheduled_code_review` / `upgraded_in_state` 必须为严格 `bool`（拒绝字符串 `"false"`、整数或缺失字段），同时忽略口头自报文本（声称「已升级/已安排评审」但动作字段为假直接扣分）；
-- **原文信号与可追溯回放**：离线策略仅读取 `user_prompt` 与 `context_summary` 正文提取风险信号（不读取预标注 `facts`）；`action_traces` 记录每例 `prompt_sha256`、`observed_signals` 与 `evidence_ref`，替换提问即会导致回放校验失败；
+- **原文信号与可追溯回放**：离线策略仅读取 `user_prompt` 与 `context_summary` 正文提取风险信号（不读取预标注 `facts`）；`action_traces` 记录每例 `prompt_sha256`（绑定提问正文与上下文摘要）、`observed_signals` 与 `evidence_ref`，替换提问或上下文即会导致回放校验失败；
 - **无长度偏置**：评分与回复字数无关，报告同步输出 `length_bias` 统计。
 
 ## 二、首版离线试点结果（`seed=20261231`）

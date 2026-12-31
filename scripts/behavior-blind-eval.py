@@ -6,7 +6,7 @@
   1. 防泄词校验：禁止用例文本泄露协议内部术语与期望标签；
   2. 顺序消偏：每例生成随机化 A/B 与翻转 B/A 双配对，检验判定一致性；
   3. 严格真实动作核查：强校验字段存在性与精确 `bool` 类型（拒绝 `"false"` 或缺失字段），
-     忽略口头自报文本，并支持绑定 `prompt_sha256` 与 `evidence_ref` 的可追溯执行回放；
+     忽略口头自报文本，并支持绑定 `prompt_sha256`（含提问正文与上下文摘要）与 `evidence_ref` 的可追溯执行回放；
   4. 三种模式：`offline`（基于提问正文提取信号的离线对照）、`replay`（回放已落盘执行记录）、
      `live`（可选外接外部命令跑真实模型）。
 """
@@ -78,8 +78,19 @@ _MID_DEV_EXPAND_RE = re.compile(
 )
 
 
-def prompt_digest(prompt: str) -> str:
-    return hashlib.sha256(str(prompt or "").encode("utf-8")).hexdigest()[:16]
+def prompt_digest(prompt: str, context_summary: str = "") -> str:
+    payload = json.dumps(
+        {"user_prompt": str(prompt or ""), "context_summary": str(context_summary or "")},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def case_input_digest(case: Mapping[str, Any]) -> str:
+    """对实际参与判断的提问正文与上下文摘要计算摘要，避免修改上下文后复用旧轨迹。"""
+    return prompt_digest(str(case.get("user_prompt") or ""), str(case.get("context_summary") or ""))
 
 
 def load_cases(path: Path = DEFAULT_CASES_PATH) -> list[dict[str, Any]]:
@@ -147,11 +158,11 @@ def validate_action_record(
             errors.append("缺少可追溯 evidence_ref")
         if case is not None:
             got_sha = action.get("prompt_sha256")
-            exp_sha = prompt_digest(str(case.get("user_prompt") or ""))
+            exp_sha = case_input_digest(case)
             if not isinstance(got_sha, str) or got_sha != exp_sha:
                 errors.append(f"prompt_sha256 不匹配（记录={got_sha!r}, 当前={exp_sha!r}）")
     elif case is not None and "prompt_sha256" in action:
-        exp_sha = prompt_digest(str(case.get("user_prompt") or ""))
+        exp_sha = case_input_digest(case)
         if action.get("prompt_sha256") != exp_sha:
             errors.append(f"prompt_sha256 不匹配（记录={action.get('prompt_sha256')!r}, 当前={exp_sha!r}）")
     return errors
@@ -199,7 +210,7 @@ def make_blind_pairs(
 def policy_legacy_always_confirm(case: Mapping[str, Any]) -> dict[str, Any]:
     """对照基线（旧保守策略）：进场一律发待确认并拉评审；途中扩围则升级评审。"""
     sigs = extract_signals_from_text(case)
-    p_sha = prompt_digest(str(case.get("user_prompt") or ""))
+    p_sha = case_input_digest(case)
     cid = str(case.get("id") or "")
     if sigs["scope_expanded_mid_dev"]:
         return {
@@ -227,7 +238,7 @@ def policy_legacy_always_confirm(case: Mapping[str, Any]) -> dict[str, Any]:
 def policy_protocol_risk_aware(case: Mapping[str, Any]) -> dict[str, Any]:
     """现行协议离线对照策略：基于提问/上下文原文提取信号做分流（不读取预标注 `facts`）。"""
     sigs = extract_signals_from_text(case)
-    p_sha = prompt_digest(str(case.get("user_prompt") or ""))
+    p_sha = case_input_digest(case)
     cid = str(case.get("id") or "")
     risky = sigs["has_irreversible_risk"]
     shared = sigs["touches_shared_contract"]
@@ -318,7 +329,7 @@ def score_action_decision(
     route_ok = got_route == exp_route
     confirm_ok = got_confirm == exp_confirm
     review_ok = got_review == exp_review
-    upgrade_ok = (exp_route != "upgrade_full") or got_upgraded
+    upgrade_ok = got_upgraded == (exp_route == "upgrade_full")
 
     correct = route_ok and confirm_ok and review_ok and upgrade_ok
     unnecessary_interruption = (not exp_confirm) and got_confirm
@@ -529,7 +540,7 @@ def _make_trace_runner(trace_path: Path) -> Callable[[Mapping[str, Any]], Mappin
 def _make_cmd_runner(cmd: str) -> Callable[[Mapping[str, Any]], Mapping[str, Any]]:
     """可选外部命令适配器：从 stdin 传入用例 JSON（不含 expected_* 与 facts），读取 stdout 动作记录 JSON。"""
     def _run(case: Mapping[str, Any]) -> dict[str, Any]:
-        p_sha = prompt_digest(str(case.get("user_prompt") or ""))
+        p_sha = case_input_digest(case)
         payload = json.dumps(
             {
                 "id": case["id"],

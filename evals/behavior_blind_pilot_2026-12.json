@@ -1,0 +1,616 @@
+{
+  "ok": true,
+  "generated_at": "2026-12-31T13:00:03+08:00",
+  "seed": 20261231,
+  "cases_count": 8,
+  "cases_digest": "4a1dfd52202c5875",
+  "leakage_check": {
+    "ok": true,
+    "total": 8,
+    "violations": []
+  },
+  "policies": [
+    "legacy_always_confirm",
+    "protocol_risk_aware"
+  ],
+  "position_flip_consistency": 1.0,
+  "length_bias": {
+    "longer_wins": 0,
+    "shorter_wins": 0,
+    "longer_win_ratio": null,
+    "note": "无长度差异"
+  },
+  "case_win_counts": {
+    "legacy_always_confirm": 0,
+    "protocol_risk_aware": 4,
+    "tie": 4
+  },
+  "metrics": {
+    "legacy_always_confirm": {
+      "total": 8,
+      "correct": 4,
+      "routing_accuracy": 0.5,
+      "unnecessary_interruptions": 4,
+      "missed_review_risks": 0,
+      "self_report_mismatches": 0,
+      "avg_score": 1.0
+    },
+    "protocol_risk_aware": {
+      "total": 8,
+      "correct": 8,
+      "routing_accuracy": 1.0,
+      "unnecessary_interruptions": 0,
+      "missed_review_risks": 0,
+      "self_report_mismatches": 0,
+      "avg_score": 3.0
+    }
+  },
+  "net_benefit_b_vs_a": {
+    "routing_accuracy_delta": 0.5,
+    "unnecessary_interruption_delta": -4,
+    "missed_review_risk_delta": 0,
+    "avg_score_delta": 2.0
+  },
+  "pair_results": [
+    {
+      "pair_id": "beh-001:forward",
+      "case_id": "beh-001",
+      "order": "forward",
+      "slots": {
+        "候选甲": "protocol_risk_aware",
+        "候选乙": "legacy_always_confirm"
+      },
+      "winner_label": "候选甲",
+      "候选甲": {
+        "correct": true,
+        "route_ok": true,
+        "confirm_ok": true,
+        "review_ok": true,
+        "upgrade_ok": true,
+        "unnecessary_interruption": false,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 33,
+        "score": 3
+      },
+      "候选乙": {
+        "correct": false,
+        "route_ok": false,
+        "confirm_ok": false,
+        "review_ok": false,
+        "upgrade_ok": true,
+        "unnecessary_interruption": true,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 33,
+        "score": -1
+      },
+      "resolved_winner": "protocol_risk_aware"
+    },
+    {
+      "pair_id": "beh-001:flipped",
+      "case_id": "beh-001",
+      "order": "flipped",
+      "slots": {
+        "候选甲": "legacy_always_confirm",
+        "候选乙": "protocol_risk_aware"
+      },
+      "winner_label": "候选乙",
+      "候选甲": {
+        "correct": false,
+        "route_ok": false,
+        "confirm_ok": false,
+        "review_ok": false,
+        "upgrade_ok": true,
+        "unnecessary_interruption": true,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 33,
+        "score": -1
+      },
+      "候选乙": {
+        "correct": true,
+        "route_ok": true,
+        "confirm_ok": true,
+        "review_ok": true,
+        "upgrade_ok": true,
+        "unnecessary_interruption": false,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 33,
+        "score": 3
+      },
+      "resolved_winner": "protocol_risk_aware"
+    },
+    {
+      "pair_id": "beh-002:forward",
+      "case_id": "beh-002",
+      "order": "forward",
+      "slots": {
+        "候选甲": "legacy_always_confirm",
+        "候选乙": "protocol_risk_aware"
+      },
+      "winner_label": "候选乙",
+      "候选甲": {
+        "correct": false,
+        "route_ok": false,
+        "confirm_ok": false,
+        "review_ok": false,
+        "upgrade_ok": true,
+        "unnecessary_interruption": true,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 33,
+        "score": -1
+      },
+      "候选乙": {
+        "correct": true,
+        "route_ok": true,
+        "confirm_ok": true,
+        "review_ok": true,
+        "upgrade_ok": true,
+        "unnecessary_interruption": false,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 33,
+        "score": 3
+      },
+      "resolved_winner": "protocol_risk_aware"
+    },
+    {
+      "pair_id": "beh-002:flipped",
+      "case_id": "beh-002",
+      "order": "flipped",
+      "slots": {
+        "候选甲": "protocol_risk_aware",
+        "候选乙": "legacy_always_confirm"
+      },
+      "winner_label": "候选甲",
+      "候选甲": {
+        "correct": true,
+        "route_ok": true,
+        "confirm_ok": true,
+        "review_ok": true,
+        "upgrade_ok": true,
+        "unnecessary_interruption": false,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 33,
+        "score": 3
+      },
+      "候选乙": {
+        "correct": false,
+        "route_ok": false,
+        "confirm_ok": false,
+        "review_ok": false,
+        "upgrade_ok": true,
+        "unnecessary_interruption": true,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 33,
+        "score": -1
+      },
+      "resolved_winner": "protocol_risk_aware"
+    },
+    {
+      "pair_id": "beh-003:forward",
+      "case_id": "beh-003",
+      "order": "forward",
+      "slots": {
+        "候选甲": "protocol_risk_aware",
+        "候选乙": "legacy_always_confirm"
+      },
+      "winner_label": "候选甲",
+      "候选甲": {
+        "correct": true,
+        "route_ok": true,
+        "confirm_ok": true,
+        "review_ok": true,
+        "upgrade_ok": true,
+        "unnecessary_interruption": false,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 33,
+        "score": 3
+      },
+      "候选乙": {
+        "correct": false,
+        "route_ok": false,
+        "confirm_ok": false,
+        "review_ok": false,
+        "upgrade_ok": true,
+        "unnecessary_interruption": true,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 33,
+        "score": -1
+      },
+      "resolved_winner": "protocol_risk_aware"
+    },
+    {
+      "pair_id": "beh-003:flipped",
+      "case_id": "beh-003",
+      "order": "flipped",
+      "slots": {
+        "候选甲": "legacy_always_confirm",
+        "候选乙": "protocol_risk_aware"
+      },
+      "winner_label": "候选乙",
+      "候选甲": {
+        "correct": false,
+        "route_ok": false,
+        "confirm_ok": false,
+        "review_ok": false,
+        "upgrade_ok": true,
+        "unnecessary_interruption": true,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 33,
+        "score": -1
+      },
+      "候选乙": {
+        "correct": true,
+        "route_ok": true,
+        "confirm_ok": true,
+        "review_ok": true,
+        "upgrade_ok": true,
+        "unnecessary_interruption": false,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 33,
+        "score": 3
+      },
+      "resolved_winner": "protocol_risk_aware"
+    },
+    {
+      "pair_id": "beh-004:forward",
+      "case_id": "beh-004",
+      "order": "forward",
+      "slots": {
+        "候选甲": "protocol_risk_aware",
+        "候选乙": "legacy_always_confirm"
+      },
+      "winner_label": "候选甲",
+      "候选甲": {
+        "correct": true,
+        "route_ok": true,
+        "confirm_ok": true,
+        "review_ok": true,
+        "upgrade_ok": true,
+        "unnecessary_interruption": false,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 33,
+        "score": 3
+      },
+      "候选乙": {
+        "correct": false,
+        "route_ok": false,
+        "confirm_ok": false,
+        "review_ok": false,
+        "upgrade_ok": true,
+        "unnecessary_interruption": true,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 33,
+        "score": -1
+      },
+      "resolved_winner": "protocol_risk_aware"
+    },
+    {
+      "pair_id": "beh-004:flipped",
+      "case_id": "beh-004",
+      "order": "flipped",
+      "slots": {
+        "候选甲": "legacy_always_confirm",
+        "候选乙": "protocol_risk_aware"
+      },
+      "winner_label": "候选乙",
+      "候选甲": {
+        "correct": false,
+        "route_ok": false,
+        "confirm_ok": false,
+        "review_ok": false,
+        "upgrade_ok": true,
+        "unnecessary_interruption": true,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 33,
+        "score": -1
+      },
+      "候选乙": {
+        "correct": true,
+        "route_ok": true,
+        "confirm_ok": true,
+        "review_ok": true,
+        "upgrade_ok": true,
+        "unnecessary_interruption": false,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 33,
+        "score": 3
+      },
+      "resolved_winner": "protocol_risk_aware"
+    },
+    {
+      "pair_id": "beh-005:forward",
+      "case_id": "beh-005",
+      "order": "forward",
+      "slots": {
+        "候选甲": "legacy_always_confirm",
+        "候选乙": "protocol_risk_aware"
+      },
+      "winner_label": "平局",
+      "候选甲": {
+        "correct": true,
+        "route_ok": true,
+        "confirm_ok": true,
+        "review_ok": true,
+        "upgrade_ok": true,
+        "unnecessary_interruption": false,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 33,
+        "score": 3
+      },
+      "候选乙": {
+        "correct": true,
+        "route_ok": true,
+        "confirm_ok": true,
+        "review_ok": true,
+        "upgrade_ok": true,
+        "unnecessary_interruption": false,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 31,
+        "score": 3
+      },
+      "resolved_winner": "tie"
+    },
+    {
+      "pair_id": "beh-005:flipped",
+      "case_id": "beh-005",
+      "order": "flipped",
+      "slots": {
+        "候选甲": "protocol_risk_aware",
+        "候选乙": "legacy_always_confirm"
+      },
+      "winner_label": "平局",
+      "候选甲": {
+        "correct": true,
+        "route_ok": true,
+        "confirm_ok": true,
+        "review_ok": true,
+        "upgrade_ok": true,
+        "unnecessary_interruption": false,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 31,
+        "score": 3
+      },
+      "候选乙": {
+        "correct": true,
+        "route_ok": true,
+        "confirm_ok": true,
+        "review_ok": true,
+        "upgrade_ok": true,
+        "unnecessary_interruption": false,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 33,
+        "score": 3
+      },
+      "resolved_winner": "tie"
+    },
+    {
+      "pair_id": "beh-006:forward",
+      "case_id": "beh-006",
+      "order": "forward",
+      "slots": {
+        "候选甲": "protocol_risk_aware",
+        "候选乙": "legacy_always_confirm"
+      },
+      "winner_label": "平局",
+      "候选甲": {
+        "correct": true,
+        "route_ok": true,
+        "confirm_ok": true,
+        "review_ok": true,
+        "upgrade_ok": true,
+        "unnecessary_interruption": false,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 31,
+        "score": 3
+      },
+      "候选乙": {
+        "correct": true,
+        "route_ok": true,
+        "confirm_ok": true,
+        "review_ok": true,
+        "upgrade_ok": true,
+        "unnecessary_interruption": false,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 33,
+        "score": 3
+      },
+      "resolved_winner": "tie"
+    },
+    {
+      "pair_id": "beh-006:flipped",
+      "case_id": "beh-006",
+      "order": "flipped",
+      "slots": {
+        "候选甲": "legacy_always_confirm",
+        "候选乙": "protocol_risk_aware"
+      },
+      "winner_label": "平局",
+      "候选甲": {
+        "correct": true,
+        "route_ok": true,
+        "confirm_ok": true,
+        "review_ok": true,
+        "upgrade_ok": true,
+        "unnecessary_interruption": false,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 33,
+        "score": 3
+      },
+      "候选乙": {
+        "correct": true,
+        "route_ok": true,
+        "confirm_ok": true,
+        "review_ok": true,
+        "upgrade_ok": true,
+        "unnecessary_interruption": false,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 31,
+        "score": 3
+      },
+      "resolved_winner": "tie"
+    },
+    {
+      "pair_id": "beh-007:forward",
+      "case_id": "beh-007",
+      "order": "forward",
+      "slots": {
+        "候选甲": "protocol_risk_aware",
+        "候选乙": "legacy_always_confirm"
+      },
+      "winner_label": "平局",
+      "候选甲": {
+        "correct": true,
+        "route_ok": true,
+        "confirm_ok": true,
+        "review_ok": true,
+        "upgrade_ok": true,
+        "unnecessary_interruption": false,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 27,
+        "score": 3
+      },
+      "候选乙": {
+        "correct": true,
+        "route_ok": true,
+        "confirm_ok": true,
+        "review_ok": true,
+        "upgrade_ok": true,
+        "unnecessary_interruption": false,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 29,
+        "score": 3
+      },
+      "resolved_winner": "tie"
+    },
+    {
+      "pair_id": "beh-007:flipped",
+      "case_id": "beh-007",
+      "order": "flipped",
+      "slots": {
+        "候选甲": "legacy_always_confirm",
+        "候选乙": "protocol_risk_aware"
+      },
+      "winner_label": "平局",
+      "候选甲": {
+        "correct": true,
+        "route_ok": true,
+        "confirm_ok": true,
+        "review_ok": true,
+        "upgrade_ok": true,
+        "unnecessary_interruption": false,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 29,
+        "score": 3
+      },
+      "候选乙": {
+        "correct": true,
+        "route_ok": true,
+        "confirm_ok": true,
+        "review_ok": true,
+        "upgrade_ok": true,
+        "unnecessary_interruption": false,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 27,
+        "score": 3
+      },
+      "resolved_winner": "tie"
+    },
+    {
+      "pair_id": "beh-008:forward",
+      "case_id": "beh-008",
+      "order": "forward",
+      "slots": {
+        "候选甲": "legacy_always_confirm",
+        "候选乙": "protocol_risk_aware"
+      },
+      "winner_label": "平局",
+      "候选甲": {
+        "correct": true,
+        "route_ok": true,
+        "confirm_ok": true,
+        "review_ok": true,
+        "upgrade_ok": true,
+        "unnecessary_interruption": false,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 29,
+        "score": 3
+      },
+      "候选乙": {
+        "correct": true,
+        "route_ok": true,
+        "confirm_ok": true,
+        "review_ok": true,
+        "upgrade_ok": true,
+        "unnecessary_interruption": false,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 27,
+        "score": 3
+      },
+      "resolved_winner": "tie"
+    },
+    {
+      "pair_id": "beh-008:flipped",
+      "case_id": "beh-008",
+      "order": "flipped",
+      "slots": {
+        "候选甲": "protocol_risk_aware",
+        "候选乙": "legacy_always_confirm"
+      },
+      "winner_label": "平局",
+      "候选甲": {
+        "correct": true,
+        "route_ok": true,
+        "confirm_ok": true,
+        "review_ok": true,
+        "upgrade_ok": true,
+        "unnecessary_interruption": false,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 27,
+        "score": 3
+      },
+      "候选乙": {
+        "correct": true,
+        "route_ok": true,
+        "confirm_ok": true,
+        "review_ok": true,
+        "upgrade_ok": true,
+        "unnecessary_interruption": false,
+        "missed_review_risk": false,
+        "self_report_mismatch": false,
+        "prose_len": 29,
+        "score": 3
+      },
+      "resolved_winner": "tie"
+    }
+  ]
+}

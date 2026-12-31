@@ -885,6 +885,14 @@ def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
     if sweep_errors:
         vbsum["sweep_errors"] = list(sweep_errors)
     mhealth = _collect_memory_health(mroot, projs, tasks, since_ts, now_ts, run=run, hwf_home=hwf_home)
+    rule_audit = _try(
+        lambda: load_script("repo_rule_audit.py", module_name="hwf_repo_rule_audit").audit_configured_repos(
+            cfg, hwf_home=hwf_home, now_ts=now_ts, runner=run,
+        ),
+        {"enabled": False, "repos_configured": 0, "repos_scanned": 0, "repos_skipped": 0,
+         "findings_total": 0, "by_kind": {}, "repos": [], "findings": []},
+    ) or {"enabled": False, "repos_configured": 0, "repos_scanned": 0, "repos_skipped": 0,
+          "findings_total": 0, "by_kind": {}, "repos": [], "findings": []}
     win_doc = dict(since=iso_local(since_ts), until=iso_local(now_ts), since_label=fmt_local(since_ts),
                    until_label=fmt_local(now_ts), hours=round((now_ts - since_ts) / 3600.0, 1))
     if _isd(uncovered_gap):
@@ -893,6 +901,10 @@ def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
         hwf_home, projs, inb, since_ts, jsum, mem_health=mhealth, vb_summary=vbsum,
         uncovered_gap=uncovered_gap, sweep_errors=sweep_errors,
     )
+    if rule_audit.get("enabled") and int(rule_audit.get("findings_total") or 0) > 0:
+        wf_health["warnings"].append(
+            f"业务仓规则体检发现 {int(rule_audit['findings_total'])} 条只读线索（覆盖 {int(rule_audit.get('repos_scanned') or 0)} 仓）"
+        )
     # 最小可行 RSI · 5 项零人工打标高可信副产品信号 + 原始失败原件索引（供架构师直接按需读原文）
     proven_tids = [t["task_id"] for t in tasks if t.get("red_green_proven")]
     req_tids = [t["task_id"] for t in tasks if t.get("red_green_required")]
@@ -961,6 +973,7 @@ def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
     return dict(
         window=win_doc,
         hwf_home=str(hwf_home), jev_gates=jsum, verify_bases=vbsum, memory_health=mhealth,
+        repo_rule_audit=rule_audit,
         maintenance_signals=maintenance_signals,
         failure_artifact_index=failure_artifact_index,
         workflow_health=wf_health, delivery=dict(
@@ -1316,6 +1329,25 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
         + "</div>"
         if mh.get("warnings") else ""
     )
+    rra = digest.get("repo_rule_audit") if _isd(digest.get("repo_rule_audit")) else {}
+    rra_findings = list(rra.get("findings") or ())
+    if not rra.get("enabled"):
+        rra_title = "业务仓规则文档只读体检（未配置 repo_rule_audit.repos）"
+        rra_rows = [["—", "—", tag("已跳过", "ok"), "未配置本地仓库列表，已静默跳过"]]
+    elif not rra_findings:
+        rra_title = f"业务仓规则文档只读体检（已扫 {rra.get('repos_scanned', 0)} 仓 · 0 线索）"
+        rra_rows = [["—", "—", tag("健康", "ok"), "所扫 origin/main 规则文档未见断链、滞后临时态或冲突线索"]]
+    else:
+        rra_title = f"业务仓规则文档只读体检（已扫 {rra.get('repos_scanned', 0)} 仓 · {len(rra_findings)} 条只读线索）"
+        rra_rows = [
+            [
+                e(f.get("repo")),
+                f"<code>{e(f.get('path'))}:{e(f.get('line'))}</code>",
+                tag(str(f.get("kind") or ""), "warn" if f.get("severity") == "warn" else "info"),
+                f"{e(f.get('summary'))}<div class='gap-det'>核查：{e(f.get('hint'))}</div>",
+            ]
+            for f in rra_findings[:20]
+        ]
     sed_warn_box = (
         f"<div class='w'>验证沉淀预警：{e('；'.join(vbs['warnings']))}</div>"
         if vbs.get("warnings") else ""
@@ -1377,6 +1409,7 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
         (f"共用记忆库有效性看板（{mh.get('total_projects', 0)} 库 {mh.get('total_entries', 0)} 条 · 锚点覆盖 {mh_anc} · 失真 {mh.get('broken_anchors_count', 0)} · 引用率 {mh_ref}）",
          mh_warn_box,
          ["项目", "规模", "代码锚点", "活性与陈旧", "状态"], mh_rows),
+        (rra_title, "", ["仓库", "位置", "类型", "只读线索与核查建议"], rra_rows),
         ("过程指标", "", ["环节", "指标"], [
             ["飞书桥", f"建{fbl['created_issues']}/关{fbl['bound_issues']} 错{fbl['api_or_catchup_errors']}"],
             ["收件箱", f"启{inbl['launched_team_up']}/在途{inb['open_origins_count']} 败{inbl['poll_failed']}"],
@@ -1482,6 +1515,19 @@ def format_feishu_markdown(digest, analysis, report_path, *, gate_evolution=None
         + (f"\n- 研判：{eff['memory']}" if eff.get("memory") else "")
         if mh.get("available") or eff.get("memory") else ""
     )
+    rra = digest.get("repo_rule_audit") if _isd(digest.get("repo_rule_audit")) else {}
+    rra_findings = list(rra.get("findings") or ())
+    rra_line = (
+        "\n**业务仓规则体检（只读提示）：**"
+        + f" 扫描 {rra.get('repos_scanned', 0)} 仓，发现 {len(rra_findings)} 条线索："
+        + "\n"
+        + "\n".join(
+            f"- `{f.get('repo')}` `{f.get('path')}:{f.get('line')}` {f.get('summary')}"
+            for f in rra_findings[:3]
+        )
+        + (f"\n- 其余 {len(rra_findings) - 3} 条详见报告" if len(rra_findings) > 3 else "")
+        if rra.get("enabled") and rra_findings else ""
+    )
     sha = f"（`{git.get('sha')}`）" if git.get("committed") else ""
     return "\n".join([
         f"**周期复盘（{win['since_label']} ~ {win['until_label']}）**", analysis["headline"], "",
@@ -1499,6 +1545,7 @@ def format_feishu_markdown(digest, analysis, report_path, *, gate_evolution=None
         *([f"- 护栏拦截 {len(rej)} 项。"] if rej else []),
         *([vb_line] if vb_line else []),
         *([mh_line] if mh_line else []),
+        *([rra_line] if rra_line else []),
         *([f"\n**流程健康度提醒：** {'；'.join(wfw)}"] if wfw else []),
         f"\n报告：{report_path}",
     ])

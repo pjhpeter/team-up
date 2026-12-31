@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>评审打回与架构解锁复核报告（2026-12-25 ~ 12-29）</title>
+<style>
+:root{--bg:#f7f8fa;--sf:#fff;--alt:#f1f5f9;--tx:#1e293b;--mu:#64748b;--bd:#e2e8f0;--pr:#2563eb;--ok:#15803d;--warn:#b45309;--rd:#b91c1c}
+*{box-sizing:border-box}
+body{margin:0;padding:28px 20px 48px;background:var(--bg);color:var(--tx);font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif}
+.wrap{max-width:1060px;margin:0 auto}
+h1{margin:0 0 6px;font-size:22px;color:#0f172a}
+h2{margin:24px 0 10px;font-size:16px;color:#0f172a}
+.sub{color:var(--mu);font-size:13px;margin-bottom:18px}
+.card{background:var(--sf);border:1px solid var(--bd);border-radius:10px;padding:16px;margin-bottom:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:14px}
+.mv{font-size:26px;font-weight:700;color:#0f172a}
+.ml{font-size:12px;color:var(--mu)}
+.split{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+@media (max-width:760px){.split{grid-template-columns:1fr}}
+table{width:100%;border-collapse:collapse;font-size:13px;background:var(--sf);border:1px solid var(--bd);border-radius:10px;overflow:hidden}
+th,td{padding:8px 10px;border-bottom:1px solid var(--bd);text-align:left;vertical-align:top}
+th{background:var(--alt);color:#334155;font-weight:600}
+tr:last-child td{border-bottom:none}
+.tag{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;background:var(--alt);color:#334155;white-space:nowrap}
+.tag.ok{background:#f0fdf4;color:var(--ok)}.tag.warn{background:#fffbeb;color:var(--warn)}.tag.info{background:#eff6ff;color:var(--pr)}.tag.bad{background:#fef2f2;color:var(--rd)}
+.note{background:#eff6ff;border:1px solid #bfdbfe;border-radius:8px;padding:12px 14px;font-size:13px;margin-bottom:14px}
+ul{margin:6px 0 0 18px;padding:0}
+li{margin:4px 0}
+code{background:var(--alt);padding:1px 5px;border-radius:4px;font-size:12px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>评审打回与架构解锁复核报告</h1>
+  <div class="sub">统计窗口：2026-12-25 12:00:09 ~ 2026-12-29 12:00:35 · 关联任务 #2 · 全量样本均来自 <code>frontend/look-monorepo</code></div>
+
+  <div class="note">
+    <b>一句话结论：</b>30 轮打回中 <b>0 轮是规则误伤</b>（独立评审没拦错好代码）；真正该降本的是 <b>10 轮重复返工（33.3%）</b>、<b>3 次只差 1 条测试断言的封闭核验返工</b>，以及旧上限造成的 <b>2 次机械解锁（#78、#84）</b>。现行默认收敛预算 4 轮已能兜住机械解锁，建议死守独立评审与单测真实性防线。
+  </div>
+
+  <div class="grid">
+    <div class="card"><div class="ml">进入评审任务 / 通过轮次</div><div class="mv">18 / 15</div><div class="ml">missing_ts = 0（口径无历史虚增）</div></div>
+    <div class="card"><div class="ml">needs_fix 打回轮次</div><div class="mv">30</div><div class="ml">分布于 14 个任务 · 0 轮误伤</div></div>
+    <div class="card"><div class="ml">arch_ruling 解锁次数</div><div class="mv">9</div><div class="ml">与 30 轮存在重叠，不可相加</div></div>
+    <div class="card"><div class="ml">有效拦截合计</div><div class="mv" style="color:var(--ok)">20 / 30</div><div class="ml">14 业务缺陷 + 6 测试缺口（66.7%）</div></div>
+  </div>
+
+  <div class="split">
+    <div class="card">
+      <h2 style="margin-top:0">30 轮打回分类分布</h2>
+      <svg viewBox="0 0 460 175" style="width:100%;height:auto" role="img" aria-label="30轮打回分类柱状图">
+        <text x="8" y="28" font-size="12" fill="#334155">有效拦截 · 业务缺陷</text>
+        <rect x="165" y="14" width="210" height="20" rx="5" fill="#16a34a"/>
+        <text x="383" y="29" font-size="12" font-weight="600" fill="#0f172a">14 (46.7%)</text>
+
+        <text x="8" y="68" font-size="12" fill="#334155">重复返工 · 回归/未落实</text>
+        <rect x="165" y="54" width="150" height="20" rx="5" fill="#d97706"/>
+        <text x="323" y="69" font-size="12" font-weight="600" fill="#0f172a">10 (33.3%)</text>
+
+        <text x="8" y="108" font-size="12" fill="#334155">有效拦截 · 测试缺口</text>
+        <rect x="165" y="94" width="90" height="20" rx="5" fill="#2563eb"/>
+        <text x="263" y="109" font-size="12" font-weight="600" fill="#0f172a">6 (20.0%)</text>
+
+        <text x="8" y="148" font-size="12" fill="#334155">规则误伤 · 误拦好代码</text>
+        <rect x="165" y="134" width="4" height="20" rx="2" fill="#94a3b8"/>
+        <text x="177" y="149" font-size="12" font-weight="600" fill="#64748b">0 (0.0%)</text>
+      </svg>
+    </div>
+    <div class="card">
+      <h2 style="margin-top:0">9 次架构解锁成因拆解</h2>
+      <svg viewBox="0 0 460 175" style="width:100%;height:auto" role="img" aria-label="9次解锁成因图">
+        <text x="8" y="34" font-size="12" fill="#334155">真实边界/契约/越界</text>
+        <rect x="165" y="20" width="210" height="24" rx="5" fill="#16a34a"/>
+        <text x="383" y="37" font-size="12" font-weight="600" fill="#0f172a">7 次（#73/74/75/76/87/88/94）</text>
+
+        <text x="8" y="82" font-size="12" fill="#334155">旧 2 轮上限机械触发</text>
+        <rect x="165" y="68" width="60" height="24" rx="5" fill="#d97706"/>
+        <text x="233" y="85" font-size="12" font-weight="600" fill="#0f172a">2 次（#78、#84）</text>
+
+        <line x1="8" y1="112" x2="450" y2="112" stroke="#e2e8f0"/>
+        <text x="8" y="136" font-size="12" fill="#475569">解锁后结果：3 次直接 pass（#76/#78/#84）· 6 次 needs_fix</text>
+        <text x="8" y="158" font-size="12" fill="#475569">其中 3 次 needs_fix（#74/#75/#88）生产代码已达标，仅差 1 条测试断言</text>
+      </svg>
+    </div>
+  </div>
+
+  <div class="split">
+    <div class="card">
+      <h2 style="margin-top:0;color:var(--warn)">最值得降成本的 3 个环节</h2>
+      <ul>
+        <li><b>封闭核验仅差 1 条断言：</b>#74/#75/#88 生产代码已合规，交审前按裁定清单逐条反证自检即可少跑整轮。</li>
+        <li><b>修旧引新回归（10 轮）：</b>回改显存/租约/跨工作区边界时补跑相邻回归用例。</li>
+        <li><b>机械 2 轮熔断解锁（#78/#84）：</b>现行收敛预算 4 轮已替代旧上限，维持即可。</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h2 style="margin-top:0;color:var(--ok)">必须守住的 3 条防线</h2>
+      <ul>
+        <li><b>独立非作者评审：</b>0 误伤，实打实拦下 14 轮崩溃、泄漏与越权缺陷。</li>
+        <li><b>单测真实性与反证：</b>#84 的 28 条全绿测试曾漏检 21 处破坏变异。</li>
+        <li><b>实质冲突升级 <code>arch</code>：</b>7 次裁定给出唯一可执行边界，避免反复拉锯。</li>
+      </ul>
+    </div>
+  </div>
+
+  <h2>9 次架构解锁样本清单</h2>
+  <table>
+    <thead><tr><th>任务</th><th>裁定文件（脱敏）</th><th>解锁后</th><th>性质</th></tr></thead>
+    <tbody>
+      <tr><td>#73</td><td><code>~/code/look-monorepo/.hwf/tmp/frontend-look-monorepo-73/arch-ruling-r2.md</code></td><td><span class="tag warn">needs_fix</span></td><td><span class="tag ok">真实边界冲突</span> 帧内 unpin 与释放显存语义混用</td></tr>
+      <tr><td>#74</td><td><code>~/code/look-monorepo/.hwf/tmp/frontend-look-monorepo-74/arch-ruling-queue-fix.md</code></td><td><span class="tag warn">needs_fix</span></td><td><span class="tag ok">真实蓝图冲突</span> 原背压条件与并发验收矛盾（仅差 1 测）</td></tr>
+      <tr><td>#75</td><td><code>~/code/look-monorepo/.hwf/tmp/frontend-look-monorepo-75/arch-ruling-r2.md</code></td><td><span class="tag warn">needs_fix</span></td><td><span class="tag ok">真实契约边界</span> 暂缓态与网络异常传播（仅差 1 测假通过）</td></tr>
+      <tr><td>#76</td><td><code>~/code/look-monorepo/.hwf/tmp/frontend-look-monorepo-76/arch-ruling.md</code></td><td><span class="tag ok">pass</span></td><td><span class="tag ok">真实边界冲突</span> 整批预算与派生纹理租约释放时机</td></tr>
+      <tr><td>#78</td><td><code>~/code/look-monorepo/.hwf/tmp/frontend-look-monorepo-78/arch-ruling-r2.md</code></td><td><span class="tag ok">pass</span></td><td><span class="tag warn">旧上限机械触发</span> 评审明确写无需架构决策</td></tr>
+      <tr><td>#84</td><td><code>~/code/look-monorepo/.hwf/tmp/frontend-look-monorepo-84/arch-ruling-r2.md</code></td><td><span class="tag ok">pass</span></td><td><span class="tag warn">旧上限机械触发</span> 纯 PBT 测试补强，零生产改动</td></tr>
+      <tr><td>#87</td><td><code>~/code/look-monorepo/.hwf/tmp/frontend-look-monorepo-87/arch-ruling-r2.md</code></td><td><span class="tag warn">needs_fix</span></td><td><span class="tag ok">真实方案缺陷</span> 节点框估算取代原图真实字节核实</td></tr>
+      <tr><td>#88</td><td><code>~/code/look-monorepo/.hwf/tmp/frontend-look-monorepo-88/arch-ruling.md</code></td><td><span class="tag warn">needs_fix</span></td><td><span class="tag ok">真实兼容与越界</span> 旧持久化队列契约 + 文件范围（仅差 1 测）</td></tr>
+      <tr><td>#94</td><td><code>~/code/look-monorepo/.hwf/tmp/frontend-look-monorepo-94/arch-ruling-r1.md</code></td><td><span class="tag warn">needs_fix</span></td><td><span class="tag ok">真实越界与口径</span> PBT 文件越界 + <code>-0</code> 归一口径</td></tr>
+    </tbody>
+  </table>
+
+  <h2>30 轮打回脱敏摘要明细</h2>
+  <p class="sub" style="margin-top:-6px">说明：<code>scripts/retrospect.py:714</code> 对缺失时间戳历史项会默认纳入窗口，但本周期 30 条打回与 9 条解锁均带完整时间戳（缺失 0 条）。完整 Markdown 版见 <code>docs/review-bounce-audit-2026-12.md</code>。</p>
+  <table>
+    <thead><tr><th>#</th><th>任务</th><th>轮次 / SHA</th><th>分类</th><th>脱敏摘要</th></tr></thead>
+    <tbody>
+      <tr><td>01</td><td>#71</td><td>run-001 r1 / <code>19153f85</code></td><td><span class="tag info">测试缺口</span></td><td>3 处守卫实现漏拦，既有单测全绿未覆盖</td></tr>
+      <tr><td>02</td><td>#72</td><td>run-001 r1 / <code>231c7bab</code></td><td><span class="tag ok">业务缺陷</span></td><td>脱敏过滤缺口 + 测试未拦原图误删/重试失效/残留</td></tr>
+      <tr><td>03</td><td>#73</td><td>run-001 r1 / <code>771ced6e</code></td><td><span class="tag ok">业务缺陷</span></td><td>显存不足反复拉图、缩略图饥饿、释放后停灰块</td></tr>
+      <tr><td>04</td><td>#73</td><td>run-001 r2 / <code>277e44db</code></td><td><span class="tag warn">重复返工</span></td><td>补每帧归还 FBO 后仍静止重拉，触发升级</td></tr>
+      <tr><td>05</td><td>#73</td><td>run-002 r1 / <code>4072d9d3</code></td><td><span class="tag warn">重复返工</span></td><td>重拉已修，2 项裁定显存准入限制未落实</td></tr>
+      <tr><td>06</td><td>#74</td><td>run-001 r1 / <code>fcae48ad</code></td><td><span class="tag ok">业务缺陷</span></td><td>并发解码背压未达标、首屏退化，蓝图冲突升级</td></tr>
+      <tr><td>07</td><td>#74</td><td>run-002 r1 / <code>45142d78</code></td><td><span class="tag info">测试缺口</span></td><td>生产代码达标，仅剩 1 条裁定单测缺口</td></tr>
+      <tr><td>08</td><td>#75</td><td>run-001 r1 / <code>6d3c366a</code></td><td><span class="tag ok">业务缺陷</span></td><td>取图失败停灰块 + 9 条回归测试转红</td></tr>
+      <tr><td>09</td><td>#75</td><td>run-001 r2 / <code>eb42fec5</code></td><td><span class="tag warn">重复返工</span></td><td>新引入 3 问题（租户等待/取址/分批加载），触发升级</td></tr>
+      <tr><td>10</td><td>#75</td><td>run-002 r1 / <code>a6ec6589</code></td><td><span class="tag info">测试缺口</span></td><td>生产代码达标，1 条恢复测试断监听仍绿</td></tr>
+      <tr><td>11</td><td>#75</td><td>phase2 r1 / <code>6c2281d8</code></td><td><span class="tag ok">业务缺陷</span></td><td>显存耗尽仍拉原图、失败原因丢失</td></tr>
+      <tr><td>12</td><td>#76</td><td>run-001 r1 / <code>1ffa6ede</code></td><td><span class="tag ok">业务缺陷</span></td><td>显存不足大文字失败、高清回收后仍失败</td></tr>
+      <tr><td>13</td><td>#76</td><td>run-001 r2 / <code>46a25b68</code></td><td><span class="tag warn">重复返工</span></td><td>上轮修 3 项，新增显存不足导出漏字</td></tr>
+      <tr><td>14</td><td>#78</td><td>run-002 r1 / <code>a3528e91</code></td><td><span class="tag ok">业务缺陷</span></td><td>未保存确认前已切换工作区等 3 缺陷 + 1 缺口</td></tr>
+      <tr><td>15</td><td>#78</td><td>run-002 r2 / <code>23e51984</code></td><td><span class="tag warn">重复返工</span></td><td>余 2 处异常未闭环（旧上限触发解锁）</td></tr>
+      <tr><td>16</td><td>#78</td><td>run-004 r1 / <code>be0c753a</code></td><td><span class="tag ok">业务缺陷</span></td><td>权限误判跳过确认、旧剪贴板提示串画布</td></tr>
+      <tr><td>17</td><td>#80</td><td>run-001 r1 / <code>2b69e34d</code></td><td><span class="tag ok">业务缺陷</span></td><td>高分图超单帧预算、缩放重算网格、预览偏亮</td></tr>
+      <tr><td>18</td><td>#84</td><td>run-001 r1 / <code>22efa0f0</code></td><td><span class="tag info">测试缺口</span></td><td>28 用例全绿，但 21 处破坏变异漏检</td></tr>
+      <tr><td>19</td><td>#84</td><td>run-001 r2 / <code>e5b63968</code></td><td><span class="tag warn">重复返工</span></td><td>余 2 项不变量漏检（旧上限触发解锁）</td></tr>
+      <tr><td>20</td><td>#87</td><td>run-001 r1 / <code>72e7e896</code></td><td><span class="tag info">测试缺口</span></td><td>1 项新增回归失败 + 1 项缺像素验证</td></tr>
+      <tr><td>21</td><td>#87</td><td>r2/run-001 r1 / <code>9ae0a62a</code></td><td><span class="tag ok">业务缺陷</span></td><td>低显存导出失败、预算充足降采样、跨带清晰度不一</td></tr>
+      <tr><td>22</td><td>#87</td><td>r2/run-001 r2 / <code>71e92418</code></td><td><span class="tag warn">重复返工</span></td><td>扩展测试复现原图预算与跨带一致性 2 问题</td></tr>
+      <tr><td>23</td><td>#87</td><td>r2/run-002 r1 / <code>97317174</code></td><td><span class="tag warn">重复返工</span></td><td>原有 27 测全绿，改图层顺序复现尺寸跳变</td></tr>
+      <tr><td>24</td><td>#88</td><td>run-001 r1 / <code>e552ca0d</code></td><td><span class="tag ok">业务缺陷</span></td><td>显卡指纹泄漏、WebGPU 二次探测误判、统计失真</td></tr>
+      <tr><td>25</td><td>#88</td><td>run-001 r2 / <code>c29cf1be</code></td><td><span class="tag warn">重复返工</span></td><td>新引入旧持久化队列兼容失效 + 图集漏统计</td></tr>
+      <tr><td>26</td><td>#88</td><td>run-002 r1 / <code>b50cda9f</code></td><td><span class="tag info">测试缺口</span></td><td>生产代码达标，仅缺 1 处发送确认断言</td></tr>
+      <tr><td>27</td><td>#90</td><td>run-001 r1 / <code>fccb7c71</code></td><td><span class="tag ok">业务缺陷</span></td><td>WebGL 恢复漏画、绑定失败发完成通知、圆角错误</td></tr>
+      <tr><td>28</td><td>#93</td><td>run-001 r1 / <code>3c3e0303</code></td><td><span class="tag ok">业务缺陷</span></td><td>空白封面覆盖、切后台漏补拍、晚返回覆盖新封面</td></tr>
+      <tr><td>29</td><td>#94</td><td>run-001 r1 / <code>144ad270</code></td><td><span class="tag ok">业务缺陷</span></td><td>3 处渲染崩溃 + 2 处样式崩溃 + 文件越界</td></tr>
+      <tr><td>30</td><td>#94</td><td>run-002 r1 / <code>c9962f04</code></td><td><span class="tag warn">重复返工</span></td><td>裁定漏直线/画笔 <code>NaN</code> + 双侧脏数据测缺口</td></tr>
+    </tbody>
+  </table>
+</div>
+</body>
+</html>

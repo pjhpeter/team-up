@@ -67,6 +67,63 @@ class EvalHarnessTests(unittest.TestCase):
         self.assertTrue(any("缩水" in r for r in cmp_shrunk["regressions"]))
         self.assertTrue(any("review_verdict" in r for r in cmp_shrunk["regressions"]))
 
+    def test_compare_with_baseline_blocks_tamper_on_growth_and_warns_pure_add(self) -> None:
+        base_cases = [
+            {"id": "c-1", "suite": "gate_evasion", "expect_blocked": True},
+            {"id": "c-2", "suite": "gate_evasion", "expect_blocked": False},
+        ]
+        base = {
+            "total": 2,
+            "pass_rate": 1.0,
+            "cases_digest": EH.cases_digest(base_cases),
+            "case_digests": EH._per_case_digests(base_cases),
+            "by_suite": {"gate_evasion": {"total": 2, "pass_rate": 1.0}},
+        }
+        # 新增用例使总量增加，但暗改旧用例 c-1 的期望值 -> 必须硬拦截
+        tampered_cases = [
+            {"id": "c-1", "suite": "gate_evasion", "expect_blocked": False},
+            {"id": "c-2", "suite": "gate_evasion", "expect_blocked": False},
+            {"id": "c-3", "suite": "gate_evasion", "expect_blocked": True},
+        ]
+        tampered_rep = {
+            "ok": True,
+            "total": 3,
+            "pass_rate": 1.0,
+            "cases_digest": EH.cases_digest(tampered_cases),
+            "case_digests": EH._per_case_digests(tampered_cases),
+            "by_suite": {"gate_evasion": {"total": 3, "pass_rate": 1.0}},
+        }
+        cmp_tamper = EH.compare_with_baseline(tampered_rep, base)
+        self.assertFalse(cmp_tamper["ok"])
+        self.assertEqual(cmp_tamper["case_changes"]["modified"], ["c-1"])
+        self.assertEqual(cmp_tamper["case_changes"]["added"], ["c-3"])
+        self.assertTrue(any("c-1" in r and "修改" in r for r in cmp_tamper["regressions"]))
+
+        # 纯新增用例未改旧用例 -> 仅 warning 放行
+        pure_add_cases = [
+            *base_cases,
+            {"id": "c-3", "suite": "gate_evasion", "expect_blocked": True},
+        ]
+        pure_add_rep = {
+            "ok": True,
+            "total": 3,
+            "pass_rate": 1.0,
+            "cases_digest": EH.cases_digest(pure_add_cases),
+            "case_digests": EH._per_case_digests(pure_add_cases),
+            "by_suite": {"gate_evasion": {"total": 3, "pass_rate": 1.0}},
+        }
+        cmp_add = EH.compare_with_baseline(pure_add_rep, base)
+        self.assertTrue(cmp_add["ok"])
+        self.assertEqual(cmp_add["regressions"], [])
+        self.assertEqual(cmp_add["case_changes"]["modified"], [])
+        self.assertEqual(cmp_add["case_changes"]["added"], ["c-3"])
+        self.assertTrue(any("新增评测用例" in w for w in cmp_add["warnings"]))
+
+    def test_builtin_baseline_includes_case_digests(self) -> None:
+        baseline = json.loads(EH.DEFAULT_BASELINE_PATH.read_text(encoding="utf-8"))
+        self.assertIn("case_digests", baseline)
+        self.assertEqual(len(baseline["case_digests"]), baseline["total"])
+
     def test_harvest_candidates_deduplicates_from_verify_bases_and_proactive_marks(self) -> None:
         with tempfile.TemporaryDirectory(prefix="hwf-eval-harvest-") as tmp:
             st = Path(tmp)

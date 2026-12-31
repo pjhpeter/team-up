@@ -2,6 +2,20 @@
 
 本文档按版本记录 `team-up` 的正式发版说明（采用无 `v` 前缀语义化版本号 `X.Y.Z`）。全员 `~/.hwf` 默认追踪已通过 GitLab CI 的最新正式 tag。
 
+## [2.1.2] - 2026-12-31
+
+### 发布范围
+- 项目：ai-hub/skills/workflow/team-up（同步推送至 GitHub 镜像并创建双端 Release）
+- 比较范围：2.1.1（c77f4d25c510）-> 2.1.2（覆盖 8a70c0521c31 及本版更新日志）
+- 适用端与环境：本机 Herdr Desktop / `herdr-core (hc)` 调度底座、业务仓确定性验证基座（`repo-gate` / `verify-evolve`）、语义预检（`semantic-lint`）、共用记忆与线上更新服务
+
+### 修复
+- 统一相对路径规范化，修复隐藏目录前导点被误剥离导致的交卷门禁拦截与越界检查缺口：业务仓改动 `.ai/`、`.github/` 等点开头隐藏目录文件时，原 `scripts/verify_base.py` 等 7 个脚本中共 14 处 `lstrip("./")` 会将路径前导 `.` 一并剥离（如 `.ai/project-rules.md` 变成 `ai/project-rules.md`），导致 `repo-gate.py` 凭证中的 `changed_files` 与 `task-record.py` 的 `release-check` / `delivery-done`（读取 `git diff --name-only` 原始路径）比对失败而误拦正式交卷，同时也会误判 `{changed_files}` 文件存在性并使 `../` 越界前缀被静默剥离。现已在 `scripts/hwf_core/io.py` 抽取公共函数 `norm_relpath`（统一斜杠并仅剥离前导 `/` 与 `./`，完整保留隐藏目录前导 `.` 与 `..` 段），统一替换 `verify_base.py`、`semantic-lint.py`、`verify-evolve.py`、`update-runtime.py`、`retrospect.py`、`self-improve.py` 与 `hwf_core/memory.py` 全部 14 处写法，对齐 `has_valid_gate_receipt` 双边路径规范化，并在 `tests/test_verify_base.py`、`tests/test_semantic_lint.py`、`tests/test_memory_store.py` 补充端到端回归单测（8a70c05）。
+
+### 验证与注意事项
+- 验证：发布前由 `scripts/release.py` 自动跑通全套本地 4 项硬裁判（`role_config.py check`、全量单元测试、`verification/run_all.py`、`eval-harness.py` 基线比对）及目标提交 GitLab CI 绿灯。
+- 发布前置条件 / 风险：无数据迁移或配置变更前置条件；全员 `~/.hwf` 默认追踪已通过 CI 的最新正式 tag，发布后 15 分钟内自动升级并推送飞书简报，如遇异常可执行 `python3 ~/.hwf/scripts/update-runtime.py --rollback` 一键回滚。
+
 ## [2.1.1] - 2026-12-31
 
 ### 发布范围

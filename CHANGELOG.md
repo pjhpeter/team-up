@@ -2,6 +2,20 @@
 
 本文档按版本记录 `team-up` 的正式发版说明（采用无 `v` 前缀语义化版本号 `X.Y.Z`）。全员 `~/.hwf` 默认追踪已通过 GitLab CI 的最新正式 tag。
 
+## [2.1.6] - 2026-12-31
+
+### 发布范围
+- 项目：ai-hub/skills/workflow/team-up（同步推送至 GitHub 镜像并创建双端 Release）
+- 比较范围：2.1.5（16909d6875d1）-> 2.1.6（覆盖 e34129861f5e 及本版更新日志）
+- 适用端与环境：本机 Herdr Desktop / `herdr-core (hc)` 调度底座、`@discuss` 直连讨论预设与 `advisory-discussion` 技能手册
+
+### 新增
+- 升级 `@discuss` 建议讨论工作流为「异步拉对手 + 主控并行开源与一手规范调研」：在 `skills/advisory-discussion/SKILL.md` 新增「主控与对手双向取证」铁律，覆盖架构设计、插件/扩展机制、协议与工作流改造、技术选型及开源参考等场景；默认改为异步启动临时对手（不加 `--wait`），主控利用等待窗口并行通过 `deepwiki`、`context7`、`exa`、`research` 或联网检索调研 2–4 个同类成熟开源项目与最新官方规范，形成带一手来源的独立草稿后再调用 `discuss-peer.py collect --all-mine --json` 统一收稿做双向纠偏，并在架构/机制/选型类结论中强制输出「同类开源参考与一手来源清单」；同步强化 `roles.yaml` 的 `direct_agents.discuss` 描述与 `prompt_prefix`，更新 `docs/feishu-setup.md`、`docs/team-mode.md` 说明并在 `tests/test_role_config.py` 补齐契约断言（e341298）。
+
+### 验证与注意事项
+- 验证：发布前由 `scripts/release.py` 自动跑通全套本地 4 项硬裁判（`role_config.py check`、全量 1,314 项单元测试与属性测试、`verification/run_all.py` 36/36 不变量、`eval-harness.py` 32/32 基线比对）及目标提交 GitLab CI 绿灯。
+- 发布前置条件 / 风险：无数据迁移或配置变更前置条件；全员 `~/.hwf` 默认追踪已通过 CI 的最新正式 tag，发布后 15 分钟内自动升级并推送飞书简报，如遇异常可执行 `python3 ~/.hwf/scripts/update-runtime.py --rollback` 一键回滚。
+
 ## [2.1.5] - 2026-12-31
 
 ### 发布范围

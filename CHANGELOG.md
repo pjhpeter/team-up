@@ -2,6 +2,21 @@
 
 本文档按版本记录 `team-up` 的正式发版说明（采用无 `v` 前缀语义化版本号 `X.Y.Z`）。全员 `~/.hwf` 默认追踪已通过 GitLab CI 的最新正式 tag。
 
+## [2.1.3] - 2026-12-31
+
+### 发布范围
+- 项目：ai-hub/skills/workflow/team-up（同步推送至 GitHub 镜像并创建双端 Release）
+- 比较范围：2.1.2（d32159da9889）-> 2.1.3（覆盖 e1bbceabfea3、9a8196e26e73 及本版更新日志）
+- 适用端与环境：本机 Herdr Desktop / `herdr-core (hc)` 调度底座、GitLab 收件箱、飞书桥/私聊秘书、内网验证基座同步（`verify-sync`）与周期复盘服务（`retrospect`）
+
+### 新增
+- 已关闭 GitLab issue 24 小时高频重开缓冲与即时飞书提醒：在 `scripts/gitlab-inbox.py`、`scripts/secretary.py` 与 `scripts/secretary_agent.py` 中，为已关闭的交付单（`origins`）、对话单（`followed`）与待处理单（`watched_issues`）建立 24 小时高频重开缓冲期（每轮 60 秒批量检查，交付单超 24 小时后继续保留 14 天 / 5 分钟低频兜底，查询异常不误推水位）；检测到他人打回或无新指令重开时立即恢复跟踪，并由飞书秘书推送重开提醒（附操作人与最新非系统评论摘要）等待确认再派工，本人重开并同步评论或经飞书自助重开且无外部新评论时不重复提醒，已 `/取消跟踪` 单绝不复活；恢复交付单记录 `reopened_at`，在调度者重新接手前巡检归入「等你处理」并显示重开状态，不再误报旧的「已收尾」；补充回归单测并同步更新 `README.md`、`docs/team-mode.md`、`docs/feishu-setup.md`（e1bbcea）。
+- 基于 `verify-bases.git` 的多人周期复盘脱敏上报与群聊汇总：在 `scripts/verify-sync.py` 白名单中放行 `retrospect-digests/_team.json` 与 `retrospect-digests/<YYYY-MM-DD-HHMM>/<成员>.json`，支持多机并发上传零冲突语义合并及过期槽位删除同步而不复活；在 `scripts/retrospect.py` 新增 `team-init`、`publish` 与 `run --team` 子命令，成员机零配置自动拉取 `_team.json` 后于周二/周五 12:00 仅上传严格脱敏统计摘要（剥离 `/Users/...` 与 `/home/...` 本机路径，不含飞书私聊内容与个人记忆正文），汇总机等待 15 分钟后拉齐全队摘要执行一次团队复盘，自动提炼跨人共性痛点与 `team-up` 版本漂移、清理 60 天前旧摘要，将团队报告推送至本机 `gitlab-inbox.local.json` 配置的飞书群聊（运维故障告警仍发汇总机私聊）；同步修复 `scripts/gitlab-inbox.py` 与 `scripts/retrospect.py` 对共有/私有 `retrospect` 配置的合并与免重启热读，补充单元与双机端到端回归测试并更新 `README.md`、`docs/team-mode.md`、`docs/verification-base.md`（9a8196e）。
+
+### 验证与注意事项
+- 验证：发布前由 `scripts/release.py` 自动跑通全套本地 4 项硬裁判（`role_config.py check`、全量 1,310 项单元测试与属性测试、`verification/run_all.py` 36/36 不变量、`eval-harness.py` 32/32 基线比对）及目标提交 GitLab CI 绿灯。
+- 发布前置条件 / 启用提示：无数据迁移前置条件；全员 `~/.hwf` 默认追踪已通过 CI 的最新正式 tag，发布后 15 分钟内自动升级并推送飞书简报（异常可执行 `python3 ~/.hwf/scripts/update-runtime.py --rollback` 一键回滚）。如需启用多人周期复盘汇总，请待团队成员升级至 `2.1.3`（或更新版本）后，再在 1 台汇总机执行 `python3 ~/.hwf/scripts/retrospect.py team-init --chat-id <飞书群ID>`，避免旧版 `verify-sync.py` 白名单移出 `retrospect-digests/` 目录。
+
 ## [2.1.2] - 2026-12-31
 
 ### 发布范围

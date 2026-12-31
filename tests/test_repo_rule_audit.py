@@ -391,6 +391,57 @@ class RepoRuleAuditTests(unittest.TestCase):
             self.assertEqual(rep_solo["repos_skipped"], 0)
             self.assertEqual(rep_solo["repos"][0]["repo"], "backend/solo")
 
+    def test_ambiguous_bare_name_unaffected_by_cwd_while_dot_slash_works(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hwf-rra-cwd-") as tmp:
+            base = Path(tmp)
+            code_root = base / "code"
+            home = base / "hwf"
+            home.mkdir()
+            other_dir = base / "other"
+            other_dir.mkdir()
+            _init_repo_with_origin_main(
+                code_root / "demo",
+                {"AGENTS.md": "# Backend Demo\n- 入口 `internal/backend_cwd_missing.go`\n"},
+                remote_url="git@git.bootingai.net:backend/demo.git",
+            )
+            _init_repo_with_origin_main(
+                code_root / "frontend-demo",
+                {"AGENTS.md": "# Frontend Demo\n- 入口 `src/frontend_cwd_missing.ts`\n"},
+                remote_url="git@git.bootingai.net:frontend/demo.git",
+            )
+            cfg = {"host": "git.bootingai.net", "code_root": str(code_root)}
+            orig_cwd = Path.cwd()
+            try:
+                # 1) 在其他目录运行裸仓名 demo：跳过并提示歧义
+                os.chdir(other_dir)
+                rep_other = RRA.audit_configured_repos(
+                    cfg, hwf_home=home, repos_override=["demo"], code_root=code_root,
+                )
+                self.assertEqual(rep_other["repos_scanned"], 0)
+                self.assertEqual(rep_other["repos_skipped"], 1)
+                self.assertIn("ambiguous_repo_name", rep_other["repos"][0]["reason"])
+
+                # 2) 在仓库父目录 code_root 下运行裸仓名 demo：同样跳过，不得被 cwd 劫持
+                os.chdir(code_root)
+                rep_parent = RRA.audit_configured_repos(
+                    cfg, hwf_home=home, repos_override=["demo"], code_root=code_root,
+                )
+                self.assertEqual(rep_parent["repos_scanned"], 0)
+                self.assertEqual(rep_parent["repos_skipped"], 1)
+                self.assertIn("ambiguous_repo_name", rep_parent["repos"][0]["reason"])
+                self.assertIn("backend/demo", rep_parent["repos"][0]["reason"])
+                self.assertIn("frontend/demo", rep_parent["repos"][0]["reason"])
+
+                # 3) 显式指定 ./demo：必须保留直接扫描本地仓库的能力
+                rep_explicit = RRA.audit_configured_repos(
+                    cfg, hwf_home=home, repos_override=["./demo"], code_root=code_root,
+                )
+                self.assertEqual(rep_explicit["repos_scanned"], 1)
+                self.assertEqual(rep_explicit["repos_skipped"], 0)
+                self.assertIn("internal/backend_cwd_missing.go", rep_explicit["findings"][0]["summary"])
+            finally:
+                os.chdir(orig_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()

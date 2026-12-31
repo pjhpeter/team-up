@@ -531,12 +531,11 @@ def resolve_repo_target(raw_spec: str, resolver: GP.RepoResolver) -> tuple[str, 
     if not spec:
         return "", None, "empty_spec"
 
-    # 1) 本地绝对/相对/~ 路径
-    expanded = Path(spec).expanduser()
-    looks_local = spec.startswith(("/", "~/", "./", "../")) or expanded.is_dir()
-    if looks_local and (expanded / ".git").exists():
-        return spec, expanded.resolve(), ""
+    # 1) 显式本地路径（仅识别 /、~/、./、../ 前缀；裸仓名统一走歧义检查，避免受 cwd 影响）
     if spec.startswith(("/", "~/", "./", "../")):
+        expanded = Path(spec).expanduser()
+        if (expanded / ".git").exists():
+            return spec, expanded.resolve(), ""
         return spec, None, "local_path_not_git_repo"
 
     # 2) GitLab 项目路径（含 "/"）

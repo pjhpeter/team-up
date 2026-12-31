@@ -18,7 +18,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from hwf_core.io import load_script
+from hwf_core.io import load_script, norm_relpath
 
 VB = load_script("verify_base.py", module_name="test_verify_base_mod")
 BOOT = load_script("verify-bootstrap.py", module_name="test_verify_bootstrap_mod")
@@ -1129,6 +1129,92 @@ class TestVerifyBaseBootstrapAndGate(unittest.TestCase):
         ok_anc, missing = VB.has_valid_gate_receipt(repo, [sha2], state_root=self.state)
         self.assertFalse(ok_anc)
         self.assertIn(sha2[:12], missing)
+
+    def test_hidden_dotdir_paths_preserved_in_repo_gate_receipt_and_release_check(self) -> None:
+        """回归保护：.ai/、.github/ 等隐藏目录路径不被剥离前导点，且 ../ 不绕过越界校验。"""
+        # 1) norm_relpath 边界：去 ./ 与 /，保留隐藏目录点与 .. 段
+        cases = {
+            ".ai/project-rules.md": ".ai/project-rules.md",
+            "./.ai/project-rules.md": ".ai/project-rules.md",
+            "././.ai/project-rules.md": ".ai/project-rules.md",
+            "/.ai/project-rules.md": ".ai/project-rules.md",
+            "/./.github/workflows/ci.yml": ".github/workflows/ci.yml",
+            r".\.ai\project-rules.md": ".ai/project-rules.md",
+            ".gitignore": ".gitignore",
+            "../escape.txt": "../escape.txt",
+            "AGENTS.md": "AGENTS.md",
+            ".": "",
+            "./": "",
+            "/": "",
+            "": "",
+        }
+        for raw, expected in cases.items():
+            self.assertEqual(norm_relpath(raw), expected, raw)
+            self.assertEqual(VB._norm_path(raw), expected, raw)
+
+        # 2) 端到端重现：仅改 AGENTS.md 与 .ai/project-rules.md 时，repo-gate 凭证与 release-check 全链路一致
+        origin = self.root / "dotdir-origin.git"
+        repo = self.root / "dotdir-repo"
+        subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", str(origin), str(repo)], check=True, capture_output=True)
+        _git(repo, "config", "user.email", "t@example.com")
+        _git(repo, "config", "user.name", "T")
+        _git(repo, "checkout", "-b", "main")
+        _commit_file(repo, "AGENTS.md", "# Rules\n", "init agents")
+        _commit_file(repo, ".ai/project-rules.md", "# Old rule\n", "init dotdir rules")
+        _commit_file(repo, "escape.txt", "trap\n", "init trap")
+        _git(repo, "push", "-u", "origin", "main")
+        _git(repo, "push", "origin", "main:release-6")
+
+        _git(repo, "checkout", "-b", "feat-6", "origin/release-6")
+        _commit_file(repo, "AGENTS.md", "# Rules v2\n", "update agents")
+        fix_sha = _commit_file(repo, ".ai/project-rules.md", "# Updated rule\n", "update dotdir rules")
+        _git(repo, "branch", "-f", "release-6", fix_sha)
+
+        tdir = repo / ".hwf/tmp/repo-6"
+        tdir.mkdir(parents=True)
+        (tdir / "STATE.md").write_text("- 流程模式：极简模式\n- 当前阶段：待上线\n", encoding="utf-8")
+
+        with patch.dict(os.environ, {"HWF_STATE_DIR": str(self.state)}):
+            BOOT.bootstrap_repository(repo, state_root=self.state, skip_calibration=True)
+            rep = GATE.run_repo_gate(repo, "origin/main", task="repo-6", state_root=self.state)
+            self.assertEqual(rep["exit_code"], VB.EXIT_OK, rep)
+            self.assertIn(".ai/project-rules.md", rep["changed_files"])
+            self.assertNotIn("ai/project-rules.md", rep["changed_files"])
+
+            rel_ok = TR.release_check(str(repo), "release-6", "origin/main", [fix_sha], fetch=False, task="repo-6")
+            self.assertEqual(rel_ok["problems"], [])
+
+            # 调用方传入 ./ 前缀时同样匹配
+            ok_req, missing = VB.has_valid_gate_receipt(
+                repo,
+                [fix_sha],
+                task_dir=tdir,
+                state_root=self.state,
+                base_ref="origin/main",
+                required_files=["./.ai/project-rules.md", "AGENTS.md"],
+            )
+            self.assertTrue(ok_req, missing)
+
+            # {changed_files} 渲染能找到真实隐藏文件，不被错误过滤
+            rendered = GATE._render_cmd(
+                "echo {changed_files}",
+                repo=repo,
+                base="origin/main",
+                head_sha=fix_sha,
+                changed_files=rep["changed_files"],
+            )
+            self.assertIsNotNone(rendered)
+            self.assertIn(".ai/project-rules.md", rendered or "")
+
+        # 3) verify-evolve 路径辅助保留隐藏目录且拦截 ../ 与绝对路径（即使仓内存在同名 escape.txt）
+        self.assertEqual(EVOLVE._dir_prefix(".github/workflows/ci.yml"), ".github/workflows")
+        self.assertEqual(EVOLVE._sample_path_for_glob(".ai/**"), ".ai/__sample__.ts")
+        verified = EVOLVE._verify_evidence_files(
+            repo,
+            [".ai/project-rules.md", "./.ai/project-rules.md", "../escape.txt", "/etc/passwd"],
+        )
+        self.assertEqual(verified, [".ai/project-rules.md"])
 
 
 if __name__ == "__main__":

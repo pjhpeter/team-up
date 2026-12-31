@@ -28,7 +28,7 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from hwf_core.io import append_jsonl, iso_local, read_jsonl
+from hwf_core.io import append_jsonl, iso_local, norm_relpath, read_jsonl
 from hwf_core.proc import find_executable
 
 HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
@@ -281,7 +281,7 @@ def heal_memory_anchors(
                 continue
             reps: dict[str, str] = {}
             for anc in anchors:
-                norm_a = anc.replace("\\", "/").lstrip("./")
+                norm_a = norm_relpath(anc)
                 if (repo_dir / anc).exists() or norm_a in main_tree:
                     continue
                 moved = _find_moved_anchor(repo_dir, anc, runner)

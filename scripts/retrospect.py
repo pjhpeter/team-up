@@ -15,7 +15,7 @@ import gitlab_projects as GP, jev_gates as JG, role_config as RC
 from hwf_core.evidence import summarize_red_green_evidence
 from hwf_core.html_page import esc, render_page, table as html_table, tag
 from hwf_core.io import (
-    append_jsonl, atomic_write_json, fmt_local, iso_local, load_script, parse_iso_ts,
+    append_jsonl, atomic_write_json, fmt_local, iso_local, load_script, norm_relpath, parse_iso_ts,
     read_json, read_jsonl,
 )
 from hwf_core.proc import find_executable as _find_exec
@@ -555,7 +555,7 @@ def _collect_memory_health(mem_root, projs, tasks, since_ts, now_ts, *, run=subp
                         repo_main_trees[repo_dir] = tree_set
                     mtree = repo_main_trees[repo_dir]
                     for anc in anchors:
-                        norm_a = anc.replace("\\", "/").lstrip("./")
+                        norm_a = norm_relpath(anc)
                         if not (repo_dir / anc).exists() and norm_a not in mtree:
                             p_anc_bad += 1
                             broken_ancs.append(f"{pname}/{fn} -> {anc}（{repo_dir.name}）")

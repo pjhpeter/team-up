@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import jev_client as JC, jev_gates as JG
-from hwf_core.io import atomic_write_text, file_cache_key, register_cache_clearer
+from hwf_core.io import atomic_write_text, file_cache_key, norm_relpath, register_cache_clearer
 
 EXIT_OK, EXIT_USAGE, EXIT_CRITICAL = 0, 1, 2
 DEFAULT_THRESHOLD, MAX_DIFF_CHARS, CHUNK_DIFF_CHARS, MAX_CACHE_ENTRIES = 0.80, 240_000, 32_000, 2000
@@ -54,7 +54,7 @@ def _unquote_git_path(raw):
             buf += inner[pos : m.start()].encode() + (bytes([int(m.group(1), 8)]) if m.group(1)[0].isdigit() else _C_ESC[m.group(1)])
             pos = m.end()
         t = (buf + inner[pos:].encode()).decode(errors="replace")
-    return (t[2:] if t.startswith("b/") else t).lstrip("./")
+    return norm_relpath(t[2:] if t.startswith("b/") else t)
 
 
 def _classify(norm):
@@ -120,7 +120,7 @@ def _iter_blocks(raw_diff):
             if '"' in hdr and (m := _DIFF_HDR_RE.match(hdr)):
                 norm = _unquote_git_path(m.group(1))
             elif (pos := hdr.find(" b/")) >= 0:
-                norm = hdr[pos + 3 :].strip().lstrip("./")
+                norm = norm_relpath(hdr[pos + 3 :])
         out.append((norm, *_classify(norm), full))
     return out
 

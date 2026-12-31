@@ -31,6 +31,7 @@ from hwf_core.io import (
     file_lock,
     iso_local,
     load_script,
+    norm_relpath,
     parse_iso_ts,
     read_json_dict,
     read_jsonl,
@@ -192,7 +193,7 @@ def _workspace_packages_need_build(wt: Path) -> bool:
             *_entry_paths(data.get("exports")),
         ]
         for rel in entries:
-            norm = rel.strip().lstrip("./")
+            norm = norm_relpath(rel)
             if not norm or "*" in norm:
                 continue
             if norm.startswith(("dist/", "build/", "lib/")) and not (pdir / norm).exists():
@@ -344,7 +345,7 @@ _MONOREPO_ROOTS = frozenset({"apps", "packages", "layers", "services"})
 def _dir_prefix(path: str, depth: int = 2) -> str:
     if "{" in path or "}" in path:
         return ""
-    parts = [p for p in path.replace("\\", "/").lstrip("./").split("/") if p]
+    parts = [p for p in norm_relpath(path).split("/") if p]
     if len(parts) <= 1:
         return ""
     eff_depth = depth
@@ -356,7 +357,7 @@ def _dir_prefix(path: str, depth: int = 2) -> str:
 
 def _is_overly_broad_test_glob(glob: str) -> bool:
     """拦截指向整仓或整个 monorepo 应用根的过宽路径（如 **/*、apps/studio/**），避免定向回归单测泛触发。"""
-    norm = str(glob or "").strip().replace("\\", "/").lstrip("./").rstrip("/")
+    norm = norm_relpath(glob).rstrip("/")
     if not norm or norm in ("*", "**", "**/*"):
         return True
     parts = [p for p in norm.split("/") if p]
@@ -1894,7 +1895,7 @@ def is_safe_test_command(cmd: str) -> tuple[bool, str]:
 
 def _build_synthetic_diff(file_path: str, line_text: str) -> str:
     """将单行正/负样本构造为最小标准 unified diff，供四道沙盒 evaluate_declarative_rules 复用。"""
-    fp = str(file_path or "").strip().replace("\\", "/").lstrip("./") or "src/sample.ts"
+    fp = norm_relpath(file_path) or "src/sample.ts"
     body = str(line_text or "").replace("\r\n", "\n").replace("\r", "\n")
     added_lines = [f"+{ln}" for ln in body.splitlines() if ln.strip()] or [f"+{body}"]
     return "\n".join([
@@ -1921,7 +1922,7 @@ def _extract_json_object(raw: str) -> Optional[dict[str, Any]]:
 
 def _sample_path_for_glob(glob_pat: str) -> str:
     """将常见目录通配 glob 转为代表性文件路径，供判定现有 on_paths 门禁是否覆盖该模块。"""
-    g = str(glob_pat or "").strip().replace("\\", "/").lstrip("./")
+    g = norm_relpath(glob_pat)
     if not g:
         return ""
     if g.endswith("/**"):
@@ -1934,7 +1935,7 @@ def _sample_path_for_glob(glob_pat: str) -> str:
 
 
 def _monorepo_pkg_prefix(path_or_glob: str) -> str:
-    parts = [p for p in str(path_or_glob or "").strip().replace("\\", "/").lstrip("./").split("/") if p]
+    parts = [p for p in norm_relpath(path_or_glob).split("/") if p]
     if len(parts) >= 2 and parts[0] in _MONOREPO_ROOTS and "*" not in parts[1]:
         return f"{parts[0]}/{parts[1]}"
     return ""
@@ -1991,8 +1992,11 @@ def _verify_evidence_files(eval_root: Path, raw_files: Any) -> list[str]:
     verified: list[str] = []
     seen: set[str] = set()
     for item in raw_files:
-        rel = str(item or "").strip().replace("\\", "/").lstrip("./")
-        if not rel or rel.startswith("/") or ".." in Path(rel).parts or rel in seen:
+        raw_s = str(item or "").strip().replace("\\", "/")
+        if not raw_s or raw_s.startswith("/"):
+            continue
+        rel = norm_relpath(raw_s)
+        if not rel or ".." in Path(rel).parts or rel in seen:
             continue
         try:
             cand = (root_res / rel).resolve()

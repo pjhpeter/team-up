@@ -369,6 +369,26 @@ diff --git a/src/b.py b/src/b.py
             self.assertIn("-b = 1", inc_diff)
             self.assertIn("+b = 3", inc_diff)
 
+    def test_parse_diff_files_preserves_hidden_dotdir_paths(self) -> None:
+        raw_diff = (
+            "diff --git a/.ai/project-rules.md b/.ai/project-rules.md\n"
+            "--- a/.ai/project-rules.md\n"
+            "+++ b/.ai/project-rules.md\n"
+            "@@ -1 +1 @@\n"
+            "-old\n"
+            "+new\n"
+            'diff --git "a/.github/workflows/ci.yml" "b/.github/workflows/ci.yml"\n'
+            '--- "a/.github/workflows/ci.yml"\n'
+            '+++ "b/.github/workflows/ci.yml"\n'
+            "@@ -1 +1 @@\n"
+            "-jobs: {}\n"
+            "+jobs: {test: {}}\n"
+        )
+        files = SL.parse_diff_files(raw_diff)
+        self.assertEqual([f.path for f in files], [".ai/project-rules.md", ".github/workflows/ci.yml"])
+        self.assertTrue(files[0].is_doc)
+        self.assertFalse(files[1].is_doc)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -362,6 +362,15 @@ class MemoryStoreTest(unittest.TestCase):
         self.assertIn("恢复刚才删除的记忆", line)
         self.assertEqual((mem / "web-mono" / "existing-rule.md").read_text(encoding="utf-8"), orig)
 
+    def test_clean_anchors_preserves_hidden_dotdir_and_blocks_parent_traversal(self) -> None:
+        cleaned = MEM._clean_anchors([
+            ".ai/project-rules.md",
+            "./.github/workflows/ci.yml",
+            "../escape.txt",
+            "AGENTS.md",
+        ])
+        self.assertEqual(cleaned, [".ai/project-rules.md", ".github/workflows/ci.yml", "AGENTS.md"])
+
 
 if __name__ == "__main__":
     unittest.main()

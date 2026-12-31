@@ -31,6 +31,7 @@ from hwf_core.io import (
     file_lock,
     iso_local,
     load_script,
+    norm_relpath,
     read_json_dict,
     read_jsonl,
     sha256_bytes,
@@ -481,7 +482,7 @@ def dump_yaml(path: Path, data: Any) -> None:
 
 
 def _norm_path(p: str) -> str:
-    return p.replace("\\", "/").lstrip("./")
+    return norm_relpath(p)
 
 
 def classify_file(path: str) -> tuple[bool, bool, bool]:
@@ -2077,7 +2078,8 @@ def has_valid_gate_receipt(
             return True
         rec_files = rec.get("changed_files")
         if isinstance(rec_files, list):
-            return set(req_files).issubset({str(x) for x in rec_files})
+            norm_rec = {n for x in rec_files if (n := _norm_path(str(x)))}
+            return set(req_files).issubset(norm_rec)
         # 旧格式凭证未记录 changed_files 时，仅在 base_sha 一致或无 base_ref 约束时放行
         rec_base_sha = str(rec.get("base_sha") or "").strip().lower()
         if resolved_base_sha and rec_base_sha:
@@ -2091,7 +2093,7 @@ def has_valid_gate_receipt(
             continue
         req_files: Optional[list[str]] = None
         if required_files is not None:
-            req_files = sorted({str(x) for x in required_files if str(x)})
+            req_files = sorted({n for x in required_files if (n := _norm_path(str(x)))})
         elif base_ref:
             try:
                 req_files = sorted(set(collect_changed_files(Path(repo), base_ref, full)))

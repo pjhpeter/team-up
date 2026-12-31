@@ -41,6 +41,19 @@ def hwf_home(home: Optional[str | Path] = None) -> Path:
 def state_dir(state_root: Optional[str | Path] = None) -> Path:
     return Path(state_root) if state_root is not None else Path(os.environ.get("HWF_STATE_DIR") or hwf_home() / "state")
 
+
+def norm_relpath(path: Any) -> str:
+    """规范化仓库相对路径：统一斜杠并仅剥离前导 '/' 与 './'，保留 '.ai/' 等隐藏路径前导点与 '..' 越界段。"""
+    s = str(path or "").strip().replace("\\", "/")
+    while True:
+        if s.startswith("./"):
+            s = s[2:]
+        elif s.startswith("/"):
+            s = s[1:]
+        else:
+            break
+    return "" if s == "." else s
+
 def file_stat_key(path: Path) -> Optional[tuple[int, int, int, int]]:
     try:
         st = path.stat()

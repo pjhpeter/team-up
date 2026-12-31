@@ -22,6 +22,8 @@ import tempfile
 import time
 from typing import Any
 
+from .io import norm_relpath
+
 GLOBAL_PROJECT = "_global"
 RESERVED_NAMES = frozenset({"skills", ".git", GLOBAL_PROJECT})
 VALID_TYPES = frozenset({"user", "feedback", "project", "reference"})
@@ -252,7 +254,7 @@ def _clean_anchors(anchors: Any) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
     for item in anchors:
-        s = " ".join(str(item or "").split()).strip().lstrip("./")
+        s = norm_relpath(" ".join(str(item or "").split()))
         if not s or ".." in s.split("/") or s in seen:
             continue
         seen.add(s)

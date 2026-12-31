@@ -28,6 +28,7 @@ from hwf_core.io import (
     file_lock,
     hwf_home,
     iso_local,
+    norm_relpath,
     read_json_dict,
     read_jsonl,
     verify_reload_targets,
@@ -147,7 +148,7 @@ def _is_ancestor(
 
 def needs_reinstall(changed_files: Sequence[str]) -> bool:
     for raw in changed_files:
-        norm = raw.replace("\\", "/").lstrip("./")
+        norm = norm_relpath(raw)
         if any((norm == t or norm.startswith(t)) if t.endswith("/") else (norm == t) for t in REINSTALL_TRIGGERS):
             return True
     return False

@@ -28,7 +28,7 @@
 git clone git@git.bootingai.net:ai-hub/skills/workflow/team-up.git ~/.hwf
 sh ~/.hwf/install.sh
 
-# 2. 为每个要接入的业务仓库初始化一次（不加 --apply 可先预览）
+# 2. 为要接入的业务仓库初始化一次（不加 --apply 可先预览；若不想改脏业务仓文件可加 --no-repo-files，跨仓拆单也会自动补齐 GitLab 标签与看板）
 python3 ~/.hwf/scripts/init-project.py ~/code/<仓库> --apply \
   --smoke "国内=https://<测试环境地址>"
 ```

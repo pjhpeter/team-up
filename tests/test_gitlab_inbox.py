@@ -8745,3 +8745,126 @@ class AgyOverlayAndSendVerificationTests(unittest.TestCase):
             inbox.track_reopened()
         self.assertIn(u90, state["origins"])
         self.assertEqual(state["last_reopen_poll"], now + 60)
+
+    def test_cross_repo_split_plan_auto_initializes_target_labels_board_and_local_exclude(self) -> None:
+        """跨仓拆单首次触达未初始化目标项目时，收件箱自动补齐 GitLab 标签/需求看板与本地 exclude 且不脏仓、按项目缓存、403 不阻断建单。"""
+        with tempfile.TemporaryDirectory(prefix="hwf-xrepo-init-") as td:
+            root = Path(td)
+            fe_repo = root / "web-v1"
+            be_repo = root / "svc-be"
+            ro_repo = root / "svc-ro"
+            fe_repo.mkdir()
+            for rdir in (be_repo, ro_repo):
+                rdir.mkdir()
+                subprocess.run(["git", "init", "-q", "-b", "main"], cwd=rdir, check=True)
+                subprocess.run(["git", "config", "user.name", "t"], cwd=rdir, check=True)
+                subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=rdir, check=True)
+                (rdir / "app.go").write_text("package main\n", encoding="utf-8")
+                subprocess.run(["git", "add", "."], cwd=rdir, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=rdir, check=True)
+
+            parent_url = "https://git.example/frontend/web-v1/-/issues/910"
+            task = "frontend-web-v1-910"
+            pp = fe_repo / ".hwf" / "tmp" / task / "progress.json"
+            pp.parent.mkdir(parents=True)
+            pp.write_text(json.dumps({
+                "issue": parent_url, "repo": str(fe_repo), "task": task,
+                "release_mode": "independent", "main_branch": "main", "max_concurrency": 3,
+                "approved_by": f"{parent_url}#note_1",
+                "steps": [
+                    {"title": "后端限额错误码", "project": "backend/svc-be", "state": "pending", "blocked_by": []},
+                    {"title": "三方仓只读兼容", "project": "backend/svc-ro", "state": "pending", "blocked_by": []},
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            labels: list[dict[str, Any]] = []
+            boards: list[dict[str, Any]] = []
+            label_gets = 0
+            next_id = [100]
+            created_children: list[str] = []
+            launched: list[tuple[str, str]] = []
+
+            def fake_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+                nonlocal label_gets
+                if cmd and cmd[0] == "git":
+                    return subprocess.run(cmd, **kw)
+                if cmd[:2] == ["glab", "api"]:
+                    method = cmd[cmd.index("-X") + 1] if "-X" in cmd else "GET"
+                    ep = unquote(cmd[6])
+                    base = ep.split("?")[0]
+                    payload = FakeWorld._read_json_input(cmd) if "--input" in cmd else {}
+                    if "svc-ro" in base and (base.endswith("/labels") or base.endswith("/boards")):
+                        return subprocess.CompletedProcess(cmd, 1, "", "403 Forbidden")
+                    if base == "projects/backend/svc-be/labels":
+                        if method == "GET":
+                            label_gets += 1
+                            return subprocess.CompletedProcess(cmd, 0, json.dumps(labels), "")
+                        next_id[0] += 1
+                        rec = {"id": next_id[0], **payload}
+                        labels.append(rec)
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps(rec), "")
+                    if base == "projects/backend/svc-be/boards":
+                        if method == "GET":
+                            return subprocess.CompletedProcess(cmd, 0, json.dumps(boards), "")
+                        next_id[0] += 1
+                        rec = {"id": next_id[0], "name": payload.get("name"), "lists": []}
+                        boards.append(rec)
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps(rec), "")
+                    if base.startswith("projects/backend/svc-be/boards/") and base.endswith("/lists") and method == "POST":
+                        bid = int(base.split("/")[-2])
+                        lb = next(x for x in labels if str(x["id"]) == str(payload.get("label_id")))
+                        next(b for b in boards if b["id"] == bid)["lists"].append({"label": lb})
+                        return subprocess.CompletedProcess(cmd, 0, "{}", "")
+                    if base.endswith("/issues") and method == "POST":
+                        created_children.append(base)
+                        iid = 500 + len(created_children)
+                        proj = base.removeprefix("projects/").removesuffix("/issues")
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                            "iid": iid, "project_id": 77 if "svc-be" in proj else 88,
+                            "web_url": f"https://git.example/{proj}/-/issues/{iid}",
+                        }), "")
+                    if base.endswith("/issues") and method == "GET":
+                        return subprocess.CompletedProcess(cmd, 0, "[]", "")
+                    return subprocess.CompletedProcess(cmd, 0, "{}", "")
+                return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+            cfg = {
+                "host": "git.example", "allowed_users": ["pengjh"], "label": "herdr-auto",
+                "projects": {
+                    "frontend/web-v1": str(fe_repo),
+                    "backend/svc-be": str(be_repo),
+                    "backend/svc-ro": str(ro_repo),
+                },
+                "dynamic_projects": False, "max_active_subtasks": 3,
+            }
+            state: dict[str, Any] = {
+                "origins": {
+                    parent_url: {
+                        "project": "frontend/web-v1", "project_id": 10, "iid": 910,
+                        "repo": str(fe_repo), "initiator": "pengjh", "last_note_id": 1,
+                        "mode": INBOX.DELIVER, "notify": INBOX.QUIET,
+                    }
+                }
+            }
+            with patch.object(INBOX, "STATE_PATH", root / "state.json"):
+                inbox = INBOX.Inbox(cfg, state, run=fake_run, jev=None)
+                inbox.me, inbox.me_id = "pjhagent", 42
+                inbox.launch = lambda repo, prompt, key, url=None: (launched.append((repo, url or "")) or True)  # type: ignore[method-assign]
+                inbox.orchestrate_split_plans()
+
+            # 1) backend/svc-be 自动补齐 10 个标准标签与 6 列需求看板，且工作树零脏文件、.git/info/exclude 含 .hwf/tmp/
+            self.assertEqual(len(labels), 10)
+            self.assertEqual(len(boards), 1)
+            self.assertEqual(len(boards[0]["lists"]), 6)
+            self.assertEqual(label_gets, 1)
+            self.assertIn(".hwf/tmp/", (be_repo / ".git" / "info" / "exclude").read_text(encoding="utf-8"))
+            self.assertEqual(
+                subprocess.run(["git", "status", "--porcelain"], cwd=be_repo, capture_output=True, text=True, check=True).stdout.strip(),
+                "",
+            )
+            # 2) backend/svc-ro 返回 403 时不阻断建单和拉起，且两个跨仓子单均正常启动
+            self.assertEqual(len(created_children), 2)
+            self.assertEqual(len(launched), 2)
+            # 3) 缓存生效：再触达 backend/svc-be 时不再重复查标签接口
+            inbox._ensure_cross_repo_platform_ready("backend/svc-be", "backend%2Fsvc-be", str(be_repo))
+            self.assertEqual(label_gets, 1)

@@ -793,6 +793,7 @@ class Inbox:
         ):
             setattr(self, a, max(lo, int(config.get(a, df))))
         self.labels_seen, self.project_cache = {}, GP.ProjectActivityCache()
+        self._platform_ready_projects: set[str] = set()
         self.repo_resolver = GP.RepoResolver(
             self.host, self.projects, code_root=Path(config.get("code_root") or (Path.home() / "code")),
             hwf_home=HWF_HOME, local_config_path=Path(config.get("local_config_path") or LOCAL_CONFIG_PATH),
@@ -2718,6 +2719,28 @@ class Inbox:
             if "409" not in msg and "already" not in msg.lower():
                 log(f"link parent #{pi} -> child #{child_iid} skipped: {msg[:140]}")
 
+    def _ensure_cross_repo_platform_ready(self, project: str, pid, repo: str = "") -> None:
+        """跨仓拆单首次触达目标项目时，免脏仓自动补齐 GitLab 标准标签/需求看板与本地 .git/info/exclude。"""
+        pkey = (project or "").strip().lower()
+        if not pkey:
+            return
+        init_mod = _try(lambda: load_script("init-project.py", module_name="hwf_init_project"), None)
+        if init_mod is None:
+            return
+        if pkey not in self._platform_ready_projects:
+            def _run_platform():
+                _, _, created = init_mod.ensure_gitlab_labels_and_board(
+                    lambda p, m="GET", f=None: self.api(p, m, payload=f),
+                    str(pid), me=self.me or "agent", apply=True,
+                )
+                self._platform_ready_projects.add(pkey)
+                if created:
+                    log(f"auto-initialized GitLab labels/board for cross-repo {project} (created={created})")
+                return created
+            _guard(_run_platform, f"auto-init {project}")
+        if repo and Path(repo).is_dir():
+            _try(lambda: init_mod.ensure_local_exclude(Path(repo), apply=True, run=self.run), None)
+
     def _ensure_child_issue(self, po, plan, sp: dict, idx: int, existing_subtasks_cache=None) -> tuple[int, str]:
         pi, pu = po["iid"], _s(plan, "issue")
         rm, ca = _s(plan, "release_mode", "shared"), existing_subtasks_cache
@@ -3089,6 +3112,8 @@ class Inbox:
                     break
                 tgt = self._step_target(po, pl, sp)
                 eff_rm = "shared" if (rm == "shared" and tgt["same_project"]) else "independent"
+                if not tgt["same_project"]:
+                    self._ensure_cross_repo_platform_ready(tgt["project"], tgt["project_id"])
                 try:
                     ci, cu = self._ensure_child_issue(po, pl, sp, idx, existing_subtasks_cache=ex_c)
                 except (DuplicateSubtaskError, InboxError) as exc:
@@ -3097,6 +3122,8 @@ class Inbox:
                     chg = True
                     continue
                 lrepo = self._step_repo(po, tgt, clone=True)
+                if lrepo and not tgt["same_project"]:
+                    self._ensure_cross_repo_platform_ready(tgt["project"], tgt["project_id"], str(lrepo))
                 if not lrepo:
                     upds.append({"kind": "created", "step_index": idx, "title": sp.get("title"), "child": ci,
                                  "child_url": cu, **({"project": tgt["project"]} if not tgt["same_project"] else {})})
@@ -3405,7 +3432,7 @@ def watched_scripts(base_dir=None) -> tuple[Path, ...]:
     return tuple(root / n for n in (
         "gitlab-inbox.py", "herdr_runtime.py", "start-scheduler.py", "active_locks.py", "gitlab_projects.py",
         "find-scheduler.py", "proactive.py", "retrospect.py", "jev_client.py", "jev_gates.py",
-        "poll_backoff.py", "role_config.py", "update-runtime.py", "verify-sync.py")) + core
+        "poll_backoff.py", "role_config.py", "update-runtime.py", "verify-sync.py", "init-project.py")) + core
 
 
 def reload_targets(base_dir=None) -> tuple[tuple[Path, tuple[str, ...]], ...]:

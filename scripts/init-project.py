@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""将 GitLab 仓库接入 Herdr 交付流程（幂等：只补缺失的标签、看板、收件箱登记与仓库文档）。"""
+"""将 GitLab 仓库接入 Herdr 交付流程（幂等：只补缺失的标签、看板、收件箱登记与仓库文档；支持 --no-repo-files 免脏仓自动接入）。"""
+
+from __future__ import annotations
 
 import argparse, json, re, subprocess, sys
 from pathlib import Path
@@ -33,10 +35,114 @@ def parse_remote(url):
         raise InitError(f"看不懂 origin：{url}") from exc
 
 
+def _has_hwf_tmp_ignore(text: str) -> bool:
+    return any(ln.strip().rstrip("/") in (".hwf/tmp", "/.hwf/tmp", ".hwf") for ln in (text or "").splitlines())
+
+
+def ensure_local_exclude(repo: Path, *, apply: bool = True, run=subprocess.run) -> str:
+    """在本地 .git/info/exclude 中幂等忽略 .hwf/tmp/（不改脏业务仓 .gitignore）。"""
+    repo = Path(repo)
+    gi = repo / ".gitignore"
+    if gi.is_file() and _has_hwf_tmp_ignore(gi.read_text(encoding="utf-8", errors="replace")):
+        return "gitignore"
+    if not (repo / ".git").exists():
+        return "no_git"
+    ex_path: Path | None = None
+    if (repo / ".git").is_dir():
+        ex_path = repo / ".git" / "info" / "exclude"
+    else:
+        r = run(["git", "rev-parse", "--git-path", "info/exclude"], cwd=str(repo), capture_output=True, text=True, timeout=15)
+        if r.returncode == 0 and (rel := (r.stdout or "").strip()):
+            p = Path(rel)
+            ex_path = p if p.is_absolute() else (repo / p)
+    if ex_path is None:
+        return "no_git"
+    cur = ex_path.read_text(encoding="utf-8", errors="replace") if ex_path.is_file() else ""
+    if _has_hwf_tmp_ignore(cur):
+        return "existing"
+    if not apply:
+        return "pending"
+    ex_path.parent.mkdir(parents=True, exist_ok=True)
+    prefix = cur if (not cur or cur.endswith("\n")) else (cur + "\n")
+    ex_path.write_text(prefix + ".hwf/tmp/\n", encoding="utf-8")
+    return "created"
+
+
+def ensure_gitlab_labels_and_board(api, pid: str, *, me: str = "", apply: bool = True, add=None, do=None) -> tuple[dict, int | None, int]:
+    """幂等补齐目标 GitLab 项目的 10 个标准标签与 6 列需求看板；返回 (label_ids, board_id, created_count)。"""
+    _add = add or (lambda _m: None)
+    created = 0
+
+    def _do(what, action=None):
+        nonlocal created
+        if do is not None:
+            res = do(what, action)
+            if apply and res is not None:
+                created += 1
+            return res
+        if not apply or action is None:
+            return None
+        res = action()
+        created += 1
+        return res
+
+    ex, page = {}, 1
+    while True:
+        chunk = api(f"projects/{pid}/labels?per_page=100&page={page}")
+        if not isinstance(chunk, list) or not chunk:
+            break
+        for lb in chunk:
+            if isinstance(lb, dict) and lb.get("name") and lb.get("id") is not None:
+                ex[str(lb["name"])] = lb["id"]
+        if len(chunk) < 100:
+            break
+        page += 1
+    actor = me
+    if not actor and any(nm not in ex for nm, _, _ in LABELS):
+        u = api("user")
+        actor = str(u.get("username") or "agent") if isinstance(u, dict) else "agent"
+    for nm, col, desc in LABELS:
+        if nm in ex:
+            _add(f"[已有]   标签 {nm}")
+            continue
+        made = _do(f"标签 {nm}", lambda n=nm, c=col, d=desc: api(
+            f"projects/{pid}/labels", "POST", {"name": n, "color": c, "description": d.format(me=actor or "agent")}
+        ))
+        if isinstance(made, dict) and made.get("id") is not None:
+            ex[nm] = made["id"]
+        elif apply:
+            return ex, None, created
+    if extra := sorted(set(ex) - {n for n, _, _ in LABELS}):
+        _add(f"[注意]   多余标签：{'、'.join(extra)}")
+
+    boards = api(f"projects/{pid}/boards")
+    if not isinstance(boards, list):
+        return ex, None, created
+    b = next((x for x in boards if isinstance(x, dict) and x.get("name") == BOARD_NAME), None)
+    if b:
+        _add(f"[已有]   {BOARD_NAME}（{b['id']}）")
+    else:
+        b = _do(BOARD_NAME, lambda: api(f"projects/{pid}/boards", "POST", {"name": BOARD_NAME}))
+        if not (isinstance(b, dict) and b.get("id") is not None):
+            if not apply:
+                _do(f"{BOARD_NAME}的 6 列")
+            return ex, None, created
+    cols = {x["label"]["name"] for x in (b.get("lists") or ()) if isinstance(x, dict) and isinstance(x.get("label"), dict)}
+    for nm in STATUS_LABELS:
+        if nm not in cols:
+            _do(f"看板列 {nm}", (lambda n=nm: api(
+                f"projects/{pid}/boards/{b['id']}/lists", "POST", {"label_id": str(ex[n])}
+            )) if nm in ex else None)
+    if cols >= set(STATUS_LABELS):
+        _add("[已有]   看板 6 列")
+    return ex, b["id"], created
+
+
 class Init:
     def __init__(self, repo, apply, smoke, test_branch, run=subprocess.run,
-                 inbox_config=INBOX_CONFIG, templates=TEMPLATES):
+                 inbox_config=INBOX_CONFIG, templates=TEMPLATES, *, repo_files: bool = True):
         self.repo, self.apply, self.smoke, self.want_test = repo, apply, smoke, test_branch
+        self.want_repo_files = bool(repo_files)
         self.run, self.inbox_config, self.templates, self.lines, self.todo = run, inbox_config, templates, [], 0
         self.add = self.lines.append
         r = run(["git", "remote", "get-url", "origin"], cwd=str(repo), capture_output=True, text=True, timeout=60)
@@ -63,41 +169,18 @@ class Init:
         self.add(f"[已新建] {what}")
         return res
 
-    def labels(self):
-        me, ex, page = self.api("user")["username"], {}, 1
-        while chunk := self.api(f"projects/{self.pid}/labels?per_page=100&page={page}"):
-            ex.update((lb["name"], lb["id"]) for lb in chunk)
-            if len(chunk) < 100:
-                break
-            page += 1
-        for nm, col, desc in LABELS:
-            if nm in ex:
-                self.add(f"[已有]   标签 {nm}")
-            elif made := self.do(f"标签 {nm}", lambda n=nm, c=col, d=desc: self.api(
-                f"projects/{self.pid}/labels", "POST", {"name": n, "color": c, "description": d.format(me=me)}
-            )):
-                ex[nm] = made["id"]
-        if extra := sorted(set(ex) - {n for n, _, _ in LABELS}):
-            self.add(f"[注意]   多余标签：{'、'.join(extra)}")
-        return ex
+    def labels_and_board(self):
+        _, board_id, _ = ensure_gitlab_labels_and_board(
+            self.api, self.pid, apply=self.apply, add=self.add, do=self.do,
+        )
+        return board_id
 
-    def board(self, label_ids):
-        b = next((x for x in self.api(f"projects/{self.pid}/boards") if x["name"] == BOARD_NAME), None)
-        if b:
-            self.add(f"[已有]   {BOARD_NAME}（{b['id']}）")
-        elif not (b := self.do(BOARD_NAME, lambda: self.api(
-            f"projects/{self.pid}/boards", "POST", {"name": BOARD_NAME},
-        ))):
-            return self.do(f"{BOARD_NAME}的 6 列")
-        cols = {x["label"]["name"] for x in b.get("lists", []) if x.get("label")}
-        for nm in STATUS_LABELS:
-            if nm not in cols:
-                self.do(f"看板列 {nm}", (lambda n=nm: self.api(
-                    f"projects/{self.pid}/boards/{b['id']}/lists", "POST", {"label_id": str(label_ids[n])}
-                )) if nm in label_ids else None)
-        if cols >= set(STATUS_LABELS):
-            self.add("[已有]   看板 6 列")
-        return b["id"]
+    def local_exclude(self):
+        st = ensure_local_exclude(self.repo, apply=False, run=self.run)
+        if st in ("gitignore", "existing"):
+            self.add("[已有]   .hwf/tmp/ 忽略规则")
+        elif st == "pending":
+            self.do(".git/info/exclude (.hwf/tmp/)", lambda: ensure_local_exclude(self.repo, apply=True, run=self.run))
 
     def inbox(self):
         if not self.inbox_config.exists():
@@ -166,13 +249,18 @@ class Init:
 
     def main(self):
         self.add(f"项目 {self.host}/{self.project}" + ("" if self.apply else "（预览）"))
-        board, main_b = self.board(self.labels()), self.api(f"projects/{self.pid}")["default_branch"]
+        board, main_b = self.labels_and_board(), self.api(f"projects/{self.pid}")["default_branch"]
         test_b = self.want_test or "develop"
         if self.api(f"projects/{self.pid}/repository/branches/{quote(test_b, safe='')}", ok404=True) is None:
             self.add(f"[注意]   无测试分支 {test_b}")
             test_b = None
+        self.add(f"[信息]   分支：默认 {main_b} / 测试 {test_b or '无'}")
         self.inbox()
-        self.repo_files(board, test_b, main_b)
+        if self.want_repo_files:
+            self.repo_files(board, test_b, main_b)
+        else:
+            self.local_exclude()
+            self.add("[跳过]   仓内交付文档（--no-repo-files，不改脏业务仓文件）")
         self.verify_base()
         if board:
             self.add(f"看板：https://{self.host}/{self.project}/-/boards/{board}?label_name[]=需求")
@@ -184,8 +272,14 @@ class Init:
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    for fl, kw in (("repo", {}), ("--apply", {"action": "store_true"}),
-                   ("--smoke", {"action": "append", "default": []}), ("--test-branch", {})):
+    for fl, kw in (
+        ("repo", {}),
+        ("--apply", {"action": "store_true"}),
+        ("--no-repo-files", {"dest": "repo_files", "action": "store_false", "default": True,
+                             "help": "仅补齐 GitLab 标签/看板、本机收件箱登记、本地排除规则与验证基座，不写入业务仓文件"}),
+        ("--smoke", {"action": "append", "default": []}),
+        ("--test-branch", {}),
+    ):
         p.add_argument(fl, **kw)
     a = p.parse_args(argv)
     smoke = [(n.strip(), u.strip()) for s in a.smoke
@@ -194,7 +288,7 @@ def main(argv=None):
         print("参数错误：需合法 git 根目录及 名称=httpURL 格式的 --smoke", file=sys.stderr)
         return 2
     try:
-        return Init(repo, a.apply, smoke, a.test_branch).main()
+        return Init(repo, a.apply, smoke, a.test_branch, repo_files=a.repo_files).main()
     except InitError as exc:
         print(f"失败：{exc}", file=sys.stderr)
         return 1

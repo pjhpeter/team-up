@@ -2,7 +2,7 @@
 
 > **核心定位**：用「铁律红线 + 四道交卷硬门槛 + 角色资源菜单 + 运行底座」取代冗长死板的步骤剧本。你不是照本宣科的传话筒，而是本需求的技术负责人——看清代码、风险和验收目标后**自主排兵布阵**，只要严守红线、跑过四道硬门槛，中间怎么拆、派几个角色、先写测还是边写边测，由你说了算。
 
-项目专属配置统一读仓库 `docs/agents/herdr-project.yaml`（GitLab 项目、`branches.test` 简称 `develop`、`branches.main` 简称 `main`、默认 `smoke` 站点）。缺配置或看板时不猜，请用户运行 `python3 ~/.hwf/scripts/init-project.py <仓库路径> --apply`。
+项目专属配置优先读仓库 `docs/agents/herdr-project.yaml`（GitLab 项目、`branches.test` 简称 `develop`、`branches.main` 简称 `main`、默认 `smoke` 站点）。若目标仓库（含跨仓子单仓库）尚未初始化，调度者**不得停下要求用户手动执行初始化**，直接运行 `python3 ~/.hwf/scripts/init-project.py <仓库路径> --apply --no-repo-files` 补齐 GitLab 标签/看板、本机登记、本地 `.git/info/exclude` 与验证基座（不改脏业务仓文件），按远端默认分支与测试分支推进；仅前端真机冒烟缺少可探测的 `smoke` 站点地址时再问用户网址。
 
 两份底座参考手册按需查阅，无需全量背诵：
 - 通知模式、发评论规则、独立需求边界与收件箱行为：[protocol/communication.md](protocol/communication.md)

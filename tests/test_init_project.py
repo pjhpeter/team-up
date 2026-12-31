@@ -174,6 +174,71 @@ class InitProjectTest(unittest.TestCase):
         local = json.loads((self.tmp / "gitlab-inbox.local.json").read_text())
         self.assertEqual(local["projects"]["group/demo"], str(self.repo))
 
+    def test_no_repo_files_mode_initializes_platform_and_local_exclude_without_dirtying_repo(self) -> None:
+        """--no-repo-files 模式补齐 GitLab 标签/看板、本机登记与 .git/info/exclude，零修改业务仓工作树。"""
+        git_repo = self.tmp / "clean-backend"
+        git_repo.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=git_repo, check=True)
+        subprocess.run(["git", "config", "user.name", "t"], cwd=git_repo, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=git_repo, check=True)
+        subprocess.run(["git", "remote", "add", "origin", "git@git.example.com:group/demo.git"], cwd=git_repo, check=True)
+        (git_repo / "README.md").write_text("# backend\n", encoding="utf-8")
+        subprocess.run(["git", "add", "."], cwd=git_repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=git_repo, check=True)
+
+        # 隔离验证基座根目录到临时目录，避免污染本机 ~/.hwf/state
+        vb_dir = self.tmp / "verify-base-clean"
+        vb_dir.mkdir()
+        (vb_dir / "manifest.yaml").write_text("schema_version: 1\n", encoding="utf-8")
+
+        def run_both(cmd, cwd=None, **kw):
+            if cmd and cmd[0] == "git" and cmd[:3] != ["git", "remote", "get-url"]:
+                return subprocess.run(cmd, cwd=cwd, **kw)
+            return self.gl(cmd, cwd=cwd, **kw)
+
+        orig_base_dir_for = INIT.VB.base_dir_for
+        INIT.VB.base_dir_for = lambda *_a, **_k: vb_dir
+        try:
+            init = INIT.Init(
+                git_repo, apply=True, smoke=[], test_branch=None, run=run_both,
+                inbox_config=self.inbox, templates=HWF / "templates/project", repo_files=False,
+            )
+            init.main()
+            self.assertTrue({n for n, _, _ in INIT.LABELS} <= {l["name"] for l in self.gl.labels})
+            self.assertEqual([l["label"]["name"] for l in self.gl.boards[0]["lists"]], INIT.STATUS_LABELS)
+            self.assertTrue(any("分支：默认 main / 测试 develop" in ln for ln in init.lines))
+            self.assertTrue(any("--no-repo-files" in ln for ln in init.lines))
+
+            # 业务仓工作树保持 100% 干净（无 docs/agents、无 CLAUDE.md、无未跟踪或改动文件）
+            self.assertFalse((git_repo / "docs").exists())
+            self.assertFalse((git_repo / "CLAUDE.md").exists())
+            self.assertFalse((git_repo / ".gitignore").exists())
+            status_out = subprocess.run(
+                ["git", "status", "--porcelain"], cwd=git_repo, capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            self.assertEqual(status_out, "")
+
+            # .hwf/tmp/ 已写入本地 .git/info/exclude，并在主仓创建 .hwf/tmp 后仍保持 git status 干净
+            ex_txt = (git_repo / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+            self.assertIn(".hwf/tmp/", ex_txt)
+            (git_repo / ".hwf" / "tmp").mkdir(parents=True)
+            (git_repo / ".hwf" / "tmp" / "INDEX.md").write_text("# idx\n", encoding="utf-8")
+            status_after = subprocess.run(
+                ["git", "status", "--porcelain"], cwd=git_repo, capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            self.assertEqual(status_after, "")
+
+            # 重复运行完全幂等
+            writes_before = self.gl.writes
+            again = INIT.Init(
+                git_repo, apply=True, smoke=[], test_branch=None, run=run_both,
+                inbox_config=self.inbox, templates=HWF / "templates/project", repo_files=False,
+            )
+            again.main()
+            self.assertEqual(again.todo, 0)
+            self.assertEqual(self.gl.writes, writes_before)
+        finally:
+            INIT.VB.base_dir_for = orig_base_dir_for
 
 
 if __name__ == "__main__":

@@ -2,6 +2,20 @@
 
 本文档按版本记录 `team-up` 的正式发版说明（采用无 `v` 前缀语义化版本号 `X.Y.Z`）。全员 `~/.hwf` 默认追踪已通过 GitLab CI 的最新正式 tag。
 
+## [2.1.10] - 2027-01-01
+
+### 发布范围
+- 项目：ai-hub/skills/workflow/team-up（同步推送至 GitHub 镜像并创建双端 Release）
+- 比较范围：2.1.9（810b6f961168）-> 2.1.10（覆盖 35965df34836 及本版更新日志）
+- 适用端与环境：本机 Herdr Desktop / `herdr-core (hc)` 调度底座、`@discuss` 直连讨论预设、临时对手编排脚本（`discuss-peer.py`）与 `advisory-discussion` 技能手册
+
+### 新增
+- 建议/方案讨论工作流取消固定两轮剧本，改为按收敛信号与信息增量动态推进并支持默认 5 轮可配置：在 `roles.yaml` 与 `scripts/role_config.py` 新增 `max_rounds` 合法性校验（须为 `>= 1` 的整数）与统一热解析 `resolve_discuss_max_rounds()`（默认 `5`，按 `--max-rounds` 命令行覆写 > `roles.local.yaml` 中 `direct_agents.discuss` / `team.discuss` > `roles.yaml` > 默认 `5` 生效，换工具覆盖不丢失默认值）；`scripts/direct_agent.py` 在拉起 `@discuss` 直连会话时自动将 `prompt_prefix` 中的 `{max_rounds}` 渲染为当前生效上限；`scripts/discuss-peer.py` 的 `start`/`ask` 新增 `--max-rounds` 选项，`start`/`ask`/`collect`/`list` 持久化并输出 `round`、`max_rounds` 与 `checkpoint_reached` 阶段汇报信号（触及上限时提示先清窗格并向用户汇报阶段性共识与剩余分歧，不锁死用户拍板后继续深挖）；同步升级 `skills/advisory-discussion/SKILL.md`（保留第 1 轮折中盲审，第 2 轮起以结论收敛、产品/成本/偏好取舍或最近一轮无新证据增量作为即刻收口条件，并顺手修正文档中无效的 `list --mine` 参数），补齐 `tests/test_role_config.py`、`tests/test_discuss_peer.py`、`tests/test_direct_agent.py` 回归单测，并同步更新 `README.md`、`docs/team-mode.md` 与 `docs/feishu-setup.md`（35965df）。
+
+### 验证与注意事项
+- 验证：发布前由 `scripts/release.py` 自动跑通全套本地 4 项硬裁判（`role_config.py check`、全量 1,346 项单元测试与属性测试、`verification/run_all.py` 36/36 不变量、`eval-harness.py` 32/32 基线比对）及目标提交 GitLab CI 绿灯。
+- 发布前置条件 / 风险：无数据迁移或破坏性配置变更（`max_rounds` 默认 5 轮，如需自定义可在 `~/.hwf/roles.local.yaml` 的 `direct_agents.discuss.max_rounds` 热配置，或在单次讨论传 `--max-rounds`）；全员 `~/.hwf` 默认追踪已通过 CI 的最新正式 tag，发布后 15 分钟内自动升级并推送飞书简报，如遇异常可执行 `python3 ~/.hwf/scripts/update-runtime.py --rollback` 一键回滚。
+
 ## [2.1.9] - 2027-01-01
 
 ### 发布范围

@@ -1156,6 +1156,8 @@ class RetrospectTests(unittest.TestCase):
             "workflow_health": {"protocol": {"kb": 18.0}, "review_budget": {}, "soft_rules": {}, "warnings": []},
         }
         html_doc = retro_mod.render_html_report(digest, parsed, generated_at=since_ts + 3600)
+        self.assertIn("team-up 周期复盘", html_doc)
+        self.assertIn('"h": "team-up 周期复盘"', html_doc)
         self.assertIn("记忆与验证沉淀 · 有效性体检", html_doc)
         self.assertIn("共用记忆库有效性看板", html_doc)
         self.assertIn("通用验证基座与验证沉淀有效性看板", html_doc)
@@ -1175,6 +1177,7 @@ class RetrospectTests(unittest.TestCase):
         self.assertNotIn("#", svg_part.replace("url(#arrow)", ""))
 
         md = retro_mod.format_feishu_markdown(digest, parsed, self.root / "r.html")
+        self.assertIn("**team-up 周期复盘（", md)
         self.assertIn("**验证沉淀有效性：**", md)
         self.assertIn("**记忆有效性：**", md)
         self.assertIn("自动化转化 40%", md)
@@ -1190,6 +1193,7 @@ class RetrospectTests(unittest.TestCase):
             digest, parsed, self.root / "r.html", report_url="https://example.test/r/retro.html"
         )
         self.assertEqual(len(md_short.splitlines()), 4)
+        self.assertTrue(md_short.startswith("**team-up 周期复盘（"))
         self.assertIn("https://example.test/r/retro.html", md_short)
         self.assertIn("按仓补测提案 1 仓", md_short)
         self.assertNotIn("松绑但不放纵体检", md_short)
@@ -1376,7 +1380,8 @@ class RetrospectTests(unittest.TestCase):
 
         an = retro_mod.parse_analysis_json(SAMPLE_MODEL_JSON)
         html_doc = retro_mod.render_html_report(agg, an, generated_at=ts_of(2026, 11, 24, 12, 16))
-        self.assertIn("Herdr 团队周期复盘", html_doc)
+        self.assertIn("team-up 团队周期复盘", html_doc)
+        self.assertIn('"h": "team-up 团队周期复盘"', html_doc)
         self.assertIn("团队成员上报与分布（共 2 人）", html_doc)
         self.assertIn("跨人共性痛点与版本一致性", html_doc)
         self.assertIn("2.1.3", html_doc)
@@ -1384,11 +1389,12 @@ class RetrospectTests(unittest.TestCase):
         self.assertNotIn("prefers-color-scheme: dark", html_doc)
 
         md_full = retro_mod.format_feishu_markdown(agg, an, self.root / "r.html")
-        self.assertIn("团队周期复盘", md_full)
+        self.assertTrue(md_full.startswith("**team-up 团队周期复盘（"))
         self.assertIn("2 人上报", md_full)
         self.assertIn("alice、bob", md_full)
         md_short = retro_mod.format_feishu_markdown(agg, an, self.root / "r.html", report_url="https://example.test/team.html")
         self.assertEqual(len(md_short.splitlines()), 4)
+        self.assertTrue(md_short.startswith("**team-up 团队周期复盘（"))
         self.assertIn("覆盖成员：alice、bob", md_short)
         self.assertIn("跨人共性 5 项", md_short)
 
@@ -1502,10 +1508,10 @@ class RetrospectTests(unittest.TestCase):
         self.assertEqual(res_a["digest"]["team_summary"]["members"], ["alice", "bob"])
         self.assertEqual(len(feishu_calls), 1)
         self.assertEqual(feishu_calls[0][0], "oc_group_ai_team")
-        self.assertIn("团队周期复盘", feishu_calls[0][1])
+        self.assertTrue(feishu_calls[0][1].startswith("**team-up 团队周期复盘（"))
         self.assertIn("alice、bob", feishu_calls[0][1])
         prompt_written = (files_a.cwd / "prompt.txt").read_text(encoding="utf-8")
-        self.assertIn("多人团队汇总复盘", prompt_written)
+        self.assertIn("team-up 多人团队汇总复盘", prompt_written)
         self.assertIn("alice、bob", prompt_written)
         # 过期槽位已从本地和远端裸仓清理
         self.assertFalse(old_fp.exists())
@@ -1526,7 +1532,7 @@ class RetrospectTests(unittest.TestCase):
         self.assertIsNone(retro_a.tick())
         self.assertEqual(len(feishu_calls), 1)
         self.assertEqual(feishu_calls[0][0], "oc_sec_alice")
-        self.assertIn("周期复盘执行失败告警", feishu_calls[0][1])
+        self.assertIn("⚠️ team-up 周期复盘执行失败告警", feishu_calls[0][1])
 
     def test_team_aggregator_handoff_same_user_new_machine_and_team_off_prevent_split_brain(self) -> None:
         """换汇总机防脑裂（含跨人换机、同账号换新电脑）与 team-off 全员退场/仅清本机测试。"""

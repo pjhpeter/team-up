@@ -1547,7 +1547,7 @@ def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
     )
 
 
-ANALYSIS_PROMPT_TEMPLATE = """你是研发交付体系的周期维护复盘架构师。请阅读当前目录下的 `digest-input.json`（周期：{since_label} 至 {until_label}），以「**最小可行 RSI（零人工打标副产品信号驱动的持续维护体检）**」为核心，对「5 项高可信维护信号（`maintenance_signals`）」「交付流程」「飞书桥（含秘书）」「收件箱（含主动接活）」「精简 Jev 安全关卡（`jev_gates`）」「通用验证基座与定向单测覆盖（`verify_bases`）」「共用记忆库有效性（`memory_health`）」与「流程健康度（`workflow_health`）」做深度体检，输出结构化复盘报告。
+ANALYSIS_PROMPT_TEMPLATE = """你是 team-up 研发交付体系的周期维护复盘架构师。请阅读当前目录下的 `digest-input.json`（周期：{since_label} 至 {until_label}），以「**最小可行 RSI（零人工打标副产品信号驱动的持续维护体检）**」为核心，对「5 项高可信维护信号（`maintenance_signals`）」「交付流程」「飞书桥（含秘书）」「收件箱（含主动接活）」「精简 Jev 安全关卡（`jev_gates`）」「通用验证基座与定向单测覆盖（`verify_bases`）」「共用记忆库有效性（`memory_health`）」与「流程健康度（`workflow_health`）」做深度体检，输出结构化复盘报告。
 
 核心治理原则：**松绑但不放纵，反对只针对问题叠补丁，停止自动加规与盲目扩张**：
 1. **围绕 5 项零打标副产品信号体检（`maintenance_signals`）**：
@@ -1654,7 +1654,7 @@ _JS = (
     'const resCmd=idFlags?`python3 ~/.hwf/scripts/verify-evolve.py resolve --repo ${x.sl} ${idFlags} --decision promoted_to_repo_test --reason "已核实/补齐回归单测"`'
     ':`python3 ~/.hwf/scripts/verify-evolve.py resolve --repo ${x.sl} --all-gaps --decision promoted_to_repo_test --reason "已核实/补齐回归单测"`;'
     'ls.push(`- [按仓补齐缺失回归单测] ${x.r}（共 ${x.n} 处）：请核查最新 origin/main 代码与测试覆盖，对确实缺失的回归点补齐单测（参考：${(x.ids||[]).join("、")}）；完成后归档：${resCmd}`);}});'
-    'return ls.join("\\n");};'
+    'return ls.length?`${D.h||"team-up 周期复盘"}（${D.p}）待办：\\n${ls.join("\\n")}`:"";};'
     'const sy=()=>{document.querySelectorAll(".pb").forEach('
     'b=>b.classList.toggle("on",b.dataset.act===P[b.dataset.idx]));pa.value=mk();};'
     'document.addEventListener("click",e=>{const b=e.target.closest(".pb");if(b){'
@@ -1788,8 +1788,12 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
             if _isd(c) and str(c.get("learning_id") or "").strip() and str(c.get("synth_status") or "") not in _GAP_STATUSES
         )
     )
+    ts = digest.get("team_summary") if _isd(digest.get("team_summary")) else {}
+    team_on = bool(ts.get("enabled"))
+    page_title = "team-up 团队周期复盘" if team_on else "team-up 周期复盘"
     auto_arch_n = int(vbs.get("auto_archived_total") or 0)
     pjson = _jd({
+        "h": page_title,
         "p": period,
         "i": [{"i": i, "t": it["title"]} for i, it in enumerate(items, 1)],
         "g": [
@@ -1940,8 +1944,6 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
         + (f"（{', '.join(f'{k}:{v}' for k, v in list((ms_fl.get('top_cmd_env_errors') or {}).items())[:2])}）"
            if ms_fl.get("top_cmd_env_errors") else "")
     )
-    ts = digest.get("team_summary") if _isd(digest.get("team_summary")) else {}
-    team_on = bool(ts.get("enabled"))
     team_tbls = ()
     if team_on:
         pm_rows = [
@@ -2036,7 +2038,6 @@ def render_html_report(digest, analysis, generated_at, *, gate_evolution=None, m
     dock = ('<button class="btn" id="bc">清空</button><button class="btn" id="bp">预览</button>'
             '<button class="btn primary" id="bo">复制待办指令给 Agent</button>')
     ml = model_label or "agy (gemini-4-neon-high, high)"
-    page_title = "Herdr 团队周期复盘" if team_on else "Herdr 周期复盘"
     sub_extra = f" · 共 {ts.get('members_count', 0)} 人上报" if team_on else ""
     return render_page(
         page_title, body, subtitle=f"{period}{sub_extra} · {fmt_local(generated_at)} · {ml}",
@@ -2062,8 +2063,8 @@ def format_feishu_markdown(digest, analysis, report_path, *, gate_evolution=None
     team_members = "、".join(ts.get("members") or ())
     team_cross = list(ts.get("cross_member_patterns") or ())
     title_line = (
-        f"**团队周期复盘（{win['since_label']} ~ {win['until_label']} · {team_n} 人上报）**"
-        if team_on else f"**周期复盘（{win['since_label']} ~ {win['until_label']}）**"
+        f"**team-up 团队周期复盘（{win['since_label']} ~ {win['until_label']} · {team_n} 人上报）**"
+        if team_on else f"**team-up 周期复盘（{win['since_label']} ~ {win['until_label']}）**"
     )
     # 已有在线 HTML 报告直链时，飞书只发极简 4 行摘要，避免长篇文字刷屏
     if report_url:
@@ -2284,7 +2285,7 @@ class Retrospect:
         )
         chain_desc = " → ".join(f"{c.get('tool')}/{c.get('model')}" for c in chain) or "默认模型"
         md = "\n".join([
-            f"**⚠️ 周期复盘执行失败告警（{sid}）**",
+            f"**⚠️ team-up 周期复盘执行失败告警（{sid}）**",
             f"本周期复盘已重试 **{attempts_count}/{max_attempts}** 次仍失败，为避免像过去一样静默停摆，已触发自动告警：",
             f"- 尝试链路：`{chain_desc}`",
             f"- 最后错误：`{str(err_text)[:260]}`",
@@ -2495,7 +2496,7 @@ class Retrospect:
             until_label=dg["window"]["until_label"], hwf_home=self.hwf_home)
         if _isd(ts := dg.get("team_summary")) and ts.get("enabled"):
             prompt_text += (
-                f"\n\n补充说明（多人团队汇总复盘）：本次 `digest-input.json` 已聚合 {ts.get('members_count', 0)} 名成员"
+                f"\n\n补充说明（team-up 多人团队汇总复盘）：本次 `digest-input.json` 已聚合 {ts.get('members_count', 0)} 名成员"
                 f"（{'、'.join(ts.get('members') or ())}）的脱敏统计摘要，见 `team_summary`。"
                 "请优先聚焦 `team_summary.cross_member_patterns`（≥2 名成员共同遇到的痛点、门禁环境错、版本漂移与共性返工），"
                 "对流程与工具做系统性改进，不要针对个人追责。\n"

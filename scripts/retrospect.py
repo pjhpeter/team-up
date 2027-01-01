@@ -79,7 +79,7 @@ _STATE_HIGH_RISK_FIELD_RE = re.compile(
     r"^\s*[-*]?\s*(?:高危(?:域|路径|模块|文件)?|涉及高危|命中高危|触发高危)[：:]\s*([^\n]+)",
     re.M | re.I,
 )
-_STATE_HIGH_RISK_NONE_RE = re.compile(r"^(?:无|否|未触发|未命中|未涉及|不涉及|暂无|0|-+)(?:$|[，,。；;\s])", re.I)
+_STATE_HIGH_RISK_NONE_RE = re.compile(r"^(?:无|否|未触发|未命中|未涉及|不涉及|暂无|0|-+)(?:$|[，,。；;、：:\s（(])", re.I)
 _STATE_HIGH_RISK_POS_RE = re.compile(r"(?:命中|触发|涉及|属于|修改了?|改动了?)\s*高危(?:域|路径|模块|文件)", re.I)
 _STATE_HIGH_RISK_NEG_RE = re.compile(
     r"(?:未命中|未触发|未涉及|未改动|未修改|不涉及|非|并非|不是|无|没有|不包含|排除|清零|归零)[^。\n；;]{0,10}高危"

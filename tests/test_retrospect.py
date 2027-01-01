@@ -1666,6 +1666,10 @@ class RetrospectTests(unittest.TestCase):
             "# task 97\n在设置项中增加 debug 模式开关按钮\n",
             "# task neg1\n本次未触发高危域\n",
             "# task neg2\n本次未涉及高危路径\n",
+            "# task neg3\n- 高危路径：无（仅文档）\n",
+            "# task neg4\n- 高危路径：未命中（仅文档）\n",
+            "# task neg5\n- 高危路径：无(docs only)\n",
+            "# task neg6\n- 高危路径：未触发(纯配置)\n",
             "# task upg\n- 流程模式：常规（由 debug 升级）\n",
         ):
             self.assertFalse(retro_mod._is_red_green_required(txt, high_risk_touched=False, total_ev_runs=0), txt)

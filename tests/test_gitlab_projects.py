@@ -162,7 +162,7 @@ class GitLabProjectsTest(unittest.TestCase):
                 self.assertEqual(waits, [30, 60, 180])
                 self.assertIsNotNone(tracker.record_success())
 
-        # 进程超时已耗满单次窗口，轮询读取不再叠加重试，直接交给外层退避
+        # 进程超时允许只读幂等轮询 GET 按 (2.0, 6.0) 短重试
         timeout_calls, timeout_delays = [], []
 
         def run_timeout(cmd, **kwargs):
@@ -172,8 +172,37 @@ class GitLabProjectsTest(unittest.TestCase):
         with self.assertRaises(subprocess.TimeoutExpired):
             GP.run_glab_api(["glab", "api", "todos"], run=run_timeout,
                             sleep_fn=timeout_delays.append, polling=True)
-        self.assertEqual(len(timeout_calls), 1)
-        self.assertEqual(timeout_delays, [])
+        self.assertEqual(len(timeout_calls), 3)
+        self.assertEqual(timeout_delays, [2.0, 6.0])
+
+        # 轮询 GET 遇到超时后第二轮恢复
+        rec_calls, rec_delays = [], []
+
+        def run_timeout_recover(cmd, **kwargs):
+            rec_calls.append(cmd)
+            if len(rec_calls) == 1:
+                raise subprocess.TimeoutExpired(cmd, 30)
+            return subprocess.CompletedProcess(cmd, 0, "[]", "")
+
+        rec_res = GP.run_glab_api(["glab", "api", "todos"], run=run_timeout_recover,
+                                  sleep_fn=rec_delays.append, polling=True)
+        self.assertEqual(rec_res.returncode, 0)
+        self.assertEqual(len(rec_calls), 2)
+        self.assertEqual(rec_delays, [2.0])
+
+        # 非 GET 写操作即使在 polling=True 下也绝不重试超时或服务端过载
+        for write_method in ("POST", "PATCH"):
+            w_calls, w_delays = [], []
+
+            def run_write_timeout(cmd, **kwargs):
+                w_calls.append(cmd)
+                raise subprocess.TimeoutExpired(cmd, 30)
+
+            with self.assertRaises(subprocess.TimeoutExpired):
+                GP.run_glab_api(["glab", "api", "notes"], method=write_method,
+                                run=run_write_timeout, sleep_fn=w_delays.append, polling=True)
+            self.assertEqual(len(w_calls), 1)
+            self.assertEqual(w_delays, [])
 
     def test_polling_retries_once_on_connection_jitter_and_recovers(self) -> None:
         jitter_errors = (
@@ -218,8 +247,8 @@ class GitLabProjectsTest(unittest.TestCase):
                     polling=True,
                 )
                 self.assertEqual(result.returncode, 1)
-                self.assertEqual(len(calls), 2)
-                self.assertEqual(delays, [2.0])
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(delays, [2.0, 6.0])
                 self.assertFalse(GP.PB.is_server_overload_error(result.stderr))
 
     def test_run_glab_api_retries_transient_errors_and_guards_post_idempotency(self) -> None:

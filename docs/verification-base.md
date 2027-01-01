@@ -124,10 +124,11 @@ python3 ~/.hwf/scripts/verify-evolve.py synthesize --repo <仓库> --max-items 2
 python3 ~/.hwf/scripts/verify-evolve.py resolve --repo <仓库或slug> --id <learning_id> --decision promoted_to_repo_test --reason "已补单测"
 python3 ~/.hwf/scripts/verify-evolve.py resolve --repo <仓库或slug> --all-gaps --decision promoted_to_repo_test --reason "本仓缺失单测已统一补齐"
 
-# 5. 退场冗余演进测试、脏高危域或收窄宽路径（写退场墓碑，防刷新/多机同步复活，可回滚）
+# 5. 退场冗余演进测试、脏高危域或规则，并持久化收窄路径/超时覆盖（写 gate_overrides 与退场墓碑，防 --force 刷新/多机同步复活，可回滚）
 python3 ~/.hwf/scripts/verify-evolve.py prune \
   --repo <仓库或slug> --retire-gate <gate_id> --retire-domain <glob> \
-  --narrow-gate <gate_id>=<glob1>,<glob2> --reason "清理原因" [--dry-run]
+  --retire-rule <rule_id> --narrow-gate <gate_id>=<glob1>,<glob2> \
+  --set-timeout <gate_id>=<seconds> --reason "清理原因" [--dry-run]
 
 # 6. 查看单仓或全部仓库信任度看板 / 一键回滚基座版本
 python3 ~/.hwf/scripts/verify-evolve.py status [--repo <仓库>]

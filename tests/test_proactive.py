@@ -312,7 +312,14 @@ class ScoutTest(unittest.TestCase):
         self.assertEqual(len(self.w.calls), last_calls)
         self.t += 540
         self.scout.tick()
-        self.assertEqual([unquote(cmd[6]).split("?")[0] for cmd in self.w.calls[last_calls:]], list(failures))
+        self.assertEqual(
+            [unquote(cmd[6]).split("?")[0] for cmd in self.w.calls[last_calls:]],
+            [
+                "projects/group/a-denied/pipelines",
+                "projects/group/b-overload/pipelines",
+                *(["projects/group/c-timeout/pipelines"] * (len(P.GP.POLLING_GET_RETRY_DELAYS_S) + 1)),
+            ],
+        )
         self.assertTrue(all(entry["next_scan_at"] == self.t + 1200 for entry in retries.values()))
 
     def test_global_scan_failure_keeps_issue_watermark_and_backs_off_to_30_minutes(self) -> None:

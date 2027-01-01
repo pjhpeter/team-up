@@ -67,6 +67,24 @@ _MEM_LINK_RE = re.compile(r"\(([^)]+\.md)\)")
 _MEM_WIKI_RE = re.compile(r"\[\[([^\]]+)\]\]")
 _MEM_REF_RE = re.compile(r"(?:\.agents/(?:team-)?memory/|MEMORY\.md|共用记忆|团队记忆|记忆库)", re.I)
 _MEM_DREAM_RE = re.compile(r"dream|整理|consolidat", re.I)
+# 与 scripts/task-record.py 保持同口径的结构化模式匹配，避免函数名/否定句误判红绿留证义务。
+_STATE_FLOW_MODE_RE = re.compile(r"^\s*[-*]?\s*流程模式[：:]\s*([^\n]+)", re.M)
+_STATE_DEBUG_FLOW_RE = re.compile(
+    r"(?:^|[（(，,：:\s])(?:当前模式|流程模式|交付模式|当前阶段)?[：:\s]*debug\s*(?:模式|排查|交付|流程)|/go\s+debug\b",
+    re.I,
+)
+_STATE_DEBUG_NEG_RE = re.compile(r"(?:不走|不要|禁止|严禁|非|并非|不是|不允许|不能|免|无需)[^。\n；;]{0,16}debug", re.I)
+_STATE_DEBUG_CTX_RE = re.compile(r"切换|设置项|配置项|前端页面|页面|按钮|开关|查看日志|曾开启|历史", re.I)
+_STATE_HIGH_RISK_FIELD_RE = re.compile(
+    r"^\s*[-*]?\s*(?:高危域?|涉及高危|命中高危)[：:]\s*([^\n]+)", re.M | re.I
+)
+_STATE_HIGH_RISK_NONE_RE = re.compile(r"^(?:无|否|未触发|未命中|不涉及|暂无|0|-+)(?:$|[，,。；;\s])", re.I)
+_STATE_HIGH_RISK_POS_RE = re.compile(r"(?:命中|触发|涉及|属于|修改了?|改动了?)\s*高危(?:域|路径|模块|文件)", re.I)
+_STATE_HIGH_RISK_NEG_RE = re.compile(
+    r"(?:未命中|不涉及|非|并非|不是|无|没有|不包含|排除|清零|归零)[^。\n；;]{0,10}高危"
+    r"|高危(?:告警|问题|漏洞|项|域)[^。\n；;]{0,8}(?:清零|归零|为\s*0|无|已修)",
+    re.I,
+)
 _MEM_VALID_TYPES = frozenset({"user", "feedback", "project", "reference"})
 _MEM_BANNED_AUTHORS = {"agy": "antigravity"}
 _MEM_MAX_INDEX_LINES, _MEM_WARN_PROJ, _MEM_WARN_GLOBAL = 200, 60, 15
@@ -718,10 +736,46 @@ def _extract_real_bounce_lines(text, *, top, fn):
     return bounces, env_limited[:2]
 
 
+def _is_red_green_required(state_text: str, *, high_risk_touched: bool = False, total_ev_runs: int = 0) -> bool:
+    """判定任务是否须具备红绿留证：仅认结构化 debug/高危声明、gate 实测高危触及或已产留证文件。"""
+    if total_ev_runs > 0 or high_risk_touched:
+        return True
+    rs = state_text or ""
+    if not rs:
+        return False
+    skip_debug_scan = False
+    if m := _STATE_FLOW_MODE_RE.search(rs):
+        mv = m.group(1).strip().lower()
+        if "debug" in mv and not _STATE_DEBUG_NEG_RE.search(mv):
+            return True
+        if any(w in mv for w in ("常规", "标准", "standard")):
+            skip_debug_scan = True
+    for raw in rs.splitlines():
+        ln = raw.strip()
+        if not ln:
+            continue
+        if (
+            not skip_debug_scan
+            and _STATE_DEBUG_FLOW_RE.search(ln)
+            and not _STATE_DEBUG_NEG_RE.search(ln)
+            and not _STATE_DEBUG_CTX_RE.search(ln)
+        ):
+            return True
+        if fm := _STATE_HIGH_RISK_FIELD_RE.match(ln):
+            val = fm.group(1).strip()
+            if val and not _STATE_HIGH_RISK_NONE_RE.match(val) and not _STATE_HIGH_RISK_NEG_RE.search(val):
+                return True
+            continue
+        if _STATE_HIGH_RISK_POS_RE.search(ln) and not _STATE_HIGH_RISK_NEG_RE.search(ln):
+            return True
+    return False
+
+
 def _collect_task_dir(td, since, now):
     hrs, trs, bnc, envl, fail_arts, seen_bnc, hi, lo, mx, rev, dev = (
         set(), set(), [], [], [], set(), now + 60.0, float("inf"), -1.0, 0, 0,
     )
+    high_risk_touched = False
     for rt, ds, fs in os.walk(td):
         ds[:] = [d for d in ds if not d.startswith(".")]
         rel = () if rt == str(td) else Path(rt).relative_to(td).parts
@@ -751,11 +805,21 @@ def _collect_task_dir(td, since, now):
                     for item in re_lim:
                         if len(envl) < 2:
                             envl.append(f"{td.name}/{rel_label}: {item}")
-            elif is_loop_dir and fn.startswith("repo-gate-") and fn.endswith(".json") and len(fail_arts) < 4:
+            elif (top == "" or is_loop_dir) and fn.startswith("repo-gate") and fn.endswith(".json"):
                 fp = Path(rt, fn)
                 gj = _try(lambda p=fp: json.loads(_rtxt(p)), None)
-                if _isd(gj) and str(gj.get("status") or "") in ("violation", "env_error"):
-                    fail_arts.append(str(fp))
+                if _isd(gj):
+                    if gj.get("high_risk_touched") or (
+                        _isd(gj.get("report")) and gj["report"].get("high_risk_touched")
+                    ):
+                        high_risk_touched = True
+                    if (
+                        is_loop_dir
+                        and fn.startswith("repo-gate-")
+                        and len(fail_arts) < 4
+                        and str(gj.get("status") or "") in ("violation", "env_error")
+                    ):
+                        fail_arts.append(str(fp))
     if mx < 0:
         return None
     ev_sum = summarize_red_green_evidence([td], since_ts=since, until_ts=hi)
@@ -772,7 +836,7 @@ def _collect_task_dir(td, since, now):
         if '"at"' in ln and _isd(r := _try(lambda s=ln: json.loads(s)))
         and (ts := parse_any_ts(r.get("at"))) is not None and since <= ts <= hi
     )
-    ev_required = bool(re.search(r"debug|修\s*bug|高危", rs, re.I) or total_ev_runs > 0)
+    ev_required = _is_red_green_required(rs, high_risk_touched=high_risk_touched, total_ev_runs=total_ev_runs)
     return dict(
         task_id=td.name, path=str(td), state_path=str(sf) if rs else "", active_hours=ah,
         window_span_hours=sh, idle_or_wait_hours_est=round(max(0.0, sh - ah), 2),
@@ -1161,9 +1225,27 @@ def _collect_memory_health(mem_root, projs, tasks, since_ts, now_ts, *, run=subp
         if not (td and td.is_dir()):
             continue
         hit_label = ""
-        cand_files = [td / "STATE.md", *(sorted((td / "analysis").glob("*.md"))[:4] if (td / "analysis").is_dir() else ()),
-                      *(sorted((td / "reviews").glob("*.md"))[:4] if (td / "reviews").is_dir() else ()),
-                      *sorted(td.glob("dispatch-*.md"))[:4]]
+        loop_files: list[Path] = []
+        for lp in sorted(td.glob("loop-*")):
+            if not lp.is_dir():
+                continue
+            for rp in sorted(lp.glob("run-*")):
+                if not rp.is_dir():
+                    continue
+                loop_files.extend(sorted(rp.glob("prompt-*.md")))
+                loop_files.extend(sorted(rp.glob("review-*.md")))
+                if len(loop_files) >= 16:
+                    loop_files = loop_files[:16]
+                    break
+            if len(loop_files) >= 16:
+                break
+        cand_files = [
+            td / "STATE.md",
+            *(sorted((td / "analysis").glob("*.md"))[:4] if (td / "analysis").is_dir() else ()),
+            *(sorted((td / "reviews").glob("*.md"))[:4] if (td / "reviews").is_dir() else ()),
+            *sorted(td.glob("dispatch-*.md"))[:4],
+            *loop_files,
+        ]
         for cf in cand_files:
             if not cf.is_file():
                 continue
@@ -1370,7 +1452,7 @@ def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
     for proj, rstr in projs.items():
         if rstr and (tr := Path(rstr) / ".hwf/tmp").exists():
             for ch in sorted(tr.iterdir()):
-                if ch.is_dir() and ch.name not in ("archive", "feishu-hub"):
+                if ch.is_dir() and ch.name not in ("archive", "feishu-hub") and (ch / "STATE.md").is_file():
                     if it := _collect_task_dir(ch, since_ts, now_ts):
                         tasks.append(it)
                         (m := _TAIL_RE.search(ch.name)) and by_p.setdefault(proj, set()).add(int(m.group(1)))

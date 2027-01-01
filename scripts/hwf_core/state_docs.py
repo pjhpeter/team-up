@@ -316,6 +316,33 @@ def task_id_for(url: str) -> Optional[str]:
 def task_id_candidates(url: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(x for x in (task_id_for(url), legacy_task_id_for(url)) if x))
 
+
+_SHORT_NUMERIC_TASK_RE = re.compile(r"^\d+$")
+
+
+def resolve_task_id(repo: str | Path, task: str) -> str:
+    """规范化任务标识：纯数字短号仅在唯一匹配含 STATE.md 的 *-<num> 目录时展开，否则拒绝防建脏目录。"""
+    raw = str(task or "").strip()
+    if not raw or not _SHORT_NUMERIC_TASK_RE.fullmatch(raw):
+        return raw
+    tmp_root = Path(repo).expanduser().resolve() / ".hwf/tmp"
+    if not tmp_root.is_dir():
+        raise ValueError(
+            f"禁止使用纯数字短号 --task {raw!r}（请传完整 task_id，例如 <project>-{raw}，避免误建 .hwf/tmp/{raw} 脏目录）"
+        )
+    matches = sorted(
+        d.name
+        for d in tmp_root.iterdir()
+        if d.is_dir() and d.name != raw and d.name.endswith(f"-{raw}") and (d / "STATE.md").is_file()
+    )
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise ValueError(f"短号 --task {raw!r} 匹配到多个任务目录（{', '.join(matches)}），请传入完整 task_id")
+    raise ValueError(
+        f"禁止使用纯数字短号 --task {raw!r}（未在 {tmp_root} 找到唯一含 STATE.md 的 *-{raw} 目录，请传完整 task_id）"
+    )
+
 def normalize_step_status(raw: Any) -> str:
     key = str(raw or "pending").strip()
     if (state := STEP_STATUS_TO_STATE.get(key) or STEP_STATUS_TO_STATE.get(key.lower())) is None:

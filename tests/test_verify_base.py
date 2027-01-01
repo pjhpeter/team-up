@@ -1216,6 +1216,74 @@ class TestVerifyBaseBootstrapAndGate(unittest.TestCase):
         )
         self.assertEqual(verified, [".ai/project-rules.md"])
 
+    def test_build_command_env_prefers_repo_node_version_and_injects_python_src(self) -> None:
+        """#1 build_command_env 优先读取 .nvmrc/.node-version 前置 nvm bin，并为 Python src/ 仓前置 PYTHONPATH。"""
+        fake_home = self.root / "home-node-pin"
+        for ver in ("v18.19.0", "v22.14.0", "v24.11.0"):
+            nb = fake_home / ".nvm/versions/node" / ver / "bin/node"
+            nb.parent.mkdir(parents=True, exist_ok=True)
+            nb.write_text("#!/bin/sh\n", encoding="utf-8")
+        (fake_home / ".nvm/alias/default").parent.mkdir(parents=True, exist_ok=True)
+        (fake_home / ".nvm/alias/default").write_text("18\n", encoding="utf-8")
+
+        repo = _init_git_repo(self.root / "pin-repo", remote="git@git.example.com:fe/pin-repo.git")
+        _commit_file(repo, ".nvmrc", "v22.14\n", "pin node 22")
+        pnpm_bin = repo / ".pnpm-cli/pnpm"
+        pnpm_bin.parent.mkdir(parents=True, exist_ok=True)
+        pnpm_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        old_bin = str(fake_home / ".nvm/versions/node/v18.19.0/bin")
+        pin_bin = str(fake_home / ".nvm/versions/node/v22.14.0/bin")
+
+        env = VB.build_command_env(repo, base_env={"PATH": f"{old_bin}:/usr/bin"}, home=fake_home)
+        parts = env["PATH"].split(os.pathsep)
+        self.assertEqual(parts[0], str((repo / ".pnpm-cli").resolve()))
+        self.assertEqual(parts[1], pin_bin)
+        self.assertLess(parts.index(pin_bin), parts.index(old_bin))
+        self.assertNotIn("PYTHONPATH", env)
+
+        # .node-version 回退（无 .nvmrc）且 worktree 继承主仓配置
+        py_repo = _init_git_repo(self.root / "py-src-repo", remote="git@git.example.com:be/py-src-repo.git")
+        _commit_file(py_repo, ".node-version", "24\n", "node ver")
+        _commit_file(py_repo, "pyproject.toml", "[project]\nname = 'demo'\n", "pyproject")
+        _commit_file(py_repo, "src/demo/__init__.py", "", "src init")
+        src_str = str((py_repo / "src").resolve())
+        env_py = VB.build_command_env(
+            py_repo,
+            base_env={"PATH": f"{old_bin}:/usr/bin", "PYTHONPATH": f"/opt/pylib:{src_str}"},
+            home=fake_home,
+        )
+        self.assertEqual(env_py["PATH"].split(os.pathsep)[0], str(fake_home / ".nvm/versions/node/v24.11.0/bin"))
+        self.assertEqual(env_py["PYTHONPATH"].split(os.pathsep), [src_str, "/opt/pylib"])
+
+        # 纯前端 src/ 不注入 PYTHONPATH
+        js_repo = _init_git_repo(self.root / "js-src-repo", remote="git@git.example.com:fe/js-src-repo.git")
+        _commit_file(js_repo, "package.json", "{}\n", "pkg")
+        _commit_file(js_repo, "src/index.ts", "export const x = 1;\n", "ts")
+        env_js = VB.build_command_env(js_repo, base_env={"PATH": "/usr/bin"}, home=fake_home)
+        self.assertNotIn("PYTHONPATH", env_js)
+
+    def test_is_environment_error_prefers_test_failure_and_multiline_issue_line(self) -> None:
+        """#3 单测已产生真实断言/FAIL 输出时，即使日志含模拟 command not found 也不误判为 env_error。"""
+        mixed_fail = (
+            "RUN v3.0.0\n"
+            "FAIL tests/infra/infra-health.test.mjs > handles missing binary\n"
+            "AssertionError: expected 'zsh: command not found: foo' to contain 'missing'\n"
+            "Test Files  1 failed (1)\n"
+        )
+        self.assertFalse(VB.is_environment_error(1, mixed_fail))
+
+        multiline_issue = (
+            "starting check...\n"
+            "src/app.py:42:1: command not found literal in message\n"
+            "done\n"
+        )
+        self.assertIsNotNone(VB._ISSUE_LINE_RE.search(multiline_issue))
+        self.assertFalse(VB.is_environment_error(1, multiline_issue))
+
+        self.assertTrue(VB.is_environment_error(127, "zsh: command not found: vitest"))
+        self.assertTrue(VB.is_environment_error(126, "Permission denied"))
+        self.assertTrue(VB.is_environment_error(1, "zsh: command not found: pnpm"))
+
 
 if __name__ == "__main__":
     unittest.main()

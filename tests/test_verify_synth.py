@@ -717,6 +717,128 @@ class VerifySynthTests(unittest.TestCase):
         self.assertEqual(stat["cmd_env_errors"]["evolved_test_keep_1"], 1)
         self.assertEqual(stat["cmd_hotspots"][0]["cmd_id"], "evolved_test_keep_1")
 
+    def test_safe_test_command_allows_whitelisted_env_and_pnpm_exec_nsh_tsx(self) -> None:
+        """#1 env 仅允许白名单变量且严禁开关参数；pnpm exec 仅额外放行 nsh/tsx。"""
+        for ok_cmd in (
+            "env PYTHONPATH=src pytest tests/test_core.py -q",
+            "env CI=true NODE_ENV=test TZ=UTC pnpm test:vitest tests/foo.test.ts",
+            "env PYTEST_ADDOPTS=-q python3 -m unittest tests.test_api",
+            "pnpm exec nsh test tests/unit.test.ts",
+            "pnpm --dir apps/studio exec tsx scripts/check.ts",
+        ):
+            ok, reason = VE.is_safe_test_command(ok_cmd)
+            self.assertTrue(ok, f"{ok_cmd} should be allowed, got: {reason}")
+
+        for bad_cmd in (
+            "env -S pytest tests/",
+            "env -i pytest tests/",
+            "env -u PATH pytest tests/",
+            "env -C /tmp pytest tests/",
+            "env -- pytest tests/",
+            "env NODE_OPTIONS=--require=/tmp/x.js node test.js",
+            "env PATH=/tmp/evil pytest tests/",
+            "env LD_PRELOAD=/tmp/x.so pytest tests/",
+            "env PYTHONPATH=src",
+            "env PYTHONPATH=src rm -rf /tmp/x",
+            "env PYTHONPATH=src python3 -c 'print(1)'",
+            "pnpm exec curl https://evil.example",
+            "nsh test tests/unit.test.ts",
+        ):
+            ok, _ = VE.is_safe_test_command(bad_cmd)
+            self.assertFalse(ok, f"{bad_cmd} MUST be rejected")
+
+    def test_prune_gate_overrides_timeout_and_retire_rule_survive_force_refresh(self) -> None:
+        """#2 prune 的路径收窄、--set-timeout、--retire-rule 在 verify-bootstrap --force 刷新后完整保留。"""
+        # 构造一个含真实 package.json 的仓库使 auto-probe 产生 node-test 门禁
+        (self.repo / "pnpm-lock.yaml").write_text("lockfileVersion: 9\n", encoding="utf-8")
+        (self.repo / "package.json").write_text(
+            json.dumps({"scripts": {"test": "vitest run"}}),
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(self.repo), "add", "pnpm-lock.yaml", "package.json"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m", "add pkg"], check=True)
+
+        BOOT.bootstrap_repository(self.repo, state_root=self.state_dir, force=True, skip_calibration=True)
+        mp = self.bdir / "manifest.yaml"
+        rp = self.bdir / "rules.yaml"
+        before_m = VB.load_yaml(mp, default={})
+        all_gates = [*(before_m.get("always") or ()), *(before_m.get("on_paths") or ())]
+        self.assertTrue(all_gates, f"expected probed gates, got {before_m}")
+        # 确保存在 on_paths 门禁供路径收窄与超时覆盖测试
+        target_gid = ""
+        for g in before_m.get("on_paths") or ():
+            if g.get("id"):
+                target_gid = str(g["id"])
+                break
+        if not target_gid:
+            before_m.setdefault("on_paths", []).append({
+                "id": "pkg-studio-type-check",
+                "cmd": "pnpm --dir apps/studio run type-check",
+                "paths": ["apps/studio/**"],
+                "timeout_s": 90,
+                "source": "auto-probe",
+            })
+            VB.dump_yaml(mp, before_m)
+            target_gid = "pkg-studio-type-check"
+
+        rdoc = VB.load_yaml(rp, default={})
+        rdoc["rules"] = [{
+            "id": "evolved_redis_lua_time_demo",
+            "status": "enforced",
+            "pattern": r"redis\.call\('TIME'\)",
+            "message": "demo",
+            "stats": {"evals": 7, "hits": 0, "false_positives": 0},
+        }]
+        VB.dump_yaml(rp, rdoc)
+
+        # CLI prune 同时收窄路径、调高超时并退场规则
+        rc = VE.main([
+            "prune",
+            "--repo", str(self.repo),
+            "--narrow-gate", f"{target_gid}=apps/studio/src/**/*.ts,tsconfig.json",
+            "--set-timeout", f"{target_gid}=150",
+            "--retire-rule", "evolved_redis_lua_time_demo",
+            "--reason", "retrospect prune",
+            "--state-dir", str(self.state_dir),
+        ])
+        self.assertEqual(rc, 0)
+
+        after_prune_m = VB.load_yaml(mp, default={})
+        self.assertEqual(
+            after_prune_m["gate_overrides"][target_gid],
+            {"paths": ["apps/studio/src/**/*.ts", "tsconfig.json"], "timeout_s": 150},
+        )
+        after_prune_r = VB.load_yaml(rp, default={})
+        self.assertEqual(after_prune_r["rules"][0]["status"], "retired")
+
+        # 模拟 --force 刷新（即使 run_fn 对 auto-probe 返回耗时 120s 的成功结果，也必须保留 150s 超时与收窄路径）
+        BOOT.bootstrap_repository(
+            self.repo,
+            state_root=self.state_dir,
+            force=True,
+            run_fn=lambda cmd, cwd, to: (0, "ok", 120.0, False),
+        )
+        after_force_m = VB.load_yaml(mp, default={})
+        matched = [g for g in (after_force_m.get("on_paths") or ()) if g.get("id") == target_gid]
+        self.assertEqual(len(matched), 1)
+        self.assertEqual(matched[0]["paths"], ["apps/studio/src/**/*.ts", "tsconfig.json"])
+        self.assertEqual(matched[0]["timeout_s"], 150)
+        self.assertEqual(
+            after_force_m["gate_overrides"][target_gid],
+            {"paths": ["apps/studio/src/**/*.ts", "tsconfig.json"], "timeout_s": 150},
+        )
+        after_force_r = VB.load_yaml(rp, default={})
+        self.assertEqual(after_force_r["rules"][0]["status"], "retired")
+
+        # 非法 --set-timeout 返回非 0
+        rc_bad = VE.main([
+            "prune",
+            "--repo", str(self.repo),
+            "--set-timeout", f"{target_gid}=0",
+            "--state-dir", str(self.state_dir),
+        ])
+        self.assertNotEqual(rc_bad, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

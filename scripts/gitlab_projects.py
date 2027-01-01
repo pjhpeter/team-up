@@ -20,7 +20,7 @@ Runner = Callable[..., "subprocess.CompletedProcess[Any]"]
 IssueRef = tuple[str, int]
 ISSUE_BATCH_SIZE, NOTE_PAGE_SIZE, PROJECT_CACHE_TTL_S = 40, 20, 3600.0
 GITLAB_RETRY_DELAYS_S = (3.0, 8.0, 15.0)
-POLLING_GET_RETRY_DELAYS_S = (2.0,)
+POLLING_GET_RETRY_DELAYS_S = (2.0, 6.0)
 _IDEMPOTENT = frozenset({"GET", "HEAD", "PUT", "DELETE"})
 _POLL_RETRY_KINDS = frozenset({"conn-reset", "eof"})
 
@@ -117,9 +117,13 @@ def is_retryable_gitlab_error(method: str, error: Any) -> bool:
 
 def is_polling_retryable_gitlab_error(method: str, error: Any) -> bool:
     return (
-        method.upper() == "GET" and not isinstance(error, subprocess.TimeoutExpired)
+        method.upper() == "GET"
         and not PB.is_server_overload_error(error)
-        and (PB.is_pre_connect_network_error(error) or PB.transient_error_kind(error) in _POLL_RETRY_KINDS)
+        and (
+            isinstance(error, subprocess.TimeoutExpired)
+            or PB.is_pre_connect_network_error(error)
+            or PB.transient_error_kind(error) in _POLL_RETRY_KINDS
+        )
     )
 
 

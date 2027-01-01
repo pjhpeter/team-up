@@ -26,6 +26,7 @@ SERVICE_TOOLS = HEADLESS_TOOLS | frozenset({"typesafe"})
 THINKING_LEVELS = ("off", "minimal", "low", "medium", "high", "xhigh", "max", "auto")
 DROID_FALLBACK_PATHS = (Path.home() / ".local/bin/droid",)
 HEADLESS_QUIET_ENV: Mapping[str, str] = {"AGENTS_MEMORY_QUIET": "1"}
+DEFAULT_DISCUSS_MAX_ROUNDS = 5
 _ALIAS_PAIRS = (("thinking", "reasoning_effort"), ("timeout_s", "model_timeout_s"))
 _ROLES_CACHE: dict[Any, Any] = {}
 _DEFAULT_HDR = (
@@ -101,6 +102,11 @@ def _req(cond: bool, msg: str) -> None:
         raise RoleConfigError(msg)
 
 
+def _parse_positive_int(val: Any, label: str) -> int:
+    _req(not isinstance(val, bool) and isinstance(val, int) and val >= 1, f"{label} 必须是 >= 1 的整数")
+    return int(val)
+
+
 def _fmt_path(raw: str, home: Path, *, portable: bool) -> str:
     t = raw.strip()
     if not portable:
@@ -170,6 +176,8 @@ def validate_roles_data(data: Any) -> dict[str, Any]:
                 (tv := _s(spec.get(tk))) and tv not in THINKING_LEVELS for tk in ("thinking", "reasoning_effort")
             )
             _req(not bad_th, f"{sec}.{name} thinking 非法")
+            if sec in ("team", "direct_agents") and spec.get("max_rounds") is not None:
+                _parse_positive_int(spec.get("max_rounds"), f"{sec}.{name}.max_rounds")
             entry = {**spec, "tool": tool}
             if sec == "services" and spec.get("fallbacks") is not None:
                 fbs = spec.get("fallbacks")
@@ -347,6 +355,47 @@ def sync_local_herdr_config(hwf_home: Any = None, *, check_only: bool = False) -
 def resolve_team_role(role_name: str, **kw: Any) -> dict[str, Any] | None:
     spec = (load_roles_optional(**kw) or {}).get("team", {}).get(role_name)
     return dict(spec) if isinstance(spec, Mapping) else None
+
+
+def resolve_discuss_max_rounds(
+    role: str = "discuss",
+    *,
+    direct_preset: str = "discuss",
+    override: int | None = None,
+    hwf_home: Any = None,
+    **kw: Any,
+) -> int:
+    """解析建议讨论阶段汇报轮次上限（默认 5），热读 roles.yaml 与 roles.local.yaml。
+
+    优先级：显式 override > roles.local.yaml（direct_agents.<preset> > team.<role>）
+    > roles.yaml（direct_agents.<preset> > team.<role>）> DEFAULT_DISCUSS_MAX_ROUNDS。
+    """
+    if override is not None:
+        return _parse_positive_int(override, "max_rounds")
+    loaded = load_roles_with_sources(hwf_home, **kw)
+    if loaded is None:
+        return DEFAULT_DISCUSS_MAX_ROUNDS
+    data, src = loaded
+    if kw.get("include_local", True) and (
+        direct_preset in (src.get("direct_agents") or ()) or role in (src.get("team") or ())
+    ):
+        eff_local = local_roles_path(hwf_home, path=kw.get("path"), local_path=kw.get("local_path"))
+        if eff_local is not None and eff_local.is_file():
+            try:
+                local_raw = yaml.load(eff_local.read_text(encoding="utf-8"), Loader=_YAML_LOADER)
+            except (OSError, yaml.YAMLError):
+                local_raw = None
+            if isinstance(local_raw, Mapping):
+                for sec, key in (("direct_agents", direct_preset), ("team", role)):
+                    sec_map = local_raw.get(sec)
+                    spec = sec_map.get(key) if isinstance(sec_map, Mapping) else None
+                    if isinstance(spec, Mapping) and spec.get("max_rounds") is not None:
+                        return _parse_positive_int(spec.get("max_rounds"), f"{sec}.{key}.max_rounds")
+    for sec, key in (("direct_agents", direct_preset), ("team", role)):
+        spec = (data.get(sec) or {}).get(key)
+        if isinstance(spec, Mapping) and spec.get("max_rounds") is not None:
+            return _parse_positive_int(spec.get("max_rounds"), f"{sec}.{key}.max_rounds")
+    return DEFAULT_DISCUSS_MAX_ROUNDS
 
 
 _DEFAULT_DIRECT_AGENT: dict[str, Any] = {
@@ -772,6 +821,7 @@ def format_roles_table(hwf_home: Any = None) -> str:
     d_rows = [
         f"  {n:<12} [{'local  ' if n in (src.get('direct_agents') or ()) else 'default'}] tool={c['kind']:<6} "
         f"model={(_s(s.get('model')) or '(默认)'):<22} args={' '.join(c['args'])}"
+        + (f" max_rounds={s['max_rounds']}" if s.get("max_rounds") is not None else "")
         for n, s in (data.get("direct_agents") or {}).items()
         for c in (compile_team_profile(f"direct-{n}", s, hwf_home=home, write_settings=False, settings_subdir="state"),)
     ]

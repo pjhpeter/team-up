@@ -385,12 +385,95 @@ team:
         self.assertTrue((out_dir / "peer-arch-1-r2-reply.md").is_file())
         self.assertTrue((out_dir / "peer-sec-2-r2-reply.md").is_file())
 
+    def test_max_rounds_default_local_override_cli_override_and_checkpoint(self) -> None:
+        hr = FakeHR(parent_tid="t-parent")
+        wait_mod = FakeWait(0, "ok")
+        settle_mod = FakeSettle("本轮讨论回应", "session")
+
+        # 1. 未配置 max_rounds 时默认 5
+        p_def = DP.start_peer(
+            cwd=str(self.repo),
+            name="peer-default-r",
+            brief="首轮盲审",
+            wait=False,
+            hwf_home=self.home,
+            hr_mod=hr,
+        )
+        self.assertEqual(p_def["max_rounds"], 5)
+        self.assertEqual(p_def["round"], 1)
+        self.assertFalse(p_def["checkpoint_reached"])
+        listed = DP.list_peers(include_all=False, hwf_home=self.home, hr_mod=hr)
+        self.assertEqual(listed[0]["round"], 1)
+        self.assertEqual(listed[0]["max_rounds"], 5)
+
+        # 2. roles.local.yaml 热配置 max_rounds=3 -> 达到第 3 轮触发 checkpoint_reached，且不锁死后续深挖
+        (self.home / "roles.local.yaml").write_text(
+            """
+direct_agents:
+  discuss:
+    tool: agy
+    model: gemini-4-neon-xhigh
+    max_rounds: 3
+""",
+            encoding="utf-8",
+        )
+        RC.clear_cache()
+
+        p_cfg = DP.start_peer(
+            cwd=str(self.repo),
+            name="peer-cfg-r",
+            brief="第1轮盲审",
+            wait=False,
+            hwf_home=self.home,
+            hr_mod=hr,
+        )
+        self.assertEqual(p_cfg["max_rounds"], 3)
+        self.assertFalse(p_cfg["checkpoint_reached"])
+
+        c1 = DP.collect_peers(["peer-cfg-r"], hwf_home=self.home, hr_mod=hr, wait_mod=wait_mod, settle_mod=settle_mod)
+        self.assertFalse(c1["checkpoint_reached"])
+        self.assertEqual(c1["results"][0]["max_rounds"], 3)
+
+        a2 = DP.ask_peer("peer-cfg-r", prompt="第2轮聚焦分歧", hwf_home=self.home, hr_mod=hr, wait_mod=wait_mod, settle_mod=settle_mod)
+        self.assertEqual(a2["round"], 2)
+        self.assertEqual(a2["max_rounds"], 3)
+        self.assertFalse(a2["checkpoint_reached"])
+
+        a3 = DP.ask_peer("peer-cfg-r", prompt="第3轮继续收敛", hwf_home=self.home, hr_mod=hr, wait_mod=wait_mod, settle_mod=settle_mod)
+        self.assertEqual(a3["round"], 3)
+        self.assertEqual(a3["max_rounds"], 3)
+        self.assertTrue(a3["checkpoint_reached"])
+
+        c3 = DP.collect_peers(["peer-cfg-r"], hwf_home=self.home, hr_mod=hr, wait_mod=wait_mod, settle_mod=settle_mod)
+        self.assertTrue(c3["checkpoint_reached"])
+
+        # 用户拍板继续深挖：允许发第 4 轮，并可动态调高 max_rounds=6
+        a4 = DP.ask_peer(
+            "peer-cfg-r",
+            prompt="用户拍板继续深挖第 2 方向",
+            max_rounds=6,
+            hwf_home=self.home,
+            hr_mod=hr,
+            wait_mod=wait_mod,
+            settle_mod=settle_mod,
+        )
+        self.assertTrue(a4["ok"])
+        self.assertEqual(a4["round"], 4)
+        self.assertEqual(a4["max_rounds"], 6)
+        self.assertFalse(a4["checkpoint_reached"])
+
+        # 3. 非法 max_rounds 被拦截
+        with self.assertRaises(DP.DiscussPeerError):
+            DP.start_peer(cwd=str(self.repo), name="peer-bad-r", max_rounds=0, hwf_home=self.home, hr_mod=hr)
+
     def test_cli_start_validation_and_json_output(self) -> None:
         with patch.object(DP, "list_peers", return_value=[]):
             rc = DP.main(["list", "--json"])
             self.assertEqual(rc, 0)
         rc_bad = DP.main(["start", "--wait", "--cwd", str(self.repo)])
         self.assertEqual(rc_bad, 1)
+        rc_bad_rounds = DP.main(["start", "--max-rounds", "0", "--cwd", str(self.repo)])
+        self.assertEqual(rc_bad_rounds, 1)
 
 
 if __name__ == "__main__":

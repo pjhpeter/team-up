@@ -771,6 +771,55 @@ direct_agents:
         self.assertTrue(self.hr.send_kwargs[-1].get("force"))
         self.assertNotIn("verify_started", self.hr.send_kwargs[-1])
 
+    def test_discuss_preset_renders_configurable_max_rounds(self) -> None:
+        (self.home / "roles.yaml").write_text(
+            """
+default_profile: scheduler
+team:
+  scheduler:
+    tool: agy
+    model: gemini-4-neon-medium
+  discuss:
+    tool: codex
+    model: gpt-6.3-astra
+services:
+  secretary:
+    tool: pi
+    model: test-sec
+direct_agents:
+  direct:
+    tool: agy
+    model: gemini-4-neon-medium
+  discuss:
+    tool: agy
+    model: gemini-4-neon-xhigh
+    max_rounds: 5
+    prompt_prefix: "当前阶段汇报轮次上限为 {max_rounds} 轮。"
+""".strip() + "\n",
+            encoding="utf-8",
+        )
+        RC.clear_cache()
+
+        r1 = self.dm.start_or_send(workspace="team-up", agent_name="discuss", instruction="讨论架构", chat_id="oc_priv")
+        self.assertTrue(r1["ok"])
+        self.assertIn("当前阶段汇报轮次上限为 5 轮。", self.hr.sent[-1][1])
+
+        (self.home / "roles.local.yaml").write_text(
+            """
+direct_agents:
+  discuss:
+    max_rounds: 8
+""".strip() + "\n",
+            encoding="utf-8",
+        )
+        RC.clear_cache()
+
+        r2 = self.dm.start_or_send(
+            workspace="team-up", agent_name="discuss", instruction="新开深聊", new_session=True, chat_id="oc_priv",
+        )
+        self.assertTrue(r2["ok"])
+        self.assertIn("当前阶段汇报轮次上限为 8 轮。", self.hr.sent[-1][1])
+
 
 if __name__ == "__main__":
     unittest.main()

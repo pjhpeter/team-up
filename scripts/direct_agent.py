@@ -120,6 +120,23 @@ def _format_reply_for_feishu(reply: str, *, saved_path: Path | None = None) -> s
     return f"{head}\n\n…（中间省略约 {omitted} 字，{note}）…\n\n{tail}"
 
 
+def _render_prompt_prefix(preset_name: str, preset_spec: Mapping[str, Any], *, hwf_home: Path) -> str:
+    raw = _s(preset_spec.get("prompt_prefix") or preset_spec.get("system_prompt"))
+    has_rounds_cfg = preset_spec.get("max_rounds") is not None
+    if not raw:
+        if has_rounds_cfg:
+            eff = _RC.resolve_discuss_max_rounds(direct_preset=preset_name, hwf_home=hwf_home)
+            return f"当前配置的讨论阶段汇报轮次上限：max_rounds={eff}（按信息增量收敛，达到该轮次未收敛时先清窗格并向用户汇报阶段性共识与剩余分歧）。"
+        return ""
+    if "{max_rounds}" in raw or preset_name.lower() == "discuss" or has_rounds_cfg:
+        eff = _RC.resolve_discuss_max_rounds(direct_preset=preset_name, hwf_home=hwf_home)
+        if "{max_rounds}" in raw:
+            return raw.replace("{max_rounds}", str(eff))
+        if has_rounds_cfg:
+            return f"{raw}\n当前配置的讨论阶段汇报轮次上限：max_rounds={eff}（按信息增量收敛，达到该轮次未收敛时先清窗格并向用户汇报阶段性共识与剩余分歧）。"
+    return raw
+
+
 def _build_initial_prompt(
     *,
     sid: str,
@@ -894,7 +911,7 @@ class DirectAgentManager:
             kind=kind,
             model=model,
             instruction=clean_inst + _format_attachments_block(att_paths),
-            prompt_prefix=_s(preset_spec.get("prompt_prefix") or preset_spec.get("system_prompt")),
+            prompt_prefix=_render_prompt_prefix(preset_name, preset_spec, hwf_home=self.home),
             is_hwf_home=is_hwf_home,
         )
         try:

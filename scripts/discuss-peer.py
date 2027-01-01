@@ -82,6 +82,28 @@ def _load_peer_meta(peer_name: str, *, hwf_home: Path | None = None) -> dict[str
     return read_json_dict(_meta_path(peer_name, hwf_home=hwf_home), strict=False)
 
 
+def _resolve_max_rounds(
+    role: str = "discuss",
+    *,
+    override: int | None = None,
+    meta: Mapping[str, Any] | None = None,
+    hwf_home: Path | None = None,
+) -> int:
+    """解析临时对手生效的阶段汇报轮次上限（优先 CLI 覆写，其次会话已存值，否则热读 roles 配置默认 5）。"""
+    if override is not None:
+        if isinstance(override, bool) or not isinstance(override, int) or override < 1:
+            raise DiscussPeerError("max_rounds 必须是 >= 1 的整数")
+        return int(override)
+    if isinstance(meta, Mapping) and meta.get("max_rounds") is not None:
+        raw = meta.get("max_rounds")
+        if not isinstance(raw, bool) and isinstance(raw, int) and raw >= 1:
+            return int(raw)
+    try:
+        return RC.resolve_discuss_max_rounds(role=role, hwf_home=hwf_home)
+    except RC.RoleConfigError as exc:
+        raise DiscussPeerError(str(exc)) from exc
+
+
 def _next_round_index(peer_dir: Path) -> int:
     highest = 0
     if peer_dir.is_dir():
@@ -290,6 +312,7 @@ def start_peer(
     tool_override: str = "",
     model_override: str = "",
     thinking_override: str = "",
+    max_rounds: int | None = None,
     brief: str = "",
     brief_file: str = "",
     wait: bool = False,
@@ -299,10 +322,11 @@ def start_peer(
     wait_mod=None,
     settle_mod=None,
 ) -> dict[str, Any]:
-    """拉起一个临时只读讨论对手，可选指定专属视角、投递首轮 Brief 并同步等待收稿。"""
+    """拉起一个临时只读讨论对手，可选指定专属视角、阶段汇报轮次上限、投递首轮 Brief 并同步等待收稿。"""
     work_dir = str(Path(cwd or os.getcwd()).expanduser().resolve())
     if not Path(work_dir).is_dir():
         raise DiscussPeerError(f"工作目录不存在：{work_dir}")
+    eff_max_rounds = _resolve_max_rounds(role, override=max_rounds, hwf_home=hwf_home)
 
     prof = resolve_peer_profile(
         role,
@@ -383,6 +407,9 @@ def start_peer(
         "tool": prof["kind"],
         "model": prof["model"],
         "thinking": prof["thinking"],
+        "round": 0,
+        "max_rounds": eff_max_rounds,
+        "checkpoint_reached": False,
         "brief_file": "",
         "sent": False,
     }
@@ -396,6 +423,7 @@ def start_peer(
             "tool": prof["kind"],
             "model": prof["model"],
             "round": 0,
+            "max_rounds": eff_max_rounds,
             "sent_at": 0.0,
         },
         hwf_home=hwf_home,
@@ -414,8 +442,14 @@ def start_peer(
         )
         sent_at = time.time()
         hr_mod.send_text(tid, dispatch_text, timeout=60)
-        _save_peer_meta(peer_name, {"round": 1, "sent_at": sent_at, "last_out": _s(out_path)}, hwf_home=hwf_home)
+        _save_peer_meta(
+            peer_name,
+            {"round": 1, "max_rounds": eff_max_rounds, "sent_at": sent_at, "last_out": _s(out_path)},
+            hwf_home=hwf_home,
+        )
         out["sent"] = True
+        out["round"] = 1
+        out["checkpoint_reached"] = 1 >= eff_max_rounds
         out["brief_file"] = saved_brief
         if wait:
             reply_dest = Path(out_path).expanduser().resolve() if _s(out_path) else (peer_dir / "r1-reply.md")
@@ -440,6 +474,7 @@ def ask_peer(
     prompt: str = "",
     file_path: str = "",
     out_path: str = "",
+    max_rounds: int | None = None,
     wait: bool = True,
     hwf_home: Path | None = None,
     hr_mod=HR,
@@ -454,6 +489,9 @@ def ask_peer(
     pane_id = _s(info.get("pane_id") or info.get("address")) or target
     peer_dir = _discuss_dir(peer_name, hwf_home=hwf_home)
     meta = _load_peer_meta(peer_name, hwf_home=hwf_home)
+    labels = info.get("labels") if isinstance(info.get("labels"), Mapping) else {}
+    peer_role = _s(meta.get("role") or labels.get("hwf.role")) or "discuss"
+    eff_max_rounds = _resolve_max_rounds(peer_role, override=max_rounds, meta=meta, hwf_home=hwf_home)
     round_idx = max(_next_round_index(peer_dir), int(meta.get("round") or 0) + 1)
 
     dispatch_text, saved_prompt = _prepare_dispatch_text(
@@ -466,13 +504,19 @@ def ask_peer(
     )
     sent_at = time.time()
     hr_mod.send_text(pane_id, dispatch_text, timeout=60)
-    _save_peer_meta(peer_name, {"round": round_idx, "sent_at": sent_at, "last_out": _s(out_path)}, hwf_home=hwf_home)
+    _save_peer_meta(
+        peer_name,
+        {"round": round_idx, "max_rounds": eff_max_rounds, "sent_at": sent_at, "last_out": _s(out_path)},
+        hwf_home=hwf_home,
+    )
 
     out: dict[str, Any] = {
         "ok": True,
         "name": peer_name,
         "pane_id": pane_id,
         "round": round_idx,
+        "max_rounds": eff_max_rounds,
+        "checkpoint_reached": round_idx >= eff_max_rounds,
         "prompt_file": saved_prompt,
         "sent": True,
     }
@@ -527,7 +571,7 @@ def collect_peers(
             resolved.append((nm, pid, {"role": _s(lbls.get("hwf.role")), "perspective": _s(lbls.get("hwf.perspective"))}))
 
     if not resolved:
-        return {"ok": True, "results": []}
+        return {"ok": True, "checkpoint_reached": False, "results": []}
 
     custom_dir = Path(out_dir).expanduser().resolve() if _s(out_dir) else None
 
@@ -535,7 +579,9 @@ def collect_peers(
         peer_name, pane_id, extra = entry
         meta = _load_peer_meta(peer_name, hwf_home=hwf_home)
         peer_dir = _discuss_dir(peer_name, hwf_home=hwf_home)
+        peer_role = _s(meta.get("role") or extra.get("role")) or "discuss"
         round_idx = max(int(meta.get("round") or 0), 1)
+        eff_max_rounds = _resolve_max_rounds(peer_role, meta=meta, hwf_home=hwf_home)
         sent_at = float(meta.get("sent_at") or 0.0)
         if custom_dir is not None:
             reply_dest = custom_dir / f"{peer_name}-r{round_idx}-reply.md"
@@ -556,6 +602,8 @@ def collect_peers(
             "name": peer_name,
             "pane_id": pane_id,
             "round": round_idx,
+            "max_rounds": eff_max_rounds,
+            "checkpoint_reached": round_idx >= eff_max_rounds,
             "role": _s(meta.get("role") or extra.get("role")),
             "perspective": _s(meta.get("perspective") or extra.get("perspective")),
             **collected,
@@ -567,10 +615,14 @@ def collect_peers(
         with ThreadPoolExecutor(max_workers=min(len(resolved), 6)) as pool:
             results = list(pool.map(_collect_one, resolved))
 
-    return {"ok": all(r["ok"] for r in results), "results": results}
+    return {
+        "ok": all(r["ok"] for r in results),
+        "checkpoint_reached": any(r.get("checkpoint_reached") for r in results),
+        "results": results,
+    }
 
 
-def list_peers(*, include_all: bool = False, hr_mod=HR) -> list[dict[str, Any]]:
+def list_peers(*, include_all: bool = False, hwf_home: Path | None = None, hr_mod=HR) -> list[dict[str, Any]]:
     """列出存活的 hwf.ephemeral=1 临时讨论对手（默认仅列当前父终端名下）。"""
     parent_tid = _s(hr_mod.current_terminal_id())
     terms = hr_mod.list_terminals(all_states=True)
@@ -581,13 +633,17 @@ def list_peers(*, include_all: bool = False, hr_mod=HR) -> list[dict[str, Any]]:
         if not include_all and parent_tid and not owned_by_parent(term, parent_tid):
             continue
         labels = term.get("labels") if isinstance(term.get("labels"), Mapping) else {}
+        peer_name = _s(term.get("name"))
+        meta = _load_peer_meta(peer_name, hwf_home=hwf_home) if peer_name else {}
         items.append({
-            "name": _s(term.get("name")),
+            "name": peer_name,
             "pane_id": _s(term.get("pane_id") or term.get("address")),
             "role": _s(labels.get("hwf.role")),
             "perspective": _s(labels.get("hwf.perspective")),
             "tool": _s(labels.get("hwf.kind") or term.get("agent")),
             "status": _s(term.get("agent_status") or term.get("state") or "unknown"),
+            "round": int(meta.get("round") or 0),
+            **({"max_rounds": int(meta["max_rounds"])} if isinstance(meta.get("max_rounds"), int) and not isinstance(meta.get("max_rounds"), bool) else {}),
             "parent": _s(term.get("parent") or labels.get("hwf.parent")),
             "title": _s(labels.get("hwf.title")),
             "cwd": _s(term.get("foreground_cwd") or term.get("cwd")),
@@ -666,6 +722,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--tool", default="", help="临时覆盖工具（codex/agy/pi/claude/omp）")
     p_start.add_argument("--model", default="", help="临时覆盖模型")
     p_start.add_argument("--thinking", default="", help="临时覆盖思考强度")
+    p_start.add_argument("--max-rounds", type=int, default=None, help="阶段汇报轮次上限（默认热读 roles.yaml/roles.local.yaml，未配置时为 5）")
     p_start.add_argument("--brief", default="", help="首轮任务书文本（超长自动落盘）")
     p_start.add_argument("--brief-file", default="", help="首轮任务书文件路径")
     p_start.add_argument("--wait", action="store_true", help="投递首轮任务书后同步等待完成并落盘回复")
@@ -677,6 +734,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("--prompt", default="", help="追问文本（超长自动落盘）")
     p_ask.add_argument("--file", default="", help="追问文件路径")
     p_ask.add_argument("--out", default="", help="回复落盘路径（可选）")
+    p_ask.add_argument("--max-rounds", type=int, default=None, help="临时覆盖本对手阶段汇报轮次上限（>=1）")
     p_ask.add_argument("--no-wait", action="store_true", help="仅发送不等待（便于并行向多个对手发问）")
     p_ask.add_argument("--json", action="store_true", help="输出 JSON")
 
@@ -715,18 +773,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                 tool_override=args.tool,
                 model_override=args.model,
                 thinking_override=args.thinking,
+                max_rounds=args.max_rounds,
                 brief=args.brief,
                 brief_file=args.brief_file,
                 wait=args.wait,
                 out_path=args.out,
             )
             lines = [
-                f"已启动临时对手：{res['name']}（pane={res['pane_id']}, role={res['role']}, {res['tool']}/{res['model'] or '默认'}）",
+                f"已启动临时对手：{res['name']}（pane={res['pane_id']}, role={res['role']}, {res['tool']}/{res['model'] or '默认'}, max_rounds={res['max_rounds']}）",
                 *(
                     [f"回复已落盘：{res['reply_path']}（source={res.get('reply_source')}, {res.get('reply_chars', 0)} chars）"]
                     if res.get("reply_path") else
                     ([f"等待未完成（exit={res.get('wait_exit_code')}）：{res.get('wait_message')}"]
                      if "wait_exit_code" in res else [])
+                ),
+                *(
+                    [f"提示：已达当前阶段汇报轮次上限（{res['round']}/{res['max_rounds']}），若仍未收敛请先清理窗格并向用户汇报阶段性共识与剩余分歧，由用户决定拍板或继续深挖。"]
+                    if res.get("checkpoint_reached") else []
                 ),
             ]
             _emit(res, as_json=args.json, lines=lines)
@@ -740,15 +803,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 prompt=args.prompt,
                 file_path=args.file,
                 out_path=args.out,
+                max_rounds=args.max_rounds,
                 wait=not args.no_wait,
             )
             lines = [
-                f"已向 {res['name']} 发送第 {res['round']} 轮追问",
+                f"已向 {res['name']} 发送第 {res['round']}/{res['max_rounds']} 轮追问",
                 *(
                     [f"回复已落盘：{res['reply_path']}（source={res.get('reply_source')}, {res.get('reply_chars', 0)} chars）"]
                     if res.get("reply_path") else
                     ([f"等待未完成（exit={res.get('wait_exit_code')}）：{res.get('wait_message')}"]
                      if "wait_exit_code" in res else ["已投递（--no-wait）"])
+                ),
+                *(
+                    [f"提示：已达当前阶段汇报轮次上限（{res['round']}/{res['max_rounds']}），若仍未收敛请先清理窗格并向用户汇报阶段性共识与剩余分歧，由用户决定拍板或继续深挖。"]
+                    if res.get("checkpoint_reached") else []
                 ),
             ]
             _emit(res, as_json=args.json, lines=lines)
@@ -758,19 +826,30 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = collect_peers(args.targets, all_mine=args.all_mine, out_dir=args.out_dir)
             lines = [
                 (
-                    f"- {r['name']}（r{r['round']}{' · ' + r['perspective'] if r.get('perspective') else ''}）："
+                    f"- {r['name']}（r{r['round']}/{r['max_rounds']}{' · ' + r['perspective'] if r.get('perspective') else ''}）："
                     + (f"已落盘 {r['reply_path']}（{r.get('reply_chars', 0)} chars）" if r.get("reply_path")
                        else f"未完成 exit={r.get('wait_exit_code')}：{r.get('wait_message')}")
                 )
                 for r in res["results"]
             ] or ["CLEAN: no ephemeral discuss peers to collect"]
+            if res.get("checkpoint_reached"):
+                lines.append("提示：已有对手达到阶段汇报轮次上限，若仍未收敛请先清理窗格并向用户汇报阶段性共识与剩余分歧，由用户决定拍板或继续深挖。")
             _emit(res, as_json=args.json, lines=lines)
             return 0 if res["ok"] else 1
 
         if args.cmd == "list":
             items = list_peers(include_all=args.include_all)
             lines = (
-                [f"- {it['name']} ({it['pane_id']}) role={it['role']} tool={it['tool']} status={it['status']} parent={it['parent'] or '-'}" for it in items]
+                [
+                    f"- {it['name']} ({it['pane_id']}) role={it['role']} tool={it['tool']} status={it['status']}"
+                    + (
+                        f" round={it['round']}/{it['max_rounds']}"
+                        if it.get("max_rounds")
+                        else (f" round={it['round']}" if it.get("round") else "")
+                    )
+                    + f" parent={it['parent'] or '-'}"
+                    for it in items
+                ]
                 if items else ["CLEAN: no ephemeral discuss peers"]
             )
             _emit({"ok": True, "peers": items}, as_json=args.json, lines=lines)

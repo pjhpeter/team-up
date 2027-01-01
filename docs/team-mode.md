@@ -51,7 +51,7 @@ flowchart LR
 | `dev` / `dev-fe` / `dev-be` | 分别负责通用、前端、后端开发；常规需求一次交付可运行代码与真实单测；`debug`/不可逆高危切片走先红后绿留证 | `codex` + `gpt-6.2-sol`，medium |
 | `test` 测试 | 独立执行网页（Ego Lite）和 Electron 真机验收、成段录屏与上传；若本机 `roles.local.yaml` 另配了 `test-desktop`，纯 Web 派 `test`、Electron/需 Computer Use 派 `test-desktop` | `codex` + `gpt-6.2-sol`，medium |
 | `precheck` / `test-writer` / `test-herdr` | 按需可选：超大 diff 机械预审 / 复杂改造用例矩阵 / 需访问 Herdr socket 的验证任务 | `codex`（见 `roles.yaml`） |
-| `discuss` 临时讨论对手 | 建议/方案讨论工作流（`discuss-peer.py`）拉起的只读异构对手，采用折中盲审（第 1 轮独立先判，分歧时第 2 轮互亮立场）并附最低成本反证与逆转条件，用完即焚、不写交付台账 | `codex` + `gpt-6.3-astra`，xhigh |
+| `discuss` 临时讨论对手 | 建议/方案讨论工作流（`discuss-peer.py`）拉起的只读异构对手，采用折中盲审（第 1 轮独立先判，分歧时第 2 轮起互亮立场按收敛信号与信息增量动态推进，默认 5 轮阶段汇报保底、可通过 `max_rounds` 热配置）并附最低成本反证与逆转条件，用完即焚、不写交付台账 | `codex` + `gpt-6.3-astra`，xhigh |
 | `secretary` 秘书（后台服务） | 飞书消息意图识别、批量传话、巡检管理与总览问答 | `pi` + `jc-gpt/gpt-6.1-terra`，medium |
 | `proactive` 主动接活（后台服务） | GitLab 闲置 issue / 失败流水线研判与只读排查 | `pi` + `jc-gpt/gpt-6.1-terra`，medium |
 | `retrospect` 周期复盘（后台服务） | 周二/周五中午过程复盘、双向体检、记忆与验证沉淀有效性评估、积压规则受控合成及 Jev 关卡演进（支持 `fallbacks` 自动降级与连续失败飞书强告警） | `agy` + `gemini-4-neon-high`，high（降级 `codex`） |
@@ -67,7 +67,7 @@ flowchart LR
 | `real-browser-acceptance` | `test` | 真实浏览器或 Electron 真机验收、人工登录即刻交接、成段录屏与上传、每轮清理服务 |
 | `test-first-evidence` | `dev` / `code-review` | `debug` 修 bug、不可逆高危核心切片及假单测定点反证的先红后绿留证与核验 |
 | `acceptance-test-cases` | 按需可选 | 复杂跨模块改造需要提前写测试矩阵时按需启用 |
-| `advisory-discussion` | 直连 `@discuss` / 本地终端 | 只读方案与建议讨论工作流：默认 2 人讨论（主控 + 1 个异构对手），可按用户要求加人做多人并行切磋（异步 `discuss-peer.py start` + 主控并行调研同类开源项目与一手规范 + `collect` 收稿），采用折中盲审（第 1 轮隐藏倾向、分歧时第 2 轮互亮立场与证据），附最低成本反证检查与逆转条件、同类开源一手来源、清理窗格与按需 HTML 拍板页 |
+| `advisory-discussion` | 直连 `@discuss` / 本地终端 | 只读方案与建议讨论工作流：默认 2 人讨论（主控 + 1 个异构对手），可按用户要求加人做多人并行切磋（异步 `discuss-peer.py start` + 主控并行调研同类开源项目与一手规范 + `collect` 收稿），采用折中盲审（第 1 轮隐藏倾向、分歧时第 2 轮起互亮立场与证据），**按收敛信号与信息增量动态决定轮次**（默认 5 轮阶段汇报保底，可通过 `roles.yaml` / `roles.local.yaml` 的 `max_rounds` 或 `--max-rounds` 热配置），附最低成本反证检查与逆转条件、同类开源一手来源、清理窗格与按需 HTML 拍板页 |
 
 派活保持精简：单条 `hc send` 派活消息不超过 2500 字（较长背景或验收清单先写入 `.hwf/tmp/<任务标识>/dispatch-<角色>.md` 并传路径），只写本次独有的目标、范围、版本与交付位置。所有 `agy` 角色（调度者与 `arch` 等成员）启动时自动注入会话级 `--settings`（包含当前目录的 `trustedWorkspaces` 与 `queuedMessages: "send-immediately"`），中途收到调度或用户补充消息时会在当前步骤结束后立即读入，不再等到整轮结束白耗 token。
 

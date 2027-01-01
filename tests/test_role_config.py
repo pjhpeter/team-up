@@ -62,13 +62,21 @@ class RepoConsistencyTests(unittest.TestCase):
         self.assertIn("direct", data["direct_agents"])
         self.assertIn("discuss", data["direct_agents"])
         discuss_prefix = str(data["direct_agents"]["discuss"].get("prompt_prefix") or "")
+        self.assertEqual(data["direct_agents"]["discuss"].get("max_rounds"), 5)
+        self.assertEqual(RC.resolve_discuss_max_rounds(hwf_home=HWF_ROOT, include_local=False), 5)
         self.assertIn("discuss-peer.py", discuss_prefix)
         self.assertIn("deepwiki", discuss_prefix)
         self.assertIn("collect --all-mine", discuss_prefix)
+        self.assertIn("{max_rounds}", discuss_prefix)
+        self.assertNotIn("上限 3 轮", discuss_prefix)
         skill_text = (HWF_ROOT / "skills" / "advisory-discussion" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("主控与对手双向取证", skill_text)
         self.assertIn("deepwiki", skill_text)
         self.assertIn("collect --all-mine --json", skill_text)
+        self.assertIn("按收敛信号与信息增量驱动", skill_text)
+        self.assertIn("checkpoint_reached", skill_text)
+        self.assertNotIn("硬上限 **3 轮**", skill_text)
+        self.assertNotIn("list --mine", skill_text)
         self.assertEqual(data["services"]["secretary"]["tool"], "pi")
         self.assertEqual(data["services"]["proactive"]["tool"], "pi")
 
@@ -1315,6 +1323,107 @@ direct_agents:
                 RC.validate_roles_data({"direct_agents": {"bad": {"tool": "typesafe", "model": "x"}}})
             with self.assertRaises(RC.RoleConfigError):
                 RC.validate_roles_data({"direct_agents": {"bad": {"tool": "codex"}}})
+
+    def test_discuss_max_rounds_validation_and_resolution_priority(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hwf-discuss-rounds-") as tmp:
+            home = Path(tmp)
+            # 1. 未配置 max_rounds 时回落默认 5
+            _write_roles(
+                home,
+                """
+default_profile: scheduler
+team:
+  scheduler:
+    tool: agy
+    model: gemini-4-neon-medium
+  discuss:
+    tool: codex
+    model: gpt-6.3-astra
+services: {}
+direct_agents:
+  discuss:
+    tool: agy
+    model: gemini-4-neon-xhigh
+""".strip() + "\n",
+            )
+            self.assertEqual(RC.resolve_discuss_max_rounds(hwf_home=home), 5)
+
+            # 2. roles.yaml 设 6 -> 读取 6，并在 show 表格中展示
+            _write_roles(
+                home,
+                """
+default_profile: scheduler
+team:
+  scheduler:
+    tool: agy
+    model: gemini-4-neon-medium
+  discuss:
+    tool: codex
+    model: gpt-6.3-astra
+services: {}
+direct_agents:
+  discuss:
+    tool: agy
+    model: gemini-4-neon-xhigh
+    max_rounds: 6
+""".strip() + "\n",
+            )
+            self.assertEqual(RC.resolve_discuss_max_rounds(hwf_home=home), 6)
+            self.assertIn("max_rounds=6", RC.format_roles_table(home))
+
+            # 3. local 仅覆盖 direct_agents.discuss.thinking，同时在 team.discuss 设 max_rounds=7 -> 命中 local 的 7
+            self._write_local(
+                home,
+                """
+team:
+  discuss:
+    tool: pi
+    model: jc-gpt/gpt-6.3-astra
+    max_rounds: 7
+direct_agents:
+  discuss:
+    thinking: high
+""".strip() + "\n",
+            )
+            self.assertEqual(RC.resolve_discuss_max_rounds(hwf_home=home), 7)
+
+            # 4. local 同时在 direct_agents.discuss 设 max_rounds=9 -> direct_agents 优先于 team
+            self._write_local(
+                home,
+                """
+team:
+  discuss:
+    tool: pi
+    model: jc-gpt/gpt-6.3-astra
+    max_rounds: 7
+direct_agents:
+  discuss:
+    max_rounds: 9
+""".strip() + "\n",
+            )
+            self.assertEqual(RC.resolve_discuss_max_rounds(hwf_home=home), 9)
+
+            # 5. local 仅换 team.discuss 工具且不写 max_rounds -> 回退 roles.yaml 的 direct_agents.discuss.max_rounds (6)
+            self._write_local(
+                home,
+                """
+team:
+  discuss:
+    tool: pi
+    model: jc-gpt/gpt-6.3-astra
+""".strip() + "\n",
+            )
+            self.assertEqual(RC.resolve_discuss_max_rounds(hwf_home=home), 6)
+
+            # 6. 显式 override 优先级最高
+            self.assertEqual(RC.resolve_discuss_max_rounds(override=4, hwf_home=home), 4)
+
+            # 7. 非法 max_rounds 全部拦截（0、负数、bool、字符串）
+            for bad in (0, -2, True, "5"):
+                with self.assertRaises(RC.RoleConfigError):
+                    RC.validate_roles_data({"direct_agents": {"discuss": {"tool": "agy", "model": "m", "max_rounds": bad}}})
+                with self.assertRaises(RC.RoleConfigError):
+                    RC.resolve_discuss_max_rounds(override=bad, hwf_home=home)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

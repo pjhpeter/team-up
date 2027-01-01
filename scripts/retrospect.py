@@ -76,13 +76,14 @@ _STATE_DEBUG_FLOW_RE = re.compile(
 _STATE_DEBUG_NEG_RE = re.compile(r"(?:不走|不要|禁止|严禁|非|并非|不是|不允许|不能|免|无需)[^。\n；;]{0,16}debug", re.I)
 _STATE_DEBUG_CTX_RE = re.compile(r"切换|设置项|配置项|前端页面|页面|按钮|开关|查看日志|曾开启|历史", re.I)
 _STATE_HIGH_RISK_FIELD_RE = re.compile(
-    r"^\s*[-*]?\s*(?:高危域?|涉及高危|命中高危)[：:]\s*([^\n]+)", re.M | re.I
+    r"^\s*[-*]?\s*(?:高危(?:域|路径|模块|文件)?|涉及高危|命中高危|触发高危)[：:]\s*([^\n]+)",
+    re.M | re.I,
 )
-_STATE_HIGH_RISK_NONE_RE = re.compile(r"^(?:无|否|未触发|未命中|不涉及|暂无|0|-+)(?:$|[，,。；;\s])", re.I)
+_STATE_HIGH_RISK_NONE_RE = re.compile(r"^(?:无|否|未触发|未命中|未涉及|不涉及|暂无|0|-+)(?:$|[，,。；;\s])", re.I)
 _STATE_HIGH_RISK_POS_RE = re.compile(r"(?:命中|触发|涉及|属于|修改了?|改动了?)\s*高危(?:域|路径|模块|文件)", re.I)
 _STATE_HIGH_RISK_NEG_RE = re.compile(
-    r"(?:未命中|不涉及|非|并非|不是|无|没有|不包含|排除|清零|归零)[^。\n；;]{0,10}高危"
-    r"|高危(?:告警|问题|漏洞|项|域)[^。\n；;]{0,8}(?:清零|归零|为\s*0|无|已修)",
+    r"(?:未命中|未触发|未涉及|未改动|未修改|不涉及|非|并非|不是|无|没有|不包含|排除|清零|归零)[^。\n；;]{0,10}高危"
+    r"|高危(?:告警|问题|漏洞|项|域|路径|模块|文件)[^。\n；;]{0,8}(?:清零|归零|为\s*0|无|已修)",
     re.I,
 )
 _MEM_VALID_TYPES = frozenset({"user", "feedback", "project", "reference"})
@@ -746,10 +747,11 @@ def _is_red_green_required(state_text: str, *, high_risk_touched: bool = False, 
     skip_debug_scan = False
     if m := _STATE_FLOW_MODE_RE.search(rs):
         mv = m.group(1).strip().lower()
-        if "debug" in mv and not _STATE_DEBUG_NEG_RE.search(mv):
-            return True
+        # 与 task-record.py 一致：常规/标准优先判定，避免「常规（由 debug 升级）」误判为 debug。
         if any(w in mv for w in ("常规", "标准", "standard")):
             skip_debug_scan = True
+        elif "debug" in mv and not _STATE_DEBUG_NEG_RE.search(mv):
+            return True
     for raw in rs.splitlines():
         ln = raw.strip()
         if not ln:

@@ -1907,11 +1907,17 @@ def is_safe_test_command(cmd: str) -> tuple[bool, str]:
         return False, f"包含禁止危险词：{', '.join(bad_arg)}"
     if any(t.lower() in ("--passwithnotests", "--pass-with-no-tests") for t in tokens[1:]):
         return False, "禁止 --passWithNoTests（零用例不得记为通过）"
-    # python/node 必须指向测试模块或测试脚本，禁止任意 -c/-e 执行
-    if head in ("python", "python3") and any(t in ("-c", "--command") for t in tokens[1:]):
-        return False, "禁止 python -c 任意代码执行"
-    if head == "node" and any(t in ("-e", "--eval", "-p", "--print") for t in tokens[1:]):
-        return False, "禁止 node -e 任意代码执行"
+    # python/node/tsx/nsh/bun（含经 pnpm exec 调用）必须指向测试模块或脚本，禁止内联代码执行
+    eff_head = Path(tokens[pnpm_safe_exec_idx + 1]).name.lower() if pnpm_safe_exec_idx >= 0 else head
+    eff_args = tokens[pnpm_safe_exec_idx + 2 :] if pnpm_safe_exec_idx >= 0 else tokens[1:]
+    if eff_head in ("python", "python3") and any(
+        t in ("-c", "--command") or t.startswith("--command=") for t in eff_args
+    ):
+        return False, f"禁止 {eff_head} -c 任意代码执行"
+    if eff_head in ("node", "tsx", "nsh", "bun") and any(
+        t in ("-e", "--eval", "-p", "--print") or t.startswith(("--eval=", "--print=")) for t in eff_args
+    ):
+        return False, f"禁止 {eff_head} -e/--eval 任意代码执行"
     return True, ""
 
 

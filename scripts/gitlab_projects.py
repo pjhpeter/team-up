@@ -143,9 +143,13 @@ def run_glab_api(
         **({"text": True} if text else {}), **({"env": dict(env)} if env is not None else {}),
         **({"cwd": str(cwd)} if cwd is not None else {}),
     }
-    pget = polling and method.upper() == "GET"
-    delays = (tuple(polling_retry_delays) if retry_delays else ()) if pget else tuple(retry_delays)
-    can_retry = is_polling_retryable_gitlab_error if pget else is_retryable_gitlab_error
+    if polling:
+        is_get = method.upper() == "GET"
+        delays = tuple(polling_retry_delays) if (is_get and retry_delays) else ()
+        can_retry = is_polling_retryable_gitlab_error
+    else:
+        delays = tuple(retry_delays)
+        can_retry = is_retryable_gitlab_error
     for i in range(len(delays) + 1):
         try:
             res = run(list(argv), **kw)

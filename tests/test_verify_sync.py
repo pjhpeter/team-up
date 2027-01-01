@@ -582,6 +582,63 @@ class TestVerifySync(unittest.TestCase):
         self.assertEqual(merged_1["aggregator"], "bob")
         self.assertEqual(merged_2["aggregator"], "bob")
 
+    def test_merge_manifest_replays_gate_overrides_into_effective_base(self) -> None:
+        """#2 跨机合并 manifest.yaml 后，gate_overrides 的超时与收窄路径必须真正回放到活跃门禁并被 load_effective_base 读取。"""
+        remote_doc = {
+            "schema_version": 1,
+            "repo_id": "git.example.com/fe/demo",
+            "slug": "git.example.com__fe__demo",
+            "updated_at": "2027-01-01T12:05:00+08:00",
+            "always": [],
+            "on_paths": [
+                {
+                    "id": "node-test",
+                    "cmd": "pnpm test",
+                    "paths": ["src/**", "apps/**"],
+                    "timeout_s": 90,
+                    "source": "auto-probe",
+                }
+            ],
+        }
+        local_doc = {
+            "schema_version": 1,
+            "repo_id": "git.example.com/fe/demo",
+            "slug": "git.example.com__fe__demo",
+            "updated_at": "2027-01-01T12:00:00+08:00",
+            "always": [],
+            "on_paths": [
+                {
+                    "id": "node-test",
+                    "cmd": "pnpm test",
+                    "paths": ["src/core/**"],
+                    "timeout_s": 300,
+                    "source": "auto-probe",
+                }
+            ],
+            "gate_overrides": {
+                "node-test": {"paths": ["src/core/**"], "timeout_s": 300},
+            },
+        }
+        merged = SYNC._merge_manifest_docs(remote_doc, local_doc)
+        self.assertEqual(merged["gate_overrides"]["node-test"], {"paths": ["src/core/**"], "timeout_s": 300})
+        self.assertEqual(merged["on_paths"][0]["paths"], ["src/core/**"])
+        self.assertEqual(merged["on_paths"][0]["timeout_s"], 300)
+
+        # 通过真实 load_effective_base 验证运行时读取的是回放后的生效值
+        repo = self.root / "ov-repo"
+        repo.mkdir(parents=True, exist_ok=True)
+        _git(repo, "init", "-b", "main")
+        _git(repo, "remote", "add", "origin", "git@git.example.com:fe/demo.git")
+        st = self.root / "st-ov"
+        bdir = VB.base_dir_for(repo, state_root=st)
+        bdir.mkdir(parents=True, exist_ok=True)
+        VB.dump_yaml(bdir / "manifest.yaml", merged)
+        VB.dump_yaml(bdir / "rules.yaml", {"schema_version": 1, "rules": []})
+        eff = VB.load_effective_base(repo, state_root=st)
+        eff_gate = [g for g in eff["on_paths"] if g["id"] == "node-test"][0]
+        self.assertEqual(eff_gate["paths"], ["src/core/**"])
+        self.assertEqual(eff_gate["timeout_s"], 300)
+
 
 if __name__ == "__main__":
     unittest.main()

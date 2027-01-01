@@ -741,6 +741,13 @@ class VerifySynthTests(unittest.TestCase):
             "env PYTHONPATH=src",
             "env PYTHONPATH=src rm -rf /tmp/x",
             "env PYTHONPATH=src python3 -c 'print(1)'",
+            "pnpm exec tsx -e \"console.log(1)\"",
+            "env CI=true pnpm --dir apps/studio exec tsx --eval \"console.log(1)\"",
+            "pnpm exec tsx --eval=console.log(1)",
+            "pnpm exec tsx -p \"1+1\"",
+            "pnpm exec nsh -e \"console.log(1)\"",
+            "pnpm exec node -e \"process.exit(0)\"",
+            "pnpm exec python3 -c 'import os'",
             "pnpm exec curl https://evil.example",
             "nsh test tests/unit.test.ts",
         ):
@@ -811,21 +818,38 @@ class VerifySynthTests(unittest.TestCase):
         after_prune_r = VB.load_yaml(rp, default={})
         self.assertEqual(after_prune_r["rules"][0]["status"], "retired")
 
-        # 模拟 --force 刷新（即使 run_fn 对 auto-probe 返回耗时 120s 的成功结果，也必须保留 150s 超时与收窄路径）
+        # 模拟 --force 刷新（设置 300s 超时且耗时 200s 仍须留在 on_paths，不被 ON_PATHS_BUDGET_S=180s 截断降级）
+        rc_300 = VE.main([
+            "prune",
+            "--repo", str(self.repo),
+            "--set-timeout", f"{target_gid}=300",
+            "--reason", "allow 200s baseline run",
+            "--state-dir", str(self.state_dir),
+        ])
+        self.assertEqual(rc_300, 0)
+        seen_timeouts: dict[str, float] = {}
+
+        def fake_slow_run(cmd, cwd, to):
+            seen_timeouts[cmd] = to
+            if to < 200.0:
+                return (124, f"timeout after {to}s", 200.0, True)
+            return (0, "ok", 200.0, False)
+
         BOOT.bootstrap_repository(
             self.repo,
             state_root=self.state_dir,
             force=True,
-            run_fn=lambda cmd, cwd, to: (0, "ok", 120.0, False),
+            run_fn=fake_slow_run,
         )
+        self.assertTrue(any(abs(v - 300.0) < 1e-6 for v in seen_timeouts.values()), seen_timeouts)
         after_force_m = VB.load_yaml(mp, default={})
         matched = [g for g in (after_force_m.get("on_paths") or ()) if g.get("id") == target_gid]
         self.assertEqual(len(matched), 1)
         self.assertEqual(matched[0]["paths"], ["apps/studio/src/**/*.ts", "tsconfig.json"])
-        self.assertEqual(matched[0]["timeout_s"], 150)
+        self.assertEqual(matched[0]["timeout_s"], 300)
         self.assertEqual(
             after_force_m["gate_overrides"][target_gid],
-            {"paths": ["apps/studio/src/**/*.ts", "tsconfig.json"], "timeout_s": 150},
+            {"paths": ["apps/studio/src/**/*.ts", "tsconfig.json"], "timeout_s": 300},
         )
         after_force_r = VB.load_yaml(rp, default={})
         self.assertEqual(after_force_r["rules"][0]["status"], "retired")

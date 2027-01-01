@@ -1658,12 +1658,15 @@ class RetrospectTests(unittest.TestCase):
 
     def test_red_green_required_structured_matching_and_skip_dirs_without_state(self) -> None:
         """#5 red_green_required 不再被函数名或否定表述误标；跳过无 STATE.md 脏目录。"""
-        # 负例（对应 120/124/131/97 历史误伤特征）
+        # 负例（对应 120/124/131/97 历史误伤特征及 r1 评审反例）
         for txt in (
             "# task 120\n- 流程模式：常规\n修复 debugCanvasPerformance() 卡顿问题\n",
             "# task 124\n- 流程模式：常规\n安全扫描高危告警清零\n高危域：无\n",
             "# task 131\n- 流程模式：常规\n本次不走 debug 模式，未命中高危域\n",
             "# task 97\n在设置项中增加 debug 模式开关按钮\n",
+            "# task neg1\n本次未触发高危域\n",
+            "# task neg2\n本次未涉及高危路径\n",
+            "# task upg\n- 流程模式：常规（由 debug 升级）\n",
         ):
             self.assertFalse(retro_mod._is_red_green_required(txt, high_risk_touched=False, total_ev_runs=0), txt)
 
@@ -1672,6 +1675,7 @@ class RetrospectTests(unittest.TestCase):
             ("# t\n- 流程模式：debug\n", False, 0),
             ("# t\n指令：/go debug 排查崩溃\n", False, 0),
             ("# t\n- 高危域：apps/studio/src/payment/**\n", False, 0),
+            ("# t\n- 高危路径：src/pay/**\n", False, 0),
             ("# t\n本次修改了高危路径\n", False, 0),
             ("# t\n- 流程模式：常规\n", True, 0),
             ("# t\n- 流程模式：常规\n", False, 1),

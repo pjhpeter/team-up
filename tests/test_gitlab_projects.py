@@ -190,7 +190,7 @@ class GitLabProjectsTest(unittest.TestCase):
         self.assertEqual(len(rec_calls), 2)
         self.assertEqual(rec_delays, [2.0])
 
-        # 非 GET 写操作即使在 polling=True 下也绝不重试超时或服务端过载
+        # 非 GET 写操作即使在 polling=True 下遇超时或 DNS 抖动也绝不重试
         for write_method in ("POST", "PATCH"):
             w_calls, w_delays = [], []
 
@@ -203,6 +203,20 @@ class GitLabProjectsTest(unittest.TestCase):
                                 run=run_write_timeout, sleep_fn=w_delays.append, polling=True)
             self.assertEqual(len(w_calls), 1)
             self.assertEqual(w_delays, [])
+
+            dns_calls, dns_delays = [], []
+
+            def run_write_dns(cmd, **kwargs):
+                dns_calls.append(cmd)
+                return subprocess.CompletedProcess(
+                    cmd, 1, "", "Post https://git.example.com/api/v4/notes: dial tcp: lookup git.example.com: i/o timeout"
+                )
+
+            dns_res = GP.run_glab_api(["glab", "api", "notes"], method=write_method,
+                                      run=run_write_dns, sleep_fn=dns_delays.append, polling=True)
+            self.assertEqual(dns_res.returncode, 1)
+            self.assertEqual(len(dns_calls), 1)
+            self.assertEqual(dns_delays, [])
 
     def test_polling_retries_once_on_connection_jitter_and_recovers(self) -> None:
         jitter_errors = (

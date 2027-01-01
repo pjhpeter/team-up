@@ -388,6 +388,21 @@ def strip_local_manifest_fields(manifest: Optional[Mapping[str, Any]]) -> Option
     return out
 
 
+def apply_gate_overrides(gate: Mapping[str, Any], gate_overrides: Mapping[str, Any]) -> dict[str, Any]:
+    """将持久化 gate_overrides（paths、timeout_s）回放到单个门禁定义上。"""
+    out = dict(gate)
+    ov = gate_overrides.get(str(gate.get("id") or "")) if isinstance(gate_overrides, Mapping) else None
+    if not isinstance(ov, Mapping):
+        return out
+    raw_paths = ov.get("paths")
+    if isinstance(raw_paths, list) and (clean_paths := [str(p).strip() for p in raw_paths if str(p).strip()]):
+        out["paths"] = clean_paths
+    raw_timeout = ov.get("timeout_s")
+    if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and int(raw_timeout) > 0:
+        out["timeout_s"] = int(raw_timeout)
+    return out
+
+
 def portable_report_path(path: str | Path, main_root: Optional[str | Path] = None) -> str:
     """将报告路径规整为仓库相对路径，避免共享基座里写入本机用户名或绝对目录。"""
     raw = str(path or "").strip()

@@ -55,6 +55,7 @@ def _calibrate_candidate(
     is_always: bool,
     run_fn: Callable[[str, Path, float], tuple[int, str, float, bool]],
     skip_dry_run: bool = False,
+    explicit_timeout_s: Optional[float] = None,
 ) -> tuple[str, dict[str, Any], Optional[dict[str, Any]], bool, bool]:
     """
     在干净基线上试跑单条候选检查并分类：
@@ -74,10 +75,15 @@ def _calibrate_candidate(
         return bucket, entry, None, False, False
 
     budget = VB.ALWAYS_BUDGET_S if is_always else VB.ON_PATHS_BUDGET_S
-    rc, out, dur_s, timed_out = run_fn(cmd, repo, min(float(entry.get("timeout_s") or budget), budget))
+    run_timeout = (
+        float(explicit_timeout_s)
+        if (explicit_timeout_s is not None and explicit_timeout_s > 0)
+        else min(float(entry.get("timeout_s") or budget), budget)
+    )
+    rc, out, dur_s, timed_out = run_fn(cmd, repo, run_timeout)
     entry["baseline_duration_s"] = dur_s
     if timed_out:
-        return "degraded", {**entry, "reason": f"基线试跑超时（>{budget:.0f}s）"}, None, False, False
+        return "degraded", {**entry, "reason": f"基线试跑超时（>{run_timeout:.0f}s）"}, None, False, False
     if rc == 0:
         entry["calibrated"] = "clean"
         if is_always and dur_s <= VB.ALWAYS_BUDGET_S:
@@ -201,25 +207,29 @@ def bootstrap_repository(
     )
 
     def _apply_gate_override(gate: dict[str, Any]) -> dict[str, Any]:
-        ov = gate_overrides.get(str(gate.get("id") or ""))
-        if not ov:
-            return gate
-        out = dict(gate)
-        if isinstance(ov.get("paths"), list) and (clean_paths := [str(p).strip() for p in ov["paths"] if str(p).strip()]):
-            out["paths"] = clean_paths
-        if isinstance(ov.get("timeout_s"), (int, float)) and not isinstance(ov.get("timeout_s"), bool) and int(ov["timeout_s"]) > 0:
-            out["timeout_s"] = int(ov["timeout_s"])
-        return out
+        return VB.apply_gate_overrides(gate, gate_overrides)
 
     def _collect(cands: list[dict[str, Any]], *, is_always: bool) -> None:
         nonlocal env_degraded_count, runnable_calibrated, preserved_prev_count
         for raw_cand in cands:
             cand = _apply_gate_override(dict(raw_cand))
+            gid = str(cand.get("id") or "")
+            raw_ov_t = (gate_overrides.get(gid) or {}).get("timeout_s")
+            ov_timeout = (
+                float(raw_ov_t)
+                if isinstance(raw_ov_t, (int, float)) and not isinstance(raw_ov_t, bool) and int(raw_ov_t) > 0
+                else None
+            )
             ran_live = not skip_calibration and not bool(_PLACEHOLDER_RE.search(str(cand.get("cmd") or "")))
             if ran_live:
                 runnable_calibrated += 1
             bucket, entry, b_rec, env_failed, ci_only_env = _calibrate_candidate(
-                root, cand, is_always=is_always, run_fn=run_fn, skip_dry_run=skip_calibration
+                root,
+                cand,
+                is_always=is_always,
+                run_fn=run_fn,
+                skip_dry_run=skip_calibration,
+                explicit_timeout_s=ov_timeout,
             )
             if ci_only_env:
                 # 确定性 CI 专用门禁（缺 CI_JOB_TOKEN 等）直接降级，不走 prev_verified 复活保护也不中止整次刷新。

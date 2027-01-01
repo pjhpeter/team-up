@@ -413,6 +413,8 @@ def _merge_manifest_docs(remote_doc: Mapping[str, Any], local_doc: Mapping[str, 
                     merged_overrides[gs] = {**merged_overrides.get(gs, {}), **VB.clone_plain(dict(val))}
     if merged_overrides:
         merged["gate_overrides"] = merged_overrides
+        for bucket in ("always", "on_paths"):
+            merged[bucket] = [VB.apply_gate_overrides(x, merged_overrides) for x in (merged.get(bucket) or ())]
     else:
         merged.pop("gate_overrides", None)
     c_times = [t for t in (str(remote_doc.get("created_at") or ""), str(local_doc.get("created_at") or "")) if t]

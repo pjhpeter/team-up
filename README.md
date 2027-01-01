@@ -118,7 +118,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 | `python3 ~/.hwf/scripts/retrospect.py team-off [--local-only]` | 关闭团队复盘汇总使全员恢复单人私聊复盘（加 `--local-only` 仅清理本机汇总角色配置） |
 | `python3 ~/.hwf/scripts/retrospect.py publish` / `run --team` | 手动上传本机脱敏摘要至 `verify-bases.git` / 手动执行一次团队汇总复盘 |
 | `python3 ~/.hwf/scripts/verify-evolve.py synthesize --repo ~/code/<仓库> --dry-run` | 预览/消化验证沉淀：按活跃/降级门禁实际覆盖三分类（已覆盖归档 / 补挂窄路径单测 / 真缺口打包） |
-| `python3 ~/.hwf/scripts/verify-evolve.py prune --repo <仓库或slug> --retire-gate <id> --retire-domain <glob> --reason "..."` | 退场冗余演进测试或脏高危域并写退场墓碑（跨机同步防复活、可回滚） |
+| `python3 ~/.hwf/scripts/verify-evolve.py prune --repo <仓库或slug> [--retire-gate <id>] [--retire-domain <glob>] [--retire-rule <rule_id>] [--narrow-gate <id>=<globs>] [--set-timeout <id>=<sec>] --reason "..."` | 退场冗余测试/脏高危域/演进规则并持久化路径收窄与超时覆盖（`gate_overrides`，防 `--force` 刷新与跨机同步覆盖、可回滚） |
 | `python3 ~/.hwf/scripts/verify-evolve.py resolve --repo <仓库或slug> --all-gaps --decision promoted_to_repo_test` | 业务仓 Agent 核实或补齐缺失单测后一键归档销账（可回滚、自动同步共享仓） |
 | `python3 ~/.hwf/scripts/eval-harness.py run --compare ~/.hwf/evals/baseline.json` | 运行 32 条离线评测集并拦截任何分类得分回退 |
 | `python3 ~/.hwf/scripts/self-improve.py heal-memory [--apply]` | 确定性追踪并修复共用记忆库中因文件重命名导致的失效代码锚点 |

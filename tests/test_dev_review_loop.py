@@ -1194,6 +1194,51 @@ class DevReviewLoopFlowTests(unittest.TestCase):
         self.assertIn("Jev API unreachable", rev_prompt)
         self.assertIn("skipped（未检查）", LOOP.format_stdout_summary(res))
 
+    def test_short_numeric_task_id_normalization_and_guard(self) -> None:
+        """#5 纯数字短号 --task 仅在唯一匹配含 STATE.md 的 *-<num> 目录时展开，否则拒绝防建脏目录。"""
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "proj"
+            tmp = repo / ".hwf/tmp"
+            tmp.mkdir(parents=True)
+            # 无匹配 -> 报错拒绝
+            with self.assertRaises(ValueError):
+                LOOP.resolve_task_id(repo, "2")
+            # CLI 拒绝且未创建 .hwf/tmp/2
+            with self.assertRaises(SystemExit) as cm:
+                LOOP.main([
+                    "--repo", str(repo),
+                    "--task", "2",
+                    "--worktree", str(repo),
+                    "--base", "main",
+                    "--acceptance-file", str(self.dispatch),
+                    "--skip-initial-dev",
+                ])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertFalse((tmp / "2").exists())
+
+            # repo-gate.py 同样拒绝无匹配的纯数字 --task 2
+            rg_proc = subprocess.run(
+                [sys.executable, str(SCRIPTS_DIR / "repo-gate.py"), "--repo", str(self.repo), "--base", "main", "--task", "2"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(rg_proc.returncode, 0)
+            self.assertIn("纯数字短号", rg_proc.stderr)
+            self.assertFalse((self.repo / ".hwf/tmp/2").exists())
+
+            # 唯一含 STATE.md 的 *-<num> 目录 -> 自动规范化展开
+            t1 = tmp / "ai-hub-team-up-2"
+            t1.mkdir()
+            (t1 / "STATE.md").write_text("# task 2\n", encoding="utf-8")
+            self.assertEqual(LOOP.resolve_task_id(repo, "2"), "ai-hub-team-up-2")
+            self.assertEqual(LOOP.resolve_task_id(repo, "ai-hub-team-up-2"), "ai-hub-team-up-2")
+
+            # 多个匹配 -> 报错要求完整 task_id
+            t2 = tmp / "other-team-up-2"
+            t2.mkdir()
+            (t2 / "STATE.md").write_text("# other 2\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                LOOP.resolve_task_id(repo, "2")
+
 
 if __name__ == "__main__":
     unittest.main()

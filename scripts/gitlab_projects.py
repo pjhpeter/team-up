@@ -20,7 +20,7 @@ Runner = Callable[..., "subprocess.CompletedProcess[Any]"]
 IssueRef = tuple[str, int]
 ISSUE_BATCH_SIZE, NOTE_PAGE_SIZE, PROJECT_CACHE_TTL_S = 40, 20, 3600.0
 GITLAB_RETRY_DELAYS_S = (3.0, 8.0, 15.0)
-POLLING_GET_RETRY_DELAYS_S = (2.0,)
+POLLING_GET_RETRY_DELAYS_S = (2.0, 6.0)
 _IDEMPOTENT = frozenset({"GET", "HEAD", "PUT", "DELETE"})
 _POLL_RETRY_KINDS = frozenset({"conn-reset", "eof"})
 
@@ -117,9 +117,13 @@ def is_retryable_gitlab_error(method: str, error: Any) -> bool:
 
 def is_polling_retryable_gitlab_error(method: str, error: Any) -> bool:
     return (
-        method.upper() == "GET" and not isinstance(error, subprocess.TimeoutExpired)
+        method.upper() == "GET"
         and not PB.is_server_overload_error(error)
-        and (PB.is_pre_connect_network_error(error) or PB.transient_error_kind(error) in _POLL_RETRY_KINDS)
+        and (
+            isinstance(error, subprocess.TimeoutExpired)
+            or PB.is_pre_connect_network_error(error)
+            or PB.transient_error_kind(error) in _POLL_RETRY_KINDS
+        )
     )
 
 
@@ -139,9 +143,13 @@ def run_glab_api(
         **({"text": True} if text else {}), **({"env": dict(env)} if env is not None else {}),
         **({"cwd": str(cwd)} if cwd is not None else {}),
     }
-    pget = polling and method.upper() == "GET"
-    delays = (tuple(polling_retry_delays) if retry_delays else ()) if pget else tuple(retry_delays)
-    can_retry = is_polling_retryable_gitlab_error if pget else is_retryable_gitlab_error
+    if polling:
+        is_get = method.upper() == "GET"
+        delays = tuple(polling_retry_delays) if (is_get and retry_delays) else ()
+        can_retry = is_polling_retryable_gitlab_error
+    else:
+        delays = tuple(retry_delays)
+        can_retry = is_retryable_gitlab_error
     for i in range(len(delays) + 1):
         try:
             res = run(list(argv), **kw)

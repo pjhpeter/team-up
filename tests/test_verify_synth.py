@@ -717,6 +717,252 @@ class VerifySynthTests(unittest.TestCase):
         self.assertEqual(stat["cmd_env_errors"]["evolved_test_keep_1"], 1)
         self.assertEqual(stat["cmd_hotspots"][0]["cmd_id"], "evolved_test_keep_1")
 
+    def test_safe_test_command_allows_whitelisted_env_and_pnpm_exec_nsh_tsx(self) -> None:
+        """#1 env 仅允许白名单变量且严禁开关参数；pnpm exec 仅额外放行 nsh/tsx。"""
+        for ok_cmd in (
+            "env PYTHONPATH=src pytest tests/test_core.py -q",
+            "env CI=true NODE_ENV=test TZ=UTC pnpm test:vitest tests/foo.test.ts",
+            "env PYTEST_ADDOPTS=-q python3 -m unittest tests.test_api",
+            "python3 -m pytest -c pyproject.toml tests/",
+            "python3 -Wc -m pytest tests/",
+            "node -C development tests/a.test.mjs",
+            "bun -c bunfig.toml test",
+            "pnpm exec nsh test tests/unit.test.ts",
+            "pnpm --dir apps/studio exec tsx scripts/check.ts",
+        ):
+            ok, reason = VE.is_safe_test_command(ok_cmd)
+            self.assertTrue(ok, f"{ok_cmd} should be allowed, got: {reason}")
+
+        for bad_cmd in (
+            "env -S pytest tests/",
+            "env -i pytest tests/",
+            "env -u PATH pytest tests/",
+            "env -C /tmp pytest tests/",
+            "env -- pytest tests/",
+            "env NODE_OPTIONS=--require=/tmp/x.js node test.js",
+            "env PATH=/tmp/evil pytest tests/",
+            "env LD_PRELOAD=/tmp/x.so pytest tests/",
+            "env PYTHONPATH=src",
+            "env PYTHONPATH=src rm -rf /tmp/x",
+            "env PYTHONPATH=src python3 -c 'print(1)'",
+            "env CI=1 python3 -cpass",
+            "python3 -ucpass",
+            "python3 -Bc'print(1)'",
+            "python3 -W ignore -cpass",
+            "python3 -Wignore -cpass",
+            "python3 -X dev -cpass",
+            "python3 --command=pass",
+            "env CI=1 pnpm --dir apps/studio exec python3 -cpass",
+            "node -e1",
+            "node -pe\"1+1\"",
+            "node -p1",
+            "node -r ./preload.js -e1",
+            "bun -c bunfig.toml -e1",
+            "pnpm exec tsx -e1",
+            "pnpm exec tsx -e \"console.log(1)\"",
+            "env CI=true pnpm --dir apps/studio exec tsx --eval \"console.log(1)\"",
+            "pnpm exec tsx --eval=console.log(1)",
+            "pnpm exec tsx -p \"1+1\"",
+            "pnpm exec nsh -e \"console.log(1)\"",
+            "pnpm exec node -e \"process.exit(0)\"",
+            "pnpm exec python3 -c 'import os'",
+            "pnpm exec curl https://evil.example",
+            "nsh test tests/unit.test.ts",
+        ):
+            ok, _ = VE.is_safe_test_command(bad_cmd)
+            self.assertFalse(ok, f"{bad_cmd} MUST be rejected")
+
+    def test_prune_gate_overrides_timeout_and_retire_rule_survive_force_refresh(self) -> None:
+        """#2 prune 的路径收窄、--set-timeout、--retire-rule 在 verify-bootstrap --force 刷新后完整保留。"""
+        # 构造一个含真实 package.json 的仓库使 auto-probe 产生 node-test 门禁
+        (self.repo / "pnpm-lock.yaml").write_text("lockfileVersion: 9\n", encoding="utf-8")
+        (self.repo / "package.json").write_text(
+            json.dumps({"scripts": {"test": "vitest run"}}),
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(self.repo), "add", "pnpm-lock.yaml", "package.json"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m", "add pkg"], check=True)
+
+        BOOT.bootstrap_repository(self.repo, state_root=self.state_dir, force=True, skip_calibration=True)
+        mp = self.bdir / "manifest.yaml"
+        rp = self.bdir / "rules.yaml"
+        before_m = VB.load_yaml(mp, default={})
+        all_gates = [*(before_m.get("always") or ()), *(before_m.get("on_paths") or ())]
+        self.assertTrue(all_gates, f"expected probed gates, got {before_m}")
+        # 确保存在 on_paths 门禁供路径收窄与超时覆盖测试
+        target_gid = ""
+        for g in before_m.get("on_paths") or ():
+            if g.get("id"):
+                target_gid = str(g["id"])
+                break
+        if not target_gid:
+            before_m.setdefault("on_paths", []).append({
+                "id": "pkg-studio-type-check",
+                "cmd": "pnpm --dir apps/studio run type-check",
+                "paths": ["apps/studio/**"],
+                "timeout_s": 90,
+                "source": "auto-probe",
+            })
+            VB.dump_yaml(mp, before_m)
+            target_gid = "pkg-studio-type-check"
+
+        rdoc = VB.load_yaml(rp, default={})
+        rdoc["rules"] = [{
+            "id": "evolved_redis_lua_time_demo",
+            "status": "enforced",
+            "pattern": r"redis\.call\('TIME'\)",
+            "message": "demo",
+            "stats": {"evals": 7, "hits": 0, "false_positives": 0},
+        }]
+        VB.dump_yaml(rp, rdoc)
+
+        # CLI prune 同时收窄路径、调高超时并退场规则
+        rc = VE.main([
+            "prune",
+            "--repo", str(self.repo),
+            "--narrow-gate", f"{target_gid}=apps/studio/src/**/*.ts,tsconfig.json",
+            "--set-timeout", f"{target_gid}=150",
+            "--retire-rule", "evolved_redis_lua_time_demo",
+            "--reason", "retrospect prune",
+            "--state-dir", str(self.state_dir),
+        ])
+        self.assertEqual(rc, 0)
+
+        after_prune_m = VB.load_yaml(mp, default={})
+        self.assertEqual(
+            after_prune_m["gate_overrides"][target_gid],
+            {"paths": ["apps/studio/src/**/*.ts", "tsconfig.json"], "timeout_s": 150},
+        )
+        after_prune_r = VB.load_yaml(rp, default={})
+        self.assertEqual(after_prune_r["rules"][0]["status"], "retired")
+
+        # 模拟 --force 刷新（设置 300s 超时且耗时 200s 仍须留在 on_paths，不被 ON_PATHS_BUDGET_S=180s 截断降级）
+        rc_300 = VE.main([
+            "prune",
+            "--repo", str(self.repo),
+            "--set-timeout", f"{target_gid}=300",
+            "--reason", "allow 200s baseline run",
+            "--state-dir", str(self.state_dir),
+        ])
+        self.assertEqual(rc_300, 0)
+        seen_timeouts: dict[str, float] = {}
+
+        def fake_slow_run(cmd, cwd, to):
+            seen_timeouts[cmd] = to
+            if to < 200.0:
+                return (124, f"timeout after {to}s", 200.0, True)
+            return (0, "ok", 200.0, False)
+
+        BOOT.bootstrap_repository(
+            self.repo,
+            state_root=self.state_dir,
+            force=True,
+            run_fn=fake_slow_run,
+        )
+        self.assertTrue(any(abs(v - 300.0) < 1e-6 for v in seen_timeouts.values()), seen_timeouts)
+        after_force_m = VB.load_yaml(mp, default={})
+        matched = [g for g in (after_force_m.get("on_paths") or ()) if g.get("id") == target_gid]
+        self.assertEqual(len(matched), 1)
+        self.assertEqual(matched[0]["paths"], ["apps/studio/src/**/*.ts", "tsconfig.json"])
+        self.assertEqual(matched[0]["timeout_s"], 300)
+        self.assertEqual(
+            after_force_m["gate_overrides"][target_gid],
+            {"paths": ["apps/studio/src/**/*.ts", "tsconfig.json"], "timeout_s": 300},
+        )
+        after_force_r = VB.load_yaml(rp, default={})
+        self.assertEqual(after_force_r["rules"][0]["status"], "retired")
+
+        # 非法 --set-timeout 返回非 0
+        rc_bad = VE.main([
+            "prune",
+            "--repo", str(self.repo),
+            "--set-timeout", f"{target_gid}=0",
+            "--state-dir", str(self.state_dir),
+        ])
+        self.assertNotEqual(rc_bad, 0)
+
+    def test_narrowed_always_gate_stays_on_paths_when_fast_and_repo_gate_skips_unrelated_files(self) -> None:
+        """r1 #3: go-build 慢定标进 on_paths 并收窄至 src/** 后，即使再次刷新变快（10s），仍须保持 on_paths 且无关文件不触发。"""
+        go_repo = self.root / "go-narrow-repo"
+        go_repo.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "-C", str(go_repo), "init", "-q", "-b", "main"], check=True)
+        subprocess.run(["git", "-C", str(go_repo), "config", "user.email", "test@example.com"], check=True)
+        subprocess.run(["git", "-C", str(go_repo), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(go_repo), "remote", "add", "origin", "git@git.example.com:team/go-narrow.git"], check=True)
+        (go_repo / "go.mod").write_text("module example.com/demo\n\ngo 1.22\n", encoding="utf-8")
+        (go_repo / "src").mkdir()
+        (go_repo / "src" / "main.go").write_text("package main\nfunc main() {}\n", encoding="utf-8")
+        (go_repo / "README.md").write_text("# demo\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(go_repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(go_repo), "commit", "-q", "-m", "init"], check=True)
+
+        state = self.root / "go-state"
+        # 1) 初始基座并设置 go-build 超时 300s
+        BOOT.bootstrap_repository(go_repo, state_root=state, force=True, skip_calibration=True)
+        self.assertEqual(
+            VE.main([
+                "prune", "--repo", str(go_repo),
+                "--set-timeout", "go-build=300",
+                "--reason", "allow slow build",
+                "--state-dir", str(state),
+            ]),
+            0,
+        )
+        # 2) 模拟 go-build 耗时 100s -> 进入 on_paths
+        BOOT.bootstrap_repository(
+            go_repo,
+            state_root=state,
+            force=True,
+            run_fn=lambda cmd, cwd, to: (0, "ok", 100.0 if "go build" in cmd else 1.0, False),
+        )
+        bdir = VB.base_dir_for(go_repo, state_root=state)
+        m1 = VB.load_yaml(bdir / "manifest.yaml", default={})
+        self.assertIn("go-build", [g["id"] for g in (m1.get("on_paths") or ())])
+
+        # 3) 收窄路径至 src/**
+        self.assertEqual(
+            VE.main([
+                "prune", "--repo", str(go_repo),
+                "--narrow-gate", "go-build=src/**",
+                "--reason", "narrow go-build",
+                "--state-dir", str(state),
+            ]),
+            0,
+        )
+        # 4) 再次强制刷新，模拟耗时降至 10s -> go-build 必须留在 on_paths 而非回到 always
+        BOOT.bootstrap_repository(
+            go_repo,
+            state_root=state,
+            force=True,
+            run_fn=lambda cmd, cwd, to: (0, "ok", 10.0 if "go build" in cmd else 1.0, False),
+        )
+        m2 = VB.load_yaml(bdir / "manifest.yaml", default={})
+        self.assertNotIn("go-build", [g["id"] for g in (m2.get("always") or ())])
+        gb = [g for g in (m2.get("on_paths") or ()) if g["id"] == "go-build"]
+        self.assertEqual(len(gb), 1)
+        self.assertEqual(gb[0]["paths"], ["src/**"])
+
+        # 5) repo-gate 实跑：修改 README.md 不选中 go-build；修改 src/main.go 选中 go-build
+        gate_mod = _load("repo_gate_synth_test", "repo-gate.py")
+        subprocess.run(["git", "-C", str(go_repo), "checkout", "-q", "-b", "feat/docs"], check=True)
+        (go_repo / "README.md").write_text("# updated docs\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(go_repo), "commit", "-q", "-am", "docs"], check=True)
+        rep_docs = gate_mod.run_repo_gate(
+            go_repo, "main", state_root=state,
+            run_fn=lambda cmd, cwd, to: (0, "ok", 0.1, False),
+        )
+        self.assertNotIn("go-build", [c["id"] for c in rep_docs["commands"]])
+
+        subprocess.run(["git", "-C", str(go_repo), "checkout", "-q", "main"], check=True)
+        subprocess.run(["git", "-C", str(go_repo), "checkout", "-q", "-b", "feat/src"], check=True)
+        (go_repo / "src" / "main.go").write_text("package main\nfunc main() { _ = 1 }\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(go_repo), "commit", "-q", "-am", "src"], check=True)
+        rep_src = gate_mod.run_repo_gate(
+            go_repo, "main", state_root=state,
+            run_fn=lambda cmd, cwd, to: (0, "ok", 0.1, False),
+        )
+        self.assertIn("go-build", [c["id"] for c in rep_src["commands"]])
+
 
 if __name__ == "__main__":
     unittest.main()

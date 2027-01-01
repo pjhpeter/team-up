@@ -55,6 +55,7 @@ def _calibrate_candidate(
     is_always: bool,
     run_fn: Callable[[str, Path, float], tuple[int, str, float, bool]],
     skip_dry_run: bool = False,
+    explicit_timeout_s: Optional[float] = None,
 ) -> tuple[str, dict[str, Any], Optional[dict[str, Any]], bool, bool]:
     """
     在干净基线上试跑单条候选检查并分类：
@@ -74,10 +75,15 @@ def _calibrate_candidate(
         return bucket, entry, None, False, False
 
     budget = VB.ALWAYS_BUDGET_S if is_always else VB.ON_PATHS_BUDGET_S
-    rc, out, dur_s, timed_out = run_fn(cmd, repo, min(float(entry.get("timeout_s") or budget), budget))
+    run_timeout = (
+        float(explicit_timeout_s)
+        if (explicit_timeout_s is not None and explicit_timeout_s > 0)
+        else min(float(entry.get("timeout_s") or budget), budget)
+    )
+    rc, out, dur_s, timed_out = run_fn(cmd, repo, run_timeout)
     entry["baseline_duration_s"] = dur_s
     if timed_out:
-        return "degraded", {**entry, "reason": f"基线试跑超时（>{budget:.0f}s）"}, None, False, False
+        return "degraded", {**entry, "reason": f"基线试跑超时（>{run_timeout:.0f}s）"}, None, False, False
     if rc == 0:
         entry["calibrated"] = "clean"
         if is_always and dur_s <= VB.ALWAYS_BUDGET_S:
@@ -179,14 +185,52 @@ def bootstrap_repository(
     runnable_calibrated = 0
     preserved_prev_count = 0
 
+    # Preserve retired tombstones and gate_overrides so refreshes never resurrect retired items or drop manual overrides
+    retired_gates: dict[str, Any] = (
+        dict(existing_manifest.get("retired_gates"))
+        if isinstance(existing_manifest.get("retired_gates"), Mapping)
+        else {}
+    )
+    retired_domains: dict[str, Any] = (
+        dict(existing_manifest.get("retired_high_risk_domains"))
+        if isinstance(existing_manifest.get("retired_high_risk_domains"), Mapping)
+        else {}
+    )
+    gate_overrides: dict[str, dict[str, Any]] = (
+        {
+            str(k): dict(v)
+            for k, v in (existing_manifest.get("gate_overrides") or {}).items()
+            if str(k).strip() and isinstance(v, Mapping) and str(k).strip() not in retired_gates
+        }
+        if isinstance(existing_manifest.get("gate_overrides"), Mapping)
+        else {}
+    )
+
+    def _apply_gate_override(gate: dict[str, Any]) -> dict[str, Any]:
+        return VB.apply_gate_overrides(gate, gate_overrides)
+
     def _collect(cands: list[dict[str, Any]], *, is_always: bool) -> None:
         nonlocal env_degraded_count, runnable_calibrated, preserved_prev_count
-        for cand in cands:
+        for raw_cand in cands:
+            cand = _apply_gate_override(dict(raw_cand))
+            gid = str(cand.get("id") or "")
+            raw_ov_t = (gate_overrides.get(gid) or {}).get("timeout_s")
+            ov_timeout = (
+                float(raw_ov_t)
+                if isinstance(raw_ov_t, (int, float)) and not isinstance(raw_ov_t, bool) and int(raw_ov_t) > 0
+                else None
+            )
             ran_live = not skip_calibration and not bool(_PLACEHOLDER_RE.search(str(cand.get("cmd") or "")))
             if ran_live:
                 runnable_calibrated += 1
+            eff_is_always = is_always and not VB.has_path_override(gid, gate_overrides)
             bucket, entry, b_rec, env_failed, ci_only_env = _calibrate_candidate(
-                root, cand, is_always=is_always, run_fn=run_fn, skip_dry_run=skip_calibration
+                root,
+                cand,
+                is_always=eff_is_always,
+                run_fn=run_fn,
+                skip_dry_run=skip_calibration,
+                explicit_timeout_s=ov_timeout,
             )
             if ci_only_env:
                 # 确定性 CI 专用门禁（缺 CI_JOB_TOKEN 等）直接降级，不走 prev_verified 复活保护也不中止整次刷新。
@@ -240,17 +284,6 @@ def bootstrap_repository(
             "env_errors": env_degraded_count,
         }
 
-    # Preserve retired tombstones so refreshes never resurrect retired gates or domains
-    retired_gates: dict[str, Any] = (
-        dict(existing_manifest.get("retired_gates"))
-        if isinstance(existing_manifest.get("retired_gates"), Mapping)
-        else {}
-    )
-    retired_domains: dict[str, Any] = (
-        dict(existing_manifest.get("retired_high_risk_domains"))
-        if isinstance(existing_manifest.get("retired_high_risk_domains"), Mapping)
-        else {}
-    )
     if retired_gates:
         always_final = [g for g in always_final if str(g.get("id") or "") not in retired_gates]
         on_paths_final = [g for g in on_paths_final if str(g.get("id") or "") not in retired_gates]
@@ -269,6 +302,9 @@ def bootstrap_repository(
             if pid and pid not in seen_ids and pid not in retired_gates:
                 always_final.append(dict(prev))
                 seen_ids.add(pid)
+
+    # 统一回放持久化门禁覆盖（含 paths 与 timeout_s），并确保显式设置 paths 覆盖的门禁留在 on_paths。
+    always_final, on_paths_final = VB.reconcile_gate_overrides(always_final, on_paths_final, gate_overrides)
 
     # 清理不再处于活跃棘轮状态的孤儿/已清零/已降级历史基线，避免陈旧脏指纹长期滞留 baselines.json。
     active_ratchet_ids = {
@@ -304,6 +340,8 @@ def bootstrap_repository(
         new_manifest["retired_gates"] = retired_gates
     if retired_domains:
         new_manifest["retired_high_risk_domains"] = retired_domains
+    if gate_overrides:
+        new_manifest["gate_overrides"] = gate_overrides
     new_rules = existing_rules if isinstance(existing_rules, Mapping) and existing_rules.get("rules") is not None else {
         "schema_version": VB.SCHEMA_VERSION,
         "rules": [],

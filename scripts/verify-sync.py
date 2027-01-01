@@ -403,6 +403,23 @@ def _merge_manifest_docs(remote_doc: Mapping[str, Any], local_doc: Mapping[str, 
         merged["retired_high_risk_domains"] = retired_domains
     else:
         merged.pop("retired_high_risk_domains", None)
+    merged_overrides: dict[str, dict[str, Any]] = {}
+    for src in (secondary, primary):
+        raw_ov = src.get("gate_overrides")
+        if isinstance(raw_ov, Mapping):
+            for gid, val in raw_ov.items():
+                gs = str(gid).strip()
+                if gs and gs not in retired_gates and isinstance(val, Mapping):
+                    merged_overrides[gs] = {**merged_overrides.get(gs, {}), **VB.clone_plain(dict(val))}
+    if merged_overrides:
+        merged["gate_overrides"] = merged_overrides
+        merged["always"], merged["on_paths"] = VB.reconcile_gate_overrides(
+            merged.get("always") or (),
+            merged.get("on_paths") or (),
+            merged_overrides,
+        )
+    else:
+        merged.pop("gate_overrides", None)
     c_times = [t for t in (str(remote_doc.get("created_at") or ""), str(local_doc.get("created_at") or "")) if t]
     if c_times:
         merged["created_at"] = min(c_times, key=_ts_key)

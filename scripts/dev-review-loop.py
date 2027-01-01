@@ -15,7 +15,7 @@ from hwf_core.evidence import has_valid_red_green_for_head
 from hwf_core.io import (
     atomic_write_json, atomic_write_text, locked_json, read_json_dict, read_jsonl, sha256_bytes, state_dir,
 )
-from hwf_core.state_docs import ROLE_LEDGER_INDEX, strip_fences
+from hwf_core.state_docs import ROLE_LEDGER_INDEX, resolve_task_id, strip_fences
 
 HC = os.environ.get("HC_BIN") or os.environ.get("HERDR_BIN") or os.environ.get("HERDR_DISCOVERY_BIN") or "hc"
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_ESCALATE, EXIT_NEED_USER = 0, 1, 2, 3, 5
@@ -654,6 +654,9 @@ def _run_body(cfg, act, stag):
 def run_loop(cfg, runner=None):
     """执行 dev ↔ semantic-lint ↔ code-review 受控自动闭环。"""
     act = runner or LoopRunner()
+    norm_task = resolve_task_id(cfg.repo, cfg.task)
+    if norm_task != cfg.task:
+        cfg = LoopConfig(**{**asdict(cfg), "task": norm_task})
     stag = _tag(cfg.stage_tag) if cfg.stage_tag else derive_stage_tag(cfg.worktree, cfg.dev_role, cfg.task)
     sched = act.current_scheduler_name()
     ctx = AL.ActiveWorkGuard(kind="dev-review-loop", scheduler=sched, task=cfg.task,
@@ -703,6 +706,10 @@ def main(argv=None):
     d = {k: (rp(v) if k in ("repo", "worktree", "dispatch_file", "acceptance_file", "arch_ruling") else v)
          for k, v in vars(o).items() if k != "json"}
     d["arch_ruling_file"], d["user_ruling_url"] = d.pop("arch_ruling"), (d.pop("user_ruling") or "").strip() or None
+    try:
+        d["task"] = resolve_task_id(d["repo"], d["task"])
+    except ValueError as exc:
+        p.error(str(exc))
     res = run_loop(LoopConfig(**d))
     print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2) if o.json else format_stdout_summary(res))
     return res.exit_code

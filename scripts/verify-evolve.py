@@ -48,6 +48,11 @@ _SAFE_TEST_RUNNERS = frozenset({
     "pytest", "python", "python3", "pnpm", "npm", "yarn", "bun", "npx",
     "go", "cargo", "vitest", "jest", "node",
 })
+_SAFE_PNPM_EXEC_TOOLS = _SAFE_TEST_RUNNERS | frozenset({"nsh", "tsx"})
+_SAFE_ENV_VARS = frozenset({
+    "PYTHONPATH", "PYTHONUNBUFFERED", "PYTHONDONTWRITEBYTECODE", "PYTEST_ADDOPTS",
+    "NODE_ENV", "CI", "TZ", "LC_ALL", "LANG", "FORCE_COLOR", "NO_COLOR",
+})
 _UNSAFE_SHELL_TOKENS = ("&&", "||", ";", "|", ">", "<", "`", "$(", "\n", "\r")
 _UNSAFE_CMD_ARGS = frozenset({"rm", "mv", "cp", "chmod", "chown", "curl", "wget", "ssh", "scp", "sudo", "eval", "exec"})
 _SYNTH_DEFAULTS = {
@@ -1854,6 +1859,69 @@ def migrate_base(
     return res
 
 
+def _has_inline_code_flag(eff_head: str, eff_args: Sequence[str]) -> Optional[str]:
+    """检测 python/node/tsx/nsh/bun 参数中的内联代码执行选项（含紧凑写法与短选项组合）。"""
+    if eff_head in ("python", "python3"):
+        i = 0
+        while i < len(eff_args):
+            tok = eff_args[i]
+            if tok in ("--", "-"):
+                break
+            if tok == "--command" or tok.startswith("--command="):
+                return f"禁止 {eff_head} -c 任意代码执行"
+            if tok == "--check-hash-based-pycs":
+                i += 2
+                continue
+            if tok.startswith("--"):
+                i += 1
+                continue
+            if not tok.startswith("-"):
+                break
+            # 短选项逐字符解析：支持 -cpass、-uc、-Bc'...'，并在 -m/-W/-X 处按 CPython 规则处理参数边界
+            cluster = tok[1:]
+            for j, ch in enumerate(cluster):
+                if ch == "c":
+                    return f"禁止 {eff_head} -c 任意代码执行"
+                if ch == "m":
+                    return None
+                if ch in ("W", "X"):
+                    if j == len(cluster) - 1:
+                        i += 1
+                    break
+            i += 1
+        return None
+    if eff_head in ("node", "tsx", "nsh", "bun"):
+        value_long = {
+            "--require", "--import", "--loader", "--conditions",
+            "--input-type", "--env-file", "--watch-path", "--config", "--preload",
+        }
+        value_short = {"r", "C", "c"} if eff_head == "bun" else {"r", "C"}
+        i = 0
+        while i < len(eff_args):
+            tok = eff_args[i]
+            if tok == "--":
+                break
+            if tok in ("--eval", "--print") or tok.startswith(("--eval=", "--print=")):
+                return f"禁止 {eff_head} -e/--eval 任意代码执行"
+            if tok in value_long:
+                i += 2
+                continue
+            if tok.startswith("--"):
+                i += 1
+                continue
+            if tok.startswith("-") and len(tok) >= 2:
+                cluster = tok[1:]
+                for j, ch in enumerate(cluster):
+                    if ch in ("e", "p"):
+                        return f"禁止 {eff_head} -e/--eval 任意代码执行"
+                    if ch in value_short:
+                        if j == len(cluster) - 1:
+                            i += 1
+                        break
+            i += 1
+    return None
+
+
 def is_safe_test_command(cmd: str) -> tuple[bool, str]:
     """校验合成器给出的回归测试命令是否满足只读测试安全白名单（防命令注入与副作用，保留引号内空格）。"""
     raw = str(cmd or "").strip()
@@ -1869,15 +1937,32 @@ def is_safe_test_command(cmd: str) -> tuple[bool, str]:
     if not tokens:
         return False, "命令为空"
     head = Path(tokens[0]).name.lower()
+    if head == "env":
+        idx = 1
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok.startswith("-"):
+                return False, f"禁止 env 使用选项参数 {tok!r}"
+            if "=" in tok:
+                key, _, _val = tok.partition("=")
+                if key not in _SAFE_ENV_VARS:
+                    return False, f"env 变量 {key!r} 不在安全白名单中"
+                idx += 1
+                continue
+            break
+        tokens = tokens[idx:]
+        if not tokens:
+            return False, "env 后缺少真实测试命令"
+        head = Path(tokens[0]).name.lower()
     if head not in _SAFE_TEST_RUNNERS:
         return False, f"首命令 {head!r} 不在测试运行器白名单中"
-    # 允许 `pnpm [--dir/--filter ...] exec <安全测试运行器>`，其余场景继续禁 exec
+    # 允许 `pnpm [--dir/--filter ...] exec <安全测试工具>`，其余场景继续禁 exec
     pnpm_safe_exec_idx = -1
     if head == "pnpm":
         for idx, tok in enumerate(tokens[1:], 1):
             if tok.lower() == "exec":
                 next_bin = Path(tokens[idx + 1]).name.lower() if idx + 1 < len(tokens) else ""
-                if next_bin in _SAFE_TEST_RUNNERS:
+                if next_bin in _SAFE_PNPM_EXEC_TOOLS:
                     pnpm_safe_exec_idx = idx
                 break
     lower_toks = {Path(t).name.lower() for idx, t in enumerate(tokens) if idx != pnpm_safe_exec_idx}
@@ -1885,11 +1970,11 @@ def is_safe_test_command(cmd: str) -> tuple[bool, str]:
         return False, f"包含禁止危险词：{', '.join(bad_arg)}"
     if any(t.lower() in ("--passwithnotests", "--pass-with-no-tests") for t in tokens[1:]):
         return False, "禁止 --passWithNoTests（零用例不得记为通过）"
-    # python/node 必须指向测试模块或测试脚本，禁止任意 -c/-e 执行
-    if head in ("python", "python3") and any(t in ("-c", "--command") for t in tokens[1:]):
-        return False, "禁止 python -c 任意代码执行"
-    if head == "node" and any(t in ("-e", "--eval", "-p", "--print") for t in tokens[1:]):
-        return False, "禁止 node -e 任意代码执行"
+    # python/node/tsx/nsh/bun（含经 pnpm exec 调用）必须指向测试模块或脚本，禁止内联代码执行
+    eff_head = Path(tokens[pnpm_safe_exec_idx + 1]).name.lower() if pnpm_safe_exec_idx >= 0 else head
+    eff_args = tokens[pnpm_safe_exec_idx + 2 :] if pnpm_safe_exec_idx >= 0 else tokens[1:]
+    if reason := _has_inline_code_flag(eff_head, eff_args):
+        return False, reason
     return True, ""
 
 
@@ -2774,21 +2859,33 @@ def retire_manifest_items(
     gate_ids: Sequence[str] = (),
     domains: Sequence[str] = (),
     narrow_gates: Optional[Mapping[str, Sequence[str]]] = None,
+    timeout_overrides: Optional[Mapping[str, int]] = None,
+    rule_ids: Sequence[str] = (),
     reason: str = "",
     state_root: Optional[str | Path] = None,
     dry_run: bool = False,
     now_ts: Optional[float] = None,
 ) -> dict[str, Any]:
-    """退场指定门禁或高危域（写入退场墓碑，防止多机同步/刷新复活，支持 changelog 一键回滚），可选收窄门禁路径。"""
+    """退场门禁/高危域/演进规则（写退场墓碑防复活），并持久化门禁路径收窄与超时覆盖（gate_overrides）。"""
     g_targets = [str(x).strip() for x in gate_ids if str(x).strip()]
     d_targets = [str(x).strip() for x in domains if str(x).strip()]
+    r_targets = [str(x).strip() for x in rule_ids if str(x).strip()]
     n_map = {
         str(k).strip(): [str(p).strip() for p in v if str(p).strip()]
         for k, v in (narrow_gates or {}).items()
         if str(k).strip() and v
     }
-    if not (g_targets or d_targets or n_map):
-        raise ValueError("必须至少指定 --retire-gate、--retire-domain 或 narrow_gates 之一")
+    t_map: dict[str, int] = {}
+    for k, v in (timeout_overrides or {}).items():
+        gid = str(k).strip()
+        if not gid:
+            continue
+        sec = int(v)
+        if not (1 <= sec <= 900):
+            raise ValueError(f"--set-timeout 超时秒数须在 1..900 之间：{gid}={v}")
+        t_map[gid] = sec
+    if not (g_targets or d_targets or n_map or t_map or r_targets):
+        raise ValueError("必须至少指定 --retire-gate、--retire-domain、--narrow-gate、--set-timeout 或 --retire-rule 之一")
 
     info = resolve_base_spec(repo_spec, state_root=state_root, allow_create=False)
     bdir = Path(info["base_dir"])
@@ -2800,11 +2897,16 @@ def retire_manifest_items(
 
     g_set = set(g_targets)
     d_set = set(d_targets)
+    r_set = set(r_targets)
     retired_gates_out: list[dict[str, Any]] = []
     retired_domains_out: list[str] = []
+    retired_rules_out: list[dict[str, Any]] = []
     narrowed_out: list[dict[str, Any]] = []
+    timeout_out: list[dict[str, Any]] = []
     found_gates: set[str] = set()
     found_domains: set[str] = set()
+    found_timeout_gates: set[str] = set()
+    found_rules: set[str] = set()
 
     with file_lock(bdir / "base.lock"):
         manifest = VB.load_yaml(manifest_p, default={})
@@ -2817,6 +2919,17 @@ def retire_manifest_items(
             if isinstance(manifest.get("retired_high_risk_domains"), Mapping)
             else {}
         )
+        gate_overrides: dict[str, dict[str, Any]] = (
+            {
+                str(k): dict(v)
+                for k, v in (manifest.get("gate_overrides") or {}).items()
+                if str(k).strip() and isinstance(v, Mapping)
+            }
+            if isinstance(manifest.get("gate_overrides"), Mapping)
+            else {}
+        )
+        manifest_mutated = False
+        rules_mutated = False
 
         for bucket in ("always", "on_paths"):
             kept: list[dict[str, Any]] = []
@@ -2833,14 +2946,30 @@ def retire_manifest_items(
                         "source": str(g.get("source") or ""),
                     }
                     retired_gates_map[gid] = tomb
+                    gate_overrides.pop(gid, None)
                     retired_gates_out.append({"id": gid, "bucket": bucket, **tomb})
+                    manifest_mutated = True
                     continue
                 item = dict(g)
                 if bucket == "on_paths" and gid in n_map:
                     old_paths = list(item.get("paths") or ())
-                    if old_paths != n_map[gid]:
-                        item["paths"] = n_map[gid]
-                        narrowed_out.append({"id": gid, "old_paths": old_paths, "new_paths": n_map[gid]})
+                    new_paths = list(n_map[gid])
+                    ov = gate_overrides.setdefault(gid, {})
+                    if old_paths != new_paths or ov.get("paths") != new_paths:
+                        item["paths"] = new_paths
+                        ov["paths"] = new_paths
+                        narrowed_out.append({"id": gid, "old_paths": old_paths, "new_paths": new_paths})
+                        manifest_mutated = True
+                if gid in t_map:
+                    found_timeout_gates.add(gid)
+                    old_t = item.get("timeout_s")
+                    new_t = int(t_map[gid])
+                    ov = gate_overrides.setdefault(gid, {})
+                    if old_t != new_t or ov.get("timeout_s") != new_t:
+                        item["timeout_s"] = new_t
+                        ov["timeout_s"] = new_t
+                        timeout_out.append({"id": gid, "old_timeout_s": old_t, "new_timeout_s": new_t})
+                        manifest_mutated = True
                 kept.append(item)
             manifest[bucket] = kept
 
@@ -2853,6 +2982,7 @@ def retire_manifest_items(
                 found_domains.add(ds)
                 retired_domains_map[ds] = {"retired_at": now_s, "reason": reason_s}
                 retired_domains_out.append(ds)
+                manifest_mutated = True
             else:
                 new_domains.append(ds)
         manifest["high_risk_domains"] = new_domains
@@ -2860,24 +2990,57 @@ def retire_manifest_items(
             manifest["retired_gates"] = retired_gates_map
         if retired_domains_map:
             manifest["retired_high_risk_domains"] = retired_domains_map
+        if gate_overrides:
+            manifest["gate_overrides"] = gate_overrides
+        else:
+            manifest.pop("gate_overrides", None)
 
-        mutated = bool(retired_gates_out or retired_domains_out or narrowed_out)
+        if r_set:
+            rules_list = rules_doc.get("rules") or []
+            for r in rules_list:
+                if not isinstance(r, dict):
+                    continue
+                rid = str(r.get("id") or "").strip()
+                if rid not in r_set:
+                    continue
+                found_rules.add(rid)
+                prev_status = str(r.get("status") or "")
+                if prev_status != "retired":
+                    r["status"] = "retired"
+                    r["retired_at"] = now_s
+                    r["retired_reason"] = f"manual_prune: {reason_s}"
+                    rules_mutated = True
+                retired_rules_out.append({
+                    "id": rid,
+                    "previous_status": prev_status,
+                    "retired_at": r.get("retired_at") or now_s,
+                    "reason": r.get("retired_reason") or f"manual_prune: {reason_s}",
+                })
+
+        mutated = bool(manifest_mutated or rules_mutated)
         if mutated and not dry_run:
-            manifest["updated_at"] = now_s
-            VB.dump_yaml(manifest_p, manifest)
+            if manifest_mutated:
+                manifest["updated_at"] = now_s
+                VB.dump_yaml(manifest_p, manifest)
+            if rules_mutated:
+                rules_doc["updated_at"] = now_s
+                VB.dump_yaml(rules_p, rules_doc)
             VB.record_changelog(
                 bdir,
                 action="prune",
                 summary=(
                     f"清理退场验证资产：退场门禁 -{len(retired_gates_out)}，"
-                    f"退场高危域 -{len(retired_domains_out)}，收窄路径 {len(narrowed_out)}（{reason_s}）"
+                    f"退场高危域 -{len(retired_domains_out)}，退场规则 -{len(retired_rules_out)}，"
+                    f"收窄路径 {len(narrowed_out)}，超时覆盖 {len(timeout_out)}（{reason_s}）"
                 ),
                 before_manifest=before_m,
                 before_rules=before_r,
                 meta={
                     "retired_gates": [x["id"] for x in retired_gates_out],
                     "retired_high_risk_domains": retired_domains_out,
+                    "retired_rules": [x["id"] for x in retired_rules_out],
                     "narrowed_gates": [x["id"] for x in narrowed_out],
+                    "timeout_overrides": [x["id"] for x in timeout_out],
                     "reason": reason_s,
                 },
             )
@@ -2892,9 +3055,13 @@ def retire_manifest_items(
         "slug": info["slug"],
         "retired_gates": retired_gates_out,
         "retired_domains": retired_domains_out,
+        "retired_rules": retired_rules_out,
         "narrowed_gates": narrowed_out,
+        "timeout_overrides": timeout_out,
         "not_found_gates": [x for x in g_targets if x not in found_gates],
         "not_found_domains": [x for x in d_targets if x not in found_domains],
+        "not_found_timeout_gates": [x for x in t_map if x not in found_timeout_gates],
+        "not_found_rules": [x for x in r_targets if x not in found_rules],
     }
 
 
@@ -2962,11 +3129,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     pres.add_argument("--state-dir", default=None)
     pres.add_argument("--json", action="store_true")
 
-    ppr = sub.add_parser("prune", help="退场冗余演进门禁或脏高危域并写退场墓碑（支持收窄路径与一键回滚）")
+    ppr = sub.add_parser("prune", help="退场冗余演进门禁、脏高危域或规则并持久化收窄路径/超时覆盖（可回滚）")
     ppr.add_argument("--repo", required=True, help="仓库路径 / slug / repo_id / 唯一仓名")
     ppr.add_argument("--retire-gate", action="append", default=[], help="要退场的门禁 id（可重复传多个）")
     ppr.add_argument("--retire-domain", action="append", default=[], help="要退场的 high_risk_domains 项（可重复传多个）")
+    ppr.add_argument("--retire-rule", action="append", default=[], help="要退场的 rules.yaml 演进规则 id（可重复传多个）")
     ppr.add_argument("--narrow-gate", action="append", default=[], help="收窄门禁路径，格式 gate_id=glob1,glob2（可重复）")
+    ppr.add_argument("--set-timeout", action="append", default=[], help="覆盖门禁超时秒数，格式 gate_id=seconds（可重复，1..900）")
     ppr.add_argument("--reason", default="", help="退场或收窄原因")
     ppr.add_argument("--dry-run", action="store_true")
     ppr.add_argument("--state-dir", default=None)
@@ -3040,11 +3209,23 @@ def main(argv: Optional[list[str]] = None) -> int:
                     raise ValueError(f"--narrow-gate 格式应为 gate_id=glob1,glob2，收到：{spec!r}")
                 gid, globs_s = spec.split("=", 1)
                 narrow_map[gid.strip()] = [g.strip() for g in globs_s.split(",") if g.strip()]
+            timeout_map: dict[str, int] = {}
+            for spec in a.set_timeout:
+                if "=" not in spec:
+                    raise ValueError(f"--set-timeout 格式应为 gate_id=seconds，收到：{spec!r}")
+                gid, sec_s = spec.split("=", 1)
+                try:
+                    sec = int(sec_s.strip())
+                except ValueError as exc:
+                    raise ValueError(f"--set-timeout 秒数必须为正整数：{spec!r}") from exc
+                timeout_map[gid.strip()] = sec
             res = retire_manifest_items(
                 a.repo,
                 gate_ids=a.retire_gate,
                 domains=a.retire_domain,
                 narrow_gates=narrow_map,
+                timeout_overrides=timeout_map,
+                rule_ids=a.retire_rule,
                 reason=a.reason,
                 state_root=a.state_dir,
                 dry_run=a.dry_run,

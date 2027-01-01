@@ -655,6 +655,8 @@ class RetrospectTests(unittest.TestCase):
         now_ts = ts_of(2026, 11, 24, 12, 0)
         since_ts = now_ts - 3600
         tdir = self.repo_dir / ".hwf" / "tmp" / "frontend-web-v1-811"
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "STATE.md").write_text("# frontend-web-v1-811\n- 流程模式：常规\n", encoding="utf-8")
         (tdir / "test-evidence" / "red").mkdir(parents=True, exist_ok=True)
         (tdir / "test-evidence" / "green").mkdir(parents=True, exist_ok=True)
         (tdir / "test-evidence" / "red" / "run.json").write_text(
@@ -1653,6 +1655,91 @@ class RetrospectTests(unittest.TestCase):
         self.assertEqual(agy_calls, ["bob_mac1"])
         self.assertEqual([(t, c) for t, c, _ in feishu_calls], [("bob_mac1", "oc_sec_bob1")])
         self.assertFalse(bool((res_solo["digest"].get("team_summary") or {}).get("enabled")))
+
+    def test_red_green_required_structured_matching_and_skip_dirs_without_state(self) -> None:
+        """#5 red_green_required 不再被函数名或否定表述误标；跳过无 STATE.md 脏目录。"""
+        # 负例（对应 120/124/131/97 历史误伤特征及 r1 评审反例）
+        for txt in (
+            "# task 120\n- 流程模式：常规\n修复 debugCanvasPerformance() 卡顿问题\n",
+            "# task 124\n- 流程模式：常规\n安全扫描高危告警清零\n高危域：无\n",
+            "# task 131\n- 流程模式：常规\n本次不走 debug 模式，未命中高危域\n",
+            "# task 97\n在设置项中增加 debug 模式开关按钮\n",
+            "# task neg1\n本次未触发高危域\n",
+            "# task neg2\n本次未涉及高危路径\n",
+            "# task neg3\n- 高危路径：无（仅文档）\n",
+            "# task neg4\n- 高危路径：未命中（仅文档）\n",
+            "# task neg5\n- 高危路径：无(docs only)\n",
+            "# task neg6\n- 高危路径：未触发(纯配置)\n",
+            "# task neg7\n高危路径：没有\n",
+            "# task neg8\n高危路径：未修改\n",
+            "# task neg9\n高危路径：未修改任何文件\n",
+            "# task neg10\n是否命中高危域：否\n",
+            "# task neg11\n是否命中高危域：否（仅文档）\n",
+            "# task neg12\n验收条件：若涉及高危路径，须补红绿证据\n",
+            "# task neg13\n如果命中高危域，请补测试\n",
+            "# task neg14\n涉及高危路径时须补红绿证据\n",
+            "# task upg\n- 流程模式：常规（由 debug 升级）\n",
+        ):
+            self.assertFalse(retro_mod._is_red_green_required(txt, high_risk_touched=False, total_ev_runs=0), txt)
+
+        # 正例
+        for txt, hr, ev in (
+            ("# t\n- 流程模式：debug\n", False, 0),
+            ("# t\n指令：/go debug 排查崩溃\n", False, 0),
+            ("# t\n- 高危域：apps/studio/src/payment/**\n", False, 0),
+            ("# t\n- 高危路径：src/pay/**\n", False, 0),
+            ("# t\n- 高危路径：node_modules/foo\n", False, 0),
+            ("# t\n是否命中高危域：是\n", False, 0),
+            ("# t\n本次修改了高危路径\n", False, 0),
+            ("# t\n本次修改了高危路径，须补红绿证据\n", False, 0),
+            ("# t\n若涉及高危路径，须补红绿证据；本任务修改了高危路径\n", False, 0),
+            ("# t\n- 流程模式：常规\n", True, 0),
+            ("# t\n- 流程模式：常规\n", False, 1),
+        ):
+            self.assertTrue(retro_mod._is_red_green_required(txt, high_risk_touched=hr, total_ev_runs=ev), txt)
+
+        # collect_digest 跳过无 STATE.md 的脏目录（如 tasks、2）并扫描 loop-*/run-*/prompt-*.md 与 review-*.md 计入记忆引用率
+        now = retro_mod.time.time()
+        since = now - 3600
+        repo = self.root / "demo-repo"
+        tmp = repo / ".hwf/tmp"
+        dirty_tasks = tmp / "tasks"
+        dirty_num = tmp / "2"
+        dirty_tasks.mkdir(parents=True)
+        dirty_num.mkdir(parents=True)
+        (dirty_tasks / "junk.md").write_text("debug 高危\n", encoding="utf-8")
+        (dirty_num / "summary.md").write_text("loop output\n", encoding="utf-8")
+
+        good_task = tmp / "demo-repo-120"
+        (good_task / "loop-dev/run-001").mkdir(parents=True)
+        (good_task / "STATE.md").write_text("# demo-repo-120\n- 流程模式：常规\n修复 debugCanvasPerformance()\n高危告警清零\n", encoding="utf-8")
+        (good_task / "loop-dev/run-001/prompt-dev-r1.md").write_text("参考 ~/.agents/memory/team-up/MEMORY.md\n", encoding="utf-8")
+
+        hr_task = tmp / "demo-repo-121"
+        (hr_task / "loop-dev/run-001").mkdir(parents=True)
+        (hr_task / "STATE.md").write_text("# demo-repo-121\n- 流程模式：常规\n", encoding="utf-8")
+        (hr_task / "repo-gate-latest.json").write_text(json.dumps({"high_risk_touched": ["src/auth/login.py"]}), encoding="utf-8")
+        (hr_task / "loop-dev/run-001/review-r1.md").write_text("已核对共用记忆库条目。\n", encoding="utf-8")
+
+        mem = self.root / "mem-loop"
+        (mem / "_global").mkdir(parents=True)
+        (mem / "_global/MEMORY.md").write_text("# Global\n", encoding="utf-8")
+
+        cfg = dict(retro_mod.DEFAULTS, projects={"group/demo-repo": str(repo)})
+        digest = retro_mod.collect_digest(
+            cfg, self.files, since, now,
+            run=lambda *a, **k: subprocess.CompletedProcess(a[0], 1, "", ""),
+            hwf_home=self.root, omp_root=self.root / "no-omp",
+            worktrees_root=self.root / "no-wt", memory_root=mem,
+        )
+        by_id = {t["task_id"]: t for t in digest["delivery"]["active_tasks"]}
+        self.assertEqual(sorted(by_id), ["demo-repo-120", "demo-repo-121"])
+        self.assertFalse(by_id["demo-repo-120"]["red_green_required"])
+        self.assertTrue(by_id["demo-repo-121"]["red_green_required"])
+        mh = digest["memory_health"]
+        self.assertEqual(mh["tasks_referencing_memory"], 2)
+        self.assertEqual(mh["active_tasks_count"], 2)
+        self.assertAlmostEqual(mh["memory_reference_rate"], 1.0, places=3)
 
 
 if __name__ == "__main__":

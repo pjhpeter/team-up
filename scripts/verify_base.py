@@ -125,7 +125,10 @@ _FP_DURATION_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|s)\b")
 _DIFF_FILE_RE = re.compile(r'^diff --git (?:"a/(?:[^"\\]|\\.)*"|a/\S+)\s+("b/(?:[^"\\]|\\.)*"|b/.+)$')
 _HUNK_LINE_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@")
 _ISSUE_LINE_RE = re.compile(
-    r"^(?P<file>[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})(?:[:(](?P<line>\d+)(?:[:,](?P<col>\d+))?\)?)?[:\s-]+(?P<msg>.+)$"
+    r"^(?P<file>[A-Za-z0-9_./-]+\.[A-Za-z][A-Za-z0-9]{0,7})"
+    r"(?:(?:[:(](?P<line>\d+)(?:[:,](?P<col>\d+))?\)?[:\s-]+)|(?::\s*|\s+-\s+))"
+    r"(?P<msg>.+)$",
+    re.M,
 )
 _VERIFY_IGNORE_RE = re.compile(r"verify-ignore\s*:\s*([A-Za-z0-9_, -]+)")
 _RULE_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{2,64}$")
@@ -385,6 +388,58 @@ def strip_local_manifest_fields(manifest: Optional[Mapping[str, Any]]) -> Option
     out = clone_plain(dict(manifest))
     out.pop("main_root", None)
     return out
+
+
+def apply_gate_overrides(gate: Mapping[str, Any], gate_overrides: Mapping[str, Any]) -> dict[str, Any]:
+    """将持久化 gate_overrides（paths、timeout_s）回放到单个门禁定义上。"""
+    out = dict(gate)
+    ov = gate_overrides.get(str(gate.get("id") or "")) if isinstance(gate_overrides, Mapping) else None
+    if not isinstance(ov, Mapping):
+        return out
+    raw_paths = ov.get("paths")
+    if isinstance(raw_paths, list) and (clean_paths := [str(p).strip() for p in raw_paths if str(p).strip()]):
+        out["paths"] = clean_paths
+    raw_timeout = ov.get("timeout_s")
+    if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and int(raw_timeout) > 0:
+        out["timeout_s"] = int(raw_timeout)
+    return out
+
+
+def has_path_override(gate_id: str, gate_overrides: Mapping[str, Any]) -> bool:
+    """判断指定门禁是否在 gate_overrides 中显式配置了非空 paths 限制。"""
+    ov = gate_overrides.get(str(gate_id or "")) if isinstance(gate_overrides, Mapping) else None
+    if not isinstance(ov, Mapping):
+        return False
+    raw_paths = ov.get("paths")
+    return isinstance(raw_paths, list) and any(str(p).strip() for p in raw_paths)
+
+
+def reconcile_gate_overrides(
+    always: Sequence[Mapping[str, Any]],
+    on_paths: Sequence[Mapping[str, Any]],
+    gate_overrides: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """回放 gate_overrides，并将显式设置了 paths 覆盖的门禁保持在 on_paths 以免路径限制失效。"""
+    next_on_paths: list[dict[str, Any]] = []
+    seen_on_paths: set[str] = set()
+    for g in on_paths:
+        updated = apply_gate_overrides(g, gate_overrides)
+        gid = str(updated.get("id") or "")
+        next_on_paths.append(updated)
+        if gid:
+            seen_on_paths.add(gid)
+    next_always: list[dict[str, Any]] = []
+    for g in always:
+        updated = apply_gate_overrides(g, gate_overrides)
+        gid = str(updated.get("id") or "")
+        if has_path_override(gid, gate_overrides):
+            if gid not in seen_on_paths:
+                next_on_paths.append(updated)
+                if gid:
+                    seen_on_paths.add(gid)
+        else:
+            next_always.append(updated)
+    return next_always, next_on_paths
 
 
 def portable_report_path(path: str | Path, main_root: Optional[str | Path] = None) -> str:
@@ -675,8 +730,8 @@ def _parse_semver_tuple(name: str) -> tuple[int, ...]:
     return tuple(nums) if nums else (0,)
 
 
-def _resolve_nvm_bin(home: Path, env: Mapping[str, str]) -> Optional[Path]:
-    """解析本机 nvm 默认（或最新）Node 版本的 bin 目录，避免非交互子进程找不到 node。"""
+def _resolve_nvm_bin(home: Path, env: Mapping[str, str], target_override: str = "") -> Optional[Path]:
+    """解析本机 nvm 指定版本（如 .nvmrc/.node-version）或默认/最新 Node 版本的 bin 目录。"""
     nvm_raw = str(env.get("NVM_DIR") or "").strip()
     nvm_dir = Path(nvm_raw).expanduser() if nvm_raw else (home / ".nvm")
     versions_dir = nvm_dir / "versions/node"
@@ -691,27 +746,41 @@ def _resolve_nvm_bin(home: Path, env: Mapping[str, str]) -> Optional[Path]:
         return None
     installed.sort(key=lambda item: item[0], reverse=True)
 
-    target = ""
-    alias_p = nvm_dir / "alias/default"
-    for _ in range(6):
-        if not alias_p.is_file():
-            break
-        raw = alias_p.read_text(encoding="utf-8", errors="ignore").strip()
-        if not raw:
-            break
-        target = raw
+    target = str(target_override or "").strip()
+    alias_p: Optional[Path] = None
+    if target:
         if target.lower() in ("node", "stable"):
             return installed[0][1] / "bin"
-        if target[0] in "vV0123456789":
+        if target[0] not in "vV0123456789":
+            if target.lower().startswith("lts/") and (lts_p := nvm_dir / "alias/lts" / target[4:]).is_file():
+                alias_p = lts_p
+            elif (nxt := nvm_dir / "alias" / target).is_file():
+                alias_p = nxt
+            else:
+                return None
+    else:
+        alias_p = nvm_dir / "alias/default"
+
+    if alias_p is not None:
+        for _ in range(6):
+            if not alias_p.is_file():
+                break
+            raw = alias_p.read_text(encoding="utf-8", errors="ignore").strip()
+            if not raw:
+                break
+            target = raw
+            if target.lower() in ("node", "stable"):
+                return installed[0][1] / "bin"
+            if target[0] in "vV0123456789":
+                break
+            nxt = nvm_dir / "alias" / target
+            if nxt.is_file():
+                alias_p = nxt
+                continue
+            if target.lower().startswith("lts/") and (lts_p := nvm_dir / "alias/lts" / target[4:]).is_file():
+                alias_p = lts_p
+                continue
             break
-        nxt = nvm_dir / "alias" / target
-        if nxt.is_file():
-            alias_p = nxt
-            continue
-        if target.lower().startswith("lts/") and (lts_p := nvm_dir / "alias/lts" / target[4:]).is_file():
-            alias_p = lts_p
-            continue
-        break
 
     if target and target[0] in "vV0123456789":
         pref = target.lstrip("vV")
@@ -719,7 +788,37 @@ def _resolve_nvm_bin(home: Path, env: Mapping[str, str]) -> Optional[Path]:
             ver = entry.name.lstrip("vV")
             if ver == pref or ver.startswith(f"{pref}."):
                 return entry / "bin"
-    return installed[0][1] / "bin"
+    return None if target_override else (installed[0][1] / "bin")
+
+
+def _read_repo_node_version(roots: Sequence[Path]) -> str:
+    """按 .nvmrc / .node-version 顺序读取仓库锁定的 Node 版本号。"""
+    for root in roots:
+        for fname in (".nvmrc", ".node-version"):
+            p = root / fname
+            if not p.is_file():
+                continue
+            with suppress(OSError):
+                for raw in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    line = raw.strip()
+                    if line and not line.startswith("#"):
+                        return line
+    return ""
+
+
+def _is_python_src_repo(cwd_p: Path) -> bool:
+    """判断仓库根目录 src/ 是否属于 Python 源码布局。"""
+    src_dir = cwd_p / "src"
+    if not src_dir.is_dir():
+        return False
+    if any((cwd_p / name).is_file() for name in ("pyproject.toml", "setup.py", "setup.cfg")):
+        return True
+    if any(p.is_file() for p in cwd_p.glob("requirements*.txt")):
+        return True
+    # 仅浅层探测 src/*.py 与 src/*/*.py，避免在大型前端仓遍历深层目录。
+    return any(p.is_file() for p in src_dir.glob("*.py")) or any(
+        p.is_file() for p in src_dir.glob("*/*.py") if p.parent.name != "node_modules"
+    )
 
 
 def build_command_env(
@@ -728,23 +827,39 @@ def build_command_env(
     base_env: Optional[Mapping[str, str]] = None,
     home: Optional[str | Path] = None,
 ) -> dict[str, str]:
-    """构造门禁/定标命令子进程环境：保留原 PATH 优先级，补齐仓内 .pnpm-cli 与常见本机工具链后备目录。"""
+    """构造门禁/定标命令子进程环境：按仓前置 Node 与 Python src/，补齐 .pnpm-cli 与工具链后备目录。"""
     env = dict(os.environ if base_env is None else base_env)
     cur_entries = [p for p in str(env.get("PATH") or "").split(os.pathsep) if p]
-    seen = set(cur_entries)
     home_dir = Path(home).expanduser() if home is not None else Path.home()
     cwd_p = Path(cwd).expanduser().resolve()
 
     # 仅当仓库或主仓本地存在独立封装 CLI（如 .pnpm-cli/pnpm）时前置，确保 worktree 也命中仓内锁定版本且不遮蔽 node。
     prefix_entries: list[str] = []
+    prefix_seen: set[str] = set()
     main_p = git_main_repo(cwd_p)
-    for cli_root in dict.fromkeys((cwd_p, main_p)):
+    roots = tuple(dict.fromkeys((cwd_p, main_p)))
+    for cli_root in roots:
         local_pnpm_dir = cli_root / ".pnpm-cli"
         if local_pnpm_dir.is_dir() and (local_pnpm_dir / "pnpm").is_file():
             lp = str(local_pnpm_dir)
-            if lp not in seen:
+            if lp not in prefix_seen:
                 prefix_entries.append(lp)
-                seen.add(lp)
+                prefix_seen.add(lp)
+
+    # 仓库显式声明 .nvmrc/.node-version 且本机 nvm 已安装匹配版本时，前置覆盖 shell 默认旧版 Node。
+    if repo_node_ver := _read_repo_node_version(roots):
+        if repo_nvm_bin := _resolve_nvm_bin(home_dir, env, target_override=repo_node_ver):
+            rn = str(repo_nvm_bin)
+            if rn not in prefix_seen:
+                prefix_entries.append(rn)
+                prefix_seen.add(rn)
+
+    kept_cur: list[str] = []
+    seen = set(prefix_seen)
+    for entry in cur_entries:
+        if entry not in seen:
+            kept_cur.append(entry)
+            seen.add(entry)
 
     candidates: list[Optional[Path]] = [
         _resolve_nvm_bin(home_dir, env),
@@ -771,7 +886,13 @@ def build_command_env(
             suffix_entries.append(cs)
             seen.add(cs)
 
-    env["PATH"] = os.pathsep.join([*prefix_entries, *cur_entries, *suffix_entries])
+    env["PATH"] = os.pathsep.join([*prefix_entries, *kept_cur, *suffix_entries])
+
+    if _is_python_src_repo(cwd_p):
+        src_str = str(cwd_p / "src")
+        old_py = [p for p in str(env.get("PYTHONPATH") or "").split(os.pathsep) if p]
+        env["PYTHONPATH"] = os.pathsep.join(dict.fromkeys([src_str, *old_py]))
+
     return env
 
 
@@ -1560,15 +1681,13 @@ def has_broken_ratchet_baseline(baselines: Mapping[str, Any]) -> bool:
 
 
 def is_environment_error(returncode: int, output: str) -> bool:
-    """严格区分工具/环境故障与真实代码/单测违规，防止单测日志模拟 ENOENT 等错误触发误判。"""
+    """严格区分工具/环境故障与真实代码/单测违规，防止单测日志模拟 ENOENT/command not found 等错误触发误判。"""
     if returncode in (126, 127):
         return True
     text = output or ""
     if returncode != 0 and _ENV_ERROR_RE.search(text):
-        # 明确源码编译错或单测运行器已执行并产出真实断言失败时，按代码违规处理（启动器硬故障除外）
-        if _ISSUE_LINE_RE.search(text):
-            return False
-        if _TEST_FAILURE_MARKER_RE.search(text) and not _HARD_ENV_LAUNCH_RE.search(text):
+        # 明确源码编译错或单测运行器已执行并产出真实断言失败时，直接按代码违规处理。
+        if _ISSUE_LINE_RE.search(text) or _TEST_FAILURE_MARKER_RE.search(text):
             return False
         return True
     return False

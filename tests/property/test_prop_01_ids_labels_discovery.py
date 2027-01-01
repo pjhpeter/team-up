@@ -125,13 +125,13 @@ class TestGitLabProjectsProperties(unittest.TestCase):
         else:
             self.assertTrue(can_general)
 
-        # Polling GET retryability (commit f5c70e2)
+        # Polling GET retryability: allow short retries on TimeoutExpired + pre-connect/jitter, never writes or overload
         can_poll = GP.is_polling_retryable_gitlab_error(method, err)
         if method != "GET":
             self.assertFalse(can_poll)
-        elif kind in ("overload", "timeout", "perm"):
+        elif kind in ("overload", "perm"):
             self.assertFalse(can_poll)
-        elif kind in ("pre", "jitter"):
+        elif kind in ("pre", "jitter", "timeout"):
             self.assertTrue(can_poll)
 
         # Exercise run_glab_api end-to-end with polling=True on GET
@@ -150,14 +150,14 @@ class TestGitLabProjectsProperties(unittest.TestCase):
             if raw == "TIMEOUT_OBJ":
                 with self.assertRaises(subprocess.TimeoutExpired):
                     GP.run_glab_api(["glab", "api", "x"], method="GET", run=fake_run, polling=True, sleep_fn=sleeps.append)
-                self.assertEqual(calls[0], 1)
-                self.assertEqual(sleeps, [])
+                self.assertEqual(calls[0], len(GP.POLLING_GET_RETRY_DELAYS_S) + 1)
+                self.assertEqual(sleeps, list(GP.POLLING_GET_RETRY_DELAYS_S))
             else:
                 res = GP.run_glab_api(["glab", "api", "x"], method="GET", run=fake_run, polling=True, sleep_fn=sleeps.append)
                 if kind in ("pre", "jitter"):
                     self.assertEqual(res.returncode, 0)
                     self.assertEqual(calls[0], 2)
-                    self.assertEqual(sleeps, list(GP.POLLING_GET_RETRY_DELAYS_S))
+                    self.assertEqual(sleeps, [GP.POLLING_GET_RETRY_DELAYS_S[0]])
                 else:
                     self.assertEqual(res.returncode, 1)
                     self.assertEqual(calls[0], 1)

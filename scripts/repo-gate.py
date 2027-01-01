@@ -29,6 +29,7 @@ from hwf_core.io import (
     read_json_dict,
     read_jsonl,
 )
+from hwf_core.state_docs import resolve_task_id
 
 _BOOTSTRAP = None
 
@@ -382,6 +383,8 @@ def run_repo_gate(
     t0 = time.perf_counter()
     root = Path(repo).expanduser().resolve()
     ident = VB.repo_identity(root)
+    if task:
+        task = resolve_task_id(ident["main_root"], task)
     bdir = VB.bases_root(state_root) / ident["slug"]
     bootstrapped = False
 
@@ -468,9 +471,9 @@ def run_repo_gate(
         _persist_result(root, ident, bdir, rep, task=task)
         return rep
 
-    # 1. Select command gates: always + matched on_paths (Decision 4A: full coverage for all paths)
-    selected: list[dict[str, Any]] = list(eff["always"])
-    for gate in eff["on_paths"]:
+    # 1. Select command gates: always + matched on_paths (若 always 门禁显式带 paths，亦按路径限制执行)
+    selected: list[dict[str, Any]] = []
+    for gate in (*eff["always"], *eff["on_paths"]):
         paths = gate.get("paths") or ()
         if not paths or any(VB.match_any_glob(fp, paths) for fp in changed_files):
             selected.append(gate)
@@ -643,16 +646,20 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2) if a.json else f"override recorded: {res}")
         return 0
 
-    rep = run_repo_gate(
-        a.repo,
-        a.base,
-        head=a.head,
-        task=a.task,
-        state_root=a.state_dir,
-        auto_bootstrap=not a.no_bootstrap,
-        skip_calibration=a.skip_calibration,
-        overrides=a.override,
-    )
+    try:
+        rep = run_repo_gate(
+            a.repo,
+            a.base,
+            head=a.head,
+            task=a.task,
+            state_root=a.state_dir,
+            auto_bootstrap=not a.no_bootstrap,
+            skip_calibration=a.skip_calibration,
+            overrides=a.override,
+        )
+    except ValueError as exc:
+        print(f"repo-gate error: {exc}", file=sys.stderr)
+        return VB.EXIT_ENV_ERROR
     print(json.dumps(rep, ensure_ascii=False, indent=2) if a.json else VB.format_repo_gate_summary(rep))
     return int(rep.get("exit_code", VB.EXIT_ENV_ERROR))
 

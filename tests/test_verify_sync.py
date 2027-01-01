@@ -639,6 +639,38 @@ class TestVerifySync(unittest.TestCase):
         self.assertEqual(eff_gate["paths"], ["src/core/**"])
         self.assertEqual(eff_gate["timeout_s"], 300)
 
+    def test_merge_manifest_moves_path_overridden_always_gate_to_on_paths(self) -> None:
+        """跨机合并时，若远端门禁在 always 而本地有 paths 覆盖，合并后必须落入 on_paths 保持路径限制生效。"""
+        remote_doc = {
+            "schema_version": 1,
+            "repo_id": "git.example.com/team/go-demo",
+            "slug": "git.example.com__team__go-demo",
+            "updated_at": "2027-01-01T12:10:00+08:00",
+            "always": [
+                {"id": "go-build", "cmd": "go build ./...", "timeout_s": 90, "source": "auto-probe"},
+            ],
+            "on_paths": [],
+        }
+        local_doc = {
+            "schema_version": 1,
+            "repo_id": "git.example.com/team/go-demo",
+            "slug": "git.example.com__team__go-demo",
+            "updated_at": "2027-01-01T12:00:00+08:00",
+            "always": [],
+            "on_paths": [
+                {"id": "go-build", "cmd": "go build ./...", "paths": ["src/**"], "timeout_s": 300, "source": "auto-probe"},
+            ],
+            "gate_overrides": {
+                "go-build": {"paths": ["src/**"], "timeout_s": 300},
+            },
+        }
+        merged = SYNC._merge_manifest_docs(remote_doc, local_doc)
+        self.assertNotIn("go-build", [g["id"] for g in merged["always"]])
+        gb = [g for g in merged["on_paths"] if g["id"] == "go-build"]
+        self.assertEqual(len(gb), 1)
+        self.assertEqual(gb[0]["paths"], ["src/**"])
+        self.assertEqual(gb[0]["timeout_s"], 300)
+
 
 if __name__ == "__main__":
     unittest.main()

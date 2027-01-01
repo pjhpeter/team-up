@@ -125,7 +125,9 @@ _FP_DURATION_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|s)\b")
 _DIFF_FILE_RE = re.compile(r'^diff --git (?:"a/(?:[^"\\]|\\.)*"|a/\S+)\s+("b/(?:[^"\\]|\\.)*"|b/.+)$')
 _HUNK_LINE_RE = re.compile(r"^@@\s+-\d+(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@")
 _ISSUE_LINE_RE = re.compile(
-    r"^(?P<file>[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8})(?:[:(](?P<line>\d+)(?:[:,](?P<col>\d+))?\)?)?[:\s-]+(?P<msg>.+)$",
+    r"^(?P<file>[A-Za-z0-9_./-]+\.[A-Za-z][A-Za-z0-9]{0,7})"
+    r"(?:(?:[:(](?P<line>\d+)(?:[:,](?P<col>\d+))?\)?[:\s-]+)|(?::\s*|\s+-\s+))"
+    r"(?P<msg>.+)$",
     re.M,
 )
 _VERIFY_IGNORE_RE = re.compile(r"verify-ignore\s*:\s*([A-Za-z0-9_, -]+)")
@@ -401,6 +403,43 @@ def apply_gate_overrides(gate: Mapping[str, Any], gate_overrides: Mapping[str, A
     if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool) and int(raw_timeout) > 0:
         out["timeout_s"] = int(raw_timeout)
     return out
+
+
+def has_path_override(gate_id: str, gate_overrides: Mapping[str, Any]) -> bool:
+    """判断指定门禁是否在 gate_overrides 中显式配置了非空 paths 限制。"""
+    ov = gate_overrides.get(str(gate_id or "")) if isinstance(gate_overrides, Mapping) else None
+    if not isinstance(ov, Mapping):
+        return False
+    raw_paths = ov.get("paths")
+    return isinstance(raw_paths, list) and any(str(p).strip() for p in raw_paths)
+
+
+def reconcile_gate_overrides(
+    always: Sequence[Mapping[str, Any]],
+    on_paths: Sequence[Mapping[str, Any]],
+    gate_overrides: Mapping[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """回放 gate_overrides，并将显式设置了 paths 覆盖的门禁保持在 on_paths 以免路径限制失效。"""
+    next_on_paths: list[dict[str, Any]] = []
+    seen_on_paths: set[str] = set()
+    for g in on_paths:
+        updated = apply_gate_overrides(g, gate_overrides)
+        gid = str(updated.get("id") or "")
+        next_on_paths.append(updated)
+        if gid:
+            seen_on_paths.add(gid)
+    next_always: list[dict[str, Any]] = []
+    for g in always:
+        updated = apply_gate_overrides(g, gate_overrides)
+        gid = str(updated.get("id") or "")
+        if has_path_override(gid, gate_overrides):
+            if gid not in seen_on_paths:
+                next_on_paths.append(updated)
+                if gid:
+                    seen_on_paths.add(gid)
+        else:
+            next_always.append(updated)
+    return next_always, next_on_paths
 
 
 def portable_report_path(path: str | Path, main_root: Optional[str | Path] = None) -> str:

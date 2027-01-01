@@ -471,9 +471,9 @@ def run_repo_gate(
         _persist_result(root, ident, bdir, rep, task=task)
         return rep
 
-    # 1. Select command gates: always + matched on_paths (Decision 4A: full coverage for all paths)
-    selected: list[dict[str, Any]] = list(eff["always"])
-    for gate in eff["on_paths"]:
+    # 1. Select command gates: always + matched on_paths (若 always 门禁显式带 paths，亦按路径限制执行)
+    selected: list[dict[str, Any]] = []
+    for gate in (*eff["always"], *eff["on_paths"]):
         paths = gate.get("paths") or ()
         if not paths or any(VB.match_any_glob(fp, paths) for fp in changed_files):
             selected.append(gate)

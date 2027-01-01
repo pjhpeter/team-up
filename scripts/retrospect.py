@@ -76,13 +76,24 @@ _STATE_DEBUG_FLOW_RE = re.compile(
 _STATE_DEBUG_NEG_RE = re.compile(r"(?:不走|不要|禁止|严禁|非|并非|不是|不允许|不能|免|无需)[^。\n；;]{0,16}debug", re.I)
 _STATE_DEBUG_CTX_RE = re.compile(r"切换|设置项|配置项|前端页面|页面|按钮|开关|查看日志|曾开启|历史", re.I)
 _STATE_HIGH_RISK_FIELD_RE = re.compile(
-    r"^\s*[-*]?\s*(?:高危(?:域|路径|模块|文件)?|涉及高危|命中高危|触发高危)[：:]\s*([^\n]+)",
+    r"^\s*(?:[-*]\s+)?(?:\*\*)?(?:是否)?(?:涉及|命中|触发|触及|属于|修改|改动)?高危(?:域|路径|模块|文件)?(?:\*\*)?[：:]\s*([^\n]+)",
     re.M | re.I,
 )
-_STATE_HIGH_RISK_NONE_RE = re.compile(r"^(?:无|否|未触发|未命中|未涉及|不涉及|暂无|0|-+)(?:$|[，,。；;、：:\s（(])", re.I)
-_STATE_HIGH_RISK_POS_RE = re.compile(r"(?:命中|触发|涉及|属于|修改了?|改动了?)\s*高危(?:域|路径|模块|文件)", re.I)
+_STATE_HIGH_RISK_NONE_RE = re.compile(
+    r"^(?:(?:无|否|非|不是|并非|暂无|无改动|无修改|(?:已)?排除|false|none|no|n/a|na|0|-+)"
+    r"|(?:没有|未(?:触发|命中|涉及|触及|修改|改动)|不(?:触发|命中|涉及|包含|含))(?:(?:任何|相关|到)?(?:改动|修改|命中|触发|涉及|触及|文件|路径|模块|域|代码))?)"
+    r"(?:$|[，,。；;、：:\s（(）)])",
+    re.I,
+)
+_STATE_HIGH_RISK_POS_RE = re.compile(r"(?:命中|触发|涉及|触及|属于|修改了?|改动了?)\s*高危(?:域|路径|模块|文件)", re.I)
+_STATE_HIGH_RISK_COND_RE = re.compile(
+    r"(?:^|[，,。；;：:\s（(])(?:若|如果|假如|倘若|如|一旦|凡是?|只要|当|例如|比如)"
+    r"[^。\n；;]{0,10}(?:命中|触发|涉及|触及|属于|修改了?|改动了?)\s*高危"
+    r"|(?:涉及|命中|触发|触及|修改|改动)\s*高危(?:域|路径|模块|文件)?[^。\n；;]{0,8}(?:时|的话|场景下|情况下|条件下)",
+    re.I,
+)
 _STATE_HIGH_RISK_NEG_RE = re.compile(
-    r"(?:未命中|未触发|未涉及|未改动|未修改|不涉及|非|并非|不是|无|没有|不包含|排除|清零|归零)[^。\n；;]{0,10}高危"
+    r"(?:未命中|未触发|未涉及|未触及|未改动|未修改|不涉及|不命中|不触发|非|并非|不是|无|没有|不包含|排除|清零|归零)[^。\n；;]{0,10}高危"
     r"|高危(?:告警|问题|漏洞|项|域|路径|模块|文件)[^。\n；;]{0,8}(?:清零|归零|为\s*0|无|已修)",
     re.I,
 )
@@ -768,8 +779,15 @@ def _is_red_green_required(state_text: str, *, high_risk_touched: bool = False, 
             if val and not _STATE_HIGH_RISK_NONE_RE.match(val) and not _STATE_HIGH_RISK_NEG_RE.search(val):
                 return True
             continue
-        if _STATE_HIGH_RISK_POS_RE.search(ln) and not _STATE_HIGH_RISK_NEG_RE.search(ln):
-            return True
+        for clause in re.split(r"[。；;]", ln):
+            cl = clause.strip()
+            if (
+                cl
+                and _STATE_HIGH_RISK_POS_RE.search(cl)
+                and not _STATE_HIGH_RISK_NEG_RE.search(cl)
+                and not _STATE_HIGH_RISK_COND_RE.search(cl)
+            ):
+                return True
     return False
 
 

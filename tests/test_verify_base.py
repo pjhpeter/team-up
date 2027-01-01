@@ -1284,6 +1284,60 @@ class TestVerifyBaseBootstrapAndGate(unittest.TestCase):
         self.assertTrue(VB.is_environment_error(126, "Permission denied"))
         self.assertTrue(VB.is_environment_error(1, "zsh: command not found: pnpm"))
 
+        # r1 #2: 真实 Node 缺模块输出末尾带 `Node.js v24.14.1` 版本号，不得被误判为源码报错行或录入棘轮基线
+        real_node_err = (
+            "node:internal/modules/cjs/loader:1459\n"
+            "  throw err;\n"
+            "  ^\n\n"
+            "Error: Cannot find module '/tmp/nonexistent-script.js'\n"
+            "    at Module._resolveFilename (node:internal/modules/cjs/loader:1456:15)\n"
+            "    at node:internal/main/run_main_module:33:47 {\n"
+            "  code: 'MODULE_NOT_FOUND',\n"
+            "  requireStack: []\n"
+            "}\n\n"
+            "Node.js v24.14.1\n"
+        )
+        self.assertIsNone(VB._ISSUE_LINE_RE.search(real_node_err))
+        self.assertIsNone(VB._ISSUE_LINE_RE.search("package.json not found\n"))
+        self.assertIsNone(VB._ISSUE_LINE_RE.search("v24.14.1: failed\n"))
+        self.assertIsNotNone(VB._ISSUE_LINE_RE.search("src/app.ts(12,5): error TS2322: bad type\n"))
+        self.assertTrue(VB.is_environment_error(1, real_node_err))
+
+        repo = _init_git_repo(self.root / "node-env-repo", remote="git@git.example.com:fe/node-env.git")
+        _commit_file(repo, "package.json", "{}\n", "init")
+        bucket, entry, b_rec, env_failed, _ = BOOT._calibrate_candidate(
+            repo,
+            {"id": "node-check", "cmd": "node scripts/check.js", "timeout_s": 30},
+            is_always=True,
+            run_fn=lambda cmd, cwd, to: (1, real_node_err, 0.2, False),
+        )
+        self.assertEqual(bucket, "degraded")
+        self.assertTrue(env_failed)
+        self.assertIsNone(b_rec)
+        self.assertNotEqual(entry.get("calibrated"), "ratchet")
+
+    def test_repo_gate_honors_paths_on_stale_always_gate(self) -> None:
+        """旧 manifest 若在 always 桶里残留显式 paths，repo-gate 仍按路径限制筛选。"""
+        repo = _init_git_repo(self.root / "stale-always-paths", remote="git@git.example.com:team/stale-ap.git")
+        _commit_file(repo, "README.md", "# hi\n", "init")
+        _commit_file(repo, "src/main.py", "print(1)\n", "src")
+        bdir = VB.base_dir_for(repo, state_root=self.state)
+        bdir.mkdir(parents=True, exist_ok=True)
+        VB.dump_yaml(bdir / "manifest.yaml", {
+            "schema_version": 1,
+            "repo_id": "git.example.com/team/stale-ap",
+            "slug": bdir.name,
+            "always": [
+                {"id": "go-build", "cmd": "go build ./...", "paths": ["src/**"], "timeout_s": 60, "source": "auto-probe"},
+            ],
+            "on_paths": [],
+        })
+        VB.dump_yaml(bdir / "rules.yaml", {"schema_version": 1, "rules": []})
+        _git(repo, "checkout", "-b", "feat/docs")
+        _commit_file(repo, "README.md", "# updated\n", "docs")
+        rep_docs = GATE.run_repo_gate(repo, "main", state_root=self.state, run_fn=lambda cmd, cwd, to: (0, "ok", 0.1, False))
+        self.assertNotIn("go-build", [c["id"] for c in rep_docs["commands"]])
+
 
 if __name__ == "__main__":
     unittest.main()

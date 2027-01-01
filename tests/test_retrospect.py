@@ -1670,6 +1670,14 @@ class RetrospectTests(unittest.TestCase):
             "# task neg4\n- 高危路径：未命中（仅文档）\n",
             "# task neg5\n- 高危路径：无(docs only)\n",
             "# task neg6\n- 高危路径：未触发(纯配置)\n",
+            "# task neg7\n高危路径：没有\n",
+            "# task neg8\n高危路径：未修改\n",
+            "# task neg9\n高危路径：未修改任何文件\n",
+            "# task neg10\n是否命中高危域：否\n",
+            "# task neg11\n是否命中高危域：否（仅文档）\n",
+            "# task neg12\n验收条件：若涉及高危路径，须补红绿证据\n",
+            "# task neg13\n如果命中高危域，请补测试\n",
+            "# task neg14\n涉及高危路径时须补红绿证据\n",
             "# task upg\n- 流程模式：常规（由 debug 升级）\n",
         ):
             self.assertFalse(retro_mod._is_red_green_required(txt, high_risk_touched=False, total_ev_runs=0), txt)
@@ -1680,7 +1688,11 @@ class RetrospectTests(unittest.TestCase):
             ("# t\n指令：/go debug 排查崩溃\n", False, 0),
             ("# t\n- 高危域：apps/studio/src/payment/**\n", False, 0),
             ("# t\n- 高危路径：src/pay/**\n", False, 0),
+            ("# t\n- 高危路径：node_modules/foo\n", False, 0),
+            ("# t\n是否命中高危域：是\n", False, 0),
             ("# t\n本次修改了高危路径\n", False, 0),
+            ("# t\n本次修改了高危路径，须补红绿证据\n", False, 0),
+            ("# t\n若涉及高危路径，须补红绿证据；本任务修改了高危路径\n", False, 0),
             ("# t\n- 流程模式：常规\n", True, 0),
             ("# t\n- 流程模式：常规\n", False, 1),
         ):

@@ -223,10 +223,11 @@ def bootstrap_repository(
             ran_live = not skip_calibration and not bool(_PLACEHOLDER_RE.search(str(cand.get("cmd") or "")))
             if ran_live:
                 runnable_calibrated += 1
+            eff_is_always = is_always and not VB.has_path_override(gid, gate_overrides)
             bucket, entry, b_rec, env_failed, ci_only_env = _calibrate_candidate(
                 root,
                 cand,
-                is_always=is_always,
+                is_always=eff_is_always,
                 run_fn=run_fn,
                 skip_dry_run=skip_calibration,
                 explicit_timeout_s=ov_timeout,
@@ -302,9 +303,8 @@ def bootstrap_repository(
                 always_final.append(dict(prev))
                 seen_ids.add(pid)
 
-    # 统一回放持久化门禁覆盖（含 paths 与 timeout_s），防止 --force 刷新冲掉裁剪与超时调优。
-    always_final = [_apply_gate_override(g) for g in always_final]
-    on_paths_final = [_apply_gate_override(g) for g in on_paths_final]
+    # 统一回放持久化门禁覆盖（含 paths 与 timeout_s），并确保显式设置 paths 覆盖的门禁留在 on_paths。
+    always_final, on_paths_final = VB.reconcile_gate_overrides(always_final, on_paths_final, gate_overrides)
 
     # 清理不再处于活跃棘轮状态的孤儿/已清零/已降级历史基线，避免陈旧脏指纹长期滞留 baselines.json。
     active_ratchet_ids = {

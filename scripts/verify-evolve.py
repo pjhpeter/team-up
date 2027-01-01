@@ -1859,6 +1859,69 @@ def migrate_base(
     return res
 
 
+def _has_inline_code_flag(eff_head: str, eff_args: Sequence[str]) -> Optional[str]:
+    """检测 python/node/tsx/nsh/bun 参数中的内联代码执行选项（含紧凑写法与短选项组合）。"""
+    if eff_head in ("python", "python3"):
+        i = 0
+        while i < len(eff_args):
+            tok = eff_args[i]
+            if tok in ("--", "-"):
+                break
+            if tok == "--command" or tok.startswith("--command="):
+                return f"禁止 {eff_head} -c 任意代码执行"
+            if tok == "--check-hash-based-pycs":
+                i += 2
+                continue
+            if tok.startswith("--"):
+                i += 1
+                continue
+            if not tok.startswith("-"):
+                break
+            # 短选项逐字符解析：支持 -cpass、-uc、-Bc'...'，并在 -m/-W/-X 处按 CPython 规则处理参数边界
+            cluster = tok[1:]
+            for j, ch in enumerate(cluster):
+                if ch == "c":
+                    return f"禁止 {eff_head} -c 任意代码执行"
+                if ch == "m":
+                    return None
+                if ch in ("W", "X"):
+                    if j == len(cluster) - 1:
+                        i += 1
+                    break
+            i += 1
+        return None
+    if eff_head in ("node", "tsx", "nsh", "bun"):
+        value_long = {
+            "--require", "--import", "--loader", "--conditions",
+            "--input-type", "--env-file", "--watch-path", "--config", "--preload",
+        }
+        value_short = {"r", "C", "c"} if eff_head == "bun" else {"r", "C"}
+        i = 0
+        while i < len(eff_args):
+            tok = eff_args[i]
+            if tok == "--":
+                break
+            if tok in ("--eval", "--print") or tok.startswith(("--eval=", "--print=")):
+                return f"禁止 {eff_head} -e/--eval 任意代码执行"
+            if tok in value_long:
+                i += 2
+                continue
+            if tok.startswith("--"):
+                i += 1
+                continue
+            if tok.startswith("-") and len(tok) >= 2:
+                cluster = tok[1:]
+                for j, ch in enumerate(cluster):
+                    if ch in ("e", "p"):
+                        return f"禁止 {eff_head} -e/--eval 任意代码执行"
+                    if ch in value_short:
+                        if j == len(cluster) - 1:
+                            i += 1
+                        break
+            i += 1
+    return None
+
+
 def is_safe_test_command(cmd: str) -> tuple[bool, str]:
     """校验合成器给出的回归测试命令是否满足只读测试安全白名单（防命令注入与副作用，保留引号内空格）。"""
     raw = str(cmd or "").strip()
@@ -1910,14 +1973,8 @@ def is_safe_test_command(cmd: str) -> tuple[bool, str]:
     # python/node/tsx/nsh/bun（含经 pnpm exec 调用）必须指向测试模块或脚本，禁止内联代码执行
     eff_head = Path(tokens[pnpm_safe_exec_idx + 1]).name.lower() if pnpm_safe_exec_idx >= 0 else head
     eff_args = tokens[pnpm_safe_exec_idx + 2 :] if pnpm_safe_exec_idx >= 0 else tokens[1:]
-    if eff_head in ("python", "python3") and any(
-        t in ("-c", "--command") or t.startswith("--command=") for t in eff_args
-    ):
-        return False, f"禁止 {eff_head} -c 任意代码执行"
-    if eff_head in ("node", "tsx", "nsh", "bun") and any(
-        t in ("-e", "--eval", "-p", "--print") or t.startswith(("--eval=", "--print=")) for t in eff_args
-    ):
-        return False, f"禁止 {eff_head} -e/--eval 任意代码执行"
+    if reason := _has_inline_code_flag(eff_head, eff_args):
+        return False, reason
     return True, ""
 
 

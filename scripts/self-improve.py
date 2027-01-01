@@ -29,10 +29,12 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from hwf_core.io import append_jsonl, iso_local, norm_relpath, read_jsonl
+from hwf_core import memory as MEM
 from hwf_core.proc import find_executable
 
 HWF_HOME = Path(os.environ.get("HWF_HOME", Path.home() / ".hwf"))
 MEMORY_ROOT = Path(os.environ.get("AGENTS_MEMORY_ROOT", Path.home() / ".agents" / "memory"))
+TEAM_MEMORY_ROOT = MEM.resolve_team_memory_root()
 HISTORY_FILENAME = "self-improve-history.jsonl"
 
 _ANCHOR_INLINE_RE = re.compile(r"^(\s*anchors:\s*\[)(.*)(\]\s*)$")
@@ -238,92 +240,125 @@ def _parse_anchors_from_text(text: str) -> list[str]:
 
 
 def heal_memory_anchors(
-    memory_root: Path = MEMORY_ROOT,
+    memory_root: Optional[Path] = None,
     *,
+    team_memory_root: Optional[Path] = None,
     repo_map: Optional[Mapping[str, Path]] = None,
     code_root: Path = Path.home() / "code",
     apply: bool = False,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, Any]:
-    """确定性记忆代码锚点自愈器：追踪重命名/移动后的唯一真实路径并安全更新 frontmatter。"""
-    root = memory_root.expanduser()
-    if not root.is_dir():
-        return {"ok": False, "error": f"记忆目录不存在：{root}"}
+    """确定性记忆代码锚点自愈器：追踪重命名/移动后的唯一真实路径并安全更新 frontmatter（支持团队项目层与个人层）。"""
+    roots: list[Path] = []
+    if memory_root is not None:
+        roots.append(memory_root.expanduser())
+        if team_memory_root is not None:
+            tr = team_memory_root.expanduser()
+            if tr not in roots:
+                roots.append(tr)
+    else:
+        default_team = MEM.resolve_team_memory_root() if team_memory_root is None else team_memory_root.expanduser()
+        if default_team and default_team.is_dir():
+            roots.append(default_team)
+        if MEMORY_ROOT.is_dir() and MEMORY_ROOT not in roots:
+            roots.append(MEMORY_ROOT)
+
+    existing_roots = [r for r in roots if r.is_dir()]
+    if not existing_roots:
+        shown = roots[0] if roots else MEMORY_ROOT
+        return {"ok": False, "error": f"记忆目录不存在：{shown}"}
 
     repaired: list[dict[str, str]] = []
     unresolved: list[dict[str, str]] = []
     touched_files: list[str] = []
+    touched_roots: dict[Path, set[str]] = {}
+    seen_projects: set[str] = set()
 
-    for pdir in sorted(d for d in root.iterdir() if d.is_dir() and not d.name.startswith(".") and d.name not in ("_global", "skills")):
-        if not (pdir / "MEMORY.md").is_file():
-            continue
-        proj = pdir.name
-        repo_dir = (
-            Path(repo_map[proj]).expanduser()
-            if (repo_map and proj in repo_map)
-            else (code_root / proj)
-        )
-        if not repo_dir.is_dir():
-            continue
-        main_tree: set[str] = set()
-        if (repo_dir / ".git").exists():
-            for ref in ("origin/main", "origin/master", "main", "master"):
-                tr = _run(["git", "ls-tree", "-r", "--name-only", ref], cwd=repo_dir, timeout_s=15.0, runner=runner)
-                if tr.returncode == 0 and tr.stdout.strip():
-                    main_tree = {ln.strip() for ln in tr.stdout.splitlines() if ln.strip()}
-                    break
-        for md in sorted(pdir.glob("*.md")):
-            if md.name == "MEMORY.md":
+    for cur_root in existing_roots:
+        for pdir in sorted(d for d in cur_root.iterdir() if d.is_dir() and not d.name.startswith(".") and d.name not in ("_global", "skills")):
+            if not (pdir / "MEMORY.md").is_file() or pdir.name in seen_projects:
                 continue
-            txt = md.read_text(encoding="utf-8", errors="replace")
-            anchors = _parse_anchors_from_text(txt)
-            if not anchors:
+            seen_projects.add(pdir.name)
+            proj = pdir.name
+            repo_dir = (
+                Path(repo_map[proj]).expanduser()
+                if (repo_map and proj in repo_map)
+                else (code_root / proj)
+            )
+            if not repo_dir.is_dir():
                 continue
-            reps: dict[str, str] = {}
-            for anc in anchors:
-                norm_a = norm_relpath(anc)
-                if (repo_dir / anc).exists() or norm_a in main_tree:
+            main_tree: set[str] = set()
+            if (repo_dir / ".git").exists():
+                for ref in ("origin/main", "origin/master", "main", "master"):
+                    tr = _run(["git", "ls-tree", "-r", "--name-only", ref], cwd=repo_dir, timeout_s=15.0, runner=runner)
+                    if tr.returncode == 0 and tr.stdout.strip():
+                        main_tree = {ln.strip() for ln in tr.stdout.splitlines() if ln.strip()}
+                        break
+            for md in sorted(pdir.glob("*.md")):
+                if md.name == "MEMORY.md":
                     continue
-                moved = _find_moved_anchor(repo_dir, anc, runner)
-                if moved:
-                    reps[anc] = moved
-                    repaired.append({
-                        "project": proj,
-                        "memory_file": f"{proj}/{md.name}",
-                        "old_anchor": anc,
-                        "new_anchor": moved,
-                    })
-                else:
-                    unresolved.append({
-                        "project": proj,
-                        "memory_file": f"{proj}/{md.name}",
-                        "missing_anchor": anc,
-                    })
-            if reps and apply:
-                new_txt = _replace_anchors_in_frontmatter(txt, reps)
-                if new_txt != txt:
-                    md.write_text(new_txt, encoding="utf-8")
-                    touched_files.append(f"{proj}/{md.name}")
+                txt = md.read_text(encoding="utf-8", errors="replace")
+                anchors = _parse_anchors_from_text(txt)
+                if not anchors:
+                    continue
+                reps: dict[str, str] = {}
+                for anc in anchors:
+                    norm_a = norm_relpath(anc)
+                    if (repo_dir / anc).exists() or norm_a in main_tree:
+                        continue
+                    moved = _find_moved_anchor(repo_dir, anc, runner)
+                    if moved:
+                        reps[anc] = moved
+                        repaired.append({
+                            "project": proj,
+                            "memory_file": f"{proj}/{md.name}",
+                            "old_anchor": anc,
+                            "new_anchor": moved,
+                        })
+                    else:
+                        unresolved.append({
+                            "project": proj,
+                            "memory_file": f"{proj}/{md.name}",
+                            "missing_anchor": anc,
+                        })
+                if reps and apply:
+                    new_txt = _replace_anchors_in_frontmatter(txt, reps)
+                    if new_txt != txt:
+                        md.write_text(new_txt, encoding="utf-8")
+                        touched_files.append(f"{proj}/{md.name}")
+                        touched_roots.setdefault(cur_root, set()).add(proj)
 
     lint_ok = True
-    lint_out = ""
-    lint_script = root / "memory-lint.py"
-    if apply and touched_files and lint_script.is_file():
-        lr = _run([sys.executable, str(lint_script)], cwd=root, timeout_s=30.0, runner=runner)
-        lint_ok = lr.returncode == 0
-        lint_out = ((lr.stdout or "") + "\n" + (lr.stderr or "")).strip()[-400:]
+    lint_outputs: list[str] = []
+    if apply and touched_roots:
+        for cur_root, projs in touched_roots.items():
+            lint_script = cur_root / "memory-lint.py"
+            if lint_script.is_file():
+                lr = _run([sys.executable, str(lint_script)], cwd=cur_root, timeout_s=30.0, runner=runner)
+                if lr.returncode != 0:
+                    lint_ok = False
+                out_s = ((lr.stdout or "") + "\n" + (lr.stderr or "")).strip()[-400:]
+                if out_s:
+                    lint_outputs.append(out_s)
+            else:
+                for p in sorted(projs):
+                    ok_p, errs_p, _ = MEM.validate_project_entries(cur_root, p)
+                    if not ok_p:
+                        lint_ok = False
+                        lint_outputs.append("；".join(errs_p[:3]))
 
     return {
         "ok": lint_ok,
         "apply": apply,
-        "memory_root": str(root),
+        "memory_root": str(existing_roots[0]),
+        "memory_roots": [str(r) for r in existing_roots],
         "repaired_count": len(repaired),
         "unresolved_count": len(unresolved),
         "touched_files": touched_files,
         "repaired": repaired,
         "unresolved": unresolved,
         "lint_ok": lint_ok,
-        "lint_output": lint_out,
+        "lint_output": "\n".join(lint_outputs),
     }
 
 
@@ -548,10 +583,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     pv.add_argument("--with-bench", action="store_true")
     pv.add_argument("--json", action="store_true")
 
-    pm = sub.add_parser("heal-memory", help="确定性扫描并修复共用记忆库中因文件改名/移动导致的失效代码锚点")
-    pm.add_argument("--memory-root", type=Path, default=MEMORY_ROOT)
+    pm = sub.add_parser("heal-memory", help="确定性扫描并修复共用记忆库（团队项目层 + 个人层）中失效的代码锚点")
+    pm.add_argument("--memory-root", type=Path, default=None, help="显式指定单个记忆目录（省略则同时扫描团队项目仓与个人仓）")
+    pm.add_argument("--team-memory-root", type=Path, default=None)
     pm.add_argument("--code-root", type=Path, default=Path.home() / "code")
-    pm.add_argument("--apply", action="store_true", help="写入修复并跑 memory-lint.py 校验（默认仅预览）")
+    pm.add_argument("--apply", action="store_true", help="写入修复并校验（默认仅预览）")
     pm.add_argument("--json", action="store_true")
 
     pl = sub.add_parser("list-proposals", help="查看最近一次周期复盘的维护建议清单")
@@ -581,7 +617,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0 if res["ok"] else 1
         if args.cmd == "heal-memory":
-            res = heal_memory_anchors(args.memory_root, code_root=args.code_root, apply=args.apply)
+            res = heal_memory_anchors(
+                args.memory_root, team_memory_root=args.team_memory_root, code_root=args.code_root, apply=args.apply,
+            )
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0 if res["ok"] else 1
         if args.cmd == "list-proposals":

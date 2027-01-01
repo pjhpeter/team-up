@@ -16,7 +16,7 @@
 | [飞书接入与秘书指南](docs/feishu-setup.md) | 飞书自然语言提需求、工具化智能秘书（半小时巡检 / 空转快检 / 暂停巡检 / 取消跟踪 / 临时静音 / 读写长期记忆 / **私聊直连本机 Agent**）、接入步骤与排障 |
 | [GitLab 主动接活指南](docs/proactive.md) | 无人触发时跨全量非归档项目的只读排查（`auto` 档）、交互报告、标注与规则回归验证 |
 | [通用验证基座与远程护栏同步](docs/verification-base.md) | 面向任意项目的自动建验证护栏（含 Monorepo 子包探测）、单向棘轮、确定性硬门禁（`repo-gate.py`）、四道沙盒自进化、跨仓迁移（`migrate`）与**内网私有远程共享仓从零搭建指南** |
-| [共用记忆系统接入指南](docs/memory-setup.md) | 为所有交付 Agent 接入跨会话长期记忆库（`~/.agents/memory/`），包含从零搭建私有记忆仓、自动化会话静默保护、复盘健康度体检与失效代码锚点自愈 |
+| [共用记忆系统接入指南](docs/memory-setup.md) | 团队项目记忆多人自动同步（`~/.agents/team-memory/`，仅同步项目层）与个人长期记忆库（`~/.agents/memory/`），包含零配置自动接入、多人无冲突合并、静默保护、复盘体检与代码锚点自愈 |
 | [多桌面客户端演进思路](docs/desktop-ideas.md) | 不依赖 Herdr，在 Claude Code 桌面版 / Codex App 中复用同套交付规矩的架构思路（未实现） |
 
 ## 快速安装与启动
@@ -51,7 +51,7 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
 
 **推荐的可选配套（让这套体系越用越稳、多机共享）**：
 - **搭建远程验证护栏共享仓**：默认每台机器本地自动为接入仓库建确定性验证基座；若希望多机/团队共享所有仓库沉淀的验证护栏与演进规则，在内网 GitLab 建一个私有空仓并运行一次 `python3 ~/.hwf/scripts/verify-sync.py init <gitlab-url>` 即可，详见 [通用验证基座与远程护栏同步](docs/verification-base.md)。
-- **接入共用记忆系统**：想让所有交付 Agent 共享用户偏好、历史踩坑与架构取舍并在复盘里自动体检/修锚点，可将私有记忆仓克隆至 `~/.agents/memory/`（支持从公开框架仓 `https://github.com/pjhpeter/memory` 初始化），详见 [共用记忆系统接入指南](docs/memory-setup.md)。
+- **接入共用记忆系统**：内网团队只需与 `team-up` 同组新建 `team-memory.git`，所有成员跑 `install.sh` 即自动接入并定时双向同步**项目层记忆**至 `~/.agents/team-memory/`（个人跨项目层 `_global/` 严格留在本机 `~/.agents/memory/` 不共享）；想同时配个人记忆框架可基于 `https://github.com/pjhpeter/memory` 初始化，详见 [共用记忆系统接入指南](docs/memory-setup.md)。
 
 ## 仓库结构
 
@@ -133,14 +133,16 @@ python3 ~/.hwf/scripts/start-scheduler.py --launch --repo ~/code/<仓库> --task
   ```
 - 完整搭建步骤、四道沙盒原理与迁移/回滚命令见 [通用验证基座与远程护栏同步](docs/verification-base.md)。
 
-### 5. 接入共用记忆系统（可选）
-- **多 Agent 共享长期记忆**：将跨项目偏好（`_global/`）与单仓避坑经验（`<项目>/`）以纯文本 Markdown 托管在私有 Git 仓 `~/.agents/memory/`（支持环境变量 `AGENTS_MEMORY_ROOT` 自定义路径），所有交付成员与日常对话共享同一份记忆。
+### 5. 接入共用记忆系统（团队项目层自动同步 + 个人层可选）
+- **双层物理隔离**：
+  - **团队项目层（`~/.agents/team-memory/<项目>/`，支持 `AGENTS_TEAM_MEMORY_ROOT`）**：仅存放各业务仓库的项目避坑与架构决策，由 `scripts/team_memory_sync.py` 通过内网 GitLab 私有共享仓自动双向同步（同组 `team-memory.git` 在 `install.sh` 时自动探测接入，`gitlab-inbox.py` 每 5 分钟后台拉推；内置三方语义合并与 `MEMORY.md` 索引重建，多人并发新增 0 冲突，严禁同步 `_global/` 与 GitHub）；
+  - **个人层（`~/.agents/memory/_global/`，支持 `AGENTS_MEMORY_ROOT`）**：存放个人画像、本机习惯与非共享个人项目，完全留在本机或个人私有仓，不混给团队。
 - **与 `team-up` 无缝联动**：
-  - 调度者、交付子代理与后台服务启动时自动注入 `AGENTS_MEMORY_QUIET=1`，照常读取记忆索引但免受对话防漏记钩子打断；
-  - 飞书秘书支持在聊天中直接查/读/写/删长期记忆（自动校验、`memory-sync.py` 同步推送与撤回回滚；未接入记忆库时自动返回未接入提示）；
-  - 周二/周五周期复盘自动评估记忆库结构、失效代码锚点、体积膨胀、整理间隔与任务引用率；
-  - 业务仓重构改名后，可运行 `python3 ~/.hwf/scripts/self-improve.py heal-memory --apply` 确定性修复失效代码锚点。
-- **快速上手**：可基于公开框架仓 `https://github.com/pjhpeter/memory` 推送到你自己的**私有** Git 仓库后克隆至 `~/.agents/memory` 并执行 `sh ~/.agents/memory/install.sh`（不接记忆库时 `team-up` 照常运行）。完整搭建与各 Agent 挂接步骤见 [共用记忆系统接入指南](docs/memory-setup.md)。
+  - 调度者、交付子代理与后台服务启动时自动注入 `AGENTS_MEMORY_QUIET=1`；启动调度者、飞书秘书查写记忆与周期复盘前按冷却自动快拉最新团队项目记忆，未安装个人记忆钩子的同事也会在调度者启动时直接拿到本项目 `MEMORY.md` 索引；
+  - 飞书秘书支持在聊天中直接查/读/写/删记忆（项目记忆自动路由至团队仓并立即推送、`_global/` 仅写个人仓，支持 3 分钟撤回自动回滚）；
+  - 周二/周五周期复盘自动联合体检团队项目层与个人层的结构、失效代码锚点、体积膨胀、整理间隔与任务引用率；
+  - 业务仓重构改名后，运行 `python3 ~/.hwf/scripts/self-improve.py heal-memory --apply` 确定性修复双层失效代码锚点。
+- **常用同步命令**：`python3 ~/.hwf/scripts/team_memory_sync.py status` / `pull` / `push -m "说明"` / `init git@<gitlab-host>:<group>/team-memory.git`。完整搭建与个人记忆框架挂接步骤见 [共用记忆系统接入指南](docs/memory-setup.md)。
 
 ## Herdr Desktop 日常管理速查
 

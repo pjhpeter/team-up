@@ -65,7 +65,7 @@ _B_HR_RE = re.compile(rb"herdr\s+agent\s+prompt\s+(?:--\S+\s+)*\S+\s+(['\"])(.*?
 _CATCHUP_RE, _TAIL_RE = re.compile(r"catch-up skip chat (\S+):"), re.compile(r"-(\d+)$")
 _MEM_LINK_RE = re.compile(r"\(([^)]+\.md)\)")
 _MEM_WIKI_RE = re.compile(r"\[\[([^\]]+)\]\]")
-_MEM_REF_RE = re.compile(r"(?:\.agents/memory/|MEMORY\.md|共用记忆|记忆库)", re.I)
+_MEM_REF_RE = re.compile(r"(?:\.agents/(?:team-)?memory/|MEMORY\.md|共用记忆|团队记忆|记忆库)", re.I)
 _MEM_DREAM_RE = re.compile(r"dream|整理|consolidat", re.I)
 _MEM_VALID_TYPES = frozenset({"user", "feedback", "project", "reference"})
 _MEM_BANNED_AUTHORS = {"agy": "antigravity"}
@@ -977,12 +977,16 @@ def _resolve_mem_repo(proj, projs, hwf_home, allow_home_code):
     return None
 
 
-def _collect_memory_health(mem_root, projs, tasks, since_ts, now_ts, *, run=subprocess.run, hwf_home=HWF_HOME):
-    """采集共用记忆库的结构健康、锚点失真、陈旧膨胀、维护活性与交付引用信号。"""
-    root = Path(mem_root).expanduser() if mem_root else None
-    if not root or not root.is_dir():
+def _collect_memory_health(mem_root, projs, tasks, since_ts, now_ts, *, run=subprocess.run, hwf_home=HWF_HOME,
+                           team_memory_root=None):
+    """采集共用记忆库（支持团队项目记忆仓 + 个人记忆仓双层合并）的结构健康、锚点失真、陈旧膨胀、维护活性与交付引用信号。"""
+    p_root = Path(mem_root).expanduser() if mem_root else None
+    t_root = Path(team_memory_root).expanduser() if team_memory_root else None
+    p_exists = bool(p_root and p_root.is_dir())
+    t_exists = bool(t_root and t_root.is_dir())
+    if not p_exists and not t_exists:
         return dict(
-            available=False, memory_root=str(root or ""), total_projects=0, total_entries=0, total_kb=0.0,
+            available=False, memory_root=str(t_root or p_root or ""), total_projects=0, total_entries=0, total_kb=0.0,
             structural_errors_count=0, structural_errors_samples=[], broken_anchors_count=0,
             broken_anchors_samples=[], broken_wikilinks_count=0, bloat_entries_count=0,
             stale_30d_count=0, anchor_coverage_rate=None, near_limit_projects=[],
@@ -991,13 +995,25 @@ def _collect_memory_health(mem_root, projs, tasks, since_ts, now_ts, *, run=subp
             memory_reference_rate=None, memory_reference_samples=[], uncovered_projects=[],
             projects=[], warnings=[],
         )
-    allow_home = os.path.realpath(root) == os.path.realpath(Path.home() / ".agents/memory")
-    pdirs = sorted(
-        d for d in root.iterdir()
-        if d.is_dir() and not d.name.startswith(".") and d.name != "skills" and (d / "MEMORY.md").is_file()
+    allow_home = (
+        (p_exists and os.path.realpath(p_root) == os.path.realpath(Path.home() / ".agents/memory"))
+        or (t_exists and os.path.realpath(t_root) == os.path.realpath(Path.home() / ".agents/team-memory"))
     )
-    gdir = root / "_global"
-    global_stems = {f.stem for f in gdir.glob("*.md") if f.name != "MEMORY.md"} if gdir.is_dir() else set()
+    # 合并项目目录：团队项目层优先（不扫团队仓内 _global），个人层补充 _global 与未共享项目
+    proj_map: dict[str, tuple[Path, str]] = {}
+    if p_exists and p_root is not None:
+        for d in sorted(p_root.iterdir()):
+            if d.is_dir() and not d.name.startswith(".") and d.name != "skills" and (d / "MEMORY.md").is_file():
+                proj_map[d.name] = (d, "personal")
+    if t_exists and t_root is not None:
+        for d in sorted(t_root.iterdir()):
+            if d.is_dir() and not d.name.startswith(".") and d.name not in ("skills", "_global") and (d / "MEMORY.md").is_file():
+                proj_map[d.name] = (d, "team")
+    pdirs = [proj_map[k][0] for k in sorted(proj_map)]
+    gdir = (p_root / "_global") if (p_exists and p_root is not None) else None
+    global_stems = {f.stem for f in gdir.glob("*.md") if f.name != "MEMORY.md"} if (gdir and gdir.is_dir()) else set()
+    root = t_root if (t_exists and not p_exists) else (p_root or t_root)
+    assert root is not None
 
     struct_errs, broken_ancs, broken_wikis, near_limits, proj_rows = [], [], [], [], []
     repo_main_trees = {}
@@ -1110,11 +1126,15 @@ def _collect_memory_health(mem_root, projs, tasks, since_ts, now_ts, *, run=subp
             updated_in_window=p_win_upd, structural_errors=len(p_errs),
         ))
 
-    # Git 维护活性（窗口提交数、增删条数、距上次 dream 整理天数）
+    # Git 维护活性（窗口提交数、增删条数、距上次 dream 整理天数；双层仓库分别汇总取最近整理日）
     commits_win = added_win = deleted_win = 0
     days_since_dream = None
-    if (root / ".git").exists():
-        gl = _run(run, ["git", "-C", str(root), "log", f"--since={iso_local(since_ts)}", "--name-status", "--format=@@@%H"])
+    git_roots: list[Path] = []
+    for cand in (t_root, p_root):
+        if cand and cand.is_dir() and (cand / ".git").exists() and cand not in git_roots:
+            git_roots.append(cand)
+    for groot in git_roots:
+        gl = _run(run, ["git", "-C", str(groot), "log", f"--since={iso_local(since_ts)}", "--name-status", "--format=@@@%H"])
         if gl and gl.returncode == 0:
             for ln in gl.stdout.splitlines():
                 if ln.startswith("@@@"):
@@ -1123,12 +1143,14 @@ def _collect_memory_health(mem_root, projs, tasks, since_ts, now_ts, *, run=subp
                     added_win += 1
                 elif ln.startswith("D\t") and ln.endswith(".md") and not ln.endswith("MEMORY.md"):
                     deleted_win += 1
-        gd = _run(run, ["git", "-C", str(root), "log", "-n", "60", "--format=%at\t%s"])
+        gd = _run(run, ["git", "-C", str(groot), "log", "-n", "60", "--format=%at\t%s"])
         if gd and gd.returncode == 0:
             for ln in gd.stdout.splitlines():
                 ts_s, _, subj = ln.partition("\t")
                 if _MEM_DREAM_RE.search(subj) and (dts := _try(lambda s=ts_s: float(s))) is not None:
-                    days_since_dream = round(max(0.0, (now_ts - dts) / 86400.0), 1)
+                    d_val = round(max(0.0, (now_ts - dts) / 86400.0), 1)
+                    if days_since_dream is None or d_val < days_since_dream:
+                        days_since_dream = d_val
                     break
 
     # 交付任务中记忆实际引用信号（只扫本周期活跃任务的文本交付记录，零额外开销）
@@ -1317,13 +1339,25 @@ def _collect_workflow_health(hwf_home, projs, inb, since, jsum, *, mem_health=No
 
 def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
                    hwf_home=HWF_HOME, omp_root=None, worktrees_root=None, memory_root=None,
-                   uncovered_gap=None, sweep_errors=()):
+                   team_memory_root=None, uncovered_gap=None, sweep_errors=()):
     omp = omp_root if omp_root is not None else Path.home() / ".omp/agent/sessions"
     wtd = worktrees_root if worktrees_root is not None else Path.home() / ".herdr/worktrees"
     mroot = (
         memory_root if memory_root is not None
         else Path(os.environ.get("AGENTS_MEMORY_ROOT") or Path.home() / ".agents/memory")
     )
+    if team_memory_root is not None:
+        tmroot = Path(team_memory_root).expanduser() if str(team_memory_root).strip() else None
+    elif memory_root is not None:
+        # 测试或调用方显式指定隔离 memory_root 时不串读宿主机 team-memory
+        tmroot = None
+    else:
+        raw_tm = os.environ.get("AGENTS_TEAM_MEMORY_ROOT")
+        tmroot = (Path(raw_tm).expanduser() if raw_tm.strip() else None) if raw_tm is not None else (Path.home() / ".agents/team-memory")
+        if tmroot and (tmroot / ".git").exists() and run is subprocess.run:
+            _try(lambda: load_script("team_memory_sync.py", module_name="hwf_team_memory_sync").pull_team_memory(
+                team_root=tmroot, min_interval_s=60.0, timeout_s=10,
+            ))
     rp, ist = cfg.get("projects") or {}, files.read_json(files.inbox_state, {})
     projs = dict(rp) if _isd(rp) else {str(p): "" for p in rp}
     for p, r in (
@@ -1414,7 +1448,9 @@ def collect_digest(cfg, files, since_ts, now_ts, *, run=subprocess.run,
         )
     if sweep_errors:
         vbsum["sweep_errors"] = list(sweep_errors)
-    mhealth = _collect_memory_health(mroot, projs, tasks, since_ts, now_ts, run=run, hwf_home=hwf_home)
+    mhealth = _collect_memory_health(
+        mroot, projs, tasks, since_ts, now_ts, run=run, hwf_home=hwf_home, team_memory_root=tmroot,
+    )
     rule_audit = _try(
         lambda: load_script("repo_rule_audit.py", module_name="hwf_repo_rule_audit").audit_configured_repos(
             cfg, hwf_home=hwf_home, now_ts=now_ts, runner=run,
@@ -1563,7 +1599,7 @@ ANALYSIS_PROMPT_TEMPLATE = """你是 team-up 研发交付体系的周期维护�
    - 核查 `verify_bases.sedimentation`（已下线自动单行正则与自动晋升高危域，聚焦活跃/降级门禁实际覆盖与缺失单测缺口；严禁要求用户逐条核对代码细节，`test_gap_repos` 按仓汇总大白话业务影响即可）。
 
 只读查证方式（按需深读，不设 3 次硬限，受 600 秒外层超时兜底）：
-- 先读当前目录 `digest-input.json` 与 `~/.agents/memory/team-up/MEMORY.md`，再针对暴露的异常、耗时热点、原始失败原件索引（`failure_artifact_index`）或可疑条款按需只读查阅 `{hwf_home}/scripts/`、`{hwf_home}/PROTOCOL.md`、失败评审/门禁原件或相关任务 `STATE.md` 核实事实；聚焦相关文件，避免无目的全仓泛扫。
+- 先读当前目录 `digest-input.json` 与 `~/.agents/team-memory/team-up/MEMORY.md`（若未接团队记忆仓则读 `~/.agents/memory/team-up/MEMORY.md`），再针对暴露的异常、耗时热点、原始失败原件索引（`failure_artifact_index`）或可疑条款按需只读查阅 `{hwf_home}/scripts/`、`{hwf_home}/PROTOCOL.md`、失败评审/门禁原件或相关任务 `STATE.md` 核实事实；聚焦相关文件，避免无目的全仓泛扫。
 
 核查与去重铁律：
 1. 对照 `dedup_context.recent_hwf_commits_in_window` 与 `previous_review_item_titles`：本周期已提交修复且未再复发的旧问题不重复列入；用户已拍板保留的人工把关不建议取消。

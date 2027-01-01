@@ -99,6 +99,7 @@ console.log(JSON.stringify({{
   okTmp: violation("write", {{ path: "/repo/.hwf/tmp/t1/dispatch-dev.md" }}),
   okSysTmp: violation("write", {{ path: "/tmp/draft.md" }}),
   okMem: violation("edit", {{ path: "~/.agents/memory/team-up/MEMORY.md" }}),
+  okTeamMem: violation("edit", {{ path: "~/.agents/team-memory/team-up/MEMORY.md" }}),
   blockIndex: violation("write", {{ path: "/repo/.hwf/tmp/INDEX.md" }}),
   blockWorktree: violation("edit", {{ path: "/Users/p/.herdr/worktrees/web-v1/i517-develop-int/src/views/CanvasV2View.vue" }}),
   blockLegacyEdit: violation("edit", {{ input: "src/app.ts\\n@@ -1 +1 @@" }}),
@@ -116,6 +117,7 @@ console.log(JSON.stringify({{
         self.assertIsNone(out["okTmp"])
         self.assertIsNone(out["okSysTmp"])
         self.assertIsNone(out["okMem"])
+        self.assertIsNone(out["okTeamMem"])
         self.assertIn("INDEX.md 不手改", out["blockIndex"])
         self.assertIn("禁止直接修改业务代码", out["blockWorktree"])
         self.assertIn("禁止直接修改业务代码", out["blockLegacyEdit"])

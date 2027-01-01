@@ -46,13 +46,14 @@ function isSchedulerWritablePath(rawPath) {
   if (!norm) return true;
   if (HWF_TMP_DIR.test(norm)) return true;
   const homeMemory = normalizePath(path.join(os.homedir(), ".agents/memory")) + "/";
+  const teamMemory = normalizePath(path.join(os.homedir(), ".agents/team-memory")) + "/";
   const tmpDir = normalizePath(os.tmpdir()).replace(/\/$/, "") + "/";
-  const allowedPrefixes = ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/", tmpDir, homeMemory];
+  const allowedPrefixes = ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/", tmpDir, homeMemory, teamMemory];
   return allowedPrefixes.some((prefix) => norm.startsWith(prefix));
 }
 
 function codeEditReason(target) {
-  return `调度者禁止直接修改业务代码或仓库文件（目标：${target}，含 worktree 中的 cherry-pick/合并冲突文件）。请通过 member-start.py 派给对应研发角色（如 dev）在目标 worktree 中修改、解冲突并验证；调度者仅可写 .hwf/tmp/<任务>/ 下的派活/评论草稿、/tmp/ 临时文件或 ~/.agents/memory/ 记忆文件。`;
+  return `调度者禁止直接修改业务代码或仓库文件（目标：${target}，含 worktree 中的 cherry-pick/合并冲突文件）。请通过 member-start.py 派给对应研发角色（如 dev）在目标 worktree 中修改、解冲突并验证；调度者仅可写 .hwf/tmp/<任务>/ 下的派活/评论草稿、/tmp/ 临时文件或 ~/.agents/team-memory/、~/.agents/memory/ 记忆文件。`;
 }
 
 const ALLOWED_RECORD_SCRIPTS = new Set(["task-record.py", "wrapup.py"]);

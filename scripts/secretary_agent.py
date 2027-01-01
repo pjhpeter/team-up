@@ -1426,16 +1426,20 @@ class SecretaryAgent:
         def tool_list_memory(args: dict[str, Any]) -> dict[str, Any]:
             return _MEM.list_memory(
                 s.memory_root,
+                team_root=getattr(s, "team_memory_root", None),
                 project=args.get("project"),
                 query=args.get("query"),
                 known_repo_projects=self._known_repo_projects(cands),
+                auto_pull=True,
             )
 
         def tool_read_memory(args: dict[str, Any]) -> dict[str, Any]:
             return _MEM.read_memory(
                 s.memory_root,
+                team_root=getattr(s, "team_memory_root", None),
                 project=str(args.get("project") or ""),
                 filename=str(args.get("file") or args.get("filename") or ""),
+                auto_pull=True,
             )
 
         def tool_save_memory(args: dict[str, Any]) -> dict[str, Any]:
@@ -1444,6 +1448,7 @@ class SecretaryAgent:
             author = _MEM.normalize_author((getattr(s, "cfg", None) or {}).get("tool") or "secretary")
             res = _MEM.save_memory(
                 s.memory_root,
+                team_root=getattr(s, "team_memory_root", None),
                 project=str(args.get("project") or ""),
                 filename=str(args.get("file") or args.get("filename") or ""),
                 title=str(args.get("title") or ""),
@@ -1455,6 +1460,7 @@ class SecretaryAgent:
                 anchors=args.get("anchors") if "anchors" in args else None,
                 create_project=bool(args.get("create_project", False)),
                 known_repo_projects=self._known_repo_projects(cands),
+                auto_pull=True,
             )
             rb = res.pop("rollback_token", None)
             if res.get("ok"):
@@ -1470,8 +1476,10 @@ class SecretaryAgent:
             b.ensure_not_recalled(mid)
             res = _MEM.delete_memory(
                 s.memory_root,
+                team_root=getattr(s, "team_memory_root", None),
                 project=str(args.get("project") or ""),
                 filename=str(args.get("file") or args.get("filename") or ""),
+                auto_pull=True,
             )
             rb = res.pop("rollback_token", None)
             if res.get("ok"):

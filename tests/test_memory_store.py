@@ -371,6 +371,68 @@ class MemoryStoreTest(unittest.TestCase):
         ])
         self.assertEqual(cleaned, [".ai/project-rules.md", ".github/workflows/ci.yml", "AGENTS.md"])
 
+    def test_dual_layer_routes_projects_to_team_and_keeps_global_personal(self) -> None:
+        personal = self.base / "personal-mem"
+        (personal / "_global").mkdir(parents=True)
+        (personal / "_global" / "MEMORY.md").write_text("# Global Memory\n", encoding="utf-8")
+
+        team = self.base / "team-mem"
+        (team / "web-mono").mkdir(parents=True)
+        (team / "web-mono" / "MEMORY.md").write_text(
+            "# web-mono Memory\n\n- [团队坑](team-tip.md) — 团队共享避坑\n",
+            encoding="utf-8",
+        )
+        (team / "web-mono" / "team-tip.md").write_text(
+            MEM.render_entry(
+                name="team-tip",
+                description="团队共享避坑",
+                entry_type="project",
+                created_by="codex",
+                updated_by="codex",
+                body="2027-01-01：团队共享正文。",
+            ),
+            encoding="utf-8",
+        )
+
+        listed = MEM.list_memory(personal, team_root=team)
+        self.assertTrue(listed["ok"])
+        by_name = {r["project"]: r for r in listed["projects"]}
+        self.assertEqual(by_name["_global"]["scope"], "personal")
+        self.assertEqual(by_name["web-mono"]["scope"], "team")
+
+        # 写 _global 只落个人仓，绝不落团队仓
+        saved_g = MEM.save_memory(
+            personal, team_root=team, project="_global", filename="my-style.md",
+            title="个人风格", summary="只留本机", content="2027-01-01：个人习惯。", entry_type="user",
+        )
+        self.assertTrue(saved_g["ok"] and saved_g["scope"] == "personal", saved_g)
+        self.assertTrue((personal / "_global" / "my-style.md").is_file())
+        self.assertFalse((team / "_global").exists())
+
+        # 写 web-mono 自动落团队仓，不污染个人仓
+        saved_p = MEM.save_memory(
+            personal, team_root=team, project="web-mono", filename="new-pitfall.md",
+            title="新避坑", summary="团队同步", content="2027-01-01：团队新坑。", entry_type="project",
+        )
+        self.assertTrue(saved_p["ok"] and saved_p["scope"] == "team", saved_p)
+        self.assertTrue((team / "web-mono" / "new-pitfall.md").is_file())
+        self.assertFalse((personal / "web-mono").exists())
+
+        # 纯团队仓（未装个人记忆库）下：项目读写与撤回正常，试图写 _global 明确报错
+        read_team = MEM.read_memory(None, team_root=team, project="web-mono", filename="new-pitfall.md")
+        self.assertTrue(read_team["ok"] and read_team["scope"] == "team")
+        deny_g = MEM.save_memory(
+            None, team_root=team, project="_global", filename="x.md",
+            title="t", summary="s", content="c",
+        )
+        self.assertFalse(deny_g["ok"])
+        self.assertEqual(deny_g["error"], "personal_memory_unavailable")
+        self.assertFalse((team / "_global").exists())
+
+        done, msg = MEM.rollback_memory_change(saved_p["rollback_token"])
+        self.assertTrue(done and "删除刚才新建的记忆" in msg, msg)
+        self.assertFalse((team / "web-mono" / "new-pitfall.md").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

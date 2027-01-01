@@ -220,7 +220,7 @@ class Secretary:
          if k and k in self.state["msgs"]), None
     )
 
-    def __init__(self, bridge, home=HWF_HOME, memory_root=None):
+    def __init__(self, bridge, home=HWF_HOME, memory_root=None, team_memory_root=None):
         st = bridge.state.setdefault("secretary", {})
         [st.setdefault(k, {}) for k in (
             "issues", "followed", "msgs", "held", "announced", "patrol_paused", "patrol_msgs", "untracked",
@@ -228,12 +228,15 @@ class Secretary:
         st.setdefault("recent", [])
         st.setdefault("forwarded_notes", [])
         bcfg = getattr(bridge, "cfg", None) or {}
+        # 测试或调用方显式指定隔离 memory_root 且未指定 team_memory_root 时，禁用默认宿主机 team-memory 防串读
+        eff_team_root = "" if (memory_root is not None and team_memory_root is None) else team_memory_root
         self.__dict__.update(
             bridge=bridge, home=home, state=st, _ipth=home / "state" / "gitlab-inbox.json",
             _upth=home / "state" / "untracked-issues.json",
             _fwd_idx=BoundedListIndex(st["forwarded_notes"], _FWD_CAP),
             _lo_u=[], _lo_e=[], _ic=(None, set(), set(), set()), _kc=(None, {}, {}),
             _ecfg=dict(bcfg.get("secretary") or {}), _explicit_memory_root=memory_root,
+            _explicit_team_memory_root=eff_team_root,
             intent_error=None, intent_diag="",
             jev=getattr(bridge, "jev", None) or _mod("_JC").JevClient(
                 bcfg.get("typesafe") if "typesafe" in bcfg else None))
@@ -243,6 +246,10 @@ class Secretary:
     @property
     def memory_root(self):
         return _MEM.resolve_memory_root(self._explicit_memory_root)
+
+    @property
+    def team_memory_root(self):
+        return _MEM.resolve_team_memory_root(self._explicit_team_memory_root)
 
     _inb = lambda self: raw if _isd(raw := JSON_CACHE.get(self._ipth, default={}, copy=False)) else {}
     _repos = lambda self: dict(raw.get("projects") or {}) if _isd(

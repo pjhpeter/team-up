@@ -103,6 +103,7 @@ class AgyPreToolUseTests(unittest.TestCase):
         self.assertIsNone(GUARD.pre_tool_violation("write_file", {"Path": ".hwf/tmp/t1/dispatch-dev.md"}))
         self.assertIsNone(GUARD.pre_tool_violation("write_file", {"Path": "/tmp/hwf-draft.md"}))
         self.assertIsNone(GUARD.pre_tool_violation("edit_file", {"Path": "~/.agents/memory/team-up/MEMORY.md"}))
+        self.assertIsNone(GUARD.pre_tool_violation("edit_file", {"Path": "~/.agents/team-memory/team-up/MEMORY.md"}))
 
     def test_non_scheduler_or_non_herdr_always_allowed(self) -> None:
         raw = json.dumps({"toolCall": {"name": "ask_question", "args": {}}})

@@ -156,11 +156,13 @@ def pre_tool_violation(tool_name: str, args):
                     else (f"派活 {len(sg)} 字超 2500 字，落盘 dispatch-<角色>.md。"
                           if (_RX["prompt"].search(sg) and len(sg) > 2500) else None))))), None)
     if lo in _T["ed"]:
-        tmp, mem = tempfile.gettempdir(), os.path.expanduser("~/.agents/memory")
+        tmp = tempfile.gettempdir()
+        mem = os.path.expanduser("~/.agents/memory")
+        tmem = os.path.expanduser("~/.agents/team-memory")
         np = lambda x: os.path.normpath(x.replace("\\", "/")).replace("\\", "/")
         bs = tuple(np(b).rstrip("/") + "/" for b in (
             "/tmp", "/private/tmp", "/var/folders", "/private/var/folders",
-            tmp, os.path.realpath(tmp), mem, os.path.realpath(mem)))
+            tmp, os.path.realpath(tmp), mem, os.path.realpath(mem), tmem, os.path.realpath(tmem)))
         return next((
             _M_IDX if _RX["idx_f"].search(nm) else f"禁止直接修改业务代码（{raw}），用 member-start.py。"
             for k, val in args.items()

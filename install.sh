@@ -161,7 +161,18 @@ if [ -f "$HWF/scripts/verify-sync.py" ] && [ -d "$HWF/.git" ] && python3 -c 'imp
   esac
 fi
 
-# 7. 依赖检查
+# 7. 内网 GitLab 团队项目记忆共享仓自动接入（仅同步项目层记忆，GitHub 克隆或未建仓时静默跳过）
+if [ -f "$HWF/scripts/team_memory_sync.py" ] && [ -d "$HWF/.git" ]; then
+  tmem_res=$(python3 "$HWF/scripts/team_memory_sync.py" auto-init --runtime "$HWF" --json 2>/dev/null || true)
+  case "$tmem_res" in
+    *'"status": "initialized"'*|*'"status":"initialized"'*)
+      echo "[已接入] 团队项目记忆共享仓 → ${AGENTS_TEAM_MEMORY_ROOT:-$HOME/.agents/team-memory}" ;;
+    *'"status": "already_initialized"'*|*'"status":"already_initialized"'*)
+      echo "[已有]   团队项目记忆共享仓 → ${AGENTS_TEAM_MEMORY_ROOT:-$HOME/.agents/team-memory}" ;;
+  esac
+fi
+
+# 8. 依赖检查
 python3 -c 'import yaml' 2>/dev/null && echo "[已有]   python3 + PyYAML（只有测试用到）" || echo "[注意]   测试需要 PyYAML：python3 -m pip install pyyaml"
 for c in hc glab swiftc omp claude codex droid agy pi; do
   command -v "$c" >/dev/null 2>&1 && echo "[已有]   $c" || echo "[注意]   没装 $c（角色配置里用到）"

@@ -1,9 +1,10 @@
-"""共用长期记忆库（~/.agents/memory）受控读写、静态校验、Git 同步与撤回回滚。
+"""共用长期记忆库（个人 ~/.agents/memory + 团队项目 ~/.agents/team-memory）受控读写、静态校验、Git 同步与撤回回滚。
 
-供飞书智能秘书等受控执行层复用：
-- 环境未接入长期记忆系统时统一返回 memory_unavailable，不静默降级或误建目录；
+供飞书智能秘书、团队项目记忆同步器等受控执行层复用：
+- 个人层（_global/ 与非共享个人项目）与团队项目层（<项目>/，多人自动同步）严格隔离，绝不将 _global/ 写入团队仓；
+- 环境未接入任何可用长期记忆系统时统一返回 memory_unavailable，不静默降级或误建目录；
 - 强制路径与格式守卫（禁止路径穿越、禁止直接覆写 MEMORY.md、校验 frontmatter 与 6KB 上限）；
-- 写入后优先运行记忆库自带的 memory-lint.py 体检（失败自动回滚）与 memory-sync.py --path 并发安全推送；
+- 写入后自动执行静态体检（优先 memory-lint.py，缺外部脚本时使用内建校验，失败自动回滚）与并发安全推送；
 - 返回变更快照供飞书撤回机制在 3 分钟窗口内安全回滚。
 """
 
@@ -32,7 +33,9 @@ AUTHOR_ALIASES = {
     "claude-code": "claude",
     "droid": "factory",
 }
+BANNED_AUTHORS = {"agy": "antigravity"}
 FRAMEWORK_FILES = ("memory-lint.py", "memory-sync.py", "memory-context.py")
+TEAM_SYNC_META_FILENAME = ".team-memory-sync.json"
 
 MAX_INDEX_LINES = 200
 WARN_PROJECT_ENTRIES = 60
@@ -56,7 +59,7 @@ _REMOTE_REPO_RE = re.compile(r"[:/]([^/:]+?)(?:\.git)?/?$")
 
 
 def resolve_memory_root(explicit: Path | str | None = None) -> Path | None:
-    """解析长期记忆库根目录；显式传空串或 AGENTS_MEMORY_ROOT 设为空串表示明确禁用。"""
+    """解析个人长期记忆库根目录；显式传空串或 AGENTS_MEMORY_ROOT 设为空串表示明确禁用。"""
     if explicit is not None:
         raw = str(explicit).strip()
         return Path(raw).expanduser() if raw else None
@@ -66,8 +69,37 @@ def resolve_memory_root(explicit: Path | str | None = None) -> Path | None:
     return Path.home() / ".agents" / "memory"
 
 
-def is_available(root: Path | None) -> bool:
-    """判断当前环境是否已接入可用的共用长期记忆库（兼容框架仓与自建极简目录）。"""
+def resolve_team_memory_root(explicit: Path | str | None = None) -> Path | None:
+    """解析团队共享项目记忆仓根目录；显式传空串或 AGENTS_TEAM_MEMORY_ROOT 设为空串表示明确禁用。"""
+    if explicit is not None:
+        raw = str(explicit).strip()
+        return Path(raw).expanduser() if raw else None
+    if "AGENTS_TEAM_MEMORY_ROOT" in os.environ:
+        raw = os.environ["AGENTS_TEAM_MEMORY_ROOT"].strip()
+        return Path(raw).expanduser() if raw else None
+    return Path.home() / ".agents" / "team-memory"
+
+
+def is_team_available(team_root: Path | None) -> bool:
+    """判断团队共享项目记忆仓是否已接入（已初始化 Git 仓、含同步元数据或已有项目 MEMORY.md）。"""
+    if team_root is None or not team_root.is_dir():
+        return False
+    if (team_root / ".git").exists() or (team_root / TEAM_SYNC_META_FILENAME).is_file():
+        return True
+    try:
+        for child in team_root.iterdir():
+            if child.is_dir() and not child.name.startswith(".") and child.name not in RESERVED_NAMES:
+                if (child / "MEMORY.md").is_file():
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def is_available(root: Path | None, *, team_root: Path | None = None) -> bool:
+    """判断当前环境是否已接入可用的长期记忆库（支持个人仓、团队项目仓或双层并用）。"""
+    if is_team_available(team_root):
+        return True
     if root is None or not root.is_dir():
         return False
     if any((root / fn).is_file() for fn in FRAMEWORK_FILES):
@@ -377,20 +409,88 @@ def _remove_index_entry(index_text: str, filename: str) -> tuple[str, str | None
     return out, removed
 
 
-def _existing_project_dirs(root: Path) -> list[Path]:
+def _existing_project_dirs(root: Path, *, exclude_global: bool = False) -> list[Path]:
+    if not root.is_dir():
+        return []
     dirs = [
         d for d in root.iterdir()
-        if d.is_dir() and not d.name.startswith(".") and d.name != "skills" and (d / "MEMORY.md").is_file()
+        if d.is_dir()
+        and not d.name.startswith(".")
+        and d.name != "skills"
+        and (not exclude_global or d.name != GLOBAL_PROJECT)
+        and (d / "MEMORY.md").is_file()
     ]
     dirs.sort(key=lambda p: (0 if p.name == GLOBAL_PROJECT else 1, p.name))
     return dirs
 
 
+def validate_project_entries(root: Path, project: str) -> tuple[bool, list[str], list[str]]:
+    """纯 Python 内建单项目静态体检（与 memory-lint.py 口径一致），无外部脚本时同样保障结构健康。"""
+    errors: list[str] = []
+    warnings: list[str] = []
+    pdir = root / project
+    mem_path = pdir / "MEMORY.md"
+    if not pdir.is_dir() or not mem_path.is_file():
+        return True, [], []
+    idx_lines = [ln for ln in mem_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    idx_files: list[str] = []
+    for lineno, line in enumerate(idx_lines, 1):
+        m = _LINK_RE.search(line)
+        if m:
+            idx_files.append(m.group(1).strip())
+        if len(line) > WARN_INDEX_LINE_CHARS:
+            warnings.append(f"{project}/MEMORY.md:{lineno} 索引行过长（{len(line)} 字，建议 ≤{WARN_INDEX_LINE_CHARS}）")
+    if len(idx_lines) > MAX_INDEX_LINES:
+        errors.append(f"{project}/MEMORY.md 超过 {MAX_INDEX_LINES} 行硬上限（当前 {len(idx_lines)} 行）")
+
+    disk_files = sorted(f.name for f in pdir.glob("*.md") if f.name != "MEMORY.md")
+    disk_set, idx_set = set(disk_files), set(idx_files)
+    for missing in sorted(idx_set - disk_set):
+        errors.append(f"{project}/MEMORY.md 引用了不存在的文件：{missing}")
+    for orphan in sorted(disk_set - idx_set):
+        errors.append(f"{project}/{orphan} 未登记在 MEMORY.md 索引中")
+    if len(idx_files) != len(idx_set):
+        dups = sorted({x for x in idx_files if idx_files.count(x) > 1})
+        errors.append(f"{project}/MEMORY.md 存在重复索引：{', '.join(dups)}")
+
+    lim = WARN_GLOBAL_ENTRIES if project == GLOBAL_PROJECT else WARN_PROJECT_ENTRIES
+    if len(disk_files) > lim:
+        warnings.append(f"{project} 条目总数 {len(disk_files)} 偏多（建议 ≤{lim}）")
+
+    for fn in disk_files:
+        fp = pdir / fn
+        raw = fp.read_text(encoding="utf-8", errors="replace")
+        sz = len(raw.encode("utf-8"))
+        if sz > ERR_ENTRY_BYTES:
+            errors.append(f"{project}/{fn} 体积过大（{sz} B > {ERR_ENTRY_BYTES} B），请拆解或瘦身")
+        elif sz > WARN_ENTRY_BYTES:
+            warnings.append(f"{project}/{fn} 偏大（{sz} B > {WARN_ENTRY_BYTES} B），建议控制在 2–3KB 内")
+        fm, _, _ = parse_frontmatter(raw)
+        if fm is None:
+            errors.append(f"{project}/{fn} 缺少 YAML frontmatter")
+            continue
+        if not fm.get("name"):
+            errors.append(f"{project}/{fn} frontmatter 缺少 name")
+        if not fm.get("description"):
+            errors.append(f"{project}/{fn} frontmatter 缺少 description")
+        tval = str(fm.get("type") or "")
+        if tval not in VALID_TYPES:
+            errors.append(f"{project}/{fn} frontmatter type 非法：{tval!r}")
+        for key in ("created_by", "updated_by"):
+            aval = str(fm.get(key) or "")
+            if not aval:
+                errors.append(f"{project}/{fn} frontmatter 缺少 {key}")
+            elif aval in BANNED_AUTHORS:
+                errors.append(f"{project}/{fn} {key} 使用了非标别名 {aval!r}，请统一改为 {BANNED_AUTHORS[aval]!r}")
+
+    return (not errors), errors, warnings
+
+
 def _run_lint_project(root: Path, project: str) -> tuple[bool, list[str], list[str]]:
-    """若记忆库自带 memory-lint.py 则运行单项目体检，返回 (ok, errors, warnings)。"""
+    """优先运行记忆库自带的 memory-lint.py；无外部脚本时回退内建单项目体检。"""
     lint_script = root / "memory-lint.py"
     if not lint_script.is_file():
-        return True, [], []
+        return validate_project_entries(root, project)
     try:
         res = subprocess.run(
             [sys.executable, str(lint_script), "--project", project, "--json"],
@@ -424,11 +524,52 @@ def _has_git_origin(root: Path) -> bool:
         return False
 
 
-def _sync_paths(root: Path, rel_paths: list[str], commit_message: str) -> tuple[bool, str, str]:
-    """若记忆库配置了 memory-sync.py 与 Git origin，执行并发安全局部提交推送。
+def _load_team_sync_module():
+    """延迟加载 scripts/team_memory_sync.py（避免循环导入）。"""
+    scripts_dir = Path(__file__).resolve().parents[1]
+    mod_path = scripts_dir / "team_memory_sync.py"
+    if not mod_path.is_file():
+        return None
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import team_memory_sync  # type: ignore
+    return team_memory_sync
 
-    返回 (synced, sync_detail, sync_warning)。
-    """
+
+def _maybe_pull_team_memory(team_root: Path | None, *, min_interval_s: float = 60.0, timeout_s: int = 5) -> None:
+    """读取或写入团队项目记忆前，按冷却间隔做一次非阻塞超时保护的快速拉取。"""
+    if not team_root or not (team_root / ".git").exists():
+        return
+    with suppress(Exception):
+        tms = _load_team_sync_module()
+        if tms is not None:
+            tms.pull_team_memory(team_root=team_root, min_interval_s=min_interval_s, timeout_s=timeout_s)
+
+
+def _sync_team_memory(team_root: Path, commit_message: str) -> tuple[bool, str, str]:
+    """同步并推送团队项目记忆仓，遇并发分叉自动三方语义合并并重试。"""
+    if not (team_root / ".git").exists() or not _has_git_origin(team_root):
+        return False, "local_only", ""
+    try:
+        tms = _load_team_sync_module()
+        if tms is None:
+            return False, "local_only", "缺少 team_memory_sync.py，未推送团队项目记忆"
+        res = tms.push_team_memory(team_root=team_root, message=commit_message)
+    except Exception as exc:
+        return False, "", f"团队项目记忆已落盘，但同步推送异常：{str(exc)[:180]}"
+    if res.get("ok"):
+        if res.get("pushed"):
+            sha = str(res.get("committed") or "")
+            return True, f"已同步团队项目记忆（{sha}）" if sha else "已同步团队项目记忆", ""
+        return True, "团队项目记忆已是最新", ""
+    detail = str(res.get("error") or res.get("status") or "unknown")[:240]
+    return False, "", f"团队项目记忆已落盘并通过体检，但 Git 同步推送失败：{detail}"
+
+
+def _sync_paths(root: Path, rel_paths: list[str], commit_message: str, *, scope: str = "personal") -> tuple[bool, str, str]:
+    """根据所属层级执行并发安全同步推送：团队项目层走语义合并同步器，个人层走 memory-sync.py。"""
+    if scope == "team":
+        return _sync_team_memory(root, commit_message)
     sync_script = root / "memory-sync.py"
     if not sync_script.is_file() or not _has_git_origin(root):
         return False, "local_only", ""
@@ -443,6 +584,45 @@ def _sync_paths(root: Path, rel_paths: list[str], commit_message: str) -> tuple[
         return True, (res.stdout or "").strip() or "已同步并推送", ""
     detail = (res.stderr or res.stdout or "").strip()[:240]
     return False, "", f"记忆已落盘并通过体检，但 Git 同步推送失败：{detail}"
+
+
+def _merged_project_dirs(root: Path | None, team_root: Path | None) -> list[tuple[str, Path, str]]:
+    """合并团队项目层与个人层项目目录：_global 永远归个人，同名项目以团队项目层为主。"""
+    out: dict[str, tuple[Path, str]] = {}
+    if root and is_available(root):
+        for d in _existing_project_dirs(root):
+            out[d.name] = (d, "personal")
+    if team_root and is_team_available(team_root):
+        for d in _existing_project_dirs(team_root, exclude_global=True):
+            out[d.name] = (d, "team")
+    items = [(name, path, scope) for name, (path, scope) in out.items()]
+    items.sort(key=lambda row: (0 if row[0] == GLOBAL_PROJECT else 1, row[0]))
+    return items
+
+
+def _resolve_target_store(
+    root: Path | None,
+    team_root: Path | None,
+    project: str,
+    *,
+    known_repo_projects: list[str] | tuple[str, ...] = (),
+) -> tuple[Path | None, str]:
+    """根据项目名解析应读写的根目录与层级（team / personal）。_global 严禁落入团队仓。"""
+    personal_ok = bool(root and is_available(root))
+    team_ok = bool(team_root and is_team_available(team_root))
+    if project == GLOBAL_PROJECT:
+        return (root, "personal") if personal_ok else (None, "personal")
+    if team_ok and team_root is not None:
+        if (team_root / project / "MEMORY.md").is_file():
+            return team_root, "team"
+        if not (personal_ok and root is not None and (root / project / "MEMORY.md").is_file()):
+            # 新项目：只要团队项目仓可用（或命中已知仓库 / 无个人仓），默认归团队项目层
+            if project in set(known_repo_projects) or not personal_ok:
+                return team_root, "team"
+            return team_root, "team"
+    if personal_ok and root is not None:
+        return root, "personal"
+    return (team_root, "team") if team_ok else (None, "personal")
 
 
 def _restore_snapshot(
@@ -474,22 +654,27 @@ def _restore_snapshot(
 def list_memory(
     root: Path | None,
     *,
+    team_root: Path | None = None,
     project: str | None = None,
     query: str | None = None,
     known_repo_projects: list[str] | tuple[str, ...] = (),
+    auto_pull: bool = False,
 ) -> dict[str, Any]:
-    """列出记忆库项目目录、单项目索引或按关键词检索条目。"""
-    if not is_available(root):
-        return unavailable_result(root)
-    assert root is not None
-    pdirs = _existing_project_dirs(root)
+    """列出记忆库项目目录、单项目索引或按关键词检索条目（支持个人层 + 团队项目层合并视图）。"""
+    if auto_pull:
+        _maybe_pull_team_memory(team_root)
+    if not is_available(root, team_root=team_root):
+        return unavailable_result(root or team_root)
+    merged_dirs = _merged_project_dirs(root, team_root)
+    dir_map = {name: (path, scope) for name, path, scope in merged_dirs}
     projects_summary: list[dict[str, Any]] = []
-    for d in pdirs:
+    for name, d, scope in merged_dirs:
         cnt = sum(1 for f in d.glob("*.md") if f.name != "MEMORY.md")
         projects_summary.append({
-            "project": d.name,
+            "project": name,
+            "scope": scope,
             "entries": cnt,
-            "limit": WARN_GLOBAL_ENTRIES if d.name == GLOBAL_PROJECT else WARN_PROJECT_ENTRIES,
+            "limit": WARN_GLOBAL_ENTRIES if name == GLOBAL_PROJECT else WARN_PROJECT_ENTRIES,
         })
     result: dict[str, Any] = {
         "ok": True,
@@ -507,14 +692,16 @@ def list_memory(
         proj, err = _validate_project(proj_arg)
         if err or not proj:
             return {"ok": False, "available": True, "error": "invalid_project", "detail": err}
-        pdir = root / proj
-        idx_path = pdir / "MEMORY.md"
+        hit = dir_map.get(proj)
         result["project"] = proj
-        if not idx_path.is_file():
+        if not hit:
             result["exists"] = False
             result["entries"] = []
         else:
+            pdir, scope = hit
+            idx_path = pdir / "MEMORY.md"
             result["exists"] = True
+            result["scope"] = scope
             entries_out: list[dict[str, Any]] = []
             for row in _parse_index_entries(idx_path.read_text(encoding="utf-8")):
                 fp = _safe_child(pdir, row["file"])
@@ -530,11 +717,13 @@ def list_memory(
     q = str(query or "").strip()
     if q:
         q_low = q.lower()
-        target_dirs = [root / result["project"]] if (proj_arg and result.get("exists")) else (
-            [] if proj_arg else pdirs
+        target_entries = (
+            [(result["project"], dir_map[result["project"]][0], dir_map[result["project"]][1])]
+            if (proj_arg and result.get("exists") and result["project"] in dir_map)
+            else ([] if proj_arg else merged_dirs)
         )
         matches: list[dict[str, Any]] = []
-        for d in target_dirs:
+        for pname, d, scope in target_entries:
             if not d.is_dir():
                 continue
             idx_map = {
@@ -545,7 +734,7 @@ def list_memory(
                 if fp.name == "MEMORY.md":
                     continue
                 meta = idx_map.get(fp.name) or {"title": fp.stem, "summary": ""}
-                hay_idx = f"{d.name} {fp.name} {meta['title']} {meta['summary']}".lower()
+                hay_idx = f"{pname} {fp.name} {meta['title']} {meta['summary']}".lower()
                 snippet = ""
                 matched = q_low in hay_idx
                 if not matched:
@@ -558,7 +747,8 @@ def list_memory(
                             snippet = " ".join(raw[start : pos + len(q) + 80].split())
                 if matched:
                     matches.append({
-                        "project": d.name,
+                        "project": pname,
+                        "scope": scope,
                         "file": fp.name,
                         "title": meta["title"],
                         "summary": meta["summary"],
@@ -573,35 +763,66 @@ def list_memory(
     return result
 
 
-def read_memory(root: Path | None, *, project: str, filename: str) -> dict[str, Any]:
-    """读取单条记忆的结构化元数据与正文。"""
-    if not is_available(root):
-        return unavailable_result(root)
-    assert root is not None
+def read_memory(
+    root: Path | None,
+    *,
+    team_root: Path | None = None,
+    project: str,
+    filename: str,
+    auto_pull: bool = False,
+) -> dict[str, Any]:
+    """读取单条记忆的结构化元数据与正文（_global 读个人层，项目优先读团队层再回退个人层）。"""
+    if auto_pull and str(project or "").strip() != GLOBAL_PROJECT:
+        _maybe_pull_team_memory(team_root)
+    if not is_available(root, team_root=team_root):
+        return unavailable_result(root or team_root)
     proj, err = _validate_project(project)
     if err or not proj:
         return {"ok": False, "available": True, "error": "invalid_project", "detail": err}
     fn, err = _validate_filename(filename)
     if err or not fn:
         return {"ok": False, "available": True, "error": "invalid_filename", "detail": err}
-    pdir = root / proj
-    if not pdir.is_dir():
+
+    candidates: list[tuple[Path, str]] = []
+    if proj == GLOBAL_PROJECT:
+        if root and is_available(root):
+            candidates.append((root, "personal"))
+    else:
+        if team_root and is_team_available(team_root):
+            candidates.append((team_root, "team"))
+        if root and is_available(root):
+            candidates.append((root, "personal"))
+
+    target_fp: Path | None = None
+    target_scope = "personal"
+    project_exists = False
+    for base_dir, scope in candidates:
+        pdir = base_dir / proj
+        if pdir.is_dir():
+            project_exists = True
+            fp = _safe_child(pdir, fn)
+            if fp and fp.is_file():
+                target_fp = fp
+                target_scope = scope
+                break
+    if not project_exists:
         return {"ok": False, "available": True, "error": "not_found", "detail": f"记忆项目 {proj} 不存在。"}
-    fp = _safe_child(pdir, fn)
-    if not fp or not fp.is_file():
+    if not target_fp:
         return {"ok": False, "available": True, "error": "not_found", "detail": f"未找到记忆条目 {proj}/{fn}。"}
-    raw = fp.read_text(encoding="utf-8")
+
+    raw = target_fp.read_text(encoding="utf-8")
     fm, anchors, body = parse_frontmatter(raw)
     truncated = len(body) > MAX_READ_CHARS
     shown_body = body[:MAX_READ_CHARS].rstrip() + "\n…（正文已截断）" if truncated else body
     return {
         "ok": True,
         "available": True,
+        "scope": target_scope,
         "project": proj,
         "file": fn,
         "rel_path": f"{proj}/{fn}",
         "bytes": len(raw.encode("utf-8")),
-        "name": (fm or {}).get("name") or fp.stem,
+        "name": (fm or {}).get("name") or target_fp.stem,
         "description": (fm or {}).get("description") or "",
         "type": (fm or {}).get("type") or "",
         "created_by": (fm or {}).get("created_by") or "",
@@ -615,6 +836,7 @@ def read_memory(root: Path | None, *, project: str, filename: str) -> dict[str, 
 def save_memory(
     root: Path | None,
     *,
+    team_root: Path | None = None,
     project: str,
     filename: str,
     title: str,
@@ -626,17 +848,31 @@ def save_memory(
     anchors: list[str] | tuple[str, ...] | None = None,
     create_project: bool = False,
     known_repo_projects: list[str] | tuple[str, ...] = (),
+    auto_pull: bool = False,
 ) -> dict[str, Any]:
     """新增或更新一条长期记忆，维护 MEMORY.md 索引，执行体检并自动同步推送。"""
-    if not is_available(root):
-        return unavailable_result(root)
-    assert root is not None
+    if not is_available(root, team_root=team_root):
+        return unavailable_result(root or team_root)
     proj, err = _validate_project(project)
     if err or not proj:
         return {"ok": False, "available": True, "error": "invalid_project", "detail": err}
     fn, err = _validate_filename(filename)
     if err or not fn:
         return {"ok": False, "available": True, "error": "invalid_filename", "detail": err}
+
+    target_root, scope = _resolve_target_store(root, team_root, proj, known_repo_projects=known_repo_projects)
+    if target_root is None:
+        if proj == GLOBAL_PROJECT:
+            return {
+                "ok": False,
+                "available": True,
+                "error": "personal_memory_unavailable",
+                "detail": "跨项目个人记忆 _global 仅保存在个人记忆库（~/.agents/memory/），当前环境仅接入了团队项目记忆仓；请指定具体项目名保存。",
+            }
+        return unavailable_result(root or team_root)
+    if auto_pull and scope == "team":
+        _maybe_pull_team_memory(target_root, min_interval_s=30.0)
+
     body_text = str(content or "").strip()
     # 模型偶发把 frontmatter 一并塞进 content，这里自动剥离避免生成重复头部
     if _FRONTMATTER_RE.match(body_text):
@@ -660,8 +896,8 @@ def save_memory(
             "detail": f"非法的记忆类型 {tval!r}，仅支持 user / feedback / project / reference。",
         }
 
-    existing_projects = [d.name for d in _existing_project_dirs(root)]
-    pdir = root / proj
+    existing_projects = [name for name, _, _ in _merged_project_dirs(root, team_root)]
+    pdir = target_root / proj
     idx_path = pdir / "MEMORY.md"
     project_exists = idx_path.is_file()
     if not project_exists and proj != GLOBAL_PROJECT and not create_project and proj not in set(known_repo_projects):
@@ -679,7 +915,7 @@ def save_memory(
     norm_author = normalize_author(author)
     warnings: list[str] = []
 
-    lock = _acquire_write_lock(root)
+    lock = _acquire_write_lock(target_root)
     try:
         pdir.mkdir(parents=True, exist_ok=True)
         fp = _safe_child(pdir, fn)
@@ -733,9 +969,9 @@ def save_memory(
     finally:
         _release_lock(lock)
 
-    lint_ok, lint_errs, lint_warns = _run_lint_project(root, proj)
+    lint_ok, lint_errs, lint_warns = _run_lint_project(target_root, proj)
     if not lint_ok:
-        lock = _acquire_write_lock(root)
+        lock = _acquire_write_lock(target_root)
         try:
             _restore_snapshot(
                 entry_path=fp,
@@ -760,11 +996,14 @@ def save_memory(
     action = "updated" if existed else "created"
     verb = "更新" if existed else "记录"
     commit_msg = f"docs({proj}): 飞书秘书{verb}记忆 {clean_title}"
-    synced, sync_detail, sync_warning = _sync_paths(root, [f"{proj}/{fn}", f"{proj}/MEMORY.md"], commit_msg)
+    synced, sync_detail, sync_warning = _sync_paths(
+        target_root, [f"{proj}/{fn}", f"{proj}/MEMORY.md"], commit_msg, scope=scope,
+    )
 
     rollback_token = {
         "op": action,
-        "memory_root": str(root),
+        "scope": scope,
+        "memory_root": str(target_root),
         "project": proj,
         "file": fn,
         "existed": existed,
@@ -776,6 +1015,7 @@ def save_memory(
     return {
         "ok": True,
         "available": True,
+        "scope": scope,
         "action": action,
         "project": proj,
         "file": fn,
@@ -792,11 +1032,17 @@ def save_memory(
     }
 
 
-def delete_memory(root: Path | None, *, project: str, filename: str) -> dict[str, Any]:
+def delete_memory(
+    root: Path | None,
+    *,
+    team_root: Path | None = None,
+    project: str,
+    filename: str,
+    auto_pull: bool = False,
+) -> dict[str, Any]:
     """删除单条长期记忆并同步移除 MEMORY.md 索引行。"""
-    if not is_available(root):
-        return unavailable_result(root)
-    assert root is not None
+    if not is_available(root, team_root=team_root):
+        return unavailable_result(root or team_root)
     proj, err = _validate_project(project)
     if err or not proj:
         return {"ok": False, "available": True, "error": "invalid_project", "detail": err}
@@ -804,15 +1050,43 @@ def delete_memory(root: Path | None, *, project: str, filename: str) -> dict[str
     if err or not fn:
         return {"ok": False, "available": True, "error": "invalid_filename", "detail": err}
 
-    pdir = root / proj
-    idx_path = pdir / "MEMORY.md"
-    if not pdir.is_dir():
+    if auto_pull and proj != GLOBAL_PROJECT:
+        _maybe_pull_team_memory(team_root, min_interval_s=30.0)
+
+    candidates: list[tuple[Path, str]] = []
+    if proj == GLOBAL_PROJECT:
+        if root and is_available(root):
+            candidates.append((root, "personal"))
+    else:
+        if team_root and is_team_available(team_root):
+            candidates.append((team_root, "team"))
+        if root and is_available(root):
+            candidates.append((root, "personal"))
+
+    target_root: Path | None = None
+    scope = "personal"
+    project_exists = False
+    for base_dir, sc in candidates:
+        pdir_c = base_dir / proj
+        if pdir_c.is_dir():
+            project_exists = True
+            fp_c = _safe_child(pdir_c, fn)
+            if fp_c and fp_c.is_file():
+                target_root = base_dir
+                scope = sc
+                break
+    if not project_exists:
         return {"ok": False, "available": True, "error": "not_found", "detail": f"记忆项目 {proj} 不存在。"}
+    if target_root is None:
+        return {"ok": False, "available": True, "error": "not_found", "detail": f"未找到记忆条目 {proj}/{fn}。"}
+
+    pdir = target_root / proj
+    idx_path = pdir / "MEMORY.md"
     fp = _safe_child(pdir, fn)
     if not fp or not fp.is_file():
         return {"ok": False, "available": True, "error": "not_found", "detail": f"未找到记忆条目 {proj}/{fn}。"}
 
-    lock = _acquire_write_lock(root)
+    lock = _acquire_write_lock(target_root)
     try:
         if not fp.is_file():
             return {"ok": False, "available": True, "error": "not_found", "detail": f"未找到记忆条目 {proj}/{fn}。"}
@@ -825,9 +1099,9 @@ def delete_memory(root: Path | None, *, project: str, filename: str) -> dict[str
     finally:
         _release_lock(lock)
 
-    lint_ok, lint_errs, lint_warns = _run_lint_project(root, proj)
+    lint_ok, lint_errs, lint_warns = _run_lint_project(target_root, proj)
     if not lint_ok:
-        lock = _acquire_write_lock(root)
+        lock = _acquire_write_lock(target_root)
         try:
             _restore_snapshot(
                 entry_path=fp,
@@ -849,11 +1123,14 @@ def delete_memory(root: Path | None, *, project: str, filename: str) -> dict[str
         }
 
     commit_msg = f"docs({proj}): 飞书秘书删除记忆 {fn[:-3]}"
-    synced, sync_detail, sync_warning = _sync_paths(root, [f"{proj}/{fn}", f"{proj}/MEMORY.md"], commit_msg)
+    synced, sync_detail, sync_warning = _sync_paths(
+        target_root, [f"{proj}/{fn}", f"{proj}/MEMORY.md"], commit_msg, scope=scope,
+    )
 
     rollback_token = {
         "op": "deleted",
-        "memory_root": str(root),
+        "scope": scope,
+        "memory_root": str(target_root),
         "project": proj,
         "file": fn,
         "existed": True,
@@ -865,6 +1142,7 @@ def delete_memory(root: Path | None, *, project: str, filename: str) -> dict[str
     return {
         "ok": True,
         "available": True,
+        "scope": scope,
         "action": "deleted",
         "project": proj,
         "file": fn,
@@ -880,10 +1158,14 @@ def delete_memory(root: Path | None, *, project: str, filename: str) -> dict[str
 def rollback_memory_change(item: dict[str, Any]) -> tuple[bool, str]:
     """飞书消息被撤回时回滚刚才的记忆写入/更新/删除。返回 (done, message_line)。"""
     raw_root = str(item.get("memory_root") or "").strip()
-    root = Path(raw_root).expanduser() if raw_root else resolve_memory_root()
+    scope = str(item.get("scope") or "personal").strip() or "personal"
+    root = Path(raw_root).expanduser() if raw_root else (
+        resolve_team_memory_root() if scope == "team" else resolve_memory_root()
+    )
     proj, err_p = _validate_project(item.get("project"))
     fn, err_f = _validate_filename(item.get("file"))
-    if not root or not is_available(root) or err_p or err_f or not proj or not fn:
+    available = is_team_available(root) if scope == "team" else is_available(root)
+    if not root or not available or err_p or err_f or not proj or not fn:
         return True, f"记忆 {item.get('project')}/{item.get('file')}：记忆库当前不可用，未自动回滚。"
 
     pdir = root / proj
@@ -943,7 +1225,7 @@ def rollback_memory_change(item: dict[str, Any]) -> tuple[bool, str]:
         _release_lock(lock)
 
     commit_msg = f"docs({proj}): 撤回飞书消息自动回滚记忆 {fn[:-3]}"
-    _, _, sync_warning = _sync_paths(root, [f"{proj}/{fn}", f"{proj}/MEMORY.md"], commit_msg)
+    _, _, sync_warning = _sync_paths(root, [f"{proj}/{fn}", f"{proj}/MEMORY.md"], commit_msg, scope=scope)
     action_label = {"created": "删除刚才新建的记忆", "updated": "恢复更新前的记忆内容", "deleted": "恢复刚才删除的记忆"}.get(op, "回滚记忆变更")
     suffix = f"（{sync_warning}）" if sync_warning else ""
     return True, f"记忆 `{proj}/{fn}`：已自动{action_label}。{suffix}"
@@ -952,6 +1234,7 @@ def rollback_memory_change(item: dict[str, Any]) -> tuple[bool, str]:
 def record_memory_counterexample(
     root: Path | None,
     *,
+    team_root: Path | None = None,
     project: str,
     filename: str,
     evidence: str,
@@ -960,9 +1243,8 @@ def record_memory_counterexample(
     sync: bool = True,
 ) -> dict[str, Any]:
     """仅在收到明确纠偏/返工/撤回证据且指向该条记忆时，追加一条带证据的反例边界（不因低提及次数自动删改记忆）。"""
-    if not is_available(root):
-        return unavailable_result(root)
-    assert root is not None
+    if not is_available(root, team_root=team_root):
+        return unavailable_result(root or team_root)
     proj, err = _validate_project(project)
     if err or not proj:
         return {"ok": False, "available": True, "error": "invalid_project", "detail": err}
@@ -979,20 +1261,41 @@ def record_memory_counterexample(
             "detail": "记录记忆反例必须同时提供具体证据（如 issue/commit/撤回标识）与反例原因。",
         }
 
-    pdir = root / proj
+    candidates: list[tuple[Path, str]] = []
+    if proj == GLOBAL_PROJECT:
+        if root and is_available(root):
+            candidates.append((root, "personal"))
+    else:
+        if team_root and is_team_available(team_root):
+            candidates.append((team_root, "team"))
+        if root and is_available(root):
+            candidates.append((root, "personal"))
+
+    target_root: Path | None = None
+    scope = "personal"
+    for base_dir, sc in candidates:
+        fp_c = _safe_child(base_dir / proj, fn)
+        if (base_dir / proj).is_dir() and fp_c and fp_c.is_file():
+            target_root = base_dir
+            scope = sc
+            break
+    if target_root is None:
+        return {"ok": False, "available": True, "error": "not_found", "detail": f"未找到记忆条目 {proj}/{fn}。"}
+
+    pdir = target_root / proj
     fp = _safe_child(pdir, fn)
-    if not pdir.is_dir() or not fp or not fp.is_file():
+    if not fp or not fp.is_file():
         return {"ok": False, "available": True, "error": "not_found", "detail": f"未找到记忆条目 {proj}/{fn}。"}
 
     date_s = time.strftime("%Y-%m-%d")
     bullet = f"- {date_s} [{ev_clean}] {rsn_clean}"
     section_hdr = "## 反例与适用边界"
 
-    lock = _acquire_write_lock(root)
+    lock = _acquire_write_lock(target_root)
     try:
         prev_raw = fp.read_text(encoding="utf-8")
         if ev_clean in prev_raw and rsn_clean in prev_raw:
-            return {"ok": True, "available": True, "action": "unchanged", "project": proj, "file": fn}
+            return {"ok": True, "available": True, "scope": scope, "action": "unchanged", "project": proj, "file": fn}
         if section_hdr in prev_raw:
             new_raw = prev_raw.rstrip() + "\n" + bullet + "\n"
         else:
@@ -1016,9 +1319,9 @@ def record_memory_counterexample(
     finally:
         _release_lock(lock)
 
-    lint_ok, lint_errs, lint_warns = _run_lint_project(root, proj)
+    lint_ok, lint_errs, lint_warns = _run_lint_project(target_root, proj)
     if not lint_ok:
-        lock = _acquire_write_lock(root)
+        lock = _acquire_write_lock(target_root)
         try:
             _atomic_write_text(fp, prev_raw)
         finally:
@@ -1032,12 +1335,13 @@ def record_memory_counterexample(
         }
 
     synced, sync_detail, sync_warning = (
-        _sync_paths(root, [f"{proj}/{fn}"], f"docs({proj}): 记录记忆反例边界 {fn[:-3]}")
+        _sync_paths(target_root, [f"{proj}/{fn}"], f"docs({proj}): 记录记忆反例边界 {fn[:-3]}", scope=scope)
         if sync else (False, "", "")
     )
     return {
         "ok": True,
         "available": True,
+        "scope": scope,
         "action": "counterexample_added",
         "project": proj,
         "file": fn,

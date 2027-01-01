@@ -9,6 +9,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(_SCRIPTS_DIR))
 import herdr_runtime as HR, role_config as _RC
 from hwf_core.io import hwf_home, load_script
+from hwf_core import memory as _MEM
 
 HWF_HOME, START_TIMEOUT_S, SEND_RETRY_DELAY_S = hwf_home(), 90.0, 1.5
 SCHEDULER_PROMPT_TEMPLATE = """\
@@ -21,7 +22,7 @@ SCHEDULER_PROMPT_TEMPLATE = """\
 2. 入口模式与分流：严格按 `~/.hwf/PROTOCOL.md` 第 0 节与门槛 1 执行（未开工严格只读、先轻量只读摸底再按需升级 `arch`；收到 `/go` 或明确开工指令才进入交付）。
 3. 自由编排 + 硬门槛：常规/复杂需求开工前须由用户本人确认验收清单，进入极简模式/极简短路径或显式 debug 后免等用户确认验收条件、将验收清单与路径口径记入 `STATE.md` 直接自动推进；交卷必过四道硬门槛（独立性门禁、通用确定性验证基座 `repo-gate.py`（缺基座自动创建、含极简/debug 全路径必过）、`semantic-lint`、develop 真机录屏逐条对账表、`release-check` 同源与凭证校验），最终合并 `main` 与关单归用户。
 4. 运行纪律：所有评论走 `task-record.py note`（默认免打扰，细则见 `~/.hwf/protocol/communication.md`）；禁止弹终端提问框或用内置子代理代干活；开发+评审可自由选用 `dev-review-loop.py` 后台闭环（按收敛进展判断，预算与升级口径见 `PROTOCOL.md`）或单步独立评审；单步派活经 `member-start.py`，同轮用 `run_command`（`WaitMsBeforeAsync: 500, IsDaemon: false`；omp 用 `bash async: true`）后台挂 `member-wait.py`，收取走 `member-settle.py`，收尾走 `wrapup.py`。
-5. 记忆沉淀：收到用户明确纠正、偏好、关键拍板，或在排查/收尾中发现跨会话仍有价值的避坑根因时，按 `~/.agents/rules/topics/11-memory.md` 当场写入 `~/.agents/memory/<项目>/`（守卫已放行该目录）并用 `python3 ~/.agents/memory/memory-sync.py -m "<提交说明>"` 体检推送（团队会话已静默关闭回合末拦截，须自觉落盘）。
+5. 记忆沉淀：收到项目级纠正、关键拍板或在排查/收尾中发现跨会话仍有价值的避坑根因时，当场写入团队项目记忆 `~/.agents/team-memory/<项目>/`（未接入团队仓时写 `~/.agents/memory/<项目>/`；两处目录守卫均已放行）并用 `python3 ~/.hwf/scripts/team_memory_sync.py push -m "<提交说明>"`（或 `memory-sync.py`）校验推送；个人偏好仍留本机 `~/.agents/memory/_global/`（团队会话已静默关闭回合末拦截，须自觉落盘）。
 """
 
 
@@ -35,7 +36,48 @@ def __getattr__(name):
 _fs = lambda: globals().get("_FS") or __getattr__("_FS")
 _LAST_PANE_BY_NAME: dict[str, str] = {}
 handle = lambda pane: re.sub(r"[^a-z0-9]+", "-", pane.lower()).strip("-")
-build_scheduler_prompt = lambda repo, task: SCHEDULER_PROMPT_TEMPLATE.format(task=task, repo=repo)
+
+
+def _pull_team_memory_fast() -> None:
+    """启动调度者前按 60 秒冷却快速拉取团队项目记忆（超时/断网静默放行，不阻断启动）。"""
+    team_root = _MEM.resolve_team_memory_root()
+    if not team_root or not (team_root / ".git").exists():
+        return
+    with suppress(Exception):
+        tms = load_script("team_memory_sync.py", module_name="hwf_team_memory_sync")
+        tms.pull_team_memory(team_root=team_root, min_interval_s=60.0, timeout_s=5)
+
+
+def _inline_team_memory_hint(repo: str) -> str:
+    """对未安装个人记忆 Hook（~/.agents/memory/memory-context.py）的机器，启动时直接附带团队项目记忆索引。"""
+    personal_root = _MEM.resolve_memory_root()
+    if personal_root and (personal_root / "memory-context.py").is_file():
+        return ""
+    team_root = _MEM.resolve_team_memory_root()
+    if not team_root or not _MEM.is_team_available(team_root):
+        return ""
+    proj = _MEM.infer_repo_project_name(repo)
+    if not proj:
+        return ""
+    idx = team_root / proj / "MEMORY.md"
+    if not idx.is_file():
+        return ""
+    with suppress(OSError):
+        lines = [ln for ln in idx.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()][:60]
+        if not lines:
+            return ""
+        shown_dir = str(team_root / proj).replace(str(Path.home()), "~", 1)
+        return (
+            f"\n本项目团队共享记忆索引（目录：{shown_dir}/，动手前先按需查阅相关条目）：\n"
+            + "\n".join(lines)
+            + "\n"
+        )
+    return ""
+
+
+def build_scheduler_prompt(repo, task):
+    base = SCHEDULER_PROMPT_TEMPLATE.format(task=task, repo=repo)
+    return base + _inline_team_memory_hint(repo)
 
 
 def new_scheduler_name(existing=()):
@@ -119,6 +161,7 @@ def start(repo, model, thinking, prompt):
 
 
 def launch_team_up(repo, task, model="", thinking=""):
+    _pull_team_memory_fast()
     prompt = build_scheduler_prompt(repo, task)
     if not model and not thinking:
         found = subprocess.run([sys.executable, str(_SCRIPTS_DIR / "find-scheduler.py"), repo],

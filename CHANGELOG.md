@@ -2,6 +2,23 @@
 
 本文档按版本记录 `team-up` 的正式发版说明（采用无 `v` 前缀语义化版本号 `X.Y.Z`）。全员 `~/.hwf` 默认追踪已通过 GitLab CI 的最新正式 tag。
 
+## [2.1.9] - 2027-01-01
+
+### 发布范围
+- 项目：ai-hub/skills/workflow/team-up（同步推送至 GitHub 镜像并创建双端 Release）
+- 比较范围：2.1.8（f6f117cd1458）-> 2.1.9（覆盖 0d99b4c44bbc、71cb8c8cb153 及本版更新日志）
+- 适用端与环境：本机 Herdr Desktop / `herdr-core (hc)` 调度底座、GitLab 收件箱（`gitlab-inbox.py`）、飞书桥与私聊秘书（`secretary.py`、`secretary_agent.py`）、周期复盘（`retrospect.py`）与长期记忆同步底座
+
+### 新增
+- 支持团队项目记忆多人自动同步并与个人层物理隔离：新增 `scripts/team_memory_sync.py`，参照 `verify-sync` 架构自动绑定同组内网共享仓 `team-memory.git` 至 `~/.agents/team-memory/`，仅同步项目层记忆（`<项目>/MEMORY.md` 与 `<项目>/*.md`），通过 `.gitignore` 与代码白名单双重硬拦截 `_global/` 与 GitHub 远端（公开 GitHub 克隆 `team-up` 时静默跳过）；内置基于共同祖先的三方确定性语义合并引擎，多人同时往同一项目新增记忆时自动重建合并 `MEMORY.md` 索引实现 0 冲突且不复活远端已删条目，同一条目并发改写优先走 `git merge-file` 自动行级合并、极少数同行冲突保留远端并落合规 `--conflict-*.md` 副本避免卡死同步；全链路接入 `install.sh` 自动探测初始化、`gitlab-inbox.py` 每 5 分钟后台拉推、`hwf_core/memory.py` 与飞书秘书双层路由读写（内建静态体检与 3 分钟撤回回滚）、`start-scheduler.py` 启动前冷却快拉且对未装个人记忆钩子的环境自动附带本项目 `MEMORY.md` 索引、`omp`/`agy` 调度者守卫放行 `~/.agents/team-memory/`，以及 `retrospect.py` 与 `self-improve.py heal-memory` 双层联合体检与锚点自愈；补齐 `tests/test_team_memory_sync.py` 及双层/守卫回归单测，并同步更新 `PROTOCOL.md`、`README.md`、`docs/memory-setup.md`、`docs/feishu-setup.md`（71cb8c8）。
+
+### 修复
+- 周期复盘输出全面显式标注 `team-up` 品牌前缀：`scripts/retrospect.py` 将周期复盘分析提示词、单人/团队飞书卡片标题（`**team-up 周期复盘**` / `**team-up 团队周期复盘**`）、失败告警消息、交互式 HTML 报告标题及「复制待办指令给 Agent」输出头部统一显式标注 `team-up`，避免在多机器人共用飞书群或跨任务会话中与其他体系复盘混淆，并同步更新 `tests/test_retrospect.py` 断言（0d99b4c）。
+
+### 验证与注意事项
+- 验证：发布前由 `scripts/release.py` 自动跑通全套本地 4 项硬裁判（`role_config.py check`、全量 1,333 项单元测试与属性测试、`verification/run_all.py` 36/36 不变量、`eval-harness.py` 32/32 基线比对）及目标提交 GitLab CI 绿灯。
+- 发布前置条件 / 风险：无破坏性配置或数据迁移前置条件；团队若已在内网 GitLab 同组创建 `team-memory` 仓，成员自动升级运行 `install.sh` 后即自动接入 `~/.agents/team-memory/` 并开启后台同步（未建仓环境静默跳过，个人 `_global/` 不受影响）；全员 `~/.hwf` 默认追踪已通过 CI 的最新正式 tag，发布后 15 分钟内自动升级并推送飞书简报，如遇异常可执行 `python3 ~/.hwf/scripts/update-runtime.py --rollback` 一键回滚。
+
 ## [2.1.8] - 2026-12-31
 
 ### 发布范围
